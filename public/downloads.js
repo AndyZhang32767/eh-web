@@ -112,7 +112,7 @@ function viewDownloads() {
   }
 
   async function clearRecords() {
-    if (clearing || !confirm('清除已完成、已暂停和失败的下载记录？已下载的图片会保留。')) return;
+    if (clearing || !await m3Confirm('清除已完成、已暂停和失败的下载记录？已下载的图片会保留。', { title: '清除下载记录', confirmText: '清除', danger: true })) return;
     clearing = true;
     clear.disabled = true;
     message.textContent = '';
@@ -125,8 +125,8 @@ function viewDownloads() {
 
   async function change(job, action, button) {
     if (busy.has(job.id)) return;
-    if (action === 'restart' && !confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`)) return;
-    if (action === 'remove' && !confirm(`删除「${job.title}」的下载记录？已下载的图片会保留。`)) return;
+    if (action === 'restart' && !await m3Confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`, { title: '重新下载', confirmText: '重新下载', danger: true })) return;
+    if (action === 'remove' && !await m3Confirm(`删除「${job.title}」的下载记录？已下载的图片会保留。`, { title: '删除记录', confirmText: '删除', danger: true })) return;
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';

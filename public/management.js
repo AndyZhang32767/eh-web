@@ -31,7 +31,7 @@ function appearanceSettingsPanel() {
     radio.addEventListener('change', () => {
       if (!radio.checked) return;
       const revision = ++appearanceRevision;
-      appearance.setPreference(id);
+      void appearance.transitionTheme(radio.closest('label'), () => appearance.setPreference(id));
       status.classList.remove('error');
       status.textContent = '正在保存主题…';
       appearanceWrite = appearanceWrite.then(async () => {
@@ -91,7 +91,7 @@ function historySettingsPanel() {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const next = Number(limit.value);
-    if (next < savedLimit && !confirm('减少保留条数会删除超出上限的旧记录。确定保存？')) return;
+    if (next < savedLimit && !await m3Confirm('减少保留条数会删除超出上限的旧记录。确定保存？', { title: '修改历史上限', confirmText: '保存', danger: true })) return;
     save.disabled = true;
     try {
       const data = await api('/admin/history-settings', { method: 'POST', body: { limit: next }, withSite: false });
@@ -121,7 +121,7 @@ function sessionsPanel() {
     finally { refresh.disabled = false; }
   }
   async function revoke(session, button) {
-    if (!confirm(session.current ? '退出当前会话？' : '踢除所选会话？')) return;
+    if (!await m3Confirm(session.current ? '退出当前会话？' : '踢除所选会话？', { title: session.current ? '退出当前会话' : '踢除会话', confirmText: session.current ? '退出' : '踢除', danger: true })) return;
     button.disabled = true;
     try {
       const result = await api(`/admin/sessions/${session.id}`, { method: 'POST', body: {}, withSite: false });

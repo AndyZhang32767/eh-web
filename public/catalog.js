@@ -17,27 +17,49 @@ function attachTagSuggestions(input, list, mode, onSelect) {
   let requestedTerm;
   let options = [];
   let active = -1;
+  let motionGen = 0;
+  let isOpen = false;
   if (keyboardSearch) {
     input.setAttribute('role', 'combobox');
     input.setAttribute('aria-autocomplete', 'list');
     input.setAttribute('aria-expanded', 'false');
     list.setAttribute('role', 'listbox');
   }
-  function close() {
-    clearTimeout(timer);
-    request?.abort();
-    requestedTerm = undefined;
+  function resetState() {
     list.hidden = true;
+    list.inert = false;
     list.replaceChildren();
     options = [];
     active = -1;
+  }
+  function close(immediate = false) {
+    clearTimeout(timer);
+    request?.abort();
+    requestedTerm = undefined;
     if (keyboardSearch) {
       input.setAttribute('aria-expanded', 'false');
       input.removeAttribute('aria-activedescendant');
     }
+    const wasOpen = isOpen && !list.hidden;
+    isOpen = false;
+    const gen = ++motionGen;
+    if (!wasOpen || immediate || !window.AppMotion?.full()) {
+      resetState();
+      return;
+    }
+    list.inert = true;
+    options = [];
+    active = -1;
+    const animation = window.AppMotion.menu(list, false, false);
+    const finish = () => {
+      if (gen !== motionGen) return;
+      resetState();
+    };
+    if (animation) animation.finished.catch(() => {}).then(finish);
+    else finish();
   }
   function highlight(index, scroll = false) {
-    if (active >= 0) options[active].setAttribute('aria-selected', 'false');
+    if (active >= 0 && options[active]) options[active].setAttribute('aria-selected', 'false');
     active = (index + options.length) % options.length;
     const option = options[active];
     option.setAttribute('aria-selected', 'true');
@@ -58,17 +80,20 @@ function attachTagSuggestions(input, list, mode, onSelect) {
   function refresh(event) {
     const { term } = query();
     if (!event?.isComposing && document.activeElement === input && event && term === requestedTerm) return;
-    close();
-    if (event?.isComposing || document.activeElement !== input) return;
-    if (!term || term.length > 200 || term.endsWith('$') || term.endsWith('$"')) return;
+    clearTimeout(timer);
+    request?.abort();
+    if (event?.isComposing || document.activeElement !== input || !term || term.length > 200 || term.endsWith('$') || term.endsWith('$"')) {
+      close();
+      return;
+    }
     requestedTerm = term;
     const controller = new AbortController();
     request = controller;
     timer = setTimeout(async () => {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
-        if (controller.signal.aborted || query().term !== term || !input.isConnected) return;
-        options = results.flatMap((entry, index) => {
+        if (controller.signal.aborted || query().term !== term || !input.isConnected || document.activeElement !== input) return;
+        const nextOptions = results.flatMap((entry, index) => {
           if (input.maxLength >= 0 && replacement(entry).length > input.maxLength) return [];
           return h('button', {
             type: 'button',
@@ -85,13 +110,24 @@ function attachTagSuggestions(input, list, mode, onSelect) {
             },
           }, h('span', {}, entry.translation), h('small', {}, entry.key));
         });
+        if (!nextOptions.length) {
+          close();
+          return;
+        }
+        const opening = !isOpen || list.hidden;
+        ++motionGen;
+        isOpen = true;
+        options = nextOptions;
+        active = -1;
+        list.inert = false;
         list.replaceChildren(...options.map(option => h('li', keyboardSearch ? { role: 'presentation' } : {}, option)));
-        list.hidden = options.length === 0;
-        if (keyboardSearch && options.length) {
+        list.hidden = false;
+        if (keyboardSearch) {
           list.scrollTop = 0;
           input.setAttribute('aria-expanded', 'true');
           highlight(0);
         }
+        if (opening) window.AppMotion?.menu(list, true, false);
       } catch {
         if (!controller.signal.aborted) requestedTerm = undefined;
       }
@@ -152,6 +188,7 @@ function bindSearchTokens(input, display) {
     input.placeholder = prefix.length ? '' : placeholder;
     input.maxLength = Math.max(0, 500 - committedText().length);
     display.scrollLeft = display.scrollWidth;
+    window.syncEhSearchUi?.();
   }
 
   function cancel() {
@@ -277,6 +314,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
+    h('p', { class: 'muted' }, '版本 v1.0'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',
@@ -354,8 +392,8 @@ function myTagsPanel(hasAccount) {
       h('div', { class: 'history-info' },
         tag.query ? h('a', { href: '#/list?' + new URLSearchParams({ search: tag.query }) }, tag.translation || tag.key) : tag.key,
         h('span', { class: 'muted' }, `${tag.key} · ${tag.watched ? '关注' : tag.hidden ? '隐藏' : '标记'} · 权重 ${tag.weight}${/^#[a-f\d]{6}$/i.test(tag.color) ? ` · ${tag.color}` : ''}`)),
-      h('button', { type: 'button', onclick: () => {
-        if (confirm(`从站点账号移除标签「${tag.translation || tag.key}」？`)) void change({ action: 'remove', id: tag.id });
+      h('button', { type: 'button', onclick: async () => {
+        if (await m3Confirm(`从站点账号移除标签「${tag.translation || tag.key}」？`, { title: '移除标签', confirmText: '移除', danger: true })) void change({ action: 'remove', id: tag.id });
       } }, '移除')))) : h('p', { class: 'muted' }, '此标签组暂无标签。'));
   }
 

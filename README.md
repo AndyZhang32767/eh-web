@@ -16,6 +16,8 @@ iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访�
 
 - 登入您的 eh 账号
 
+- 如有需要也可以输入您的 nh api
+
 - 在电脑端「管理 → 远程访问」开启端口，以启用公网访问，再用手机浏览器打开电脑的地址和对应端口。
 
 - 公网访问请配置 HTTPS，并配置防火墙及必要的端口转发。直连 HTTPS 可使用 `EH_TLS_CERT` 和 `EH_TLS_KEY` 指定 PEM 证书链和私钥。
@@ -44,7 +46,7 @@ iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访�
 
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能与搜索逻辑参考。
 - [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文标签词库。
-- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标，按 [Apache 2.0](public/icons/LICENSE) 授权。
+- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标。
 
 ## 开源协议
 
