@@ -39,10 +39,11 @@ input:disabled, select:disabled, textarea:disabled { color: var(--disabled); bac
 .topbar nav a:hover { background: var(--hover); }
 .topbar nav a.active { background: var(--selected); color: var(--fg); }
 .search { display: flex; position: relative; gap: 6px; flex: 1; min-width: 250px; align-items: stretch; }
-.search-query { display: flex; flex: 1; min-width: 0; }
-.search-query input, .search-tokens { flex: 1; min-width: 0; }
-.search-tokens { background: var(--bg); text-align: start; overflow: hidden; white-space: pre; text-overflow: ellipsis; }
-.search-token { display: inline-block; max-width: min(20ch, 100%); vertical-align: middle; overflow: hidden; text-overflow: ellipsis; border-radius: 8px; padding: 2px 8px; background: var(--selected); color: var(--fg); }
+.search-query { display: flex; align-items: center; flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--outline); border-radius: 6px; }
+.search-query:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.search-query input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; }
+.search-tokens { display: flex; align-items: center; gap: 4px; padding-inline: 4px; max-width: 66%; min-width: 0; overflow-x: auto; scrollbar-width: thin; white-space: pre; }
+.search-token { flex: 0 0 auto; min-height: 0; max-width: 20ch; overflow: hidden; text-overflow: ellipsis; border: 0; border-radius: 8px; padding: 2px 8px; background: var(--selected); color: var(--fg); }
 .nav-controls { display: flex; order: 1; gap: 8px; align-items: center; }
 .site-switch { display: flex; }
 .site-switch button { border-radius: 0; }
@@ -245,7 +246,8 @@ dialog[open], .suggestions:not([hidden]), .search-filters:not([hidden]) { animat
   .topbar nav { display: grid; }
   .topbar nav a, .topbar .drawer-guide { display: flex; align-items: center; }
   .search { min-width: 0; }
-  .search-query input, .search-tokens { min-height: 44px; padding-inline-end: 88px; }
+  .search-query { padding-inline-end: 88px; }
+  .search-query input { min-height: 44px; }
   .search .icon-button { position: absolute; inset-block: 0; background: transparent; border: 0; }
   .search .search-submit { right: 2px; }
   .search .filter-toggle { right: 44px; }

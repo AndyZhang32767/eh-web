@@ -34,8 +34,11 @@ function attachTagSuggestions(input, list, mode, onSelect) {
         if (controller.signal.aborted || input.value !== raw || !input.isConnected) return;
         list.replaceChildren(...results.map((entry) => h('li', {}, h('button', {
           type: 'button', onmousedown: (event) => event.preventDefault(), onclick: () => {
-            input.value = mode === 'search' ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
+            const next = mode === 'search' ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
+            if (input.maxLength >= 0 && next.length > input.maxLength) return;
+            input.value = next;
             input.focus();
+            input.setSelectionRange(next.length, next.length);
             close();
             onSelect?.(operator, entry);
           },
@@ -70,49 +73,111 @@ function attachTagSuggestions(input, list, mode, onSelect) {
 
 function bindSearchTokens(input, display) {
   let request;
-  const committed = new Map();
-  function showInput(focus = false) {
-    display.hidden = true;
-    input.hidden = false;
-    if (focus) input.focus();
+  let timer;
+  let prefix = [];
+  const placeholder = input.placeholder;
+  const committedText = () => prefix.map(part => part.raw).join('');
+  const value = () => committedText() + input.value;
+
+  function render() {
+    display.replaceChildren(...prefix.map(part => part.label
+      ? h('button', { type: 'button', class: 'search-token', title: part.raw.trim(), onclick: editAll }, part.label)
+      : h('span', { class: 'search-token-text' }, part.raw)));
+    display.hidden = prefix.length === 0;
+    input.placeholder = prefix.length ? '' : placeholder;
+    input.maxLength = Math.max(0, 500 - committedText().length);
+    display.scrollLeft = display.scrollWidth;
   }
-  function render(raw, labels, focus = false) {
-    const parts = raw.match(/(?:[^\s"]+|"[^"]*")+|\s+|./g) || [];
-    if (!parts.some(part => labels.has(part))) { showInput(); return; }
-    display.replaceChildren(...parts.map(part => labels.has(part)
-      ? h('span', { class: 'search-token', title: part }, labels.get(part))
-      : document.createTextNode(part)));
-    display.setAttribute('aria-label', '编辑搜索：' + parts.map(part => labels.get(part) || part).join(''));
-    display.hidden = false;
-    input.hidden = true;
-    if (focus) display.focus();
-  }
-  async function refresh() {
+
+  function cancel() {
+    clearTimeout(timer);
     request?.abort();
-    const raw = input.value;
+  }
+
+  function editAll() {
+    cancel();
+    input.value = value();
+    prefix = [];
+    render();
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  function commit(raw, labels) {
+    if (!input.value.startsWith(raw)) return;
+    const additions = [];
+    let end = 0;
+    for (const found of raw.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
+      const term = found[0];
+      const label = labels.get(term);
+      const start = found.index;
+      if (!label) continue;
+      const termEnd = start + term.length;
+      // Move the original separator with the chip, so the outgoing search stays unchanged.
+      const next = termEnd + (raw.slice(termEnd).match(/^\s*/)?.[0].length || 0);
+      if (end < start) additions.push({ raw: raw.slice(end, start) });
+      additions.push({ raw: raw.slice(start, next), label });
+      end = next;
+    }
+    if (!end) return;
+    const focused = document.activeElement === input;
+    const start = input.selectionStart;
+    const finish = input.selectionEnd;
+    if (focused && start < end) return;
+    prefix.push(...additions);
+    input.value = input.value.slice(end);
+    if (focused) input.setSelectionRange(start - end, finish - end);
+    render();
+  }
+
+  async function refresh(raw = input.value) {
+    cancel();
+    if (!raw.includes('$')) return;
     const controller = new AbortController();
     request = controller;
-    if (!raw.includes('$')) { showInput(); return; }
     try {
       const labels = await api('/tags/search-labels?' + new URLSearchParams({ q: raw }),
         { withSite: false, signal: controller.signal });
-      if (!controller.signal.aborted && input.value === raw && document.activeElement !== input) {
-        render(raw, new Map([...committed, ...labels.map(({ term, label }) => [term, label])]));
-      }
-    } catch { /* The raw search text remains usable. */ }
+      if (!controller.signal.aborted) commit(raw, new Map(labels.map(({ term, label }) => [term, label])));
+    } catch { /* The query can still be edited as text. */ }
   }
-  display.addEventListener('click', () => { request?.abort(); showInput(true); });
-  input.addEventListener('input', () => request?.abort());
-  input.addEventListener('blur', () => { if (!input.hidden) void refresh(); });
+
+  input.addEventListener('input', event => {
+    cancel();
+    if (event.isComposing) return;
+    const raw = input.value;
+    const complete = raw.slice(0, raw.length - lastSearchTerm(raw).length);
+    if (complete.includes('$')) timer = setTimeout(() => refresh(complete), 90);
+  });
+  input.addEventListener('blur', () => void refresh());
+  input.addEventListener('keydown', event => {
+    if (event.key !== 'Backspace' || event.isComposing || !prefix.length
+        || input.selectionStart !== 0 || input.selectionEnd !== 0) return;
+    event.preventDefault();
+    cancel();
+    prefix.pop();
+    if (prefix.length && !prefix.at(-1).label) {
+      const text = prefix.pop().raw;
+      input.value = text + input.value;
+      input.setSelectionRange(text.length, text.length);
+    }
+    render();
+  });
   return {
-    set(value) { input.value = value; showInput(); void refresh(); },
+    value,
+    set(raw) {
+      cancel();
+      prefix = [];
+      input.value = raw;
+      render();
+      void refresh();
+    },
     refresh,
     select(operator, entry) {
-      committed.set(operator + entry.query, operator + entry.translation);
-      // Keep a bounded cache of labels selected through autocomplete.
-      if (committed.size > 100) committed.delete(committed.keys().next().value);
-      render(input.value, committed, true);
-      void refresh();
+      cancel();
+      const raw = input.value;
+      const term = operator + entry.query;
+      commit(raw, new Map([[term, operator + entry.translation]]));
     },
   };
 }

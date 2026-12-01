@@ -992,7 +992,7 @@ async function route() {
 
 document.getElementById('searchForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  const q = document.getElementById('searchInput').value.trim();
+  const q = searchTokens.value().trim();
   closeSearchSuggestions();
   const current = parseHash();
   const query = new URLSearchParams({ type: 'home' });
@@ -1052,7 +1052,7 @@ filterToggle.addEventListener('click', () => {
     return;
   }
   const query = new URLSearchParams({ type: 'home' });
-  const search = document.getElementById('searchInput').value.trim();
+  const search = searchTokens.value().trim();
   if (search) query.set('search', search);
   openFiltersOnList = true;
   go('/list?' + query);
