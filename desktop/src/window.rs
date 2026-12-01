@@ -41,7 +41,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })));
 
     let window = WindowBuilder::new()
-        .with_title("EH Web 桌面版")
+        .with_title("Eh Web 控制台")
         .with_window_icon(Some(Icon::from_resource(
             1,
             Some(PhysicalSize::new(32, 32)),
@@ -155,7 +155,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             drop(resources.take());
             drop(server.take());
             if failed {
-                show_error("本地网页服务已停止。请重新打开 EH Web 桌面版。");
+                show_error("本地网页服务已停止。请重新打开 Eh Web 控制台。");
             }
             *flow = ControlFlow::Exit;
             return;
@@ -277,7 +277,7 @@ fn open_gallery_link(raw: &str) {
 
 pub fn show_error(message: &str) {
     let message = wide(message);
-    let title = wide("EH Web 桌面版");
+    let title = wide("Eh Web 控制台");
     unsafe {
         MessageBoxW(
             null_mut(),

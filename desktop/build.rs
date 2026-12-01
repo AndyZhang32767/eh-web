@@ -3,8 +3,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon_with_id("../public/app.ico", "1")
-            .set("ProductName", "EH Web")
-            .set("FileDescription", "EH Web Desktop")
+            .set("ProductName", "Eh Web 控制台")
+            .set("FileDescription", "Eh Web 控制台")
             .compile()
             .expect("failed to compile Windows icon and metadata");
     }

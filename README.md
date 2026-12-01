@@ -37,10 +37,14 @@ iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访�
 
 - Windows 版支持单文件 EXE，内置网页服务。
 - 手机版支持左侧导航，搜索结果可切换卡片与列表。
-- 增加「关于」页面，可打开项目仓库。
+- 项目以 GPL v3 协议开源。
 
 ## 致谢
 
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能与搜索逻辑参考。
 - [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文标签词库。
 - [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标，按 [Apache 2.0](public/icons/LICENSE) 授权。
+
+## 开源协议
+
+本项目以 [GNU GPL v3](LICENSE) 协议发布，许可证全文见 [LICENSE](LICENSE)。
