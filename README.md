@@ -1,6 +1,6 @@
 # EH Web
 
-一个基于 Rust 的 E-Hentai / ExHentai Windows 端管理应用
+ ## E-Hentai / ExHentai 的 Windows 端带 web 管理应用
 
 <a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="450" height="450" alt="EH Web 图标"></a>
 
