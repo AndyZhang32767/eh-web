@@ -1,6 +1,7 @@
 # EH Web
 
- ## E-Hentai / ExHentai 的 Windows 端带 web 管理应用
+ ## E-Hentai / ExHentai 的 Windows 端应用
+ ### 可以通过 web 向局域网提供Eh/Ex的接入服务
 
 <a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="450" height="450" alt="EH Web 图标"></a>
 
