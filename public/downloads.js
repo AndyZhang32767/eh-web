@@ -3,6 +3,11 @@
 const DOWNLOAD_STATUS = {
   queued: '待下载', downloading: '下载中', pausing: '正在暂停', paused: '已暂停', error: '下载失败', completed: '已完成',
 };
+const SITE_SOURCE = {
+  nh: { icon: 'nh-favicon.png', label: 'Nhentai' },
+  ex: { icon: 'eh-favicon.ico', label: 'ExHentai' },
+  eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
+};
 
 function downloadButton(gid, token, title) {
   const site = currentSite();
@@ -76,7 +81,7 @@ function viewDownloads() {
   let request = 0;
   let timer;
   const panel = h('section', { class: 'panel feature-panel' },
-    h('div', { class: 'tag-actions' }, h('h1', {}, '下载管理'), clear),
+    h('div', { class: 'tag-actions' }, h('h1', {}, '下载'), clear),
     options, availability, message, contents);
   $main.replaceChildren(panel);
 
@@ -135,6 +140,7 @@ function viewDownloads() {
     const actions = ['queued', 'downloading'].includes(job.status) ? [action('pause', '暂停')]
       : ['paused', 'error'].includes(job.status) ? [action('resume', '继续下载'), action('restart', '重新下载')] : [];
     if (canRemove(job)) actions.push(action('remove', '删除记录'));
+    const source = SITE_SOURCE[job.site] || SITE_SOURCE.eh;
     return h('li', { class: 'download-job' },
       h('div', { class: 'history-info' },
         h('a', { href: `#/g/${job.gid}/${job.token}`, onclick() {
@@ -142,7 +148,9 @@ function viewDownloads() {
           localStorage.setItem('site', state.site);
           updateSiteButtons(serverDefaultSite);
         } }, job.title),
-        h('span', { class: 'muted' }, `${job.site.toUpperCase()} · ${DOWNLOAD_STATUS[job.status]}${job.total ? ` · ${job.completed} / ${job.total} 页` : ''}`),
+        h('span', { class: 'muted download-status' },
+          h('img', { class: 'site-source-icon', src: source.icon, width: 16, height: 16, alt: source.label, title: source.label }),
+          `${DOWNLOAD_STATUS[job.status]}${job.total ? ` · ${job.completed} / ${job.total} 页` : ''}`),
         job.total ? h('progress', { max: job.total, value: job.completed, 'aria-label': '下载进度' }) : null,
         job.error ? h('span', { class: 'error' }, job.error) : null), h('div', { class: 'tag-actions' }, actions));
   }

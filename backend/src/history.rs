@@ -74,10 +74,12 @@ fn key(entry: &Value) -> (&str, &str, &str) {
 
 fn valid_key(entry: &Value) -> Result<(&str, &str, &str)> {
     let (site, gid, token) = key(entry);
-    if !matches!(site, "eh" | "ex")
-        || !matches(r"^[0-9]{1,16}$", gid)
-        || !matches(r"^[0-9a-f]{10}$", token)
-    {
+    let ok = match site {
+        "eh" | "ex" => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
+        "nh" => nh::valid_gallery(gid, token),
+        _ => false,
+    };
+    if !ok {
         return Err(error(400, "阅读历史标识无效"));
     }
     Ok((site, gid, token))

@@ -17,7 +17,7 @@ struct Entry {
     translation: String,
     names: Vec<String>,
 }
-fn namespace(name: &str) -> Option<&'static str> {
+pub(super) fn namespace(name: &str) -> Option<&'static str> {
     Some(match name {
         "language" | "l" | "lang" | "语言" | "語言" => "language",
         "artist" | "a" | "作者" => "artist",
@@ -362,6 +362,45 @@ pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
         }
         for tag in group["tags"].as_array_mut().into_iter().flatten() {
             if let Some(label) = translation(&db, &ns, string(&tag["name"])) {
+                tag["translation"] = json!(label);
+            }
+        }
+    }
+}
+pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
+    let db = current(app);
+    for group in gallery["tags"].as_array_mut().into_iter().flatten() {
+        let ns = string(&group["namespace"]).to_owned();
+        let fallback = match ns.as_str() {
+            "language" => Some("语言"),
+            "parody" => Some("原作"),
+            "character" => Some("角色"),
+            "group" => Some("社团"),
+            "artist" => Some("作者"),
+            "tag" => Some("标签"),
+            _ => None,
+        };
+        if let Some(label) = db
+            .as_deref()
+            .and_then(|db| db.labels.get(&ns).map(String::as_str))
+            .or(fallback)
+        {
+            group["translation"] = json!(label);
+        }
+        let Some(db) = db.as_deref() else {
+            continue;
+        };
+        for tag in group["tags"].as_array_mut().into_iter().flatten() {
+            let name = string(&tag["name"]).to_owned();
+            if ns == "tag" {
+                for candidate in ["female", "male", "mixed", "other", "cosplayer", "location"] {
+                    if let Some(label) = translation(db, candidate, &name) {
+                        tag["translation"] = json!(label);
+                        tag["ns"] = json!(candidate);
+                        break;
+                    }
+                }
+            } else if let Some(label) = translation(db, &ns, &name) {
                 tag["translation"] = json!(label);
             }
         }

@@ -4,6 +4,7 @@ const appearance = (() => {
   const themes = Object.freeze([
     ['eh-classic', 'E-Hentai Classic', '经典浅色'],
     ['ex-classic', 'ExHentai Classic', '经典深色'],
+    ['nh-classic', 'nhentai Classic', 'NH 经典'],
     ['modern-light', 'Modern Light', '现代浅色'],
     ['modern-dark', 'Modern Dark', '现代深色'],
     ['oled-black', 'OLED Black', '纯黑'],
@@ -25,14 +26,18 @@ const appearance = (() => {
     : options.includes(cached('ehTheme')) ? cached('ehTheme') : fallback;
   let saved = preference;
 
+  function normalizeSite(site) {
+    return site === 'ex' || site === 'nh' ? site : 'eh';
+  }
+
   function resolve(mode, site) {
     if (mode === 'system') return systemDark.matches ? 'modern-dark' : 'modern-light';
-    if (mode === 'site') return site === 'ex' ? 'ex-classic' : 'eh-classic';
+    if (mode === 'site') return site === 'nh' ? 'nh-classic' : site === 'ex' ? 'ex-classic' : 'eh-classic';
     return mode;
   }
 
   function apply(site = root.dataset.site) {
-    const current = site === 'ex' ? 'ex' : 'eh';
+    const current = normalizeSite(site);
     root.dataset.site = current;
     root.dataset.theme = resolve(preference, current);
   }
@@ -49,7 +54,7 @@ const appearance = (() => {
   }
 
   function updateSite(current, serverDefault) {
-    const defaultSite = serverDefault === 'ex' ? 'ex' : 'eh';
+    const defaultSite = normalizeSite(serverDefault);
     remember('ehThemeDefaultSite', defaultSite);
     apply(current);
   }

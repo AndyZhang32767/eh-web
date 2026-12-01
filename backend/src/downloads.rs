@@ -143,7 +143,12 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(409, "请先在电脑端的「管理 → 下载设置」选择下载位置"));
     }
     let (gid, token) = (string(&body["gid"]), string(&body["token"]));
-    if !matches(r"^[0-9]{1,16}$", gid) || !matches(r"^[a-f0-9]{10}$", token) {
+    let valid = if site == "nh" {
+        nh::valid_gallery(gid, token)
+    } else {
+        matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token)
+    };
+    if !valid {
         return Err(error(400, "画廊编号无效"));
     }
     let row = edit(app, |jobs| {
@@ -357,7 +362,11 @@ async fn fetch_page(
         }
         let mut phase = "画廊页面";
         let result = async {
-            let info = eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?;
+            let info = if site == "nh" {
+                nh::page(app, gid, token, &page.to_string()).await?
+            } else {
+                eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
+            };
             if !active(app, id) {
                 return Ok(None);
             }
@@ -436,7 +445,11 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     if canonical(root).ok().as_deref() != Some(root) || !root.is_dir() {
         return Err(error(409, "下载位置已变更，请恢复原目录"));
     }
-    let gallery = eh::gallery(app, site, gid, token, 0).await?;
+    let gallery = if site == "nh" {
+        nh::gallery(app, gid, token).await?
+    } else {
+        eh::gallery(app, site, gid, token, 0).await?
+    };
     if !active(app, id) {
         return Ok(());
     }
