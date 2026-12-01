@@ -239,10 +239,14 @@ function galleryCard(g) {
       uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null));
 }
 
+let searchNavigation;
+
 async function viewList(params, version = routeVersion) {
   const type = params.get('type') || 'home';
   const search = params.get('search') || '';
-  searchTokens.set(search || (params.get('tag') || ''));
+  if (searchNavigation === location.hash) void searchTokens.refresh();
+  else searchTokens.set(search || (params.get('tag') || ''));
+  searchNavigation = undefined;
 
   const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
@@ -1000,7 +1004,9 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   if (current.path === '/list') {
     for (const key of FILTER_KEYS) if (current.params.has(key)) query.set(key, current.params.get(key));
   }
-  go('/list?' + query);
+  const destination = '/list?' + query;
+  if (location.hash !== '#' + destination) searchNavigation = '#' + destination;
+  go(destination);
 });
 
 const searchInput = document.getElementById('searchInput');

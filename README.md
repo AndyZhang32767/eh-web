@@ -2,7 +2,7 @@
 
 一个基于 Rust 的 E-Hentai / ExHentai Windows 端管理应用
 
-[![EH Web 图标](public/app.png)](https://github.com/AndyZhang32767/eh-web)
+<a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="512" height="512" alt="EH Web 图标"></a>
 
 iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访问服务，并设置远程访问密码以防止意外发生。
 

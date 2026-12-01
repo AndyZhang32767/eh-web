@@ -11,16 +11,40 @@ function lastSearchTerm(value) {
 }
 
 function attachTagSuggestions(input, list, mode, onSelect) {
+  const keyboardSearch = mode === 'search';
   let timer;
   let request;
+  let options = [];
+  let active = -1;
+  if (keyboardSearch) {
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-expanded', 'false');
+    list.setAttribute('role', 'listbox');
+  }
   function close() {
     clearTimeout(timer);
     request?.abort();
     list.hidden = true;
     list.replaceChildren();
+    options = [];
+    active = -1;
+    if (keyboardSearch) {
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+    }
   }
-  input.addEventListener('input', () => {
+  function highlight(index, scroll = false) {
+    if (active >= 0) options[active].setAttribute('aria-selected', 'false');
+    active = (index + options.length) % options.length;
+    const option = options[active];
+    option.setAttribute('aria-selected', 'true');
+    input.setAttribute('aria-activedescendant', option.id);
+    if (scroll) option.scrollIntoView({ block: 'nearest' });
+  }
+  input.addEventListener('input', (event) => {
     close();
+    if (event.isComposing) return;
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
     const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
@@ -32,23 +56,45 @@ function attachTagSuggestions(input, list, mode, onSelect) {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
         if (controller.signal.aborted || input.value !== raw || !input.isConnected) return;
-        list.replaceChildren(...results.map((entry) => h('li', {}, h('button', {
-          type: 'button', onmousedown: (event) => event.preventDefault(), onclick: () => {
-            const next = mode === 'search' ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
-            if (input.maxLength >= 0 && next.length > input.maxLength) return;
-            input.value = next;
-            input.focus();
-            input.setSelectionRange(next.length, next.length);
-            close();
-            onSelect?.(operator, entry);
-          },
-        }, h('span', {}, entry.translation), h('small', {}, entry.key)))));
-        list.hidden = results.length === 0;
+        options = results.flatMap((entry, index) => {
+          const next = keyboardSearch ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
+          if (input.maxLength >= 0 && next.length > input.maxLength) return [];
+          return h('button', {
+            type: 'button',
+            ...(keyboardSearch ? { id: `${list.id}-${index}`, role: 'option', tabindex: '-1', 'aria-selected': 'false' } : {}),
+            onmousedown: (event) => event.preventDefault(), onclick: () => {
+              input.value = next;
+              input.focus();
+              input.setSelectionRange(next.length, next.length);
+              close();
+              onSelect?.(operator, entry);
+            },
+          }, h('span', {}, entry.translation), h('small', {}, entry.key));
+        });
+        list.replaceChildren(...options.map(option => h('li', keyboardSearch ? { role: 'presentation' } : {}, option)));
+        list.hidden = options.length === 0;
+        if (keyboardSearch && options.length) {
+          list.scrollTop = 0;
+          input.setAttribute('aria-expanded', 'true');
+          highlight(0);
+        }
       } catch { /* The input remains usable when suggestions are unavailable. */ }
     }, 160);
   });
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !list.hidden) close();
+    if (event.isComposing || list.hidden) return;
+    if (event.key === 'Escape') close();
+    if (keyboardSearch) {
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        highlight(active + (event.key === 'ArrowDown' ? 1 : -1), true);
+      }
+      if (event.key === 'Tab' && !event.shiftKey && active >= 0) {
+        event.preventDefault();
+        options[active].click();
+      }
+      return;
+    }
     if (event.key === 'ArrowDown' && !list.hidden) {
       event.preventDefault();
       list.querySelector('button')?.focus();
@@ -101,6 +147,7 @@ function bindSearchTokens(input, display) {
     render();
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
+    input.dispatchEvent(new Event('input'));
   }
 
   function commit(raw, labels) {
@@ -125,6 +172,7 @@ function bindSearchTokens(input, display) {
     const finish = input.selectionEnd;
     if (focused && start < end) return;
     prefix.push(...additions);
+    if (!/\s$/.test(prefix.at(-1).raw)) prefix.at(-1).raw += ' ';
     input.value = input.value.slice(end);
     if (focused) input.setSelectionRange(start - end, finish - end);
     render();
@@ -162,6 +210,7 @@ function bindSearchTokens(input, display) {
       input.setSelectionRange(text.length, text.length);
     }
     render();
+    input.dispatchEvent(new Event('input'));
   });
   return {
     value,

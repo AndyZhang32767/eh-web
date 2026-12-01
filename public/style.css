@@ -165,6 +165,7 @@ main:focus { outline: none; }
 .suggestions { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 11; max-height: min(40vh, 340px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 12px 24px var(--shadow); }
 .suggestions button { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; width: 100%; text-align: left; border: 0; border-radius: 0; background: transparent; overflow-wrap: anywhere; }
 .suggestions button:hover, .suggestions button:focus-visible { background: var(--panel2); outline-offset: -2px; }
+.suggestions button[aria-selected="true"] { background: var(--selected); box-shadow: inset 3px 0 var(--accent); }
 .suggestions small { color: var(--muted); }
 .mytag-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .mytag-list { margin-top: 12px; }
