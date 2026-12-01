@@ -6,7 +6,7 @@ E-Hentai / ExHentai 的自托管网页客户端，支持手机浏览器和 Rust 
 
 ### Windows 桌面版
 
-从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest/download/EH-Web-Windows-x64.exe)，双击运行。支持 Windows x64。应用会准备内置的 Node.js 和图片处理组件，自动检查 WebView2，缺少时联网从微软下载安装。
+从 [GitHub 预发行版下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/download/v0.1.0-pre.1/EH-Web-Windows-x64.exe)，双击运行。支持 Windows x64。应用会准备内置的 Node.js 和图片处理组件，自动检查 WebView2，缺少时联网从微软下载安装。
 
 ### 网页版
 
