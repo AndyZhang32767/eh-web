@@ -177,9 +177,15 @@ pub(super) async fn download(app: &App) -> Result<Value> {
     download_locked(app).await
 }
 async fn download_locked(app: &App) -> Result<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()?;
+    let config = app.config();
+    let proxy = string(&config["proxy"]);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(8));
+    if !proxy.is_empty() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    }
+    let client = builder.build()?;
     for source in [
         "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json",
         "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
@@ -239,13 +245,24 @@ pub(super) async fn resolve_key(app: &App, s: &str) -> Option<String> {
     key.filter(|k| db.index.contains_key(k))
         .or_else(|| unique(&db, s).map(str::to_owned))
 }
-pub(super) async fn suggest(app: &App, s: &str) -> Value {
+pub(super) fn suggest(app: &App, s: &str) -> Value {
     if s.trim().is_empty() || s.encode_utf16().count() > 200 {
         return json!([]);
     }
-    let Some(db) = available(app).await else {
-        return json!([]);
-    };
+    // The app loads the full dictionary in the background. Keep common language
+    // suggestions available while that network request is pending or offline.
+    static LANGUAGES: std::sync::OnceLock<Dictionary> = std::sync::OnceLock::new();
+    let db = current(app);
+    let db = db.as_deref().unwrap_or_else(|| {
+        LANGUAGES.get_or_init(|| {
+            build(&json!({"data":[{"namespace":"language","data":{
+                "chinese":{"name":"中文"},
+                "english":{"name":"英语"},
+                "japanese":{"name":"日语"}
+            }}]}))
+            .expect("valid built-in language tags")
+        })
+    });
     let term = normalize(s.replace('"', "").trim_end_matches('$'));
     let (ns, name) = split(&term);
     if s.contains(':') && ns.is_none() {

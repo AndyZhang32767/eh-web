@@ -14,6 +14,7 @@ function attachTagSuggestions(input, list, mode, onSelect) {
   const keyboardSearch = mode === 'search';
   let timer;
   let request;
+  let requestedTerm;
   let options = [];
   let active = -1;
   if (keyboardSearch) {
@@ -25,6 +26,7 @@ function attachTagSuggestions(input, list, mode, onSelect) {
   function close() {
     clearTimeout(timer);
     request?.abort();
+    requestedTerm = undefined;
     list.hidden = true;
     list.replaceChildren();
     options = [];
@@ -42,27 +44,39 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     input.setAttribute('aria-activedescendant', option.id);
     if (scroll) option.scrollIntoView({ block: 'nearest' });
   }
-  input.addEventListener('input', (event) => {
-    close();
-    if (event.isComposing) return;
+  function query() {
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
     const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
-    const term = last.slice(operator.length).trim();
+    return { raw, last, operator, term: last.slice(operator.length).trim() };
+  }
+  function replacement(entry) {
+    if (!keyboardSearch) return entry.key;
+    const { raw, last, operator } = query();
+    return `${raw.slice(0, -last.length)}${operator}${entry.query} `;
+  }
+  function refresh(event) {
+    const { term } = query();
+    if (!event?.isComposing && document.activeElement === input && event && term === requestedTerm) return;
+    close();
+    if (event?.isComposing || document.activeElement !== input) return;
     if (!term || term.length > 200 || term.endsWith('$') || term.endsWith('$"')) return;
+    requestedTerm = term;
     const controller = new AbortController();
     request = controller;
     timer = setTimeout(async () => {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
-        if (controller.signal.aborted || input.value !== raw || !input.isConnected) return;
+        if (controller.signal.aborted || query().term !== term || !input.isConnected) return;
         options = results.flatMap((entry, index) => {
-          const next = keyboardSearch ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
-          if (input.maxLength >= 0 && next.length > input.maxLength) return [];
+          if (input.maxLength >= 0 && replacement(entry).length > input.maxLength) return [];
           return h('button', {
             type: 'button',
             ...(keyboardSearch ? { id: `${list.id}-${index}`, role: 'option', tabindex: '-1', 'aria-selected': 'false' } : {}),
             onmousedown: (event) => event.preventDefault(), onclick: () => {
+              const { operator } = query();
+              const next = replacement(entry);
+              if (input.maxLength >= 0 && next.length > input.maxLength) return;
               input.value = next;
               input.focus();
               input.setSelectionRange(next.length, next.length);
@@ -78,9 +92,14 @@ function attachTagSuggestions(input, list, mode, onSelect) {
           input.setAttribute('aria-expanded', 'true');
           highlight(0);
         }
-      } catch { /* The input remains usable when suggestions are unavailable. */ }
-    }, 160);
-  });
+      } catch {
+        if (!controller.signal.aborted) requestedTerm = undefined;
+      }
+    }, 45);
+  }
+  input.addEventListener('input', refresh);
+  input.addEventListener('compositionend', refresh);
+  input.addEventListener('focus', refresh);
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || list.hidden) return;
     if (event.key === 'Escape') close();
@@ -114,7 +133,7 @@ function attachTagSuggestions(input, list, mode, onSelect) {
   };
   input.addEventListener('focusout', onBlur);
   list.addEventListener('focusout', onBlur);
-  return close;
+  return { close, refresh };
 }
 
 function bindSearchTokens(input, display) {
@@ -176,6 +195,8 @@ function bindSearchTokens(input, display) {
     input.value = input.value.slice(end);
     if (focused) input.setSelectionRange(start - end, finish - end);
     render();
+    // Committing a chip changes the editable text without a native input event.
+    if (focused) input.dispatchEvent(new Event('input'));
   }
 
   async function refresh(raw = input.value) {
@@ -301,7 +322,7 @@ function viewMyTags() {
   const chooseSet = h('select', { 'aria-label': '标签组', hidden: true });
   const keyInput = h('input', { id: 'myTag', placeholder: '中文或 language:chinese', autocomplete: 'off', required: true, 'aria-controls': 'myTagSuggestions' });
   const suggestions = h('ul', { id: 'myTagSuggestions', class: 'suggestions', 'aria-label': '标签建议', hidden: true });
-  const closeSuggestions = attachTagSuggestions(keyInput, suggestions, 'tag');
+  const { close: closeSuggestions } = attachTagSuggestions(keyInput, suggestions, 'tag');
   const mode = h('select', { 'aria-label': '标签类型' },
     h('option', { value: 'watch' }, '关注'), h('option', { value: 'hide' }, '隐藏'), h('option', { value: 'flag' }, '标记'));
   const color = h('input', { placeholder: '#3377FF', pattern: '#[a-fA-F0-9]{6}', maxlength: 7, 'aria-label': '标记颜色' });

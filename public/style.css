@@ -226,6 +226,7 @@ dialog::backdrop { background: var(--scrim); }
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--border); padding: 8px 16px; border-radius: 6px; display: none; z-index: 50; max-width: 90vw; }
 #toast.show { display: block; animation: toast-in 220ms var(--motion-enter) both; }
 dialog[open], .suggestions:not([hidden]), .search-filters:not([hidden]) { animation: surface-in 220ms var(--motion-enter) both; }
+.suggestions:not([hidden]) { animation-duration: 90ms; }
 
 .spinner { width: 28px; height: 28px; border: 3px solid var(--border); border-top-color: var(--focus); border-right-color: var(--focus); border-radius: 50%; animation: spin 900ms linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

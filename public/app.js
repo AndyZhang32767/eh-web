@@ -966,7 +966,10 @@ async function openApp() {
   document.getElementById('topbar').hidden = false;
   updateSiteButtons(serverDefaultSite);
   void migrateHistory().catch(() => {});
-  void api('/tags/dictionary', { withSite: false }).then(() => searchTokens.refresh()).catch(() => {});
+  void api('/tags/dictionary', { withSite: false }).then(() => {
+    void searchTokens.refresh();
+    if (document.activeElement === searchInput) refreshSearchSuggestions();
+  }).catch(() => {});
 }
 
 async function route() {
@@ -1011,7 +1014,7 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
 
 const searchInput = document.getElementById('searchInput');
 const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
-const closeSearchSuggestions = attachTagSuggestions(searchInput,
+const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(searchInput,
   document.getElementById('searchSuggestions'), 'search', searchTokens.select);
 
 const mobileLayout = matchMedia('(max-width: 640px)');
@@ -1118,9 +1121,11 @@ window.addEventListener('hashchange', async (event) => {
   } else galleryOrigin = undefined;
   const scroll = returnScroll?.hash === destination ? returnScroll.y : 0;
   returnScroll = undefined;
+  const continueSearch = searchNavigation === destination && document.activeElement === searchInput;
   if (!location.hash.startsWith('#/read/')) window.scrollTo(0, 0);
   const rendered = route();
-  $main.focus({ preventScroll: true });
+  if (continueSearch) refreshSearchSuggestions();
+  else $main.focus({ preventScroll: true });
   await rendered;
   if (scroll && location.hash === destination) window.scrollTo(0, scroll);
 });
