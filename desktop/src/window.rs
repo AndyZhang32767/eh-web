@@ -1,4 +1,7 @@
-use crate::server::{APP_URL, Server};
+use crate::{
+    login::LoginWindow,
+    server::{APP_URL, Server},
+};
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use std::error::Error;
 use std::path::PathBuf;
@@ -20,6 +23,8 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 enum AppEvent {
     Menu(MenuEvent),
     PickDownloadDirectory,
+    OpenWebLogin(String),
+    CancelWebLogin,
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -86,12 +91,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .with_background_color((31, 32, 38, 255))
         .with_devtools(false)
         .with_navigation_handler(|url| url.starts_with(APP_URL))
+        .with_initialization_script(
+            "if (window.top === window && location.origin === 'http://127.0.0.1:32178') window.ehDesktopWebLogin = true;",
+        )
         .with_ipc_handler(move |request| {
-            if request.uri().to_string().starts_with(APP_URL)
-                && request.body() == "pick-download-directory"
-            {
-                let _ = event_proxy.send_event(AppEvent::PickDownloadDirectory);
+            if !request.uri().to_string().starts_with(APP_URL) {
+                return;
             }
+            let event = match request.body().as_str() {
+                "pick-download-directory" => AppEvent::PickDownloadDirectory,
+                "cancel-web-login" => AppEvent::CancelWebLogin,
+                message => {
+                    let Some(proxy) = message.strip_prefix("open-web-login:") else { return };
+                    AppEvent::OpenWebLogin(proxy.to_owned())
+                }
+            };
+            let _ = event_proxy.send_event(event);
         })
         .with_new_window_req_handler(|url, _| {
             open_gallery_link(&url);
@@ -106,21 +121,37 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut resources = Some((view, context, menu, window));
     let interval = Duration::from_secs(1);
     let mut next_check = Instant::now() + interval;
-    events.run(move |event, _, flow| {
+    let mut login: Option<LoginWindow> = None;
+    let mut next_login_check = Instant::now();
+    events.run(move |event, target, flow| {
         let now = Instant::now();
         let mut failed = false;
         if now >= next_check {
             failed = server.as_mut().is_some_and(Server::exited);
             next_check = now + interval;
         }
-        let close_requested = matches!(
-            event,
+        let main_close = match &event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
+            } => {
+                if login
+                    .as_ref()
+                    .is_some_and(|popup| popup.window.id() == *window_id)
+                {
+                    drop(login.take());
+                }
+                resources
+                    .as_ref()
+                    .is_some_and(|(_, _, _, window)| window.id() == *window_id)
             }
-        ) || matches!(&event, Event::UserEvent(AppEvent::Menu(event)) if event.id.0 == "exit");
+            _ => false,
+        };
+        let close_requested = main_close
+            || matches!(&event, Event::UserEvent(AppEvent::Menu(event)) if event.id.0 == "exit");
         if failed || close_requested {
+            drop(login.take());
             drop(resources.take());
             drop(server.take());
             if failed {
@@ -130,18 +161,66 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return;
         }
         *flow = ControlFlow::WaitUntil(next_check);
-        if let (Event::UserEvent(event), Some((view, _, _, window))) = (event, &resources) {
-            let AppEvent::Menu(event) = event else {
-                if let Some(directory) = rfd::FileDialog::new()
-                    .set_title("选择下载位置")
-                    .set_parent(window)
-                    .pick_folder()
-                    && let Ok(value) = serde_json::to_string(&directory.to_string_lossy())
-                {
-                    let _ =
-                        view.evaluate_script(&format!("window.setDownloadDirectory?.({value})"));
+        if let Some(popup) = &login {
+            if now >= next_login_check {
+                next_login_check = now + Duration::from_millis(600);
+                match popup.session() {
+                    Ok(Some(cookies)) => {
+                        drop(login.take());
+                        if let Some((view, _, _, _)) = &resources
+                            && view
+                                .evaluate_script(&format!("window.completeEhWebLogin?.({cookies})"))
+                                .is_err()
+                        {
+                            show_error("未能将登录结果传回主窗口，请重试。");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        drop(login.take());
+                        show_error(&format!("无法读取登录会话。\n{error}"));
+                    }
                 }
-                return;
+            }
+            if login.is_some() {
+                *flow = ControlFlow::WaitUntil(next_check.min(next_login_check));
+            }
+        }
+        if let (Event::UserEvent(event), Some((view, _, _, window))) = (event, &resources) {
+            let event = match event {
+                AppEvent::Menu(event) => event,
+                AppEvent::PickDownloadDirectory => {
+                    if let Some(directory) = rfd::FileDialog::new()
+                        .set_title("选择下载位置")
+                        .set_parent(window)
+                        .pick_folder()
+                        && let Ok(value) = serde_json::to_string(&directory.to_string_lossy())
+                    {
+                        let _ = view
+                            .evaluate_script(&format!("window.setDownloadDirectory?.({value})"));
+                    }
+                    return;
+                }
+                AppEvent::OpenWebLogin(proxy) => {
+                    if let Some(popup) = &login {
+                        popup.window.set_minimized(false);
+                        popup.window.set_focus();
+                    } else {
+                        match LoginWindow::open(target, window, &proxy) {
+                            Ok(popup) => {
+                                login = Some(popup);
+                                next_login_check = Instant::now() + Duration::from_millis(600);
+                                *flow = ControlFlow::WaitUntil(next_check.min(next_login_check));
+                            }
+                            Err(error) => show_error(&format!("无法打开 Web 登录窗口。\n{error}")),
+                        }
+                    }
+                    return;
+                }
+                AppEvent::CancelWebLogin => {
+                    drop(login.take());
+                    return;
+                }
             };
             let action = match event.id.0.as_str() {
                 "home" => "location.hash = '#/list?type=home'",

@@ -153,7 +153,13 @@ pub(super) fn set_cookies(app: &App, body: &Value) -> Result<()> {
         }
         value[k] = json!(v);
     }
-    app.patch(json!({"cookies":value}))
+    app.update(|config| {
+        if config["cookies"]["ipb_member_id"] != value["ipb_member_id"] {
+            config["username"] = json!("");
+        }
+        config["cookies"] = value;
+        Ok(())
+    })
 }
 pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<String> {
     let reply = request(app, Method::POST, url(LOGIN)?, None)?

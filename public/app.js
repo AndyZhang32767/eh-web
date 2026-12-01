@@ -2,6 +2,7 @@
 /* EH Web frontend — vanilla JS SPA, hash routing. All DOM is built with textContent (no innerHTML) to avoid XSS. */
 
 const $main = document.getElementById('main');
+const desktopWebLogin = window.ehDesktopWebLogin === true && typeof window.ipc?.postMessage === 'function';
 const state = {
   site: localStorage.getItem('site') || null, // null = server default
   readerWidth: Number(localStorage.getItem('readerWidth')) || 900,
@@ -99,6 +100,7 @@ function currentSite(defaultSite = serverDefaultSite) {
 
 async function showGate() {
   appAuthed = false;
+  if (desktopWebLogin) window.ipc.postMessage('cancel-web-login');
   const version = ++routeVersion;
   setDrawer(false);
   clearReader();
@@ -211,16 +213,27 @@ function searchFilters(params) {
   return panel;
 }
 
+function galleryText(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return /^(?:null\s*)+$/.test(text) ? '' : text;
+}
+
 function galleryCard(g) {
-  const rating = g.rating ? '★ ' + g.rating.toFixed(1) : '';
+  const title = galleryText(g.title) || galleryText(g.titleJpn);
+  const category = galleryText(g.category);
+  const uploader = galleryText(g.uploader);
+  const summary = [
+    Number.isFinite(g.rating) && g.rating > 0 ? '★ ' + g.rating.toFixed(1) : '',
+    Number.isSafeInteger(g.pages) && g.pages > 0 ? g.pages + ' 页' : '',
+  ].filter(Boolean).join('  ');
   return h('a', { class: 'card', href: `#/g/${g.gid}/${g.token}` },
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
-      h('div', { class: 'title', title: g.title }, g.title),
-      h('div', { class: 'meta' },
-        h('span', { class: `badge ${catClass(g.category)}` }, g.category),
-        h('span', {}, `${rating}  ${g.pages} 页`)),
-      g.uploader ? h('div', { class: 'list-uploader muted' }, g.uploader) : null));
+      title ? h('div', { class: 'title', title }, title) : null,
+      category || summary ? h('div', { class: 'meta' },
+        category ? h('span', { class: `badge ${catClass(category)}` }, category) : null,
+        summary ? h('span', {}, summary) : null) : null,
+      uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null));
 }
 
 async function viewList(params, version = routeVersion) {
@@ -235,7 +248,7 @@ async function viewList(params, version = routeVersion) {
   const pager = h('div', { class: 'pager' });
   const heading = { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
   const results = h('div', {}, loading());
-  $main.replaceChildren(h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results);
+  $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results].filter(Boolean));
   filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => params.has(key)));
   if (advanced) filterToggle.setAttribute('aria-controls', advanced.id);
   setSearchFiltersOpen(openFiltersOnList && !!advanced);
@@ -275,8 +288,9 @@ async function viewList(params, version = routeVersion) {
   if (data.next) pager.append(mk('下一页 ›', 'next', data.next));
 
   const content = [];
-  if (!data.galleries.length) content.push(h('p', { class: 'muted' }, data.notice || '没有结果'));
-  content.push(grid, pager);
+  if (!data.galleries.length) content.push(h('p', { class: 'muted' }, galleryText(data.notice) || '没有结果'));
+  content.push(grid);
+  if (pager.childElementCount) content.push(pager);
   results.replaceChildren(...content);
 }
 
@@ -697,6 +711,25 @@ function statusLine(label, s) {
   return h('span', {}, h('span', { class: 'dot ' + (s ? (ok ? 'ok' : 'bad') : '') }), `${label}：${txt}`);
 }
 
+async function saveAccountCookies(body) {
+  return api('/admin/cookies', { method: 'POST', body, withSite: false });
+}
+
+if (desktopWebLogin) {
+  window.completeEhWebLogin = async (cookies) => {
+    if (!appAuthed) return;
+    toast('正在保存 Web 登录会话…');
+    try {
+      const result = await saveAccountCookies(cookies);
+      toast(result.ex?.ok ? 'Web 登录成功，已获取 ExHentai 权限。'
+        : 'Web 登录成功。' + (result.ex?.reason ? ' ExHentai：' + result.ex.reason : ''));
+      if (parseHash().path === '/admin') viewAdmin();
+    } catch (error) {
+      toast('Web 登录保存失败：' + error.message);
+    }
+  };
+}
+
 async function viewAdmin(version = routeVersion) {
   $main.replaceChildren(loading());
   let settings;
@@ -745,13 +778,27 @@ async function viewAdmin(version = routeVersion) {
   const tabPw = h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', id: 'tab-pw' }, '账号密码登录');
   const tabCk = h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', id: 'tab-ck' }, 'Cookie 登录');
   const loginMsg = h('p', { role: 'status' });
+  const webLogin = desktopWebLogin && h('button', { type: 'button', onclick: async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const saved = await api('/admin/settings', { withSite: false });
+      if (appAuthed && version === routeVersion) window.ipc.postMessage('open-web-login:' + saved.proxy);
+    } catch (error) {
+      toast('无法打开 Web 登录：' + error.message);
+    } finally {
+      button.disabled = false;
+    }
+  } }, 'Web 登录');
 
   const user = h('input', { id: 'ehUser', autocomplete: 'username', required: true });
   const pass = h('input', { id: 'ehPass', type: 'password', autocomplete: 'current-password', required: true });
   const pwForm = h('form', { class: 'form', role: 'tabpanel', 'aria-labelledby': 'tab-pw' },
     h('label', { for: 'ehUser' }, 'E-Hentai 用户名', user),
     h('label', { for: 'ehPass' }, '密码', pass),
-    h('p', { class: 'muted' }, '通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。'),
+    h('p', { class: 'muted' }, desktopWebLogin
+      ? '通过 forums.e-hentai.org 登录。如遇验证码，可使用 Web 登录。'
+      : '通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。'),
     h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '登录')));
   pwForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -780,7 +827,7 @@ async function viewAdmin(version = routeVersion) {
     const body = {};
     for (const [k, el] of Object.entries(ck)) body[k] = el.value.trim();
     try {
-      const r = await api('/admin/cookies', { method: 'POST', body, withSite: false });
+      const r = await saveAccountCookies(body);
       settings = r.settings;
       Object.values(ck).forEach((el) => { el.value = ''; });
       loginMsg.textContent = 'Cookie 已保存。' + (r.ex ? (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + r.ex.reason) : '');
@@ -839,7 +886,9 @@ async function viewAdmin(version = routeVersion) {
     h('h1', { class: 'sr-only' }, '管理'),
     h('section', { class: 'panel' }, h('h2', {}, 'EH 账号状态'), statusBox, accountActions),
     h('section', { class: 'panel' }, h('h2', {}, '登录 E-Hentai / ExHentai'),
-      h('div', { class: 'tabs', role: 'tablist' }, tabPw, tabCk), pwForm, ckForm, loginMsg),
+      h('div', { class: 'row login-controls' },
+        h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, tabPw, tabCk), webLogin),
+      pwForm, ckForm, loginMsg),
     h('section', { class: 'panel' }, h('h2', {}, '网络与站点'), setForm),
     remoteAccessPanel(),
     downloadSettingsPanel(),

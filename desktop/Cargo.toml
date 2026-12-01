@@ -1,6 +1,6 @@
 [package]
 name = "eh-web-desktop"
-version = "0.1.0"
+version = "0.5.0-pre.1"
 edition = "2024"
 publish = false
 
@@ -14,6 +14,7 @@ muda = { version = "0.22", default-features = false }
 rfd = { version = "0.18", default-features = false }
 serde_json = "1"
 tao = "0.38"
+tempfile = "3"
 url = "2.5"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }

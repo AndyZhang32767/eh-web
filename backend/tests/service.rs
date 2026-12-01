@@ -24,6 +24,7 @@ async fn existing_data_auth_and_admin_routes() {
         hex::encode(mac.finalize().into_bytes())
     );
     std::fs::write(&cfg, json!({"secret":secret,"passwordHash":hash,"proxy":"","reader":{"preload":9},
+        "username":"previous","cookies":{"ipb_member_id":"1234","ipb_pass_hash":"oldhash"},
         "sessions":{(id):{"expires":expires,"lastSeen":time,"ip":"127.0.0.1","agent":"migration test"}}}).to_string()).unwrap();
     std::fs::write(
         data.join("downloads.json"),
@@ -112,6 +113,22 @@ async fn existing_data_auth_and_admin_routes() {
     assert!(html.find("theme.js").unwrap() < html.find("themes.css").unwrap());
     let saved: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
     assert_eq!(saved["theme"], "oled-black");
+    let imported: Value = post(
+        "/api/admin/cookies",
+        json!({
+            "ipb_member_id":"4321", "ipb_pass_hash":"example-token", "igneous":"example-ex"
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(imported["ok"], true);
+    assert_eq!(imported["settings"]["cookies"]["ipb_member_id"], "4321");
+    assert_eq!(imported["settings"]["cookies"]["ipb_pass_hash"], "exam…en");
+    assert_eq!(imported["settings"]["username"], "");
     assert_eq!(
         client
             .get(format!("{base}/api/downloads"))

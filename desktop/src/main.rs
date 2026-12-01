@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod login;
+#[cfg(windows)]
 mod server;
 #[cfg(windows)]
 mod webview;
