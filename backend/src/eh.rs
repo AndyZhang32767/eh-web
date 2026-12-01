@@ -248,8 +248,8 @@ pub(super) async fn refresh(app: &App) -> Value {
 }
 pub(super) async fn status(app: &App) -> Value {
     async fn probe(app: &App, site: &str) -> Result<Value> {
-        let (reply, _) =
-            follow(app, url(base(site))?, Query::new(), Duration::from_secs(15)).await?;
+        let timeout = Duration::from_secs(45);
+        let (reply, _) = follow(app, url(base(site))?, Query::new(), timeout).await?;
         let status = reply.status();
         if site == "ex" && reply.text().await?.trim().is_empty() {
             return Err(error(403, "无权限 (空白页)"));
@@ -258,7 +258,12 @@ pub(super) async fn status(app: &App) -> Value {
     }
     let cfg = app.config();
     let member = string(&cfg["cookies"]["ipb_member_id"]);
-    let (eh, ex) = tokio::join!(probe(app, "eh"), probe(app, "ex"));
+    let check = |site| async move {
+        tokio::time::timeout(Duration::from_secs(45), probe(app, site))
+            .await
+            .unwrap_or_else(|_| Err(error(504, "连接超时（45 秒）")))
+    };
+    let (eh, ex) = tokio::join!(check("eh"), check("ex"));
     let info = |v: Result<Value>| v.unwrap_or_else(|e| json!({"ok":false,"error":e.1}));
     json!({"loggedIn":!member.is_empty() && !string(&cfg["cookies"]["ipb_pass_hash"]).is_empty(),"username":cfg["username"],
         "memberId":(!member.is_empty()).then_some(member),"eh":info(eh),"ex":info(ex),"hasIgneous":!string(&cfg["cookies"]["igneous"]).is_empty()})

@@ -77,6 +77,32 @@ function readerSettingsPanel() {
   return h('section', { class: 'panel' }, h('h2', {}, '阅读设置'), form);
 }
 
+function historySettingsPanel() {
+  const limit = h('input', { type: 'number', min: 0, max: 2000, step: 1, inputmode: 'numeric', required: true });
+  const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存历史设置');
+  const status = h('p', { class: 'muted', role: 'status' });
+  const form = h('form', { class: 'form' },
+    h('label', {}, '保留条数（0–2000，0 为关闭并清空）', limit), status, save);
+  let savedLimit;
+  api('/admin/history-settings', { withSite: false }).then(data => {
+    savedLimit = limit.value = data.limit;
+    save.disabled = false;
+  }, error => { status.textContent = error.message; });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const next = Number(limit.value);
+    if (next < savedLimit && !confirm('减少保留条数会删除超出上限的旧记录。确定保存？')) return;
+    save.disabled = true;
+    try {
+      const data = await api('/admin/history-settings', { method: 'POST', body: { limit: next }, withSite: false });
+      savedLimit = limit.value = data.limit;
+      status.textContent = '阅读历史设置已保存。';
+    } catch (error) { status.textContent = '保存失败：' + error.message; }
+    finally { save.disabled = false; }
+  });
+  return h('section', { class: 'panel' }, h('h2', {}, '阅读历史设置'), form);
+}
+
 function sessionsPanel() {
   const body = h('div', {}, loading());
   const status = h('p', { class: 'error', role: 'alert' });

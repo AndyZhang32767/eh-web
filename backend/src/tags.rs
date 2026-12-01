@@ -306,6 +306,36 @@ fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> 
     let key = format!("{}:{}", namespace(ns).unwrap_or(ns), normalize(name));
     Some(&db.entries[*db.index.get(&key)?].translation)
 }
+
+pub(super) fn search_labels(app: &App, query: &str) -> Value {
+    if query.encode_utf16().count() > 500 {
+        return json!([]);
+    }
+    let db = current(app);
+    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let exact = Regex::new(r#"^([^:]+):(?:"([^"]+)\$"|([^"\s]+)\$)$"#).unwrap();
+    let labels: Vec<_> = terms
+        .find_iter(query)
+        .filter_map(|found| {
+            let term = found.as_str();
+            let rest = term.trim_start_matches(['~', '-']);
+            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+            let captures = exact.captures(bare)?;
+            let ns = namespace(&normalize(&captures[1]))?;
+            let name = normalize(captures.get(2).or_else(|| captures.get(3))?.as_str());
+            let label = db.as_deref().and_then(|db| translation(db, ns, &name)).or(
+                match (ns, name.as_str()) {
+                    ("language", "chinese") => Some("中文"),
+                    ("language", "english") => Some("英语"),
+                    ("language", "japanese") => Some("日语"),
+                    _ => None,
+                },
+            )?;
+            Some(json!({"term":term,"label":format!("{}{label}", &term[..term.len()-bare.len()])}))
+        })
+        .collect();
+    json!(labels)
+}
 pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
     let Some(db) = current(app) else { return };
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {

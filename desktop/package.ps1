@@ -1,8 +1,3 @@
-param(
-    [ValidatePattern('^EH-Web-[A-Za-z0-9-]+\.exe$')]
-    [string]$ExeName = 'EH-Web-Windows-x64.exe'
-)
-
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $project 'dist'
@@ -22,7 +17,7 @@ if ($rustHost -notcontains 'host: x86_64-pc-windows-msvc') {
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 Invoke-Checked cargo.exe @('build', '--locked', '--release', '--target-dir', "$PSScriptRoot/target", '--manifest-path', "$PSScriptRoot/Cargo.toml")
 
-$destination = Join-Path $dist $ExeName
+$destination = Join-Path $dist 'EH-Web-Windows-x64.exe'
 $staged = Join-Path $dist ".eh-web-$([guid]::NewGuid()).exe"
 try {
     Copy-Item -LiteralPath "$PSScriptRoot/target/release/eh-web-desktop.exe" -Destination $staged

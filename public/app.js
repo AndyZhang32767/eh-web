@@ -10,6 +10,7 @@ const state = {
 };
 let appAuthed = false;
 let routeVersion = 0;
+let siteStatus = null;
 
 // ---------- helpers ----------
 
@@ -38,12 +39,13 @@ function toast(msg, ms = 3000) {
   toast._t = setTimeout(() => t.classList.remove('show'), ms);
 }
 
-async function api(path, { method = 'GET', body, withSite = true, signal } = {}) {
+async function api(path, { method = 'GET', body, withSite = true, signal, keepalive = false } = {}) {
   let url = '/api' + path;
   if (withSite && state.site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(state.site)}`;
   const res = await fetch(url, {
     method,
     signal,
+    keepalive,
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
@@ -100,6 +102,7 @@ function currentSite(defaultSite = serverDefaultSite) {
 
 async function showGate() {
   appAuthed = false;
+  siteStatus = null;
   if (desktopWebLogin) window.ipc.postMessage('cancel-web-login');
   const version = ++routeVersion;
   setDrawer(false);
@@ -239,7 +242,7 @@ function galleryCard(g) {
 async function viewList(params, version = routeVersion) {
   const type = params.get('type') || 'home';
   const search = params.get('search') || '';
-  document.getElementById('searchInput').value = search || (params.get('tag') || '');
+  searchTokens.set(search || (params.get('tag') || ''));
 
   const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
@@ -369,15 +372,16 @@ async function viewGallery(gid, token, params, version = routeVersion) {
     if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) returnScroll = from;
   });
   $main.replaceChildren(back, loading());
-  let g;
+  let g, history;
   try {
-    g = await fetchDetailPage(gid, token, p);
+    [g, history] = await Promise.all([fetchDetailPage(gid, token, p),
+      getHistory({ site: currentSite(), gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === routeVersion) $main.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params)));
     return;
   }
   if (version !== routeVersion) return;
-  const savedPage = getHistory().find((entry) => entry.site === currentSite() && entry.gid === gid && entry.token === token)?.page;
+  const savedPage = history[0]?.page;
   const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
 
   const kv = h('dl', { class: 'kv' });
@@ -470,54 +474,83 @@ async function openFavDialog(gid, token, btn) {
 // ---------- reading history ----------
 
 const HISTORY_KEY = 'ehweb:reading-history';
+let historyMigration;
+const pendingHistory = new Set();
 
-function getHistory() {
+function legacyHistory() {
   try {
     const value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
     return Array.isArray(value) ? value.filter((entry) => entry &&
-      ['eh', 'ex'].includes(entry.site) && typeof entry.gid === 'string' && /^\d+$/.test(entry.gid) &&
-      typeof entry.token === 'string' && /^[\da-f]+$/i.test(entry.token) &&
+      ['eh', 'ex'].includes(entry.site) && typeof entry.gid === 'string' && /^\d{1,16}$/.test(entry.gid) &&
+      typeof entry.token === 'string' && /^[\da-f]{10}$/i.test(entry.token) &&
       typeof entry.title === 'string' && Number.isSafeInteger(entry.page) && Number.isSafeInteger(entry.total) &&
-      entry.page >= 1 && entry.page <= entry.total && Number.isSafeInteger(entry.time) && Math.abs(entry.time) <= 8.64e15) : [];
+      entry.page >= 1 && entry.page <= entry.total && entry.total <= 1_000_000 &&
+      Number.isSafeInteger(entry.time) && entry.time >= 0 && entry.time <= 8.64e15) : [];
   } catch {
     return [];
   }
 }
 
-function writeHistory(entries) {
-  try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(entries));
-    return true;
-  } catch {
-    return false;
-  }
+function migrateHistory() {
+  if (historyMigration) return historyMigration;
+  const entries = legacyHistory().map(entry => ({
+    ...entry, token: entry.token.toLowerCase(), title: Array.from(entry.title).slice(0, 500).join(''),
+  }));
+  if (!entries.length) return Promise.resolve();
+  historyMigration = (async () => {
+    for (let i = 0; i < entries.length; i += 20) {
+      await api('/history', { method: 'POST', body: { entries: entries.slice(i, i + 20) }, withSite: false });
+    }
+    localStorage.removeItem(HISTORY_KEY);
+  })().finally(() => { historyMigration = undefined; });
+  return historyMigration;
 }
 
-function sameGallery(a, b) {
-  return a.site === b.site && a.gid === b.gid && a.token === b.token;
+async function getHistory(filter) {
+  await migrateHistory().catch(() => {});
+  await Promise.allSettled(pendingHistory);
+  return api('/history?' + new URLSearchParams(filter), { withSite: false });
 }
 
+let historySaveFailed = false;
 function saveHistory(entry) {
-  const previous = getHistory().filter((item) => !sameGallery(item, entry));
-  writeHistory([{ ...entry, time: Date.now() }, ...previous].slice(0, 200));
+  const record = { ...entry, time: Date.now() };
+  const pending = api('/history', { method: 'POST', body: { entries: [record] }, withSite: false, keepalive: true })
+    .then(() => { historySaveFailed = false; }, () => {
+      if (!historySaveFailed) toast('未能保存阅读进度');
+      historySaveFailed = true;
+    }).finally(() => pendingHistory.delete(pending));
+  pendingHistory.add(pending);
 }
 
-function viewHistory() {
+async function viewHistory(version = routeVersion) {
   const site = currentSite();
-  const entries = getHistory().filter((entry) => entry.site === site);
+  $main.replaceChildren(loading());
+  let entries;
+  try { entries = await getHistory({ site }); }
+  catch (error) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(error, () => viewHistory()));
+    return;
+  }
+  if (version !== routeVersion) return;
   const heading = h('div', { class: 'history-heading' },
     h('h1', {}, '阅读历史'), h('span', { class: 'muted' }, site === 'ex' ? 'ExHentai' : 'E-Hentai'));
   const list = h('ul', { class: 'history-list' });
   const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
   for (const entry of entries) {
     const gallery = `${entry.gid}/${entry.token}`;
-    const remove = () => {
-      if (!writeHistory(getHistory().filter((item) => !sameGallery(item, entry)))) {
-        toast('无法更新本地阅读历史');
-        return;
+    const remove = async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await api('/history/remove', { method: 'POST', body: { site: entry.site, gid: entry.gid, token: entry.token }, withSite: false });
+        if (version !== routeVersion) return;
+        await viewHistory(version);
+        if (version === routeVersion) $main.focus({ preventScroll: true });
+      } catch (error) {
+        toast('无法更新阅读历史：' + error.message);
+        button.disabled = false;
       }
-      viewHistory();
-      $main.focus({ preventScroll: true });
     };
     list.append(h('li', { class: 'history-item' },
       h('div', { class: 'history-info' },
@@ -707,7 +740,7 @@ const passcodeAttributes = { inputmode: 'numeric', pattern: '[0-9]{6}', maxlengt
 
 function statusLine(label, s) {
   const ok = s && s.ok;
-  const txt = !s ? '检测中…' : ok ? '可访问' : `不可访问 (${s.error || s.status})`;
+  const txt = !s ? '未检测' : ok ? '可访问' : `不可访问 (${s.error || s.status})`;
   return h('span', {}, h('span', { class: 'dot ' + (s ? (ok ? 'ok' : 'bad') : '') }), `${label}：${txt}`);
 }
 
@@ -721,6 +754,7 @@ if (desktopWebLogin) {
     toast('正在保存 Web 登录会话…');
     try {
       const result = await saveAccountCookies(cookies);
+      siteStatus = null;
       toast(result.ex?.ok ? 'Web 登录成功，已获取 ExHentai 权限。'
         : 'Web 登录成功。' + (result.ex?.reason ? ' ExHentai：' + result.ex.reason : ''));
       if (parseHash().path === '/admin') viewAdmin();
@@ -742,28 +776,43 @@ async function viewAdmin(version = routeVersion) {
 
   // --- account status
   const statusBox = h('div', {});
-  const renderStatus = (st) => {
+  const renderStatus = (st = siteStatus) => {
     const cookies = settings.cookies;
     statusBox.replaceChildren(
-      h('p', {}, st && st.loggedIn
+      h('p', {}, cookies.ipb_member_id && cookies.ipb_pass_hash
         ? `已登录：${settings.username || '(Cookie 导入)'}  · member_id ${cookies.ipb_member_id}`
         : '未登录 EH 账号（未登录也可以浏览 E-Hentai 公开内容）'),
       h('div', { class: 'status-row' }, statusLine('E-Hentai', st && st.eh), statusLine('ExHentai', st && st.ex)),
       h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'}  · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
   };
-  const refreshStatus = async () => {
-    renderStatus(null);
-    try { renderStatus(await api('/admin/status', { withSite: false })); } catch (e) { statusBox.replaceChildren(h('p', { class: 'error' }, e.message)); }
+  const refreshStatus = async (event) => {
+    const button = event.currentTarget;
+    const checkedSettings = settings;
+    button.disabled = true;
+    button.textContent = '检测中…';
+    try {
+      const status = await api('/admin/status', { withSite: false });
+      if (statusBox.isConnected && version === routeVersion && checkedSettings === settings) {
+        siteStatus = status;
+        renderStatus();
+      }
+    } catch (error) {
+      if (version === routeVersion && checkedSettings === settings) toast('检测失败：' + error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = '检测站点';
+    }
   };
+  const resetStatus = () => { siteStatus = null; renderStatus(); };
 
   const accountActions = h('div', { class: 'row' },
-    h('button', { type: 'button', onclick: refreshStatus }, '重新检测'),
+    h('button', { type: 'button', onclick: refreshStatus }, '检测站点'),
     h('button', { type: 'button', onclick: async () => {
       try {
         const r = await api('/admin/refresh-ex', { method: 'POST', body: {}, withSite: false });
         settings = r.settings;
         toast(r.ex.ok ? '已获取 ExHentai 权限 (igneous)' : 'ExHentai：' + r.ex.reason);
-        refreshStatus();
+        resetStatus();
       } catch (e) { toast(e.message); }
     } }, '刷新 EX Cookie'),
     h('button', { type: 'button', onclick: async () => {
@@ -771,7 +820,7 @@ async function viewAdmin(version = routeVersion) {
       const r = await api('/admin/logout', { method: 'POST', body: {}, withSite: false });
       settings = r.settings;
       toast('已退出');
-      refreshStatus();
+      resetStatus();
     } }, '退出 EH 账号'));
 
   // --- login tabs
@@ -809,7 +858,7 @@ async function viewAdmin(version = routeVersion) {
       settings = r.settings;
       pass.value = '';
       loginMsg.textContent = '登录成功。' + (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + (r.ex.reason || '无权限'));
-      refreshStatus();
+      resetStatus();
     } catch (e) { loginMsg.textContent = '登录失败：' + e.message; loginMsg.className = 'error'; }
   });
 
@@ -832,7 +881,7 @@ async function viewAdmin(version = routeVersion) {
       Object.values(ck).forEach((el) => { el.value = ''; });
       loginMsg.textContent = 'Cookie 已保存。' + (r.ex ? (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + r.ex.reason) : '');
       loginMsg.className = '';
-      refreshStatus();
+      resetStatus();
     } catch (e) { loginMsg.textContent = '保存失败：' + e.message; loginMsg.className = 'error'; }
   });
   const selectTab = (pw) => {
@@ -860,7 +909,7 @@ async function viewAdmin(version = routeVersion) {
       toast('设置已保存');
       serverDefaultSite = settings.defaultSite;
       updateSiteButtons(serverDefaultSite);
-      refreshStatus();
+      resetStatus();
     } catch (e) { toast('保存失败：' + e.message); }
   });
 
@@ -882,7 +931,7 @@ async function viewAdmin(version = routeVersion) {
     } catch (e) { toast('修改失败：' + e.message); }
   });
 
-  $main.replaceChildren(
+  $main.replaceChildren(h('div', { class: 'admin-content' },
     h('h1', { class: 'sr-only' }, '管理'),
     h('section', { class: 'panel' }, h('h2', {}, 'EH 账号状态'), statusBox, accountActions),
     h('section', { class: 'panel' }, h('h2', {}, '登录 E-Hentai / ExHentai'),
@@ -894,11 +943,11 @@ async function viewAdmin(version = routeVersion) {
     downloadSettingsPanel(),
     appearanceSettingsPanel(),
     readerSettingsPanel(),
+    historySettingsPanel(),
     sessionsPanel(),
-    h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange));
+    h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange)));
   if (parseHash().params.get('section') === 'downloads') document.getElementById('downloadSettings').scrollIntoView();
-  renderStatus(null);
-  refreshStatus();
+  renderStatus();
 }
 
 // ---------- router ----------
@@ -912,7 +961,8 @@ async function openApp() {
   appAuthed = true;
   document.getElementById('topbar').hidden = false;
   updateSiteButtons(serverDefaultSite);
-  void api('/tags/dictionary', { withSite: false }).catch(() => {});
+  void migrateHistory().catch(() => {});
+  void api('/tags/dictionary', { withSite: false }).then(() => searchTokens.refresh()).catch(() => {});
 }
 
 async function route() {
@@ -953,8 +1003,10 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   go('/list?' + query);
 });
 
-const closeSearchSuggestions = attachTagSuggestions(document.getElementById('searchInput'),
-  document.getElementById('searchSuggestions'), 'search');
+const searchInput = document.getElementById('searchInput');
+const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
+const closeSearchSuggestions = attachTagSuggestions(searchInput,
+  document.getElementById('searchSuggestions'), 'search', searchTokens.select);
 
 const mobileLayout = matchMedia('(max-width: 640px)');
 const navToggle = document.getElementById('navToggle');

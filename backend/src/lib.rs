@@ -1,6 +1,7 @@
 mod auth;
 mod downloads;
 mod eh;
+mod history;
 mod images;
 mod parser;
 mod tags;
@@ -114,6 +115,7 @@ struct StateData {
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
     client: Mutex<Option<(String, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
+    history: Mutex<Value>,
     queue: tokio::sync::Notify,
     image_decoders: Arc<tokio::sync::Semaphore>,
     dictionary: Mutex<Option<Arc<tags::Dictionary>>>,
@@ -542,6 +544,11 @@ async fn handle(
         }
         (&Method::POST, ["admin", "downloads"]) => downloads::settings(app, local, &body)?,
         (&Method::GET, ["reader-settings"]) => cfg["reader"].clone(),
+        (&Method::GET, ["history"]) => history::entries(app, &query),
+        (&Method::POST, ["history"]) => history::store(app, &body)?,
+        (&Method::POST, ["history", "remove"]) => history::remove(app, &body)?,
+        (&Method::GET, ["admin", "history-settings"]) => history::settings(app),
+        (&Method::POST, ["admin", "history-settings"]) => history::set_limit(app, &body)?,
         (&Method::POST, ["admin", "reader-settings"]) => {
             let preload = body["preload"].as_u64().filter(|n| *n <= 100);
             if preload.is_none() || width(body["resolution"].as_u64()).is_none() {
@@ -597,6 +604,7 @@ async fn handle(
         (&Method::POST, ["tags", "dictionary", "update"]) => tags::download(app).await?,
         (&Method::POST, ["tags", "dictionary", "import"]) => tags::install(app, body).await?,
         (&Method::GET, ["tags", "suggest"]) => tags::suggest(app, q(&query, "q")).await,
+        (&Method::GET, ["tags", "search-labels"]) => tags::search_labels(app, q(&query, "q")),
         (&Method::GET, ["tags", "mine"]) => eh::my_tags(app, site, q(&query, "set"), None).await?,
         (&Method::POST, ["tags", "mine"]) => {
             eh::my_tags(app, site, q(&query, "set"), Some(&body)).await?
@@ -660,12 +668,14 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let dictionary = tags::load(&data_dir);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
+    let history = history::load(&data_dir)?;
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(cfg),
         attempts: Mutex::default(),
         client: Mutex::default(),
         jobs: Mutex::new(jobs),
+        history: Mutex::new(history),
         queue: tokio::sync::Notify::new(),
         image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
         dictionary: Mutex::new(dictionary),

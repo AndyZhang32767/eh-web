@@ -164,6 +164,71 @@ async fn existing_data_auth_and_admin_routes() {
         .await
         .unwrap();
     assert_eq!(suggestions[0]["query"], "language:chinese$");
+    let labels: Value = get("/api/tags/search-labels")
+        .query(&[(
+            "q",
+            "title:\"test title\" -l:chinese$ language:japanese$ title:unknown$",
+        )])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        labels,
+        json!([
+            {"term":"-l:chinese$","label":"-中文"},
+            {"term":"language:japanese$","label":"日语"}
+        ])
+    );
+    let first = json!({"site":"eh","gid":"1","token":"abcdef1234","title":"first","page":1,"total":5,"time":time-2});
+    let second = json!({"site":"ex","gid":"2","token":"abcdef1234","title":"second","page":3,"total":5,"time":time-1});
+    assert!(
+        post("/api/history", json!({"entries":[first,second]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        post("/api/admin/history-settings", json!({"limit":1}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let disk: Value =
+        serde_json::from_slice(&std::fs::read(cfg.with_file_name("history.json")).unwrap())
+            .unwrap();
+    assert_eq!(disk, json!({"limit":1,"entries":[second]}));
+    let entries: Value = get("/api/history")
+        .query(&[("site", "eh")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entries, json!([]));
+    assert!(
+        post("/api/history/remove", second)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let entries: Value = get("/api/history")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entries, json!([]));
     let update = post(
         "/api/admin/reader-settings",
         json!({"preload":4,"resolution":780}),

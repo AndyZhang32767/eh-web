@@ -40,7 +40,10 @@
     </div>
     <form class="search" id="searchForm" role="search">
       <label class="sr-only" for="searchInput">搜索</label>
-      <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" enterkeyhint="search" aria-controls="searchSuggestions">
+      <div class="search-query">
+        <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" enterkeyhint="search" aria-controls="searchSuggestions">
+        <button id="searchTokens" class="search-tokens" type="button" hidden></button>
+      </div>
       <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="分类与筛选" title="分类与筛选"><span aria-hidden="true"></span></button>
       <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
       <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="当前为卡片，切换到列表"><span aria-hidden="true"></span></button>

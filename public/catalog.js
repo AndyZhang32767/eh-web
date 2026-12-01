@@ -10,7 +10,7 @@ function lastSearchTerm(value) {
   return value.slice(start);
 }
 
-function attachTagSuggestions(input, list, mode) {
+function attachTagSuggestions(input, list, mode, onSelect) {
   let timer;
   let request;
   function close() {
@@ -37,6 +37,7 @@ function attachTagSuggestions(input, list, mode) {
             input.value = mode === 'search' ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
             input.focus();
             close();
+            onSelect?.(operator, entry);
           },
         }, h('span', {}, entry.translation), h('small', {}, entry.key)))));
         list.hidden = results.length === 0;
@@ -65,6 +66,55 @@ function attachTagSuggestions(input, list, mode) {
   input.addEventListener('focusout', onBlur);
   list.addEventListener('focusout', onBlur);
   return close;
+}
+
+function bindSearchTokens(input, display) {
+  let request;
+  const committed = new Map();
+  function showInput(focus = false) {
+    display.hidden = true;
+    input.hidden = false;
+    if (focus) input.focus();
+  }
+  function render(raw, labels, focus = false) {
+    const parts = raw.match(/(?:[^\s"]+|"[^"]*")+|\s+|./g) || [];
+    if (!parts.some(part => labels.has(part))) { showInput(); return; }
+    display.replaceChildren(...parts.map(part => labels.has(part)
+      ? h('span', { class: 'search-token', title: part }, labels.get(part))
+      : document.createTextNode(part)));
+    display.setAttribute('aria-label', '编辑搜索：' + parts.map(part => labels.get(part) || part).join(''));
+    display.hidden = false;
+    input.hidden = true;
+    if (focus) display.focus();
+  }
+  async function refresh() {
+    request?.abort();
+    const raw = input.value;
+    const controller = new AbortController();
+    request = controller;
+    if (!raw.includes('$')) { showInput(); return; }
+    try {
+      const labels = await api('/tags/search-labels?' + new URLSearchParams({ q: raw }),
+        { withSite: false, signal: controller.signal });
+      if (!controller.signal.aborted && input.value === raw && document.activeElement !== input) {
+        render(raw, new Map([...committed, ...labels.map(({ term, label }) => [term, label])]));
+      }
+    } catch { /* The raw search text remains usable. */ }
+  }
+  display.addEventListener('click', () => { request?.abort(); showInput(true); });
+  input.addEventListener('input', () => request?.abort());
+  input.addEventListener('blur', () => { if (!input.hidden) void refresh(); });
+  return {
+    set(value) { input.value = value; showInput(); void refresh(); },
+    refresh,
+    select(operator, entry) {
+      committed.set(operator + entry.query, operator + entry.translation);
+      // Keep a bounded cache of labels selected through autocomplete.
+      if (committed.size > 100) committed.delete(committed.keys().next().value);
+      render(input.value, committed, true);
+      void refresh();
+    },
+  };
 }
 
 function viewSearchGuide() {
