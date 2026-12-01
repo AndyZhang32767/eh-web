@@ -95,12 +95,14 @@ function updateSiteButtons(defaultSite) {
   document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
   const isNh = cur === 'nh';
   const icon = isNh ? 'nh.svg' : 'app.ico';
-  for (const id of ['brandIcon', 'navToggleIcon']) {
+  for (const id of ['brandIcon', 'navToggleIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
   }
-  const brandLabel = document.getElementById('brandLabel');
-  if (brandLabel) brandLabel.textContent = isNh ? 'Nhentai' : 'EH Web';
+  for (const id of ['brandLabel', 'drawerLabel']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = isNh ? 'Nhentai' : 'EH Web';
+  }
   const brandLink = document.querySelector('.topbar .brand');
   if (brandLink) brandLink.setAttribute('aria-label', isNh ? 'Nhentai 首页' : 'EH Web 首页');
   const watchedNav = document.querySelector('[data-nav="watched"]');
@@ -113,6 +115,7 @@ function updateSiteButtons(defaultSite) {
     favNav.textContent = '收藏';
     favNav.setAttribute('href', '#/list?type=favorites');
   }
+  requestAnimationFrame(() => syncNavIndicator(false));
 }
 
 function currentSite(defaultSite = serverDefaultSite) {
@@ -193,12 +196,12 @@ function nhSearchFilters(params) {
   const enabled = new Set(selected.length ? selected : keys);
   const countries = h('fieldset', {}, h('legend', {}, '指定国家/地区'));
   const countryButtons = COUNTRIES.map(([key, label]) => h('button', {
-    type: 'button', class: `country-chip l-${key}`, 'aria-pressed': String(enabled.has(key)),
+    type: 'button', class: `m3-filter-chip country-chip l-${key}`, 'aria-pressed': String(enabled.has(key)),
     onclick(event) {
       if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
       event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
     },
-  }, label));
+  }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label)));
   countries.append(h('div', { class: 'filters' }, countryButtons,
     h('button', { type: 'button', onclick() {
       keys.forEach((key) => enabled.add(key));
@@ -257,12 +260,12 @@ function searchFilters(params) {
   const enabled = new Set(selected.length ? selected : keys);
   const cats = h('fieldset', {}, h('legend', {}, '画廊分类'));
   const catButtons = CATS.map(([key, label]) => h('button', {
-    type: 'button', class: `cat ${catClass(key)}`, 'aria-pressed': String(enabled.has(key)),
+    type: 'button', class: `m3-filter-chip cat ${catClass(key)}`, 'aria-pressed': String(enabled.has(key)),
     onclick(event) {
       if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
       event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
     },
-  }, label));
+  }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label)));
   cats.append(h('div', { class: 'filters' }, catButtons,
     h('button', { type: 'button', onclick() {
       keys.forEach((key) => enabled.add(key));
@@ -337,10 +340,10 @@ function galleryCard(g) {
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
       title ? h('div', { class: 'title', title }, title) : null,
+      uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null,
       badge || summary ? h('div', { class: 'meta' },
         badge,
-        summary ? h('span', {}, summary) : null) : null,
-      uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null));
+        summary ? h('span', { class: 'meta-summary' }, summary) : null) : null));
 }
 
 let searchNavigation;
@@ -568,8 +571,13 @@ async function openFavDialog(gid, token, btn) {
   note.value = info.note;
   const radios = info.cats.filter((c) => /^\d$/.test(c.value)).map((c) =>
     h('label', {}, h('input', { type: 'radio', name: 'favcat', value: c.value, checked: c.checked }), ' ', c.name || 'Favorites ' + c.value));
-  const dlg = h('dialog', { class: 'panel', 'aria-label': '收藏' });
-  const close = () => { dlg.close(); dlg.remove(); };
+  const dlg = h('dialog', { class: 'panel m3-dialog', 'aria-label': '收藏' });
+  const close = () => {
+    if (dlg.open) dlg.close();
+    const done = () => dlg.remove();
+    if (!window.AppMotion?.full()) done();
+    else setTimeout(done, 260);
+  };
   const submit = async (favcat) => {
     try {
       await api(`/favorite/${gid}/${token}`, { method: 'POST', body: { favcat, note: note.value } });
@@ -592,7 +600,8 @@ async function openFavDialog(gid, token, btn) {
     submit(sel ? sel.value : '0');
   });
   dlg.append(form);
-  dlg.addEventListener('cancel', () => dlg.remove());
+  dlg.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
+  dlg.addEventListener('click', (ev) => { if (ev.target === dlg) close(); });
   document.body.append(dlg);
   dlg.showModal();
 }
@@ -734,7 +743,40 @@ async function viewReader(gid, token, params, version = routeVersion) {
   const bar = h('div', { class: 'reader-bar' },
     backIcon(`#/g/${gid}/${token}`, '返回画廊'),
     h('span', { class: 'title', title: info.title }, info.title),
-    counter, jump, width, downloadButton(gid, token, info.title));
+    h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, token, info.title)));
+
+  const bottomCounter = h('span', { class: 'reader-bottom-counter', 'aria-live': 'off' }, `${start} / ${total}`);
+  const sliderDisabled = total <= 1;
+  const sliderInput = h('input', {
+    type: 'range',
+    class: 'm3-slider-input',
+    min: 1,
+    max: total,
+    step: 1,
+    value: start,
+    disabled: sliderDisabled,
+    'aria-label': '选择页码',
+    'aria-valuetext': `第 ${start} 页，共 ${total} 页`,
+  });
+  const trackActive = h('span', { class: 'm3-slider-track-active', 'aria-hidden': 'true' });
+  const trackInactive = h('span', { class: 'm3-slider-track-inactive', 'aria-hidden': 'true' });
+  const stopsEl = h('span', { class: 'm3-slider-stops', 'aria-hidden': 'true' });
+  const stopDots = [];
+  if (!sliderDisabled) {
+    const stopCount = total <= 30 ? total : 15;
+    for (let i = 0; i < stopCount; i++) {
+      const ratio = i / (stopCount - 1);
+      const dot = h('span', { class: 'm3-slider-stop', 'data-ratio': String(ratio), style: { '--stop-ratio': String(ratio) } });
+      stopDots.push(dot);
+      stopsEl.append(dot);
+    }
+  }
+  const sliderHandle = h('span', { class: 'm3-slider-handle', 'aria-hidden': 'true' });
+  const valueBubble = h('span', { class: 'm3-slider-value', 'aria-hidden': 'true' }, String(start));
+  const sliderWrap = h('div', { class: `m3-slider${sliderDisabled ? ' is-disabled' : ''}` },
+    trackActive, trackInactive, stopsEl, sliderHandle, valueBubble, sliderInput);
+  const bottomBar = h('div', { class: 'reader-bottom-bar', role: 'region', 'aria-label': '页面导航' },
+    bottomCounter, sliderWrap);
 
   const reader = h('div', { class: 'reader' });
   const pages = [];
@@ -743,7 +785,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
     pages.push(el);
     reader.append(el);
   }
-  $main.replaceChildren(bar, reader);
+  $main.replaceChildren(bar, reader, bottomBar);
 
   // Load images with limited concurrency
   const status = new Map(); // page -> 'loading' | 'done'
@@ -799,6 +841,31 @@ async function viewReader(gid, token, params, version = routeVersion) {
   }
 
   let current = start;
+  let draggingSlider = false;
+  let seekingUntil = 0;
+  let seekTimer = 0;
+
+  const syncPageUi = (n) => {
+    counter.textContent = `${n} / ${total}`;
+    bottomCounter.textContent = `${n} / ${total}`;
+    jump.value = n;
+    sliderInput.value = n;
+    sliderInput.setAttribute('aria-valuetext', `第 ${n} 页，共 ${total} 页`);
+    const pct = total <= 1 ? 0 : (n - 1) / (total - 1);
+    sliderWrap.style.setProperty('--slider-pct', String(pct));
+    valueBubble.textContent = String(n);
+    for (const dot of stopDots) {
+      dot.classList.toggle('is-active', Number(dot.dataset.ratio) <= pct + 1e-6);
+    }
+  };
+  syncPageUi(start);
+
+  const setBarsHidden = (hidden) => {
+    if (hidden && (draggingSlider || performance.now() < seekingUntil)) return;
+    bar.classList.toggle('hidden', hidden);
+    bottomBar.classList.toggle('hidden', hidden);
+  };
+
   const io = new IntersectionObserver((entries) => {
     for (const en of entries) {
       if (!en.isIntersecting) continue;
@@ -809,8 +876,42 @@ async function viewReader(gid, token, params, version = routeVersion) {
   });
   pages.forEach((p) => io.observe(p));
 
+  const scrollTo = (n) => pages[n - 1]?.scrollIntoView({ block: 'start' });
+
+  const seekFromSlider = (rawVal) => {
+    const n = clampPage(rawVal);
+    seekingUntil = performance.now() + 260;
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(() => { seekingUntil = 0; }, 270);
+    syncPageUi(n);
+    if (n !== current) {
+      current = n;
+      enqueue(n, true);
+      for (let k = n + 1; k <= n + preferences.preload; k++) enqueue(k);
+      scrollTo(n);
+      saveProgress(n);
+    }
+  };
+
+  sliderInput.addEventListener('pointerdown', () => {
+    if (sliderDisabled) return;
+    draggingSlider = true;
+    sliderWrap.classList.add('is-dragging');
+    setBarsHidden(false);
+  });
+  sliderInput.addEventListener('input', () => seekFromSlider(sliderInput.value));
+  sliderInput.addEventListener('change', () => seekFromSlider(sliderInput.value));
+  const stopDrag = () => {
+    draggingSlider = false;
+    sliderWrap.classList.remove('is-dragging');
+  };
+  sliderInput.addEventListener('pointerup', stopDrag);
+  sliderInput.addEventListener('pointercancel', stopDrag);
+  sliderInput.addEventListener('blur', stopDrag);
+
   // Track current page by viewport center
   const onScroll = () => {
+    if (draggingSlider || performance.now() < seekingUntil) return;
     const mid = window.innerHeight / 2;
     for (const p of pages) {
       const r = p.getBoundingClientRect();
@@ -818,8 +919,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
         const n = Number(p.dataset.page);
         if (n !== current) {
           current = n;
-          counter.textContent = `${n} / ${total}`;
-          jump.value = n;
+          syncPageUi(n);
           saveProgress(n);
         }
         break;
@@ -830,19 +930,25 @@ async function viewReader(gid, token, params, version = routeVersion) {
   let lastY = window.scrollY;
   const scrollHandler = () => {
     const y = window.scrollY;
-    bar.classList.toggle('hidden', y > lastY && y > 100);
+    setBarsHidden(y > lastY && y > 100);
     lastY = y;
     if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; onScroll(); });
   };
-  const scrollTo = (n) => pages[n - 1]?.scrollIntoView({ block: 'start' });
-  jump.addEventListener('change', () => scrollTo(clampPage(jump.value)));
+  jump.addEventListener('change', () => {
+    const n = clampPage(jump.value);
+    seekingUntil = performance.now() + 260;
+    current = n;
+    syncPageUi(n);
+    scrollTo(n);
+    saveProgress(n);
+  });
   const keyHandler = (ev) => {
     if (ev.target.matches('input, select, textarea')) return;
     if (ev.key === 'ArrowRight' || ev.key === 'd') scrollTo(Math.min(current + 1, total));
     else if (ev.key === 'ArrowLeft' || ev.key === 'a') scrollTo(Math.max(current - 1, 1));
     else if (ev.key === 'Escape') go(`/g/${gid}/${token}`);
   };
-  const clickHandler = (ev) => { if (ev.target.closest('.reader')) bar.classList.toggle('hidden'); };
+  const clickHandler = (ev) => { if (ev.target.closest('.reader')) setBarsHidden(!bar.classList.contains('hidden')); };
   window.addEventListener('scroll', scrollHandler, { passive: true });
   window.addEventListener('keydown', keyHandler);
   reader.addEventListener('click', clickHandler);
@@ -853,6 +959,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
 
   readerCleanup = () => {
     io.disconnect();
+    clearTimeout(seekTimer);
     cancelAnimationFrame(startFrame);
     cancelAnimationFrame(scrollFrame);
     window.removeEventListener('scroll', scrollHandler);
@@ -948,7 +1055,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       } catch (e) { toast(e.message); }
     } }, '刷新 EX Cookie'),
     h('button', { type: 'button', onclick: async () => {
-      if (!confirm('确定退出 EH 账号？已保存的 Cookie 会被清除。')) return;
+      if (!await m3Confirm('确定退出 EH 账号？已保存的 Cookie 会被清除。', { title: '退出 EH 账号', confirmText: '退出', danger: true })) return;
       const r = await api('/admin/logout', { method: 'POST', body: {}, withSite: false });
       settings = r.settings;
       toast('已退出');
@@ -1021,6 +1128,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     tabCk.setAttribute('aria-selected', String(!pw));
     pwForm.hidden = !pw;
     ckForm.hidden = pw;
+    const activeTab = pw ? tabPw : tabCk;
+    window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
   };
   tabPw.addEventListener('click', () => selectTab(true));
   tabCk.addEventListener('click', () => selectTab(false));
@@ -1028,7 +1137,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   // --- nHentai account tab
   const nhStatusBox = h('div', {});
   const nhLogoutBtn = h('button', { type: 'button', disabled: !settings.nh?.loggedIn, onclick: async () => {
-    if (!confirm('确定退出 Nhentai 账号？已保存的 API Key 会被清除。')) return;
+    if (!await m3Confirm('确定退出 Nhentai 账号？已保存的 API Key 会被清除。', { title: '退出 Nhentai', confirmText: '退出', danger: true })) return;
     try {
       const r = await api('/admin/nh/logout', { method: 'POST', body: {}, withSite: false });
       settings = r.settings;
@@ -1119,6 +1228,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     tabSiteNh.setAttribute('aria-selected', String(target === 'nh'));
     ehPane.hidden = target !== 'eh';
     nhPane.hidden = target !== 'nh';
+    const activeTab = target === 'eh' ? tabSiteEh : tabSiteNh;
+    window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
   };
   tabSiteEh.addEventListener('click', () => selectSiteTab('eh'));
   tabSiteNh.addEventListener('click', () => selectSiteTab('nh'));
@@ -1158,7 +1269,11 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     h('label', { for: 'newPw' }, '新密码（6 位数字）', nxt),
     h('div', { class: 'row' },
       h('button', { type: 'submit' }, '修改密码'),
-      h('button', { type: 'button', onclick: async () => { await api('/session/logout', { method: 'POST', body: {}, withSite: false }); showGate(); } }, '锁定应用')));
+      h('button', { type: 'button', onclick: async () => {
+        if (!await m3Confirm('确定退出登录并锁定应用？下次进入需要重新输入访问密码。', { title: '退出登录', confirmText: '退出', danger: true })) return;
+        await api('/session/logout', { method: 'POST', body: {}, withSite: false });
+        showGate();
+      } }, '锁定应用')));
   pwChange.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
@@ -1221,16 +1336,17 @@ async function route() {
   if (!appAuthed) return;
   ++routeVersion;
   clearReader();
-  setDrawer(false);
   setSearchFiltersOpen(false);
   filterToggle.removeAttribute('aria-controls');
   filterToggle.removeAttribute('data-active');
   closeSearchSuggestions();
+  closeActiveM3Menu(false);
   const { path, params } = parseHash();
   const parts = path.split('/').filter(Boolean);
   const navKey = parts[0] === 'random' ? 'watched'
     : parts[0] === 'list' ? (params.get('type') || 'home') : parts[0] === 'tags' ? 'admin' : parts[0] || 'home';
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === navKey));
+  syncNavIndicator(true);
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'g' && parts.length >= 3) return viewGallery(parts[1], parts[2], params);
@@ -1263,6 +1379,11 @@ const searchInput = document.getElementById('searchInput');
 const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
 const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(searchInput,
   document.getElementById('searchSuggestions'), 'search', searchTokens.select);
+window.clearEhSearch = () => {
+  searchTokens.set('');
+  closeSearchSuggestions();
+  window.syncEhSearchUi?.();
+};
 
 const mobileLayout = matchMedia('(max-width: 640px)');
 const navToggle = document.getElementById('navToggle');
@@ -1324,6 +1445,7 @@ function setDrawer(open, focus = false) {
   navArea.inert = mobileLayout.matches && !expanded;
   searchForm.inert = expanded;
   $main.inert = expanded;
+  if (expanded) requestAnimationFrame(() => syncNavIndicator(false));
   if (expanded && focus) (navArea.querySelector('.active') || navArea.querySelector('a')).focus({ preventScroll: true });
 }
 
@@ -1334,7 +1456,6 @@ navArea.addEventListener('click', (event) => {
     event.preventDefault();
     void viewRandom();
   }
-  if (mobileLayout.matches && event.target.closest('a')) setDrawer(false, true);
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') setDrawer(false, true);
@@ -1355,25 +1476,46 @@ document.addEventListener('visibilitychange', checkSession);
 document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', () => {
   const prev = currentSite();
   const next = b.dataset.site;
-  state.site = next;
-  localStorage.setItem('site', state.site);
-  updateSiteButtons(serverDefaultSite);
-  gcache.clear();
-  if (mobileLayout.matches) setDrawer(false, true);
-  const { path, params } = parseHash();
-  const crossNh = (prev === 'nh') !== (next === 'nh');
-  if (crossNh && (path.startsWith('/g/') || path.startsWith('/read/') || path === '/random')) {
-    go('/list?type=home');
-    return;
-  }
-  if (crossNh && path === '/list') {
-    const type = params.get('type') || 'home';
-    const keep = new URLSearchParams({ type: next === 'nh' && type === 'watched' ? 'home' : type });
-    if (params.get('search')) keep.set('search', params.get('search'));
-    const dest = '/list?' + keep;
-    if (location.hash !== '#' + dest) { go(dest); return; }
-  }
-  route();
+  if (prev === next) return;
+  const group = b.closest('.site-switch');
+  const existingFilters = document.getElementById('searchFilters');
+  const wasFiltersOpen = Boolean(existingFilters && !existingFilters.hidden);
+  const applySwitch = () => {
+    state.site = next;
+    localStorage.setItem('site', state.site);
+    updateSiteButtons(serverDefaultSite);
+    window.animateConnectedButtonGroup?.(group, b);
+    gcache.clear();
+    const { path, params } = parseHash();
+    const crossNh = (prev === 'nh') !== (next === 'nh');
+    if (crossNh && (path.startsWith('/g/') || path.startsWith('/read/') || path === '/random')) {
+      go('/list?type=home');
+      return;
+    }
+    if (crossNh && path === '/list') {
+      const type = params.get('type') || 'home';
+      const keep = new URLSearchParams({ type: next === 'nh' && type === 'watched' ? 'home' : type });
+      if (params.get('search')) keep.set('search', params.get('search'));
+      const dest = '/list?' + keep;
+      openFiltersOnList = wasFiltersOpen;
+      if (location.hash !== '#' + dest) {
+        const curFilters = document.getElementById('searchFilters');
+        if (curFilters) {
+          const fresh = searchFilters(keep);
+          fresh.hidden = !wasFiltersOpen;
+          curFilters.replaceWith(fresh);
+          filterToggle.setAttribute('aria-controls', fresh.id);
+          filterToggle.setAttribute('aria-expanded', String(wasFiltersOpen));
+          filterToggle.toggleAttribute('data-active', false);
+        }
+        go(dest);
+        return;
+      }
+    }
+    openFiltersOnList = wasFiltersOpen;
+    route();
+  };
+  void appearance.transitionTheme(b, applySwitch);
 }));
 
 window.addEventListener('hashchange', async (event) => {
@@ -1390,7 +1532,7 @@ window.addEventListener('hashchange', async (event) => {
   if (!location.hash.startsWith('#/read/')) window.scrollTo(0, 0);
   const rendered = route();
   if (continueSearch) refreshSearchSuggestions();
-  else $main.focus({ preventScroll: true });
+  else if (!document.body.classList.contains('mobile-nav-open')) $main.focus({ preventScroll: true });
   await rendered;
   if (scroll && location.hash === destination) window.scrollTo(0, scroll);
 });

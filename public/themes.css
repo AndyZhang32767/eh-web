@@ -1,129 +1,190 @@
+/* Material Design 3 (Material You) tonal surface & color token system */
+
 :root,
 [data-theme="modern-dark"] {
   color-scheme: dark;
-  --bg: #191a1d;
-  --surface: #202125;
-  --panel: #25262a;
-  --panel2: #303136;
-  --control: #34353a;
-  --hover: #3c3e44;
-  --fg: #f0eff2;
-  --secondary-text: #bcbcc4;
+  --bg: #141318;
+  --surface-container-lowest: #0f0e13;
+  --surface-container-low: #1c1b20;
+  --surface-container: #211f26;
+  --surface-container-high: #2b2930;
+  --surface-container-highest: #36343b;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #e6e0e9;
+  --secondary-text: #cac4d0;
   --muted: var(--secondary-text);
-  --border: #44464e;
-  --outline: #7a7c88;
-  --theme-accent: #c1b5ed;
-  --error: #ffb4ac;
-  --error-surface: #421f21;
+  --border: #49454f;
+  --outline-variant: #49454f;
+  --outline: #938f99;
+  --theme-accent: #d0bcff;
+  --theme-on-accent: #381e72;
+  --error: #f2b8b5;
+  --error-surface: #601410;
   --warning: #ffd08a;
-  --success: #a4d8b6;
-  --shadow: #0008;
-}
-
-[data-theme="eh-classic"] {
-  color-scheme: light;
-  --bg: #e3e0d1;
-  --surface: #d3d0c2;
-  --panel: #edebdf;
-  --panel2: #d3d0c2;
-  --control: #edeadf;
-  --hover: #dad5c7;
-  --fg: #5c0d11;
-  --secondary-text: #796c60;
-  /* Deepen the original secondary color for text on the darker classic surfaces. */
-  --muted: #605247;
-  --border: #b5afa0;
-  --outline: #817465;
-  --theme-accent: #5c0d11;
-  --error: #971e24;
-  --error-surface: #f3d8d3;
-  --warning: #735006;
-  --success: #275b3b;
-  --shadow: #31231744;
-}
-
-[data-theme="ex-classic"] {
-  color-scheme: dark;
-  --bg: #34353b;
-  --surface: #363940;
-  --panel: #3c414b;
-  --panel2: #363940;
-  --control: #4f535b;
-  --hover: #43464e;
-  --fg: #f1f1f1;
-  --secondary-text: #aaaaaa;
-  --muted: #c9c9c9;
-  --border: #5a5e67;
-  --outline: #a4a6af;
-  --theme-accent: #e0578c;
-  --error: #ffbeb7;
-  --error-surface: #502a2d;
-  --warning: #ffda9e;
-  --success: #b1e4c2;
-  --shadow: #0008;
+  --success: #a6d8b8;
+  --shadow: #000a;
+  --elev-1: 0 1px 2px #0006, 0 1px 3px 1px #0004;
+  --elev-2: 0 2px 6px 2px #0006, 0 1px 2px #0008;
+  --elev-3: 0 6px 16px 4px #0007, 0 2px 4px #0008;
 }
 
 [data-theme="modern-light"] {
   color-scheme: light;
-  --bg: #f4f5f7;
-  --surface: #eceef1;
-  --panel: #fdfdfe;
-  --panel2: #e9ebef;
-  --control: #f6f7f9;
-  --hover: #e2e5eb;
-  --fg: #22242b;
-  --secondary-text: #545963;
+  --bg: #fdf8fd;
+  --surface-container-lowest: #ffffff;
+  --surface-container-low: #f7f2fa;
+  --surface-container: #f1ecf4;
+  --surface-container-high: #ebe6ee;
+  --surface-container-highest: #e5e0e8;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #1d1b20;
+  --secondary-text: #49454f;
   --muted: var(--secondary-text);
-  --border: #cdd0d8;
-  --outline: #747985;
-  --theme-accent: #514474;
-  --error: #a32630;
-  --error-surface: #fce3e3;
-  --warning: #745006;
-  --success: #23613e;
-  --shadow: #242c4338;
+  --border: #cac4d0;
+  --outline-variant: #cac4d0;
+  --outline: #79747e;
+  --theme-accent: #6750a4;
+  --theme-on-accent: #ffffff;
+  --error: #b3261e;
+  --error-surface: #f9dedc;
+  --warning: #7c5200;
+  --success: #1f633e;
+  --shadow: #1d1b2030;
+  --elev-1: 0 1px 2px #1d1b2018, 0 1px 3px 1px #1d1b2012;
+  --elev-2: 0 2px 6px 2px #1d1b2018, 0 1px 2px #1d1b2020;
+  --elev-3: 0 6px 18px 4px #1d1b2022, 0 2px 4px #1d1b201c;
 }
 
 [data-theme="oled-black"] {
   color-scheme: dark;
   --bg: #000000;
-  --surface: #101010;
-  --panel: #151515;
-  --panel2: #1d1d1d;
-  --control: #232323;
-  --hover: #303030;
-  --fg: #e9e9e9;
-  --secondary-text: #b6b6b6;
+  --surface-container-lowest: #000000;
+  --surface-container-low: #0e0e12;
+  --surface-container: #15151a;
+  --surface-container-high: #1e1e25;
+  --surface-container-highest: #282831;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #eceaf0;
+  --secondary-text: #b7b5c0;
   --muted: var(--secondary-text);
-  --border: #323232;
-  --outline: #727272;
-  --theme-accent: #aebdce;
+  --border: #32323d;
+  --outline-variant: #2f2f39;
+  --outline: #757480;
+  --theme-accent: #b4c5e4;
+  --theme-on-accent: #132238;
   --error: #ffb4ab;
-  --error-surface: #361b20;
+  --error-surface: #3d181c;
   --warning: #edc58c;
   --success: #a6d4b3;
-  --shadow: #000a;
+  --shadow: #000c;
+  --elev-1: 0 1px 2px #0009, 0 1px 3px 1px #0007;
+  --elev-2: 0 2px 6px 2px #000a, 0 1px 2px #000c;
+  --elev-3: 0 8px 20px 4px #000c, 0 2px 4px #000c;
+}
+
+[data-theme="eh-classic"] {
+  color-scheme: light;
+  --bg: #e3e0d1;
+  --surface-container-lowest: #f5f3ea;
+  --surface-container-low: #edeae0;
+  --surface-container: #e7e3d6;
+  --surface-container-high: #ddd8c8;
+  --surface-container-highest: #d3cebd;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #5c0d11;
+  --secondary-text: #6c5d51;
+  --muted: #605247;
+  --border: #bfb9a8;
+  --outline-variant: #c4beae;
+  --outline: #817465;
+  --theme-accent: #7a1c22;
+  --theme-on-accent: #ffffff;
+  --error: #971e24;
+  --error-surface: #f3d8d3;
+  --warning: #735006;
+  --success: #275b3b;
+  --shadow: #31231738;
+  --elev-1: 0 1px 2px #3123171a, 0 1px 3px 1px #31231712;
+  --elev-2: 0 2px 6px 2px #3123171c, 0 1px 2px #31231720;
+  --elev-3: 0 6px 18px 4px #31231726, 0 2px 4px #3123171e;
+}
+
+[data-theme="ex-classic"] {
+  color-scheme: dark;
+  --bg: #2d2f36;
+  --surface-container-lowest: #25272d;
+  --surface-container-low: #34373f;
+  --surface-container: #3a3e47;
+  --surface-container-high: #434853;
+  --surface-container-highest: #4d5360;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #f1f0f5;
+  --secondary-text: #c2c1ca;
+  --muted: #c2c1ca;
+  --border: #585d69;
+  --outline-variant: #525763;
+  --outline: #9e9fa9;
+  --theme-accent: #f06fa0;
+  --theme-on-accent: #2c0d1b;
+  --error: #ffbeb7;
+  --error-surface: #502a2d;
+  --warning: #ffda9e;
+  --success: #b1e4c2;
+  --shadow: #0009;
+  --elev-1: 0 1px 2px #0006, 0 1px 3px 1px #0004;
+  --elev-2: 0 2px 6px 2px #0006, 0 1px 2px #0008;
+  --elev-3: 0 6px 18px 4px #0008, 0 2px 4px #0008;
 }
 
 [data-theme="nh-classic"] {
   color-scheme: dark;
-  --bg: #0d0d0d;
-  --surface: #1f1f1f;
-  --panel: #1f1f1f;
-  --panel2: #2b2b2b;
-  --control: #2d2d2d;
-  --hover: #383838;
-  --fg: #ededed;
-  --secondary-text: #b3b3b3;
+  --bg: #0d0d10;
+  --surface-container-lowest: #09090b;
+  --surface-container-low: #16161b;
+  --surface-container: #1d1d23;
+  --surface-container-high: #26262e;
+  --surface-container-highest: #30303a;
+  --surface: var(--surface-container);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --control: var(--surface-container-high);
+  --hover: var(--surface-container-highest);
+  --fg: #f0eef2;
+  --secondary-text: #b7b3be;
   --muted: var(--secondary-text);
-  --border: #383838;
-  --outline: #6e6e6e;
+  --border: #3a3944;
+  --outline-variant: #34333e;
+  --outline: #74717d;
   --theme-accent: #ed2553;
+  --theme-on-accent: #ffffff;
   --error: #ff8a9b;
-  --error-surface: #3d1820;
+  --error-surface: #441621;
   --warning: #ffd08a;
   --success: #7fd49e;
-  --shadow: #000a;
+  --shadow: #000b;
+  --elev-1: 0 1px 2px #0008, 0 1px 3px 1px #0005;
+  --elev-2: 0 2px 6px 2px #0008, 0 1px 2px #000a;
+  --elev-3: 0 6px 18px 4px #000a, 0 2px 4px #000a;
 }
 
 :root[data-site="ex"] {
@@ -139,13 +200,21 @@
 :root,
 [data-theme] {
   --accent: var(--site-accent, var(--theme-accent));
-  --on-accent: var(--site-on-accent, #1c1529);
-  --accent-ink: color-mix(in srgb, var(--accent) 46%, var(--fg));
-  --focus: var(--accent-ink);
-  --selected: color-mix(in srgb, var(--accent) 19%, var(--panel));
-  --disabled: color-mix(in srgb, var(--fg) 42%, var(--panel2));
-  --disabled-surface: color-mix(in srgb, var(--fg) 7%, var(--panel2));
-  --reader-chrome: color-mix(in srgb, var(--surface) 95%, transparent);
+  --on-accent: var(--site-on-accent, var(--theme-on-accent, #1c1529));
+  --primary: var(--accent);
+  --on-primary: var(--on-accent);
+  --primary-container: color-mix(in srgb, var(--primary) 24%, var(--surface-container-high));
+  --on-primary-container: color-mix(in srgb, var(--primary) 32%, var(--fg));
+  --secondary-container: color-mix(in srgb, var(--primary) 20%, var(--surface-container-high));
+  --on-secondary-container: color-mix(in srgb, var(--primary) 22%, var(--fg));
+  --accent-ink: color-mix(in srgb, var(--accent) 48%, var(--fg));
+  --focus: var(--primary);
+  --selected: var(--secondary-container);
+  --state-hover: color-mix(in srgb, var(--fg) 8%, transparent);
+  --state-press: color-mix(in srgb, var(--fg) 12%, transparent);
+  --disabled: color-mix(in srgb, var(--fg) 38%, transparent);
+  --disabled-surface: color-mix(in srgb, var(--fg) 10%, transparent);
+  --reader-chrome: color-mix(in srgb, var(--surface-container) 88%, transparent);
   --scrim: #0009;
   --media-scrim: #000b;
   --on-media: #fff;
@@ -164,17 +233,21 @@
   --category-private: #000;
 }
 
-[data-theme="eh-classic"], [data-theme="modern-light"] {
-  --on-accent: var(--site-on-accent, #fff);
-  --accent-ink: color-mix(in srgb, var(--accent) 28%, var(--fg));
+[data-theme="eh-classic"],
+[data-theme="modern-light"] {
+  --accent-ink: color-mix(in srgb, var(--accent) 34%, var(--fg));
+  --primary-container: color-mix(in srgb, var(--primary) 16%, var(--surface-container-lowest));
+  --on-primary-container: color-mix(in srgb, var(--primary) 52%, var(--fg));
+  --secondary-container: color-mix(in srgb, var(--primary) 15%, var(--surface-container));
+  --on-secondary-container: color-mix(in srgb, var(--primary) 35%, var(--fg));
 }
 
 [data-theme="ex-classic"] {
-  --on-accent: #210c16;
+  --on-accent: var(--site-on-accent, #2c0d1b);
 }
 
 [data-theme="nh-classic"] {
-  --on-accent: #ffffff;
+  --on-accent: var(--site-on-accent, #ffffff);
 }
 
 .theme-preview[data-mode="site"] .theme-swatch[data-theme="eh-classic"] {

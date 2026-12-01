@@ -1,6 +1,7 @@
 # EH Web
 
-一个基于 Rust 的 E-Hentai / ExHentai Windows 端管理应用
+ ### E-Hentai / ExHentai 的 Windows 端应用
+ ### 可以通过 web 向局域网提供Eh/Ex的接入服务
 
 <a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="450" height="450" alt="EH Web 图标"></a>
 
@@ -14,6 +15,8 @@ iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访�
 - 首次打开时设置 6 位数字访问密码。在「管理」中绑定站点账号或设置代理，代理留空时直连。
 
 - 登入您的 eh 账号
+
+- 如有需要也可以输入您的 nh api
 
 - 在电脑端「管理 → 远程访问」开启端口，以启用公网访问，再用手机浏览器打开电脑的地址和对应端口。
 
@@ -43,7 +46,7 @@ iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访�
 
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能与搜索逻辑参考。
 - [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文标签词库。
-- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标，按 [Apache 2.0](public/icons/LICENSE) 授权。
+- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标。
 
 ## 开源协议
 

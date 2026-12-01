@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>EH Web</title>
   <link rel="icon" href="app.ico" type="image/x-icon">
@@ -22,6 +22,10 @@
     </button>
     <div id="navBackdrop" class="nav-backdrop" aria-hidden="true"></div>
     <div id="primaryNavigation" class="nav-area">
+      <div class="drawer-header">
+        <img id="drawerIcon" src="app.ico" width="28" height="28" alt="">
+        <span id="drawerLabel">EH Web</span>
+      </div>
       <nav aria-label="主导航">
         <a href="#/list?type=home" data-nav="home" class="drawer-only">首页</a>
         <a href="#/list?type=popular" data-nav="popular">热门</a>
@@ -46,10 +50,10 @@
       <div class="search-query">
         <div id="searchTokens" class="search-tokens" aria-label="已确认标签" hidden></div>
         <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" enterkeyhint="search" aria-controls="searchSuggestions">
+        <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
       </div>
       <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="分类与筛选" title="分类与筛选"><span aria-hidden="true"></span></button>
-      <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
-      <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="当前为卡片，切换到列表"><span aria-hidden="true"></span></button>
+      <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="当前为卡片，切换到列表"><span class="icon-layer icon-cards" aria-hidden="true"></span><span class="icon-layer icon-list" aria-hidden="true"></span></button>
       <ul id="searchSuggestions" class="suggestions" aria-label="标签建议" hidden></ul>
     </form>
   </header>
@@ -57,6 +61,7 @@
   <main id="main" tabindex="-1"></main>
 
   <div id="toast" role="status" aria-live="polite"></div>
+  <script src="m3.js"></script>
   <script src="catalog.js"></script>
   <script src="downloads.js"></script>
   <script src="management.js"></script>
