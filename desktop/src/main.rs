@@ -5,6 +5,8 @@ mod bundle;
 #[cfg(windows)]
 mod server;
 #[cfg(windows)]
+mod webview;
+#[cfg(windows)]
 mod window;
 
 #[cfg(windows)]

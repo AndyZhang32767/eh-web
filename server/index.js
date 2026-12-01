@@ -7,6 +7,8 @@ const auth = require('./auth');
 const eh = require('./eh');
 const { createRemoteAccess } = require('./remote');
 const tags = require('./tags');
+const downloads = require('./downloads');
+const { RESOLUTIONS, jpeg } = require('./images');
 
 const desktop = process.argv.includes('--desktop');
 const HOST = desktop ? '127.0.0.1' : process.env.HOST || '127.0.0.1';
@@ -53,7 +55,7 @@ const validPasscode = (value) => typeof value === 'string' && /^[0-9]{6}$/.test(
 
 app.get('/api/session', (req, res) => {
   const cfg = config.load();
-  res.json({ setup: !cfg.passwordHash, authed: auth.isAuthed(req) });
+  res.json({ setup: !cfg.passwordHash, authed: !!auth.currentSession(req) });
 });
 
 app.post('/api/session/setup', (req, res) => {
@@ -62,7 +64,7 @@ app.post('/api/session/setup', (req, res) => {
   const pw = req.body?.password;
   if (!validPasscode(pw)) return res.status(400).json({ error: '请输入 6 位数字作为访问密码' });
   config.update({ passwordHash: auth.hashPassword(pw) });
-  auth.setSessionCookie(req, res, auth.issueToken());
+  auth.startSession(req, res);
   res.json({ ok: true });
 });
 
@@ -72,11 +74,13 @@ app.post('/api/session/login', (req, res) => {
   if (!passwordHash || !auth.verifyPassword(String(req.body.password || ''), passwordHash)) {
     return res.status(401).json({ error: 'Wrong password' });
   }
-  auth.setSessionCookie(req, res, auth.issueToken());
+  auth.startSession(req, res);
   res.json({ ok: true });
 });
 
 app.post('/api/session/logout', (req, res) => {
+  const session = auth.currentSession(req);
+  if (session) auth.revokeSession(session.id);
   auth.clearSessionCookie(res);
   res.json({ ok: true });
 });
@@ -107,8 +111,45 @@ function publicSettings() {
 }
 
 app.get('/api/admin/settings', (req, res) => res.json(publicSettings()));
+app.get('/api/admin/sessions', (req, res) => res.json(auth.listSessions(req.session.id)));
+app.post('/api/admin/sessions/:id', (req, res) => {
+  if (!auth.revokeSession(req.params.id)) return res.status(404).json({ error: '会话已结束' });
+  const current = req.params.id === req.session.id;
+  if (current) auth.clearSessionCookie(res);
+  res.json({ current });
+});
 app.get('/api/admin/remote-access', (req, res) => res.json(remote.status(req)));
 app.post('/api/admin/remote-access', wrap(async (req, res) => res.json(await remote.update(req))));
+app.get('/api/admin/downloads', (req, res) => {
+  const canManage = remote.canManage(req);
+  const directory = config.load().downloadDirectory;
+  res.json({ canManage, configured: !!directory, directory: canManage ? directory : null, ...config.load().downloads });
+});
+app.post('/api/admin/downloads', wrap(async (req, res) => {
+  if (!remote.canManage(req)) return res.status(403).json({ error: '请在服务所在电脑设置下载位置' });
+  const { directory, ...patch } = req.body || {};
+  const { enabled, concurrency, resolution, ascending } = { ...config.load().downloads, ...patch };
+  if (typeof enabled !== 'boolean' || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16 ||
+      !RESOLUTIONS.includes(resolution) || typeof ascending !== 'boolean') {
+    return res.status(400).json({ error: '下载设置无效' });
+  }
+  if (directory) await downloads.setDirectory(directory);
+  downloads.applySettings({ enabled, concurrency, resolution, ascending });
+  res.json({ directory: config.load().downloadDirectory, ...config.load().downloads });
+}));
+
+app.get('/api/reader-settings', (req, res) => res.json(config.load().reader));
+app.post('/api/admin/reader-settings', (req, res) => {
+  const { preload, resolution } = req.body || {};
+  if (!Number.isInteger(preload) || preload < 0 || preload > 100 || !RESOLUTIONS.includes(resolution)) {
+    return res.status(400).json({ error: '阅读器设置无效' });
+  }
+  res.json(config.update({ reader: { preload, resolution } }).reader);
+});
+
+app.get('/api/downloads', wrap(async (req, res) => res.json(downloads.list())));
+app.post('/api/downloads', wrap(async (req, res) => res.status(202).json(downloads.enqueue(site(req), req.body || {}))));
+app.post('/api/downloads/:id', wrap(async (req, res) => res.json(downloads.change(req.params.id, req.body?.action))));
 
 app.post('/api/admin/settings', (req, res) => {
   const patch = {};
@@ -152,8 +193,8 @@ app.post('/api/admin/password', (req, res) => {
   const { current, next } = req.body;
   if (!auth.verifyPassword(String(current || ''), config.load().passwordHash)) return res.status(401).json({ error: 'Current password is wrong' });
   if (!validPasscode(next)) return res.status(400).json({ error: '请输入 6 位数字作为访问密码' });
-  config.update({ passwordHash: auth.hashPassword(next) });
-  auth.setSessionCookie(req, res, auth.issueToken());
+  config.update({ passwordHash: auth.hashPassword(next), sessions: {} });
+  auth.startSession(req, res);
   res.json({ ok: true });
 });
 
@@ -234,7 +275,9 @@ app.post('/api/tags/mine', wrap(async (req, res) => {
 }));
 
 app.get('/api/page/:gid/:ptoken/:page', wrap(async (req, res) => {
-  res.json(await eh.imagePage(site(req), req.params.gid, req.params.ptoken, req.params.page, req.query.nl));
+  const resolution = Number(req.query.width);
+  res.json(await eh.imagePage(site(req), req.params.gid, req.params.ptoken, req.params.page, req.query.nl,
+    RESOLUTIONS.includes(resolution) ? resolution : 0));
 }));
 
 app.get('/api/favorite/:gid/:token', wrap(async (req, res) => {
@@ -254,6 +297,13 @@ app.get('/api/img', wrap(async (req, res) => {
     const body = await up.text().catch(() => '');
     return res.status(up.ok ? 502 : up.status).json({ error: body.replace(/<[^>]+>/g, ' ').trim().slice(0, 200) || `Upstream HTTP ${up.status}` });
   }
+  const width = Number(req.query.width);
+  if (width && RESOLUTIONS.includes(width)) {
+    const data = await jpeg(up, width);
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    return res.type('jpeg').send(data);
+  }
   res.setHeader('Content-Type', type);
   res.setHeader('Content-Security-Policy', 'sandbox');
   const len = up.headers.get('content-length');
@@ -267,7 +317,9 @@ app.get('/api/img', wrap(async (req, res) => {
 
 // ---------- Static frontend ----------
 
-app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html' }));
+const publicDir = path.join(__dirname, '..', 'public');
+app.use('/icons', express.static(path.join(publicDir, 'icons'), { maxAge: '7d' }));
+app.use(express.static(publicDir, { index: 'index.html' }));
 app.use('/api', (error, req, res, next) => {
   if (!['entity.too.large', 'entity.parse.failed'].includes(error.type)) return next(error);
   res.status(error.status).json({ error: error.type === 'entity.too.large' ? '文件超过允许的大小' : 'JSON 格式不正确' });
@@ -279,6 +331,7 @@ app.listen(PORT, HOST, (error) => {
     process.exit(1);
   }
   config.load();
+  downloads.schedule();
   void remote.restore();
   if (desktop) {
     console.log('EH_DESKTOP_READY');

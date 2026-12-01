@@ -172,7 +172,9 @@ function parseImagePage(html) {
     const msg = text($('body')).slice(0, 300);
     throw new Error(msg || 'Image not found');
   }
-  const nl = (/nl\('([^']+)'\)/.exec(html) || [])[1] || null;
+  const handler = $('#loadfail').attr('onclick') || $('a[onclick*="nl("]').first().attr('onclick') || '';
+  const key = (source) => /\bnl\s*\(\s*(['"])([\w-]+)\1\s*\)/.exec(source)?.[2];
+  const nl = key(handler) || key(html) || null;
   const fullHref = $('a[href*="/fullimg"]').attr('href') || null;
   return {
     src,

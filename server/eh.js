@@ -349,13 +349,16 @@ async function gallery(site, gid, token, p = 0) {
   return parser.parseGallery(await getHtml(url));
 }
 
-async function imagePage(site, gid, ptoken, page, nl) {
+async function imagePage(site, gid, ptoken, page, nl, resolution) {
   if (!/^\d+$/.test(String(gid)) || !/^[0-9a-f]{10}$/.test(String(ptoken)) || !/^\d+$/.test(String(page))) {
     throw httpError(400, 'Invalid page id');
   }
-  let url = `${SITES[siteKey(site)]}/s/${ptoken}/${gid}-${page}`;
+  const referer = `${SITES[siteKey(site)]}/s/${ptoken}/${gid}-${page}`;
+  let url = referer;
   if (nl && /^[\w-]+$/.test(nl)) url += `?nl=${nl}`;
-  return parser.parseImagePage(await getHtml(url));
+  const options = resolution ? { cookies: { uconfig: `xr_${resolution}` } } : undefined;
+  const result = parser.parseImagePage(await getHtml(url, options));
+  return { ...result, src: new URL(result.src, url).href, referer };
 }
 
 // ---------- Favorites ----------
@@ -425,13 +428,13 @@ function isAllowedImageUrl(raw) {
 }
 
 /** Fetch an image, following redirects manually so every hop passes the allowlist. */
-async function fetchImage(raw) {
+async function fetchImage(raw, { referer, timeout = 60000 } = {}) {
   let url = raw;
   for (let i = 0; i < 4; i++) {
     if (!isAllowedImageUrl(url)) throw httpError(400, 'Image host not allowed');
     const u = new URL(url);
-    const referer = /exhentai\.org$/.test(u.hostname) ? SITES.ex + '/' : SITES.eh + '/';
-    const res = await request(url, { redirect: 'manual', headers: { Referer: referer }, timeout: 60000 });
+    const fallback = /exhentai\.org$/.test(u.hostname) ? SITES.ex + '/' : SITES.eh + '/';
+    const res = await request(url, { redirect: 'manual', headers: { Referer: referer || fallback }, timeout });
     if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
       await res.body?.cancel();
       url = new URL(res.headers.get('location'), url).toString();

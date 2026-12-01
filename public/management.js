@@ -1,0 +1,63 @@
+'use strict';
+
+function numericSelect(values, label) {
+  return h('select', {}, values.map((value) => h('option', { value }, label(value))));
+}
+
+function resolutionSelect() {
+  return numericSelect([0, 780, 1280, 1600, 2400], (value) => value ? `${value} 像素宽` : '自动（站点分辨率）');
+}
+
+function readerSettingsPanel() {
+  const preload = h('input', { type: 'number', min: 0, max: 100, step: 1, inputmode: 'numeric', required: true });
+  const resolution = resolutionSelect();
+  const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存阅读设置');
+  const status = h('p', { role: 'status', class: 'muted' });
+  const form = h('form', { class: 'form' }, h('label', {}, '预加载图片（0–100 页，0 为关闭）', preload),
+    h('label', {}, '阅读图片解析度', resolution), status, save);
+  api('/reader-settings', { withSite: false }).then((data) => {
+    preload.value = data.preload;
+    resolution.value = data.resolution;
+    save.disabled = false;
+  }, (e) => { status.textContent = e.message; });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      await api('/admin/reader-settings', { method: 'POST', body: { preload: Number(preload.value), resolution: Number(resolution.value) }, withSite: false });
+      status.textContent = '阅读设置已保存。';
+    } catch (e) { status.textContent = e.message; }
+    finally { save.disabled = false; }
+  });
+  return h('section', { class: 'panel' }, h('h2', {}, '阅读设置'), form);
+}
+
+function sessionsPanel() {
+  const body = h('div', {}, loading());
+  const status = h('p', { class: 'error', role: 'alert' });
+  const refresh = h('button', { type: 'button', onclick: load }, '刷新会话');
+  async function load() {
+    refresh.disabled = true;
+    status.textContent = '';
+    try {
+      const sessions = await api('/admin/sessions', { withSite: false });
+      body.replaceChildren(h('ul', { class: 'download-list' }, sessions.map((session) => h('li', { class: 'download-job' },
+        h('div', { class: 'history-info' }, h('strong', {}, session.current ? '当前会话' : session.ip || '其他会话'),
+          h('span', { class: 'muted' }, session.agent || '未知浏览器'),
+          h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`)),
+        h('button', { type: 'button', onclick: (event) => revoke(session, event.currentTarget) }, session.current ? '退出当前会话' : '踢除')))));
+    } catch (e) { status.textContent = e.message; }
+    finally { refresh.disabled = false; }
+  }
+  async function revoke(session, button) {
+    if (!confirm(session.current ? '退出当前会话？' : '踢除所选会话？')) return;
+    button.disabled = true;
+    try {
+      const result = await api(`/admin/sessions/${session.id}`, { method: 'POST', body: {}, withSite: false });
+      if (result.current) showGate(); else await load();
+    } catch (e) { status.textContent = e.message; }
+    finally { button.disabled = false; }
+  }
+  void load();
+  return h('section', { class: 'panel' }, h('h2', {}, '登录会话'), refresh, status, body);
+}

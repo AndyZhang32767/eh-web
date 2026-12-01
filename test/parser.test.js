@@ -85,3 +85,9 @@ test('parseImagePage reads image, nl key and original link', () => {
     original: 'https://e-hentai.org/fullimg/1/1/key/1.jpg',
   });
 });
+
+test('parseImagePage reads the reload button before unrelated script examples', () => {
+  const html = `<script>nl('unrelated')</script><img id="img" src="https://example.org/sample.webp">
+    <a id="loadfail" onclick='return nl( "new-node_1" );'>Reload</a>`;
+  assert.strictEqual(parser.parseImagePage(html).nl, 'new-node_1');
+});

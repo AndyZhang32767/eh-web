@@ -24,20 +24,24 @@
         <a href="#/list?type=favorites" data-nav="favorites">收藏</a>
         <a href="#/tags" data-nav="tags">我的标签</a>
         <a href="#/history" data-nav="history">阅读历史</a>
+        <a href="#/downloads" data-nav="downloads">下载管理</a>
         <a href="#/admin" data-nav="admin">管理</a>
         <a href="#/about" data-nav="about">关于</a>
         <a href="#/search-guide" data-nav="search-guide" class="drawer-guide">搜索指引</a>
       </nav>
-      <div class="site-switch" role="group" aria-label="站点">
-        <button type="button" data-site="eh">EH</button>
-        <button type="button" data-site="ex">EX</button>
+      <div class="nav-controls" id="navControls">
+        <div class="site-switch" role="group" aria-label="站点">
+          <button type="button" data-site="eh">EH</button>
+          <button type="button" data-site="ex">EX</button>
+        </div>
       </div>
     </div>
     <form class="search" id="searchForm" role="search">
       <label class="sr-only" for="searchInput">搜索</label>
       <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" enterkeyhint="search" aria-controls="searchSuggestions">
-      <button type="submit" class="search-submit">搜索</button>
-      <a class="search-guide-link" href="#/search-guide" data-nav="search-guide">搜索指引</a>
+      <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="分类与筛选" title="分类与筛选"><span aria-hidden="true"></span></button>
+      <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
+      <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="当前为卡片，切换到列表"><span aria-hidden="true"></span></button>
       <ul id="searchSuggestions" class="suggestions" aria-label="标签建议" hidden></ul>
     </form>
   </header>
@@ -46,6 +50,8 @@
 
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="catalog.js"></script>
+  <script src="downloads.js"></script>
+  <script src="management.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

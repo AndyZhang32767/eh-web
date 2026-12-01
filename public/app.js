@@ -57,8 +57,8 @@ async function api(path, { method = 'GET', body, withSite = true, signal } = {})
   return data;
 }
 
-function img(url) {
-  return '/api/img?u=' + encodeURIComponent(url);
+function img(url, width = 0) {
+  return '/api/img?u=' + encodeURIComponent(url) + (width ? `&width=${width}` : '');
 }
 
 function loading() {
@@ -178,9 +178,9 @@ function searchFilters(params) {
         h('label', {}, '最少页数', pages('minPages')), h('label', {}, '最多页数', pages('maxPages'))),
       h('div', { class: 'filter-flags' }, flags)), error,
     h('div', { class: 'row' }, h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
-      h('button', { type: 'button', onclick: () => apply(null) }, '清除筛选')));
-  const details = h('details', { class: 'panel search-filters' },
-    h('summary', {}, '分类与筛选', FILTER_KEYS.some((key) => params.has(key)) ? h('small', {}, '已启用') : null), form);
+      h('button', { type: 'button', onclick: () => apply(null) }, '清除筛选'), h('a', { href: '#/search-guide' }, '搜索指引')));
+  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
+    h('h2', { id: 'searchFiltersHeading' }, '分类与筛选'), form);
 
   function apply(values) {
     const query = new URLSearchParams(params);
@@ -189,7 +189,7 @@ function searchFilters(params) {
       if (enabled.size !== keys.length) query.set('cats', keys.filter((key) => enabled.has(key)).join(','));
       for (const [key, value] of values) if (value) query.set(key, String(value));
     }
-    details.open = false;
+    setSearchFiltersOpen(false);
     const target = '/list?' + query;
     if (location.hash === '#' + target) route();
     else go(target);
@@ -207,7 +207,7 @@ function searchFilters(params) {
     for (const name of ['minPages', 'maxPages']) if (values.get(name)) values.set(name, String(Number(values.get(name))));
     apply(values);
   });
-  return details;
+  return panel;
 }
 
 function galleryCard(g) {
@@ -227,23 +227,18 @@ async function viewList(params, version = routeVersion) {
   const search = params.get('search') || '';
   document.getElementById('searchInput').value = search || (params.get('tag') || '');
 
-  const grid = h('div', { class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
-  const layout = h('div', { class: 'layout-switch', role: 'group', 'aria-label': '结果布局' });
-  for (const [value, label] of [['cards', '卡片'], ['list', '列表']]) {
-    layout.append(h('button', { type: 'button', 'aria-pressed': String(state.galleryLayout === value), onclick(event) {
-      state.galleryLayout = value;
-      localStorage.setItem('galleryLayout', value);
-      grid.classList.toggle('as-list', value === 'list');
-      for (const button of layout.children) button.setAttribute('aria-pressed', String(button === event.currentTarget));
-    } }, label));
-  }
+  const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
-  const toolbar = h('div', { class: 'results-toolbar' }, favSelect, layout);
+  const toolbar = type === 'favorites' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
   const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(params) : null;
   const pager = h('div', { class: 'pager' });
   const heading = { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
   const results = h('div', {}, loading());
   $main.replaceChildren(h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results);
+  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => params.has(key)));
+  if (advanced) filterToggle.setAttribute('aria-controls', advanced.id);
+  setSearchFiltersOpen(openFiltersOnList && !!advanced);
+  openFiltersOnList = false;
 
   const qs = new URLSearchParams(params);
   qs.set('type', type);
@@ -402,6 +397,7 @@ async function viewGallery(gid, token, params, version = routeVersion) {
         h('div', { class: 'actions' },
           h('a', { href: `#/read/${gid}/${token}?page=1` }, h('button', { class: 'primary', type: 'button', tabindex: '-1' }, '开始阅读')),
           progress > 1 ? h('a', { href: `#/read/${gid}/${token}?page=${progress}` }, h('button', { type: 'button', tabindex: '-1' }, `继续 (第 ${progress} 页)`)) : null,
+          downloadButton(gid, token, g.title),
           favBtn,
           h('a', { href: `${state.site === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
     tags, thumbs, pager, comments);
@@ -520,9 +516,9 @@ function clearReader() {
 
 async function viewReader(gid, token, params, version = routeVersion) {
   $main.replaceChildren(loading());
-  let info;
+  let info, preferences;
   try {
-    info = await fetchDetailPage(gid, token, 0);
+    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
   } catch (e) {
     if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewReader(gid, token, params)));
     return;
@@ -552,7 +548,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
   const bar = h('div', { class: 'reader-bar' },
     h('a', { href: `#/g/${gid}/${token}` }, h('button', { type: 'button', tabindex: '-1' }, '‹ 返回')),
     h('span', { class: 'title', title: info.title }, info.title),
-    counter, jump, width);
+    counter, jump, width, downloadButton(gid, token, info.title));
 
   const reader = h('div', { class: 'reader' });
   const pages = [];
@@ -574,10 +570,15 @@ async function viewReader(gid, token, params, version = routeVersion) {
       loadPage(n).finally(() => { active--; pump(); });
     }
   };
-  const enqueue = (n) => {
-    if (n < 1 || n > total || status.has(n)) return;
+  const enqueue = (n, visible = false) => {
+    if (n < 1 || n > total) return;
+    if (status.has(n)) {
+      const i = visible ? queue.indexOf(n) : -1;
+      if (i > 0) queue.unshift(queue.splice(i, 1)[0]);
+      return;
+    }
     status.set(n, 'loading');
-    queue.push(n);
+    if (visible) queue.unshift(n); else queue.push(n);
     pump();
   };
 
@@ -586,10 +587,13 @@ async function viewReader(gid, token, params, version = routeVersion) {
     try {
       const ptoken = await ptokenFor(gid, token, n);
       if (version !== routeVersion) return;
-      const data = await api(`/page/${gid}/${ptoken}/${n}` + (nl ? `?nl=${encodeURIComponent(nl)}` : ''));
+      const pageQuery = new URLSearchParams();
+      if (nl) pageQuery.set('nl', nl);
+      if (preferences.resolution) pageQuery.set('width', preferences.resolution);
+      const data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
       if (version !== routeVersion) return;
       await new Promise((resolve, reject) => {
-        const im = h('img', { src: img(data.src), alt: `第 ${n} 页`, decoding: 'async' });
+        const im = h('img', { src: img(data.src, preferences.resolution), alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
           el.replaceChildren(im, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
@@ -613,9 +617,10 @@ async function viewReader(gid, token, params, version = routeVersion) {
     for (const en of entries) {
       if (!en.isIntersecting) continue;
       const n = Number(en.target.dataset.page);
-      for (let k = n; k <= n + 3; k++) enqueue(k); // preload ahead
+      enqueue(n, true);
+      for (let k = n + 1; k <= n + preferences.preload; k++) enqueue(k);
     }
-  }, { rootMargin: '800px 0px' });
+  });
   pages.forEach((p) => io.observe(p));
 
   // Track current page by viewport center
@@ -824,7 +829,11 @@ async function viewAdmin(version = routeVersion) {
       h('div', { class: 'tabs', role: 'tablist' }, tabPw, tabCk), pwForm, ckForm, loginMsg),
     h('section', { class: 'panel' }, h('h2', {}, '网络与站点'), setForm),
     remoteAccessPanel(),
+    downloadSettingsPanel(),
+    readerSettingsPanel(),
+    sessionsPanel(),
     h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange));
+  if (parseHash().params.get('section') === 'downloads') document.getElementById('downloadSettings').scrollIntoView();
   renderStatus(null);
   refreshStatus();
 }
@@ -847,6 +856,9 @@ async function route() {
   ++routeVersion;
   clearReader();
   setDrawer(false);
+  setSearchFiltersOpen(false);
+  filterToggle.removeAttribute('aria-controls');
+  filterToggle.removeAttribute('data-active');
   closeSearchSuggestions();
   const { path, params } = parseHash();
   const parts = path.split('/').filter(Boolean);
@@ -856,6 +868,7 @@ async function route() {
   if (parts[0] === 'g' && parts.length >= 3) return viewGallery(parts[1], parts[2], params);
   if (parts[0] === 'read' && parts.length >= 3) return viewReader(parts[1], parts[2], params);
   if (parts[0] === 'history') return viewHistory();
+  if (parts[0] === 'downloads') return viewDownloads();
   if (parts[0] === 'tags') return viewMyTags();
   if (parts[0] === 'search-guide') return viewSearchGuide();
   if (parts[0] === 'about') return viewAbout();
@@ -884,6 +897,50 @@ const navToggle = document.getElementById('navToggle');
 const navBackdrop = document.getElementById('navBackdrop');
 const navArea = document.getElementById('primaryNavigation');
 const searchForm = document.getElementById('searchForm');
+const layoutToggle = document.getElementById('layoutToggle');
+
+function syncLayout() {
+  const isList = state.galleryLayout === 'list';
+  document.getElementById('galleryResults')?.classList.toggle('as-list', isList);
+  layoutToggle.dataset.layout = state.galleryLayout;
+  layoutToggle.title = isList ? '当前为列表，切换到卡片' : '当前为卡片，切换到列表';
+  layoutToggle.setAttribute('aria-label', layoutToggle.title);
+}
+
+function placeLayoutToggle() {
+  if (mobileLayout.matches) document.getElementById('navControls').append(layoutToggle);
+  else searchForm.insertBefore(layoutToggle, document.getElementById('searchSuggestions'));
+}
+
+layoutToggle.addEventListener('click', () => {
+  state.galleryLayout = state.galleryLayout === 'list' ? 'cards' : 'list';
+  localStorage.setItem('galleryLayout', state.galleryLayout);
+  syncLayout();
+});
+syncLayout();
+placeLayoutToggle();
+const filterToggle = document.getElementById('filterToggle');
+let openFiltersOnList = false;
+
+function setSearchFiltersOpen(open) {
+  const panel = document.getElementById('searchFilters');
+  if (panel) panel.hidden = !open;
+  filterToggle.setAttribute('aria-expanded', String(open && !!panel));
+}
+
+filterToggle.addEventListener('click', () => {
+  closeSearchSuggestions();
+  const panel = document.getElementById('searchFilters');
+  if (panel) {
+    setSearchFiltersOpen(panel.hidden);
+    return;
+  }
+  const query = new URLSearchParams({ type: 'home' });
+  const search = document.getElementById('searchInput').value.trim();
+  if (search) query.set('search', search);
+  openFiltersOnList = true;
+  go('/list?' + query);
+});
 
 function setDrawer(open, focus = false) {
   const expanded = open && mobileLayout.matches;
@@ -907,8 +964,18 @@ navArea.addEventListener('click', (event) => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') setDrawer(false, true);
 });
-mobileLayout.addEventListener('change', () => setDrawer(false));
+mobileLayout.addEventListener('change', () => { setDrawer(false); placeLayoutToggle(); });
 setDrawer(false);
+
+async function checkSession() {
+  if (!appAuthed || document.hidden) return;
+  try {
+    const res = await fetch('/api/session', { cache: 'no-store' });
+    if (res.ok && !(await res.json()).authed && appAuthed) showGate();
+  } catch { /* A disconnected device can retry when it comes back online. */ }
+}
+setInterval(checkSession, 15_000);
+document.addEventListener('visibilitychange', checkSession);
 
 document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', () => {
   state.site = b.dataset.site;

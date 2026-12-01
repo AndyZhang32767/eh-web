@@ -6,13 +6,7 @@ E-Hentai / ExHentai 的自托管网页客户端，支持手机浏览器和 Rust 
 
 ### Windows 桌面版
 
-在仓库根目录运行下方打包命令，生成 `dist/EH-Web-Windows-x64.exe`。双击即可运行，内置 Node.js。需要 Windows x64 和 Microsoft Edge WebView2 Runtime。
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
-```
-
-从源码打包需要 Node.js 22.19.0 或更新版本、Rust MSVC 工具链和 Visual Studio C++ Build Tools。
+从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest/download/EH-Web-Windows-x64.exe)，双击运行。支持 Windows x64。应用会准备内置的 Node.js 和图片处理组件，自动检查 WebView2，缺少时联网从微软下载安装。
 
 ### 网页版
 
@@ -23,6 +17,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
 - 首次打开时设置 6 位数字访问密码。在「管理」中绑定站点账号或设置代理，代理留空时直连。
 - 手机访问时，在电脑端「管理 → 远程访问」开启端口，再用手机浏览器打开页面列出的地址。公网访问请使用 HTTPS，并配置防火墙及必要的端口转发。直连 HTTPS 可使用 `EH_TLS_CERT` 和 `EH_TLS_KEY` 指定 PEM 证书链和私钥。
 - 搜索框支持中文标签联想。「分类与筛选」可设置分类、评分和页数。阅读历史按浏览器或桌面应用保存在本机。
+- 在服务所在电脑的「管理 → 下载设置」选好目录后，可从画廊发起下载。每页转换成 JPEG，按 `<标题>/<页码>.jpeg` 保存。下载管理支持暂停、续传和清空任务文件夹后重新下载。
+- 下载设置可独立停用下载，支持输入 1–16 张并发，以及设置图片宽度和升序写盘。阅读设置可输入 0–100 页预加载，填 0 时关闭。「登录会话」可查看或踢除单个设备的应用会话。
+
+## 从源码构建
+
+需要 Node.js 22.19.0 或更新版本、Rust MSVC 工具链和 Visual Studio C++ Build Tools。在项目根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1`，输出 `dist/EH-Web-Windows-x64.exe`。
 
 ## 更新记录
 
@@ -36,3 +36,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
 
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能与搜索逻辑参考。
 - [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文标签词库。
+- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标，按 [Apache 2.0](public/icons/LICENSE) 授权。

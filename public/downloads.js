@@ -1,0 +1,132 @@
+'use strict';
+
+const DOWNLOAD_STATUS = {
+  queued: '待下载', downloading: '下载中', pausing: '正在暂停', paused: '已暂停', error: '下载失败', completed: '已完成',
+};
+
+function downloadButton(gid, token, title) {
+  const site = currentSite();
+  return h('button', { type: 'button', onclick: async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+      toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
+    } catch (e) { toast(e.message, 4500); }
+    finally { button.disabled = false; }
+  } }, '下载');
+}
+
+function downloadSettingsPanel(onSave) {
+  const message = h('p', { role: 'status', class: 'muted' }, '正在读取设置…');
+  const input = h('input', { name: 'directory', spellcheck: 'false', placeholder: '例如 D:\\EH Downloads' });
+  const enabled = h('input', { type: 'checkbox' });
+  const ascending = h('input', { type: 'checkbox' });
+  const concurrency = h('input', { type: 'number', min: 1, max: 16, step: 1, inputmode: 'numeric', required: true });
+  const resolution = resolutionSelect();
+  const submit = h('button', { type: 'submit', class: 'primary' }, '保存下载设置');
+  const choose = h('button', { type: 'button', hidden: !window.ipc?.postMessage, onclick: () => window.ipc.postMessage('pick-download-directory') }, '选择文件夹');
+  const form = h('form', { class: 'form', hidden: true },
+    h('label', { class: 'checkbox-label' }, enabled, '启用下载'), h('label', {}, '下载位置', input),
+    h('label', {}, '并发下载数量（1–16 张）', concurrency), h('label', {}, '下载图片解析度', resolution),
+    h('label', { class: 'checkbox-label' }, ascending, '以升序下载'), h('div', { class: 'row' }, choose, submit));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    try {
+      const result = await api('/admin/downloads', { method: 'POST', body: {
+        directory: input.value.trim(), enabled: enabled.checked, concurrency: Number(concurrency.value),
+        resolution: Number(resolution.value), ascending: ascending.checked,
+      }, withSite: false });
+      input.value = result.directory;
+      message.textContent = '下载设置已保存。';
+      onSave?.();
+    } catch (e) { message.textContent = e.message; }
+    finally { submit.disabled = false; }
+  });
+  api('/admin/downloads', { withSite: false }).then((data) => {
+    form.hidden = !data.canManage;
+    input.value = data.directory || '';
+    enabled.checked = data.enabled;
+    ascending.checked = data.ascending;
+    resolution.value = data.resolution;
+    concurrency.value = data.concurrency;
+    message.textContent = data.canManage ? '每个画廊会保存为独立文件夹，页码从 1 开始。' : '请在运行服务的电脑上设置下载位置。';
+  }, (e) => { message.textContent = e.message; });
+  return h('section', { id: 'downloadSettings', class: 'panel' }, h('h2', {}, '下载设置'), message, form);
+}
+
+// Called by the desktop folder picker on the currently open settings page.
+function setDownloadDirectory(directory) {
+  const field = document.querySelector('#downloadSettings input[name="directory"]');
+  if (field) { field.value = directory; field.focus(); }
+}
+
+function viewDownloads() {
+  const version = routeVersion;
+  const contents = h('div', {}, loading());
+  const availability = h('p', { class: 'muted', hidden: true }, '下载功能已停用。');
+  const options = h('details', { class: 'download-options', hidden: true }, h('summary', {}, '下载设置'));
+  const message = h('p', { class: 'error', role: 'alert' });
+  const busy = new Set();
+  let snapshot;
+  let request = 0;
+  let timer;
+  const panel = h('section', { class: 'panel feature-panel' }, h('h1', {}, '下载管理'),
+    options, availability, message, contents);
+  $main.replaceChildren(panel);
+
+  async function refresh() {
+    if (version !== routeVersion) return;
+    clearTimeout(timer);
+    const serial = ++request;
+    try {
+      const [jobs, settings] = await Promise.all([api('/downloads', { withSite: false }), api('/admin/downloads', { withSite: false })]);
+      if (version !== routeVersion || request !== serial) return;
+      if (settings.canManage && options.hidden) {
+        options.append(downloadSettingsPanel(refresh));
+        options.hidden = false;
+      }
+      availability.hidden = settings.enabled;
+      const next = JSON.stringify([jobs, settings.enabled]);
+      if (next !== snapshot) {
+        contents.replaceChildren(jobs.length ? h('ul', { class: 'download-list' }, jobs.map((job) => renderJob(job, settings.enabled)))
+          : h('p', { class: 'muted' }, '暂无下载任务。'));
+        snapshot = next;
+      }
+    } catch (e) {
+      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); snapshot = undefined; }
+    } finally {
+      if (version === routeVersion && request === serial) timer = setTimeout(refresh, 1500);
+    }
+  }
+
+  async function change(job, action, button) {
+    if (busy.has(job.id)) return;
+    if (action === 'restart' && !confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`)) return;
+    busy.add(job.id);
+    button.disabled = true;
+    message.textContent = '';
+    try { await api(`/downloads/${job.id}`, { method: 'POST', body: { action }, withSite: false }); }
+    catch (e) { message.textContent = e.message; }
+    finally { busy.delete(job.id); button.disabled = false; void refresh(); }
+  }
+
+  function renderJob(job, enabled) {
+    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && name !== 'pause', onclick: (event) => change(job, name, event.currentTarget) }, label);
+    const actions = ['queued', 'downloading'].includes(job.status) ? [action('pause', '暂停')]
+      : ['paused', 'error'].includes(job.status) ? [action('resume', '继续下载'), action('restart', '重新下载')] : [];
+    return h('li', { class: 'download-job' },
+      h('div', { class: 'history-info' },
+        h('a', { href: `#/g/${job.gid}/${job.token}`, onclick() {
+          state.site = job.site;
+          localStorage.setItem('site', state.site);
+          updateSiteButtons(serverDefaultSite);
+        } }, job.title),
+        h('span', { class: 'muted' }, `${job.site.toUpperCase()} · ${DOWNLOAD_STATUS[job.status]}${job.total ? ` · ${job.completed} / ${job.total} 页` : ''}`),
+        job.total ? h('progress', { max: job.total, value: job.completed, 'aria-label': '下载进度' }) : null,
+        job.error ? h('span', { class: 'error' }, job.error) : null), h('div', { class: 'tag-actions' }, actions));
+  }
+
+  void refresh();
+}

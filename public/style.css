@@ -34,8 +34,8 @@ input, select, textarea { background: var(--bg); border: 1px solid var(--border)
 .topbar nav a.active, .topbar nav a:hover { background: var(--panel2); }
 .search { display: flex; position: relative; gap: 6px; flex: 1; min-width: 250px; align-items: stretch; }
 .search input { flex: 1; min-width: 0; }
-.search-guide-link { display: inline-flex; align-items: center; padding-inline: 4px; white-space: nowrap; color: var(--muted); }
-.site-switch { display: flex; order: 1; }
+.nav-controls { display: flex; order: 1; gap: 8px; align-items: center; }
+.site-switch { display: flex; }
 .site-switch button { border-radius: 0; }
 .site-switch button:first-child { border-radius: 6px 0 0 6px; }
 .site-switch button:last-child { border-radius: 0 6px 6px 0; }
@@ -46,11 +46,15 @@ main:focus { outline: none; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; align-items: center; }
 .results-toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; justify-content: flex-end; margin-bottom: 10px; }
-.layout-switch { display: flex; gap: 4px; }
-.layout-switch button[aria-pressed="true"] { border-color: var(--accent); color: #ff9bbf; }
+.icon-button { display: grid; place-items: center; width: 44px; min-height: 36px; padding: 0; flex: 0 0 44px; }
+.icon-button span { width: 24px; height: 24px; background: currentColor; mask: var(--icon) center / contain no-repeat; }
+.layout-switch { --icon: url('icons/grid_view.svg'); height: 44px; }
+.layout-switch[data-layout="list"] { --icon: url('icons/view_agenda.svg'); }
+.filter-toggle { --icon: url('icons/add.svg'); }
+.filter-toggle[data-active], .filter-toggle[aria-expanded="true"] { color: #ff9bbf; border-color: var(--accent); }
+.search-submit { --icon: url('icons/search.svg'); }
 .panel.search-filters { max-width: none; padding: 0; }
-.search-filters summary { cursor: pointer; padding: 10px 14px; }
-.search-filters summary small { margin-inline-start: 10px; color: #ff9bbf; }
+.search-filters h2 { padding: 12px 14px 0; }
 .search-filters form { padding: 0 14px 14px; }
 .search-filters fieldset { min-width: 0; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
 .search-filters .filters { margin: 0; }
@@ -140,6 +144,11 @@ main:focus { outline: none; }
 .mytag-list li { display: flex; align-items: center; gap: 12px; padding-block: 10px; border-top: 1px solid var(--border); }
 .form label.checkbox-label { display: flex; align-items: center; gap: 8px; }
 .remote-urls { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.download-list { list-style: none; padding: 0; }
+.download-options summary { cursor: pointer; padding-block: 8px; }
+.download-options .panel { padding-inline: 0; }
+.download-job { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-block: 12px; border-top: 1px solid var(--border); }
+.download-job progress { width: min(100%, 260px); accent-color: var(--accent); }
 
 /* Reader */
 body.reading .topbar { display: none; }
@@ -179,7 +188,7 @@ body.reading main { max-width: none; padding: 0; }
 @media (max-width: 640px) {
   main { padding: 12px; }
   .topbar { --mobile-header: 56px; min-height: var(--mobile-header); flex-wrap: nowrap; gap: 8px; padding: 5px 10px; }
-  .topbar .brand, .search-guide-link { display: none; }
+  .topbar .brand { display: none; }
   .nav-toggle { display: grid; place-items: center; width: 44px; flex: 0 0 44px; padding: 0; border-color: transparent; background: transparent; }
   .nav-toggle[aria-expanded="true"] { background: var(--panel2); border-color: var(--border); }
   .nav-backdrop { display: block; position: fixed; inset: var(--mobile-header) 0 0; background: #0009; }
@@ -189,10 +198,12 @@ body.reading main { max-width: none; padding: 0; }
   .topbar nav { display: grid; }
   .topbar nav a, .topbar .drawer-guide { display: flex; align-items: center; }
   .search { min-width: 0; }
-  .search input { min-height: 44px; padding-inline-end: 58px; }
-  .search .search-submit { position: absolute; inset-block: 0; right: 2px; background: transparent; border: 0; padding-inline: 10px; }
+  .search input { min-height: 44px; padding-inline-end: 88px; }
+  .search .icon-button { position: absolute; inset-block: 0; background: transparent; border: 0; }
+  .search .search-submit { right: 2px; }
+  .search .filter-toggle { right: 44px; }
   input:not([type="checkbox"]), select, textarea { font-size: 16px; min-width: 0; }
-  button, .topbar nav a, .search-guide-link { min-height: 44px; }
+  button, .topbar nav a { min-height: 44px; }
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .panel { padding: 12px; }
   .search-filters.panel { padding: 0; }

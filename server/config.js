@@ -13,6 +13,10 @@ const DEFAULTS = {
   proxy: 'http://127.0.0.1:10808',
   defaultSite: 'eh',     // 'eh' | 'ex'
   remoteAccess: { enabled: false, port: 8080, tls: false },
+  downloadDirectory: '',
+  downloads: { enabled: true, concurrency: 3, resolution: 0, ascending: true },
+  reader: { preload: 5, resolution: 0 },
+  sessions: {},
   cookies: {             // EH account cookies
     ipb_member_id: '',
     ipb_pass_hash: '',
@@ -33,7 +37,8 @@ function load() {
     // first run
   }
   config = { ...DEFAULTS, ...saved, cookies: { ...DEFAULTS.cookies, ...(saved.cookies || {}) },
-    remoteAccess: { ...DEFAULTS.remoteAccess, ...saved.remoteAccess } };
+    remoteAccess: { ...DEFAULTS.remoteAccess, ...saved.remoteAccess },
+    downloads: { ...DEFAULTS.downloads, ...saved.downloads }, reader: { ...DEFAULTS.reader, ...saved.reader } };
   if (!config.secret) {
     config.secret = crypto.randomBytes(32).toString('hex');
     save();

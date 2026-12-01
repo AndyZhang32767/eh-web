@@ -82,6 +82,7 @@ function createRemoteAccess(app, localPort) {
   }
 
   return {
+    canManage,
     status,
     async update(req) {
       if (!canManage(req)) throw failure(403, '请在服务所在电脑的本机页面修改远程访问设置');
