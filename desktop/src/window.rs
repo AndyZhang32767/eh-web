@@ -243,7 +243,7 @@ fn open_gallery_link(raw: &str) {
     let Ok(url) = Url::parse(raw) else { return };
     let approved_https = url.scheme() == "https"
         && match url.host_str() {
-            Some("e-hentai.org" | "exhentai.org" | "ehwiki.org") => true,
+            Some("e-hentai.org" | "exhentai.org" | "nhentai.net" | "ehwiki.org") => true,
             Some("github.com") => matches!(
                 url.path(),
                 "/AndyZhang32767/eh-web"

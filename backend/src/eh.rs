@@ -678,6 +678,7 @@ fn allowed_image(u: &Url) -> bool {
             "exhentai.org",
             "hath.network",
             "ehtracker.org",
+            "nhentai.net",
         ]
         .iter()
         .any(|root| domain(host, root)),
@@ -706,6 +707,11 @@ pub(super) async fn image(
             return Err(error(400, "Image host not allowed"));
         }
         let default = if target
+            .host_str()
+            .is_some_and(|host| domain(host, "nhentai.net"))
+        {
+            nh::REFERER
+        } else if target
             .host_str()
             .is_some_and(|host| domain(host, "exhentai.org"))
         {

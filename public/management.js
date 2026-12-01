@@ -15,7 +15,7 @@ function appearanceSettingsPanel() {
   const status = h('p', { class: 'appearance-status muted', role: 'status' });
   const alternate = [
     ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
-    ['site', '跟随站点', 'EH 经典 / EX 经典', ['eh-classic', 'ex-classic']],
+    ['site', '跟随站点', 'EH / EX / NH 经典', ['eh-classic', 'ex-classic', 'nh-classic']],
   ];
   const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
   const choices = {};
@@ -96,11 +96,11 @@ function historySettingsPanel() {
     try {
       const data = await api('/admin/history-settings', { method: 'POST', body: { limit: next }, withSite: false });
       savedLimit = limit.value = data.limit;
-      status.textContent = '阅读历史设置已保存。';
+      status.textContent = '历史设置已保存。';
     } catch (error) { status.textContent = '保存失败：' + error.message; }
     finally { save.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '阅读历史设置'), form);
+  return h('section', { class: 'panel' }, h('h2', {}, '历史设置'), form);
 }
 
 function sessionsPanel() {

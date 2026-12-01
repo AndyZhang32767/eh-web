@@ -3,6 +3,7 @@ mod downloads;
 mod eh;
 mod history;
 mod images;
+mod nh;
 mod parser;
 mod tags;
 
@@ -168,8 +169,8 @@ impl StateData {
 }
 fn settings(app: &App) -> Value {
     let c = app.config();
-    let mask = |key: &str| {
-        let v: Vec<_> = string(&c["cookies"][key]).chars().collect();
+    let mask_value = |raw: &str| {
+        let v: Vec<_> = raw.chars().collect();
         if v.is_empty() {
             return String::new();
         }
@@ -179,8 +180,11 @@ fn settings(app: &App) -> Value {
             v[v.len().saturating_sub(2)..].iter().collect::<String>()
         )
     };
+    let mask = |key: &str| mask_value(string(&c["cookies"][key]));
+    let nh_key = string(&c["nh"]["apiKey"]);
     json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"username":c["username"],"cookies":{
-        "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")}})
+        "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
+        "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)}})
 }
 
 fn valid_theme(theme: &str) -> bool {
@@ -190,6 +194,7 @@ fn valid_theme(theme: &str) -> bool {
             | "site"
             | "eh-classic"
             | "ex-classic"
+            | "nh-classic"
             | "modern-light"
             | "modern-dark"
             | "oled-black"
@@ -404,10 +409,10 @@ async fn handle(
                     Some(_) => {
                         let config = app.config();
                         let theme = saved_theme(&config);
-                        let site = if config["defaultSite"] == "ex" {
-                            "ex"
-                        } else {
-                            "eh"
+                        let site = match string(&config["defaultSite"]) {
+                            "ex" => "ex",
+                            "nh" => "nh",
+                            _ => "eh",
                         };
                         Body::from(html.replacen(
                             "<html lang=\"zh-CN\">",
@@ -485,6 +490,7 @@ async fn handle(
     let site = match q(&query, "site") {
         "ex" => "ex",
         "eh" => "eh",
+        "nh" => "nh",
         _ => string(&cfg["defaultSite"]),
     };
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
@@ -506,10 +512,10 @@ async fn handle(
                 patch["proxy"] = json!(proxy);
             }
             if body.get("defaultSite").is_some() {
-                patch["defaultSite"] = json!(if body["defaultSite"] == "ex" {
-                    "ex"
-                } else {
-                    "eh"
+                patch["defaultSite"] = json!(match string(&body["defaultSite"]) {
+                    "ex" => "ex",
+                    "nh" => "nh",
+                    _ => "eh",
                 });
             }
             app.patch(patch)?;
@@ -593,12 +599,38 @@ async fn handle(
             app.patch(json!({"cookies":cookies(),"username":""}))?;
             json!({"ok":true,"settings":settings(app)})
         }
-        (&Method::GET, ["list"]) => eh::list(app, site, query).await?,
+        (&Method::GET, ["admin", "nh", "status"]) => nh::status(app).await,
+        (&Method::POST, ["admin", "nh", "login"]) => {
+            nh::login(app, string(&body["apiKey"])).await?;
+            json!({"ok":true,"settings":settings(app)})
+        }
+        (&Method::POST, ["admin", "nh", "logout"]) => {
+            nh::logout(app)?;
+            json!({"ok":true,"settings":settings(app)})
+        }
+        (&Method::GET, ["list"]) => {
+            if site == "nh" {
+                nh::list(app, query).await?
+            } else {
+                eh::list(app, site, query).await?
+            }
+        }
+        (&Method::GET, ["random"]) => {
+            if site == "nh" {
+                nh::random(app).await?
+            } else {
+                return Err(error(400, "仅 Nhentai 支持随机画廊"));
+            }
+        }
         (&Method::GET, ["gallery", gid, token]) => {
-            let mut data =
-                eh::gallery(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
-            tags::translate_gallery(app, &mut data);
-            data
+            if site == "nh" {
+                nh::gallery(app, gid, token).await?
+            } else {
+                let mut data =
+                    eh::gallery(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
+                tags::translate_gallery(app, &mut data);
+                data
+            }
         }
         (&Method::GET, ["tags", "dictionary"]) => tags::status(app).await,
         (&Method::POST, ["tags", "dictionary", "update"]) => tags::download(app).await?,
@@ -610,22 +642,34 @@ async fn handle(
             eh::my_tags(app, site, q(&query, "set"), Some(&body)).await?
         }
         (&Method::GET, ["page", gid, token, page]) => {
-            eh::page(
-                app,
-                site,
-                gid,
-                token,
-                page,
-                q(&query, "nl"),
-                width(q(&query, "width").parse().ok()).unwrap_or(0),
-            )
-            .await?
+            if site == "nh" {
+                nh::page(app, gid, token, page).await?
+            } else {
+                eh::page(
+                    app,
+                    site,
+                    gid,
+                    token,
+                    page,
+                    q(&query, "nl"),
+                    width(q(&query, "width").parse().ok()).unwrap_or(0),
+                )
+                .await?
+            }
         }
         (&Method::GET, ["favorite", gid, token]) => {
-            eh::favorite(app, site, gid, token, None).await?
+            if site == "nh" {
+                nh::favorite(app, gid, token, None).await?
+            } else {
+                eh::favorite(app, site, gid, token, None).await?
+            }
         }
         (&Method::POST, ["favorite", gid, token]) => {
-            eh::favorite(app, site, gid, token, Some(&body)).await?
+            if site == "nh" {
+                nh::favorite(app, gid, token, Some(&body)).await?
+            } else {
+                eh::favorite(app, site, gid, token, Some(&body)).await?
+            }
         }
         (&Method::GET, ["img"]) => return eh::image_response(app, &query).await,
         _ => return Err(error(404, "Not found")),
@@ -649,10 +693,11 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"sessions":{},"cookies":cookies(),"username":""});
+        "reader":{"preload":5,"resolution":0},"sessions":{},"cookies":cookies(),"username":"",
+        "nh":{"apiKey":"","username":"","userId":null}});
     let mut defaults = cfg.clone();
     merge(&mut cfg, saved.clone());
-    for field in ["cookies", "remoteAccess", "downloads", "reader"] {
+    for field in ["cookies", "nh", "remoteAccess", "downloads", "reader"] {
         merge(&mut defaults[field], saved[field].clone());
         cfg[field] = defaults[field].take();
     }

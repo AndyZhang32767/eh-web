@@ -13,28 +13,31 @@
 <body>
   <a class="skip" href="#main">跳到主要内容</a>
   <header class="topbar" id="topbar" hidden>
-    <a class="brand" href="#/">EH Web</a>
+    <a class="brand" href="#/list?type=home" aria-label="EH Web 首页" title="首页">
+      <img id="brandIcon" src="app.ico" width="28" height="28" alt="">
+      <span id="brandLabel">EH Web</span>
+    </a>
     <button type="button" id="navToggle" class="nav-toggle" aria-controls="primaryNavigation" aria-expanded="false" aria-label="展开导航">
-      <img src="app.ico" width="36" height="36" alt="">
+      <img id="navToggleIcon" src="app.ico" width="36" height="36" alt="">
     </button>
     <div id="navBackdrop" class="nav-backdrop" aria-hidden="true"></div>
     <div id="primaryNavigation" class="nav-area">
       <nav aria-label="主导航">
-        <a href="#/list?type=home" data-nav="home">首页</a>
+        <a href="#/list?type=home" data-nav="home" class="drawer-only">首页</a>
         <a href="#/list?type=popular" data-nav="popular">热门</a>
         <a href="#/list?type=watched" data-nav="watched">订阅</a>
         <a href="#/list?type=favorites" data-nav="favorites">收藏</a>
-        <a href="#/tags" data-nav="tags">我的标签</a>
-        <a href="#/history" data-nav="history">阅读历史</a>
-        <a href="#/downloads" data-nav="downloads">下载管理</a>
+        <a href="#/history" data-nav="history">历史</a>
+        <a href="#/downloads" data-nav="downloads">下载</a>
         <a href="#/admin" data-nav="admin">管理</a>
         <a href="#/about" data-nav="about">关于</a>
-        <a href="#/search-guide" data-nav="search-guide" class="drawer-guide">搜索指引</a>
+        <a href="#/search-guide" data-nav="search-guide" class="drawer-only">搜索指引</a>
       </nav>
       <div class="nav-controls" id="navControls">
         <div class="site-switch" role="group" aria-label="站点">
           <button type="button" data-site="eh">EH</button>
           <button type="button" data-site="ex">EX</button>
+          <button type="button" data-site="nh">NH</button>
         </div>
       </div>
     </div>

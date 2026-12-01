@@ -310,15 +310,16 @@ function dictionaryPanel(onChange) {
     });
   });
   api('/tags/dictionary', { withSite: false }).then(display, (e) => { status.textContent = e.message; });
-  return h('section', { class: 'panel feature-panel' }, h('h2', {}, '中文标签词库'), status, error,
+  return h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '中文标签词库'), status, error,
     h('div', { class: 'row tag-actions' }, download, upload, file,
       h('a', { href: 'https://github.com/EhTagTranslation/Database', target: '_blank', rel: 'noopener noreferrer' }, 'EhTagTranslation 数据来源')));
 }
 
-function viewMyTags() {
-  const site = currentSite();
+function myTagsPanel(hasAccount) {
   const version = routeVersion;
   const outlet = h('div');
+  const description = h('p', { class: 'muted' });
+  const siteLink = h('a', { target: '_blank', rel: 'noopener noreferrer' }, '打开站点标签设置');
   const chooseSet = h('select', { 'aria-label': '标签组', hidden: true });
   const keyInput = h('input', { id: 'myTag', placeholder: '中文或 language:chinese', autocomplete: 'off', required: true, 'aria-controls': 'myTagSuggestions' });
   const suggestions = h('ul', { id: 'myTagSuggestions', class: 'suggestions', 'aria-label': '标签建议', hidden: true });
@@ -338,6 +339,12 @@ function viewMyTags() {
   let changing = false;
   const endpoint = () => '/tags/mine' + (selectedSet ? '?' + new URLSearchParams({ set: selectedSet }) : '');
 
+  function syncSiteMeta() {
+    const site = currentSite();
+    description.textContent = `同步到 ${site === 'ex' ? 'ExHentai' : 'E-Hentai'} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。`;
+    siteLink.href = `https://${site === 'ex' ? 'exhentai' : 'e-hentai'}.org/mytags`;
+  }
+
   function render(result) {
     chooseSet.replaceChildren(...result.sets.map((set) => h('option', { value: set.id, selected: set.selected }, set.name)));
     chooseSet.hidden = result.sets.length < 2;
@@ -353,10 +360,17 @@ function viewMyTags() {
   }
 
   async function load() {
+    syncSiteMeta();
     const id = ++requestId;
+    message.textContent = '';
+    if (hasAccount && !hasAccount()) {
+      chooseSet.hidden = true;
+      form.hidden = true;
+      outlet.replaceChildren(h('p', { class: 'muted' }, '登录 EH 账号后可管理站点标签。'));
+      return;
+    }
     outlet.replaceChildren(loading());
     form.hidden = true;
-    message.textContent = '';
     try {
       const result = await api(endpoint());
       if (id === requestId && version === routeVersion) render(result);
@@ -388,12 +402,12 @@ function viewMyTags() {
     void change({ action: 'add', key, mode: mode.value, color: color.value.trim(), weight: Number(weight.value) });
   });
 
-  $main.replaceChildren(dictionaryPanel(() => { gcache.clear(); if (!changing) load(); }),
-    h('section', { class: 'panel feature-panel' },
-      h('h1', {}, '我的标签'), h('p', { class: 'muted' }, `同步到 ${site === 'ex' ? 'ExHentai' : 'E-Hentai'} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。`),
-      h('p', {}, h('a', { href: `https://${site === 'ex' ? 'exhentai' : 'e-hentai'}.org/mytags`, target: '_blank', rel: 'noopener noreferrer' }, '打开站点标签设置')),
-      chooseSet, form, message, outlet));
+  const element = h('section', { class: 'panel', id: 'myTagsSettings' },
+    h('h2', {}, '我的标签'), description,
+    h('p', {}, siteLink),
+    chooseSet, form, message, outlet);
   void load();
+  return { element, reload: () => { if (!changing) void load(); } };
 }
 
 function remoteAccessPanel() {
