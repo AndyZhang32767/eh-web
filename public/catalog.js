@@ -1,0 +1,250 @@
+'use strict';
+
+function lastSearchTerm(value) {
+  let start = 0;
+  let quoted = false;
+  for (let index = 0; index < value.length; index++) {
+    if (value[index] === '"') quoted = !quoted;
+    else if (!quoted && /\s/.test(value[index])) start = index + 1;
+  }
+  return value.slice(start);
+}
+
+function attachTagSuggestions(input, list, mode) {
+  let timer;
+  let request;
+  function close() {
+    clearTimeout(timer);
+    request?.abort();
+    list.hidden = true;
+    list.replaceChildren();
+  }
+  input.addEventListener('input', () => {
+    close();
+    const raw = input.value;
+    const last = mode === 'search' ? lastSearchTerm(raw) : raw;
+    const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
+    const term = last.slice(operator.length).trim();
+    if (!term || term.length > 200 || term.endsWith('$') || term.endsWith('$"')) return;
+    const controller = new AbortController();
+    request = controller;
+    timer = setTimeout(async () => {
+      try {
+        const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
+        if (controller.signal.aborted || input.value !== raw || !input.isConnected) return;
+        list.replaceChildren(...results.map((entry) => h('li', {}, h('button', {
+          type: 'button', onmousedown: (event) => event.preventDefault(), onclick: () => {
+            input.value = mode === 'search' ? `${raw.slice(0, -last.length)}${operator}${entry.query} ` : entry.key;
+            input.focus();
+            close();
+          },
+        }, h('span', {}, entry.translation), h('small', {}, entry.key)))));
+        list.hidden = results.length === 0;
+      } catch { /* The input remains usable when suggestions are unavailable. */ }
+    }, 160);
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !list.hidden) close();
+    if (event.key === 'ArrowDown' && !list.hidden) {
+      event.preventDefault();
+      list.querySelector('button')?.focus();
+    }
+  });
+  list.addEventListener('keydown', (event) => {
+    const options = [...list.querySelectorAll('button')];
+    const index = options.indexOf(event.target);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      (options[index + (event.key === 'ArrowDown' ? 1 : -1)] || input).focus();
+    }
+    if (event.key === 'Escape') { close(); input.focus(); }
+  });
+  const onBlur = (event) => {
+    if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) close();
+  };
+  input.addEventListener('focusout', onBlur);
+  list.addEventListener('focusout', onBlur);
+  return close;
+}
+
+function viewSearchGuide() {
+  const examples = [
+    ['汉语', '输入中文标签。唯一匹配会自动转换，同名标签可从联想中选定。'],
+    ['language:chinese$', '限定语言并精确匹配。末尾的 $ 表示精确标签。'],
+    ['parody:"touhou project$"', '含空格的标签用半角双引号括起来。'],
+    ['language:chinese$ -language:english$', '空格组合条件，减号排除标签。'],
+    ['~language:chinese$ ~language:japanese$', '波浪号用于任一匹配。'],
+    ['title:"sample title"', '按作品标题搜索。'],
+  ];
+  $main.replaceChildren(h('section', { class: 'panel feature-panel' },
+    h('h1', {}, '搜索指引'), h('p', {}, '点击示例可直接搜索。中文标签可搭配命名空间，例如「语言:汉语」。'),
+    h('ul', { class: 'search-examples' }, examples.map(([query, description]) => h('li', {},
+      h('a', { href: '#/list?' + new URLSearchParams({ type: 'home', search: query }) }, h('code', {}, query)),
+      h('span', {}, description)))),
+    h('a', { href: 'https://ehwiki.org/wiki/Searching', target: '_blank', rel: 'noopener noreferrer' }, 'EHWiki 完整搜索语法')));
+}
+
+function viewAbout() {
+  const links = [
+    ['EH Web 项目仓库', 'https://github.com/AndyZhang32767/eh-web'],
+    ['EhViewer_CN_SXJ', 'https://github.com/xiaojieonly/Ehviewer_CN_SXJ'],
+    ['EhTagTranslation', 'https://github.com/EhTagTranslation/Database'],
+  ];
+  $main.replaceChildren(h('section', { class: 'panel feature-panel' },
+    h('h1', {}, '关于 EH Web'),
+    h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
+    h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
+      href, target: '_blank', rel: 'noopener noreferrer',
+    }, label))))));
+}
+
+function dictionaryPanel(onChange) {
+  const status = h('p', { class: 'muted', role: 'status' }, '正在检查词库…');
+  const error = h('p', { class: 'error', role: 'alert' });
+  const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': '导入 db.text.json', hidden: true });
+  const download = h('button', { type: 'button' }, '下载／更新词库');
+  const upload = h('button', { type: 'button', onclick: () => file.click() }, '导入 JSON');
+  const display = ({ count, revision }) => {
+    status.textContent = count ? `已加载 ${count.toLocaleString('zh-CN')} 个标签${revision ? ` · ${revision.slice(0, 8)}` : ''}` : '尚未加载词库，可下载或导入 db.text.json。';
+  };
+  const update = async (request) => {
+    download.disabled = upload.disabled = true;
+    error.textContent = '';
+    status.textContent = '正在更新词库…';
+    try { display(await request()); onChange(); }
+    catch (e) { status.textContent = ''; error.textContent = `词库更新失败：${e.message}`; }
+    finally { download.disabled = upload.disabled = false; file.value = ''; }
+  };
+  download.addEventListener('click', () => update(() => api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false })));
+  file.addEventListener('change', () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    update(async () => {
+      if (selected.size > 12 * 1024 * 1024) throw new Error('文件超过 12 MB');
+      return api('/tags/dictionary/import', { method: 'POST', body: JSON.parse(await selected.text()), withSite: false });
+    });
+  });
+  api('/tags/dictionary', { withSite: false }).then(display, (e) => { status.textContent = e.message; });
+  return h('section', { class: 'panel feature-panel' }, h('h2', {}, '中文标签词库'), status, error,
+    h('div', { class: 'row tag-actions' }, download, upload, file,
+      h('a', { href: 'https://github.com/EhTagTranslation/Database', target: '_blank', rel: 'noopener noreferrer' }, 'EhTagTranslation 数据来源')));
+}
+
+function viewMyTags() {
+  const site = currentSite();
+  const version = routeVersion;
+  const outlet = h('div');
+  const chooseSet = h('select', { 'aria-label': '标签组', hidden: true });
+  const keyInput = h('input', { id: 'myTag', placeholder: '中文或 language:chinese', autocomplete: 'off', required: true, 'aria-controls': 'myTagSuggestions' });
+  const suggestions = h('ul', { id: 'myTagSuggestions', class: 'suggestions', 'aria-label': '标签建议', hidden: true });
+  const closeSuggestions = attachTagSuggestions(keyInput, suggestions, 'tag');
+  const mode = h('select', { 'aria-label': '标签类型' },
+    h('option', { value: 'watch' }, '关注'), h('option', { value: 'hide' }, '隐藏'), h('option', { value: 'flag' }, '标记'));
+  const color = h('input', { placeholder: '#3377FF', pattern: '#[a-fA-F0-9]{6}', maxlength: 7, 'aria-label': '标记颜色' });
+  const weight = h('input', { type: 'number', min: -99, max: 99, value: 10, required: true, 'aria-label': '权重' });
+  const submit = h('button', { type: 'submit', class: 'primary' }, '添加标签');
+  const message = h('p', { role: 'status', class: 'error' });
+  const form = h('form', { class: 'form', hidden: true },
+    h('label', { for: 'myTag' }, '新增标签'), h('div', { class: 'tag-picker' }, keyInput, suggestions),
+    h('div', { class: 'mytag-options' }, h('label', {}, '类型', mode), h('label', {}, '颜色（可选）', color), h('label', {}, '权重', weight)), submit);
+
+  let selectedSet = '';
+  let requestId = 0;
+  let changing = false;
+  const endpoint = () => '/tags/mine' + (selectedSet ? '?' + new URLSearchParams({ set: selectedSet }) : '');
+
+  function render(result) {
+    chooseSet.replaceChildren(...result.sets.map((set) => h('option', { value: set.id, selected: set.selected }, set.name)));
+    chooseSet.hidden = result.sets.length < 2;
+    selectedSet = chooseSet.value || '';
+    form.hidden = false;
+    outlet.replaceChildren(result.tags.length ? h('ul', { class: 'mytag-list' }, result.tags.map((tag) => h('li', {},
+      h('div', { class: 'history-info' },
+        tag.query ? h('a', { href: '#/list?' + new URLSearchParams({ search: tag.query }) }, tag.translation || tag.key) : tag.key,
+        h('span', { class: 'muted' }, `${tag.key} · ${tag.watched ? '关注' : tag.hidden ? '隐藏' : '标记'} · 权重 ${tag.weight}${/^#[a-f\d]{6}$/i.test(tag.color) ? ` · ${tag.color}` : ''}`)),
+      h('button', { type: 'button', onclick: () => {
+        if (confirm(`从站点账号移除标签「${tag.translation || tag.key}」？`)) void change({ action: 'remove', id: tag.id });
+      } }, '移除')))) : h('p', { class: 'muted' }, '此标签组暂无标签。'));
+  }
+
+  async function load() {
+    const id = ++requestId;
+    outlet.replaceChildren(loading());
+    form.hidden = true;
+    message.textContent = '';
+    try {
+      const result = await api(endpoint());
+      if (id === requestId && version === routeVersion) render(result);
+    } catch (e) {
+      if (id === requestId && version === routeVersion) outlet.replaceChildren(errorBox(e, load));
+    }
+  }
+
+  async function change(body) {
+    if (changing) return;
+    changing = true;
+    chooseSet.disabled = submit.disabled = true;
+    message.textContent = '';
+    try {
+      const result = await api(endpoint(), { method: 'POST', body });
+      if (version !== routeVersion) return;
+      if (body.action === 'add') keyInput.value = '';
+      render(result);
+      toast(body.action === 'add' ? '标签已添加至站点账号' : '标签已移除');
+    } catch (e) { message.textContent = e.message; }
+    finally { changing = false; chooseSet.disabled = submit.disabled = false; }
+  }
+
+  chooseSet.addEventListener('change', () => { selectedSet = chooseSet.value; load(); });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    closeSuggestions();
+    const key = keyInput.value.trim();
+    void change({ action: 'add', key, mode: mode.value, color: color.value.trim(), weight: Number(weight.value) });
+  });
+
+  $main.replaceChildren(dictionaryPanel(() => { gcache.clear(); if (!changing) load(); }),
+    h('section', { class: 'panel feature-panel' },
+      h('h1', {}, '我的标签'), h('p', { class: 'muted' }, `同步到 ${site === 'ex' ? 'ExHentai' : 'E-Hentai'} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。`),
+      h('p', {}, h('a', { href: `https://${site === 'ex' ? 'exhentai' : 'e-hentai'}.org/mytags`, target: '_blank', rel: 'noopener noreferrer' }, '打开站点标签设置')),
+      chooseSet, form, message, outlet));
+  void load();
+}
+
+function remoteAccessPanel() {
+  const enabled = h('input', { type: 'checkbox' });
+  const port = h('input', { type: 'number', min: 1, max: 65535, required: true, inputmode: 'numeric' });
+  const protocol = h('select', {}, h('option', { value: 'http' }, 'HTTP（局域网）'), h('option', { value: 'https' }, 'HTTPS'));
+  const save = h('button', { type: 'submit', class: 'primary' }, '应用访问设置');
+  const status = h('p', { role: 'status', class: 'muted' }, '正在检查访问状态…');
+  const urls = h('ul', { class: 'remote-urls' });
+  const error = h('p', { role: 'alert', class: 'error' });
+  const tlsHelp = h('p', { class: 'muted' }, '设置 EH_TLS_CERT 和 EH_TLS_KEY 后可启用 HTTPS。');
+  const form = h('form', { class: 'form', hidden: true },
+    h('label', { class: 'checkbox-label' }, enabled, '允许其他设备访问'),
+    h('label', {}, '访问端口', port), h('label', {}, '访问协议', protocol),
+    h('p', { class: 'muted' }, '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。'), tlsHelp, save);
+  function render(state) {
+    form.hidden = !state.canManage;
+    status.textContent = state.canManage ? state.running ? `正在监听端口 ${state.port}` : '远程访问已关闭' : '请在服务所在电脑的本机页面修改访问设置。';
+    error.textContent = state.error || '';
+    enabled.checked = state.enabled;
+    port.value = state.port;
+    protocol.value = state.tls ? 'https' : 'http';
+    protocol.options[1].disabled = !state.tlsAvailable && !state.tls;
+    tlsHelp.hidden = state.tlsAvailable;
+    urls.replaceChildren(...state.urls.map((url) => h('li', {}, h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, url))));
+  }
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    error.textContent = '';
+    try {
+      render(await api('/admin/remote-access', { method: 'POST', body: { enabled: enabled.checked, port: Number(port.value), tls: protocol.value === 'https' }, withSite: false }));
+      toast('访问设置已保存');
+    } catch (e) { error.textContent = e.message; }
+    finally { save.disabled = false; }
+  });
+  api('/admin/remote-access', { withSite: false }).then(render, (e) => { status.textContent = e.message; });
+  return h('section', { class: 'panel' }, h('h2', {}, '远程访问'), status, form, error, urls);
+}

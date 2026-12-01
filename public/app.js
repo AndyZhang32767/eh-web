@@ -1,0 +1,939 @@
+'use strict';
+/* EH Web frontend — vanilla JS SPA, hash routing. All DOM is built with textContent (no innerHTML) to avoid XSS. */
+
+const $main = document.getElementById('main');
+const state = {
+  site: localStorage.getItem('site') || null, // null = server default
+  readerWidth: Number(localStorage.getItem('readerWidth')) || 900,
+  galleryLayout: localStorage.getItem('galleryLayout') === 'list' ? 'list' : 'cards',
+};
+let appAuthed = false;
+let routeVersion = 0;
+
+// ---------- helpers ----------
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'text') el.textContent = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+function toast(msg, ms = 3000) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+async function api(path, { method = 'GET', body, withSite = true, signal } = {}) {
+  let url = '/api' + path;
+  if (withSite && state.site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(state.site)}`;
+  const res = await fetch(url, {
+    method,
+    signal,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    credentials: 'same-origin',
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* non-JSON */ }
+  if (res.status === 401 && data?.error === 'Unauthorized') {
+    showGate();
+    throw new Error('需要登录');
+  }
+  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  return data;
+}
+
+function img(url) {
+  return '/api/img?u=' + encodeURIComponent(url);
+}
+
+function loading() {
+  return h('div', { class: 'center', 'aria-label': '加载中' }, h('div', { class: 'spinner' }));
+}
+
+function errorBox(e, retry) {
+  return h('div', { class: 'panel', role: 'alert' },
+    h('p', { class: 'error', text: '出错了：' + e.message }),
+    retry ? h('button', { onclick: retry }, '重试') : null);
+}
+
+function catClass(cat) {
+  return 'c-' + String(cat || 'misc').toLowerCase().replace(/[^a-z]/g, '');
+}
+
+function parseHash() {
+  const raw = location.hash.slice(1) || '/';
+  const [path, qs] = raw.split('?');
+  return { path, params: new URLSearchParams(qs || '') };
+}
+
+function go(path) {
+  location.hash = '#' + path;
+}
+
+function updateSiteButtons(defaultSite) {
+  const cur = currentSite(defaultSite);
+  document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
+}
+
+function currentSite(defaultSite = serverDefaultSite) {
+  return state.site === 'ex' || (!state.site && defaultSite === 'ex') ? 'ex' : 'eh';
+}
+
+// ---------- app password gate ----------
+
+async function showGate() {
+  appAuthed = false;
+  const version = ++routeVersion;
+  setDrawer(false);
+  clearReader();
+  gcache.clear();
+  document.getElementById('topbar').hidden = true;
+  $main.replaceChildren(loading());
+  let s;
+  try { s = await api('/session', { withSite: false }); }
+  catch (e) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(e, showGate));
+    return;
+  }
+  if (version !== routeVersion) return;
+  const setup = s.setup;
+  const pw = h('input', { type: 'password', id: 'gatePw', required: true,
+    ...(setup ? passcodeAttributes : {}), autocomplete: setup ? 'new-password' : 'current-password' });
+  const err = h('p', { class: 'error', role: 'alert' });
+  const form = h('form', { class: 'form' },
+    h('label', { for: 'gatePw' }, setup ? '设置访问密码（6 位数字）' : '访问密码', pw),
+    err,
+    h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入'));
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    err.textContent = '';
+    try {
+      await api(setup ? '/session/setup' : '/session/login', { method: 'POST', body: { password: pw.value }, withSite: false });
+      await openApp();
+      if (setup && location.hash !== '#/admin') go('/admin'); else route();
+    } catch (e) { err.textContent = e.message; }
+  });
+  $main.replaceChildren(h('div', { class: 'panel gate' },
+    h('h2', {}, setup ? '首次使用' : 'EH Web'),
+    setup ? h('p', { class: 'muted' }, '此密码保护本应用（包括你绑定的 EH 账号），请妥善保管。') : null,
+    form));
+  pw.focus();
+}
+
+// ---------- list view ----------
+
+const CATS = [
+  ['doujinshi', 'Doujinshi'], ['manga', 'Manga'], ['artistcg', 'Artist CG'], ['gamecg', 'Game CG'],
+  ['western', 'Western'], ['nonh', 'Non-H'], ['imageset', 'Image Set'], ['cosplay', 'Cosplay'],
+  ['asianporn', 'Asian Porn'], ['misc', 'Misc'],
+];
+const EXTRA_FILTERS = [
+  ['torrents', '仅有种子的画廊'], ['expunged', '仅已撤下的画廊'],
+  ['ignoreLanguage', '忽略默认语言筛选'], ['ignoreUploader', '忽略默认上传者筛选'], ['ignoreTags', '忽略默认标签筛选'],
+];
+const FILTER_KEYS = ['cats', 'minRating', 'minPages', 'maxPages', ...EXTRA_FILTERS.map(([key]) => key)];
+
+function searchFilters(params) {
+  const keys = CATS.map(([key]) => key);
+  const selected = keys.filter((key) => (params.get('cats') || '').split(',').includes(key));
+  const enabled = new Set(selected.length ? selected : keys);
+  const cats = h('fieldset', {}, h('legend', {}, '画廊分类'));
+  const catButtons = CATS.map(([key, label]) => h('button', {
+    type: 'button', class: `cat ${catClass(key)}`, 'aria-pressed': String(enabled.has(key)),
+    onclick(event) {
+      if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
+      event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
+    },
+  }, label));
+  cats.append(h('div', { class: 'filters' }, catButtons,
+    h('button', { type: 'button', onclick() {
+      keys.forEach((key) => enabled.add(key));
+      catButtons.forEach((button) => button.setAttribute('aria-pressed', 'true'));
+    } }, '全选')));
+
+  const rating = h('select', { name: 'minRating' }, h('option', { value: '' }, '不限'),
+    [2, 3, 4, 5].map((value) => h('option', { value, selected: params.get('minRating') === String(value) }, `${value} 星`)));
+  const pages = (name) => h('input', { name, type: 'number', inputmode: 'numeric', min: 1, max: 99999, value: params.get(name) || '' });
+  const flags = EXTRA_FILTERS.map(([key, label]) =>
+    h('label', { class: 'checkbox-label' }, h('input', { name: key, type: 'checkbox', value: '1', checked: params.get(key) === '1' }), label));
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const form = h('form', { class: 'form' }, cats,
+    h('fieldset', {}, h('legend', {}, '进阶搜索'),
+      h('div', { class: 'filter-values' }, h('label', {}, '最低评分', rating),
+        h('label', {}, '最少页数', pages('minPages')), h('label', {}, '最多页数', pages('maxPages'))),
+      h('div', { class: 'filter-flags' }, flags)), error,
+    h('div', { class: 'row' }, h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
+      h('button', { type: 'button', onclick: () => apply(null) }, '清除筛选')));
+  const details = h('details', { class: 'panel search-filters' },
+    h('summary', {}, '分类与筛选', FILTER_KEYS.some((key) => params.has(key)) ? h('small', {}, '已启用') : null), form);
+
+  function apply(values) {
+    const query = new URLSearchParams(params);
+    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
+    if (values) {
+      if (enabled.size !== keys.length) query.set('cats', keys.filter((key) => enabled.has(key)).join(','));
+      for (const [key, value] of values) if (value) query.set(key, String(value));
+    }
+    details.open = false;
+    const target = '/list?' + query;
+    if (location.hash === '#' + target) route();
+    else go(target);
+  }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const values = new FormData(form);
+    const minimum = values.get('minPages');
+    const maximum = values.get('maxPages');
+    const issue = !enabled.size ? '请至少选择一个分类。'
+      : minimum && maximum && Number(minimum) > Number(maximum) ? '最少页数不能大于最多页数。' : '';
+    error.textContent = issue;
+    error.hidden = !issue;
+    if (issue) return;
+    for (const name of ['minPages', 'maxPages']) if (values.get(name)) values.set(name, String(Number(values.get(name))));
+    apply(values);
+  });
+  return details;
+}
+
+function galleryCard(g) {
+  const rating = g.rating ? '★ ' + g.rating.toFixed(1) : '';
+  return h('a', { class: 'card', href: `#/g/${g.gid}/${g.token}` },
+    h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
+    h('div', { class: 'body' },
+      h('div', { class: 'title', title: g.title }, g.title),
+      h('div', { class: 'meta' },
+        h('span', { class: `badge ${catClass(g.category)}` }, g.category),
+        h('span', {}, `${rating}  ${g.pages} 页`)),
+      g.uploader ? h('div', { class: 'list-uploader muted' }, g.uploader) : null));
+}
+
+async function viewList(params, version = routeVersion) {
+  const type = params.get('type') || 'home';
+  const search = params.get('search') || '';
+  document.getElementById('searchInput').value = search || (params.get('tag') || '');
+
+  const grid = h('div', { class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
+  const layout = h('div', { class: 'layout-switch', role: 'group', 'aria-label': '结果布局' });
+  for (const [value, label] of [['cards', '卡片'], ['list', '列表']]) {
+    layout.append(h('button', { type: 'button', 'aria-pressed': String(state.galleryLayout === value), onclick(event) {
+      state.galleryLayout = value;
+      localStorage.setItem('galleryLayout', value);
+      grid.classList.toggle('as-list', value === 'list');
+      for (const button of layout.children) button.setAttribute('aria-pressed', String(button === event.currentTarget));
+    } }, label));
+  }
+  const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
+  const toolbar = h('div', { class: 'results-toolbar' }, favSelect, layout);
+  const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(params) : null;
+  const pager = h('div', { class: 'pager' });
+  const heading = { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
+  const results = h('div', {}, loading());
+  $main.replaceChildren(h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results);
+
+  const qs = new URLSearchParams(params);
+  qs.set('type', type);
+  let data;
+  try {
+    data = await api('/list?' + qs);
+  } catch (e) {
+    if (version === routeVersion) results.replaceChildren(errorBox(e, () => viewList(params)));
+    return;
+  }
+  if (version !== routeVersion) return;
+
+  if (type === 'favorites') {
+    favSelect.hidden = false;
+    const cur = params.get('favcat') || 'all';
+    favSelect.append(h('option', { value: 'all', selected: cur === 'all' }, '全部收藏'));
+    (data.favCats || []).forEach((c) => favSelect.append(h('option', { value: String(c.index), selected: cur === String(c.index) }, `${c.name} (${c.count})`)));
+    favSelect.addEventListener('change', () => {
+      const p = new URLSearchParams({ type: 'favorites' });
+      if (favSelect.value !== 'all') p.set('favcat', favSelect.value);
+      go('/list?' + p);
+    });
+  }
+
+  data.galleries.forEach((g) => grid.append(galleryCard(g)));
+  const mk = (label, key, val) => {
+    const p = new URLSearchParams(params);
+    p.delete('next'); p.delete('prev');
+    p.set(key, val);
+    return h('a', { href: '#/list?' + p }, h('button', { type: 'button', tabindex: '-1' }, label));
+  };
+  if (data.prev) pager.append(mk('‹ 上一页', 'prev', data.prev));
+  if (data.next) pager.append(mk('下一页 ›', 'next', data.next));
+
+  const content = [];
+  if (!data.galleries.length) content.push(h('p', { class: 'muted' }, data.notice || '没有结果'));
+  content.push(grid, pager);
+  results.replaceChildren(...content);
+}
+
+// ---------- gallery cache (shared with reader) ----------
+
+const gcache = new Map();
+
+function cacheKey(gid, token) { return `${currentSite()}:${gid}:${token}`; }
+
+function getEntry(gid, token) {
+  const k = cacheKey(gid, token);
+  if (!gcache.has(k)) gcache.set(k, { perPage: 0, ptokens: new Map(), fetched: new Map() });
+  return gcache.get(k);
+}
+
+function fetchDetailPage(gid, token, p) {
+  const e = getEntry(gid, token);
+  if (!e.fetched.has(p)) {
+    const pr = api(`/gallery/${gid}/${token}?p=${p}`).then((info) => {
+      // Thumbs per detail page is only reliable from a non-last page; page 0 is used when possible
+      if (!e.perPage && (p < info.detailPageCount - 1 || info.detailPageCount === 1)) e.perPage = Math.max(info.thumbs.length, 1);
+      info.thumbs.forEach((t) => e.ptokens.set(t.page, t.ptoken));
+      return info;
+    });
+    pr.catch(() => e.fetched.delete(p));
+    e.fetched.set(p, pr);
+  }
+  return e.fetched.get(p);
+}
+
+async function ptokenFor(gid, token, page) {
+  const e = getEntry(gid, token);
+  if (e.ptokens.has(page)) return e.ptokens.get(page);
+  if (!e.perPage) await fetchDetailPage(gid, token, 0);
+  if (e.ptokens.has(page)) return e.ptokens.get(page);
+  if (!e.perPage) throw new Error('无法确定分页');
+  await fetchDetailPage(gid, token, Math.floor((page - 1) / e.perPage));
+  if (!e.ptokens.has(page)) throw new Error('找不到第 ' + page + ' 页');
+  return e.ptokens.get(page);
+}
+
+function sprite(s, box = { w: 100, h: 142 }) {
+  if (!s || !s.url) return h('div', { class: 'sprite-wrap' });
+  const el = h('div', { class: 'sprite', role: 'img', 'aria-hidden': 'true' });
+  const w = s.w || 100, hh = s.h || 142;
+  const scale = Math.min(box.w / w, box.h / hh, 1);
+  Object.assign(el.style, {
+    width: w + 'px', height: hh + 'px',
+    backgroundImage: `url("${img(s.url)}")`,
+    backgroundPosition: `${s.x}px ${s.y}px`,
+    transform: `scale(${scale})`,
+    flex: 'none',
+  });
+  return h('div', { class: 'sprite-wrap' }, el);
+}
+
+// ---------- gallery view ----------
+
+function tagSearch(ns, name) {
+  const q = name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
+  return '#/list?' + new URLSearchParams({ type: 'home', search: q });
+}
+
+async function viewGallery(gid, token, params, version = routeVersion) {
+  const p = Math.max(0, Number(params.get('p')) || 0);
+  $main.replaceChildren(loading());
+  let g;
+  try {
+    g = await fetchDetailPage(gid, token, p);
+  } catch (e) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewGallery(gid, token, params)));
+    return;
+  }
+  if (version !== routeVersion) return;
+  const savedPage = getHistory().find((entry) => entry.site === currentSite() && entry.gid === gid && entry.token === token)?.page;
+  const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
+
+  const kv = h('dl', { class: 'kv' });
+  const add = (k, v) => { if (v) kv.append(h('dt', {}, k), h('dd', {}, v)); };
+  add('分类', g.category);
+  add('上传者', g.uploader);
+  for (const [k, v] of Object.entries(g.info)) add(k, v);
+  if (g.rating !== null) add('评分', `${g.rating} (${g.ratingCount})`);
+
+  const favBtn = h('button', { type: 'button', onclick: () => openFavDialog(gid, token, favBtn) }, g.favorited ? '♥ ' + g.favoriteName : '♡ 收藏');
+
+  const tags = h('div', { class: 'tags' });
+  for (const group of g.tags) {
+    tags.append(h('div', { class: 'ns', title: group.namespace }, group.translation || group.namespace),
+      h('div', { class: 'list' }, group.tags.map((t) => h('a', {
+        class: 'tag' + (t.weak ? ' weak' : ''), href: tagSearch(group.namespace, t.name), title: `${group.namespace}:${t.name}`,
+      }, t.translation || t.name))));
+  }
+
+  const thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
+    h('a', { href: `#/read/${gid}/${token}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
+
+  const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
+  if (g.detailPageCount > 1) {
+    const mk = (label, n) => h('a', { href: `#/g/${gid}/${token}?p=${n}` }, h('button', { type: 'button', tabindex: '-1' }, label));
+    if (p > 0) pager.append(mk('‹ 上一页', p - 1));
+    pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
+    if (p < g.detailPageCount - 1) pager.append(mk('下一页 ›', p + 1));
+  }
+
+  const comments = h('section', { class: 'comments', 'aria-label': '评论' },
+    h('h2', {}, `评论 (${g.comments.length})`),
+    g.comments.map((c) => h('div', { class: 'comment' },
+      h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
+      h('p', {}, c.text))));
+
+  $main.replaceChildren(
+    h('div', { class: 'gallery-head' },
+      g.cover ? h('img', { class: 'cover', src: img(g.cover), alt: '封面' }) : null,
+      h('div', { class: 'info' },
+        h('h1', {}, g.title),
+        g.titleJpn ? h('h2', {}, g.titleJpn) : null,
+        kv,
+        h('div', { class: 'actions' },
+          h('a', { href: `#/read/${gid}/${token}?page=1` }, h('button', { class: 'primary', type: 'button', tabindex: '-1' }, '开始阅读')),
+          progress > 1 ? h('a', { href: `#/read/${gid}/${token}?page=${progress}` }, h('button', { type: 'button', tabindex: '-1' }, `继续 (第 ${progress} 页)`)) : null,
+          favBtn,
+          h('a', { href: `${state.site === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
+    tags, thumbs, pager, comments);
+}
+
+async function openFavDialog(gid, token, btn) {
+  let info;
+  try { info = await api(`/favorite/${gid}/${token}`); } catch (e) { toast('获取收藏信息失败：' + e.message); return; }
+  if (!info.cats.length) { toast('请先在管理页登录 EH 账号'); return; }
+  const note = h('textarea', { rows: 2, maxlength: 200, id: 'favNote' });
+  note.value = info.note;
+  const radios = info.cats.filter((c) => /^\d$/.test(c.value)).map((c) =>
+    h('label', {}, h('input', { type: 'radio', name: 'favcat', value: c.value, checked: c.checked }), ' ', c.name || 'Favorites ' + c.value));
+  const dlg = h('dialog', { class: 'panel', 'aria-label': '收藏' });
+  const close = () => { dlg.close(); dlg.remove(); };
+  const submit = async (favcat) => {
+    try {
+      await api(`/favorite/${gid}/${token}`, { method: 'POST', body: { favcat, note: note.value } });
+      gcache.delete(cacheKey(gid, token));
+      toast(favcat === 'favdel' ? '已取消收藏' : '已收藏');
+      btn.textContent = favcat === 'favdel' ? '♡ 收藏' : '♥ ' + (info.cats.find((c) => c.value === favcat)?.name || '已收藏');
+      close();
+    } catch (e) { toast('操作失败：' + e.message); }
+  };
+  const form = h('form', { class: 'form', method: 'dialog' },
+    h('h2', {}, '收藏到'), ...radios,
+    h('label', { for: 'favNote' }, '备注', note),
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', type: 'submit' }, '保存'),
+      info.cats.some((c) => c.checked) ? h('button', { type: 'button', onclick: () => submit('favdel') }, '取消收藏') : null,
+      h('button', { type: 'button', onclick: close }, '关闭')));
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const sel = form.querySelector('input[name="favcat"]:checked');
+    submit(sel ? sel.value : '0');
+  });
+  dlg.append(form);
+  dlg.addEventListener('cancel', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
+// ---------- reading history ----------
+
+const HISTORY_KEY = 'ehweb:reading-history';
+
+function getHistory() {
+  try {
+    const value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    return Array.isArray(value) ? value.filter((entry) => entry &&
+      ['eh', 'ex'].includes(entry.site) && typeof entry.gid === 'string' && /^\d+$/.test(entry.gid) &&
+      typeof entry.token === 'string' && /^[\da-f]+$/i.test(entry.token) &&
+      typeof entry.title === 'string' && Number.isSafeInteger(entry.page) && Number.isSafeInteger(entry.total) &&
+      entry.page >= 1 && entry.page <= entry.total && Number.isSafeInteger(entry.time) && Math.abs(entry.time) <= 8.64e15) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeHistory(entries) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(entries));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sameGallery(a, b) {
+  return a.site === b.site && a.gid === b.gid && a.token === b.token;
+}
+
+function saveHistory(entry) {
+  const previous = getHistory().filter((item) => !sameGallery(item, entry));
+  writeHistory([{ ...entry, time: Date.now() }, ...previous].slice(0, 200));
+}
+
+function viewHistory() {
+  const site = currentSite();
+  const entries = getHistory().filter((entry) => entry.site === site);
+  const heading = h('div', { class: 'history-heading' },
+    h('h1', {}, '阅读历史'), h('span', { class: 'muted' }, site === 'ex' ? 'ExHentai' : 'E-Hentai'));
+  const list = h('ul', { class: 'history-list' });
+  const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  for (const entry of entries) {
+    const gallery = `${entry.gid}/${entry.token}`;
+    const remove = () => {
+      if (!writeHistory(getHistory().filter((item) => !sameGallery(item, entry)))) {
+        toast('无法更新本地阅读历史');
+        return;
+      }
+      viewHistory();
+      $main.focus({ preventScroll: true });
+    };
+    list.append(h('li', { class: 'history-item' },
+      h('div', { class: 'history-info' },
+        h('a', { href: `#/g/${gallery}` }, entry.title),
+        h('span', { class: 'muted' }, `第 ${entry.page} / ${entry.total} 页 · ${dateFormat.format(entry.time)}`)),
+      h('div', { class: 'history-actions' },
+        h('a', { class: 'history-resume', href: `#/read/${gallery}?page=${entry.page}` }, '继续阅读'),
+        h('button', { type: 'button', onclick: remove, 'aria-label': `移除 ${entry.title} 的阅读记录` }, '移除'))));
+  }
+  $main.replaceChildren(h('section', { class: 'panel history-panel' }, heading,
+    entries.length ? list : h('p', { class: 'muted' }, '当前站点暂无阅读记录。')));
+}
+
+// ---------- reader ----------
+
+let readerCleanup = null;
+
+function clearReader() {
+  readerCleanup?.();
+  readerCleanup = null;
+  document.body.classList.remove('reading');
+}
+
+async function viewReader(gid, token, params, version = routeVersion) {
+  $main.replaceChildren(loading());
+  let info;
+  try {
+    info = await fetchDetailPage(gid, token, 0);
+  } catch (e) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewReader(gid, token, params)));
+    return;
+  }
+  if (version !== routeVersion) return;
+  const total = info.pages;
+  if (!Number.isSafeInteger(total) || total < 1) {
+    $main.replaceChildren(errorBox(new Error('没有可阅读的页面')));
+    return;
+  }
+  const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
+  const start = clampPage(params.get('page'));
+  const site = currentSite();
+  const saveProgress = (page) => saveHistory({ site, gid, token, title: info.title, page, total });
+  document.body.classList.add('reading');
+  document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
+
+  const counter = h('span', { 'aria-live': 'off' }, `${start} / ${total}`);
+  const jump = h('input', { type: 'number', min: 1, max: total, value: start, 'aria-label': '跳转页码', style: { width: '80px' } });
+  const width = h('select', { 'aria-label': '阅读宽度' }, [600, 900, 1200, 1600, 9999].map((w) =>
+    h('option', { value: w, selected: w === state.readerWidth }, w === 9999 ? '全宽' : w + 'px')));
+  width.addEventListener('change', () => {
+    state.readerWidth = Number(width.value);
+    localStorage.setItem('readerWidth', String(state.readerWidth));
+    document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
+  });
+  const bar = h('div', { class: 'reader-bar' },
+    h('a', { href: `#/g/${gid}/${token}` }, h('button', { type: 'button', tabindex: '-1' }, '‹ 返回')),
+    h('span', { class: 'title', title: info.title }, info.title),
+    counter, jump, width);
+
+  const reader = h('div', { class: 'reader' });
+  const pages = [];
+  for (let i = 1; i <= total; i++) {
+    const el = h('div', { class: 'page', 'data-page': i }, h('div', { class: 'ph' }, h('span', {}, i)));
+    pages.push(el);
+    reader.append(el);
+  }
+  $main.replaceChildren(bar, reader);
+
+  // Load images with limited concurrency
+  const status = new Map(); // page -> 'loading' | 'done'
+  const queue = [];
+  let active = 0;
+  const pump = () => {
+    while (version === routeVersion && active < 3 && queue.length) {
+      const n = queue.shift();
+      active++;
+      loadPage(n).finally(() => { active--; pump(); });
+    }
+  };
+  const enqueue = (n) => {
+    if (n < 1 || n > total || status.has(n)) return;
+    status.set(n, 'loading');
+    queue.push(n);
+    pump();
+  };
+
+  async function loadPage(n, nl, autoRetried = false) {
+    const el = pages[n - 1];
+    try {
+      const ptoken = await ptokenFor(gid, token, n);
+      if (version !== routeVersion) return;
+      const data = await api(`/page/${gid}/${ptoken}/${n}` + (nl ? `?nl=${encodeURIComponent(nl)}` : ''));
+      if (version !== routeVersion) return;
+      await new Promise((resolve, reject) => {
+        const im = h('img', { src: img(data.src), alt: `第 ${n} 页`, decoding: 'async' });
+        im.onload = () => {
+          el.replaceChildren(im, h('span', { class: 'num' }, n));
+          el.classList.add('loaded');
+          status.set(n, 'done');
+          resolve();
+        };
+        im.onerror = () => reject(Object.assign(new Error('图片加载失败'), { nl: data.nl }));
+      });
+    } catch (e) {
+      if (version !== routeVersion) return;
+      // Like EhViewer: on image failure, reload the page with nl= to get another H@H node (once automatically)
+      if (e.nl && !autoRetried) return loadPage(n, e.nl, true);
+      const retry = h('button', { type: 'button', onclick: () => { el.replaceChildren(h('div', { class: 'spinner' })); active++; loadPage(n, e.nl).finally(() => { active--; pump(); }); } }, '重试');
+      el.replaceChildren(h('div', { class: 'ph' }, h('span', {}, `第 ${n} 页：${e.message}`), retry));
+      status.set(n, 'error');
+    }
+  }
+
+  let current = start;
+  const io = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      const n = Number(en.target.dataset.page);
+      for (let k = n; k <= n + 3; k++) enqueue(k); // preload ahead
+    }
+  }, { rootMargin: '800px 0px' });
+  pages.forEach((p) => io.observe(p));
+
+  // Track current page by viewport center
+  const onScroll = () => {
+    const mid = window.innerHeight / 2;
+    for (const p of pages) {
+      const r = p.getBoundingClientRect();
+      if (r.top <= mid && r.bottom >= mid) {
+        const n = Number(p.dataset.page);
+        if (n !== current) {
+          current = n;
+          counter.textContent = `${n} / ${total}`;
+          jump.value = n;
+          saveProgress(n);
+        }
+        break;
+      }
+    }
+  };
+  let scrollFrame = 0;
+  let lastY = window.scrollY;
+  const scrollHandler = () => {
+    const y = window.scrollY;
+    bar.classList.toggle('hidden', y > lastY && y > 100);
+    lastY = y;
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; onScroll(); });
+  };
+  const scrollTo = (n) => pages[n - 1]?.scrollIntoView({ block: 'start' });
+  jump.addEventListener('change', () => scrollTo(clampPage(jump.value)));
+  const keyHandler = (ev) => {
+    if (ev.target.matches('input, select, textarea')) return;
+    if (ev.key === 'ArrowRight' || ev.key === 'd') scrollTo(Math.min(current + 1, total));
+    else if (ev.key === 'ArrowLeft' || ev.key === 'a') scrollTo(Math.max(current - 1, 1));
+    else if (ev.key === 'Escape') go(`/g/${gid}/${token}`);
+  };
+  const clickHandler = (ev) => { if (ev.target.closest('.reader')) bar.classList.toggle('hidden'); };
+  window.addEventListener('scroll', scrollHandler, { passive: true });
+  window.addEventListener('keydown', keyHandler);
+  reader.addEventListener('click', clickHandler);
+
+  enqueue(start);
+  const startFrame = requestAnimationFrame(() => scrollTo(start));
+  saveProgress(start);
+
+  readerCleanup = () => {
+    io.disconnect();
+    cancelAnimationFrame(startFrame);
+    cancelAnimationFrame(scrollFrame);
+    window.removeEventListener('scroll', scrollHandler);
+    window.removeEventListener('keydown', keyHandler);
+  };
+}
+
+// ---------- admin ----------
+
+const passcodeAttributes = { inputmode: 'numeric', pattern: '[0-9]{6}', maxlength: 6, title: '请输入 6 位数字' };
+
+function statusLine(label, s) {
+  const ok = s && s.ok;
+  const txt = !s ? '检测中…' : ok ? '可访问' : `不可访问 (${s.error || s.status})`;
+  return h('span', {}, h('span', { class: 'dot ' + (s ? (ok ? 'ok' : 'bad') : '') }), `${label}：${txt}`);
+}
+
+async function viewAdmin(version = routeVersion) {
+  $main.replaceChildren(loading());
+  let settings;
+  try { settings = await api('/admin/settings', { withSite: false }); }
+  catch (e) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewAdmin()));
+    return;
+  }
+  if (version !== routeVersion) return;
+
+  // --- account status
+  const statusBox = h('div', {});
+  const renderStatus = (st) => {
+    const cookies = settings.cookies;
+    statusBox.replaceChildren(
+      h('p', {}, st && st.loggedIn
+        ? `已登录：${settings.username || '(Cookie 导入)'}  · member_id ${cookies.ipb_member_id}`
+        : '未登录 EH 账号（未登录也可以浏览 E-Hentai 公开内容）'),
+      h('div', { class: 'status-row' }, statusLine('E-Hentai', st && st.eh), statusLine('ExHentai', st && st.ex)),
+      h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'}  · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
+  };
+  const refreshStatus = async () => {
+    renderStatus(null);
+    try { renderStatus(await api('/admin/status', { withSite: false })); } catch (e) { statusBox.replaceChildren(h('p', { class: 'error' }, e.message)); }
+  };
+
+  const accountActions = h('div', { class: 'row' },
+    h('button', { type: 'button', onclick: refreshStatus }, '重新检测'),
+    h('button', { type: 'button', onclick: async () => {
+      try {
+        const r = await api('/admin/refresh-ex', { method: 'POST', body: {}, withSite: false });
+        settings = r.settings;
+        toast(r.ex.ok ? '已获取 ExHentai 权限 (igneous)' : 'ExHentai：' + r.ex.reason);
+        refreshStatus();
+      } catch (e) { toast(e.message); }
+    } }, '刷新 EX Cookie'),
+    h('button', { type: 'button', onclick: async () => {
+      if (!confirm('确定退出 EH 账号？已保存的 Cookie 会被清除。')) return;
+      const r = await api('/admin/logout', { method: 'POST', body: {}, withSite: false });
+      settings = r.settings;
+      toast('已退出');
+      refreshStatus();
+    } }, '退出 EH 账号'));
+
+  // --- login tabs
+  const tabPw = h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', id: 'tab-pw' }, '账号密码登录');
+  const tabCk = h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', id: 'tab-ck' }, 'Cookie 登录');
+  const loginMsg = h('p', { role: 'status' });
+
+  const user = h('input', { id: 'ehUser', autocomplete: 'username', required: true });
+  const pass = h('input', { id: 'ehPass', type: 'password', autocomplete: 'current-password', required: true });
+  const pwForm = h('form', { class: 'form', role: 'tabpanel', 'aria-labelledby': 'tab-pw' },
+    h('label', { for: 'ehUser' }, 'E-Hentai 用户名', user),
+    h('label', { for: 'ehPass' }, '密码', pass),
+    h('p', { class: 'muted' }, '通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。'),
+    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '登录')));
+  pwForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    loginMsg.textContent = '登录中…';
+    loginMsg.className = '';
+    try {
+      const r = await api('/admin/login', { method: 'POST', body: { username: user.value, password: pass.value }, withSite: false });
+      settings = r.settings;
+      pass.value = '';
+      loginMsg.textContent = '登录成功。' + (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + (r.ex.reason || '无权限'));
+      refreshStatus();
+    } catch (e) { loginMsg.textContent = '登录失败：' + e.message; loginMsg.className = 'error'; }
+  });
+
+  const ck = {};
+  const ckFields = ['ipb_member_id', 'ipb_pass_hash', 'igneous', 'sk'].map((k) => {
+    ck[k] = h('input', { id: 'ck_' + k, autocomplete: 'off', spellcheck: 'false', required: k === 'ipb_member_id' || k === 'ipb_pass_hash' });
+    return h('label', { for: 'ck_' + k }, k + (k === 'igneous' ? '（可选，留空自动获取）' : k === 'sk' ? '（可选）' : ''), ck[k]);
+  });
+  const ckForm = h('form', { class: 'form', role: 'tabpanel', 'aria-labelledby': 'tab-ck', hidden: true },
+    h('p', { class: 'muted' }, '在浏览器登录 e-hentai.org 后，从开发者工具 → Application → Cookies 中复制以下值。'),
+    ...ckFields,
+    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存 Cookie')));
+  ckForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const body = {};
+    for (const [k, el] of Object.entries(ck)) body[k] = el.value.trim();
+    try {
+      const r = await api('/admin/cookies', { method: 'POST', body, withSite: false });
+      settings = r.settings;
+      Object.values(ck).forEach((el) => { el.value = ''; });
+      loginMsg.textContent = 'Cookie 已保存。' + (r.ex ? (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + r.ex.reason) : '');
+      loginMsg.className = '';
+      refreshStatus();
+    } catch (e) { loginMsg.textContent = '保存失败：' + e.message; loginMsg.className = 'error'; }
+  });
+  const selectTab = (pw) => {
+    tabPw.setAttribute('aria-selected', String(pw));
+    tabCk.setAttribute('aria-selected', String(!pw));
+    pwForm.hidden = !pw;
+    ckForm.hidden = pw;
+  };
+  tabPw.addEventListener('click', () => selectTab(true));
+  tabCk.addEventListener('click', () => selectTab(false));
+
+  // --- settings
+  const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
+  const defSite = h('select', { id: 'defSite' },
+    h('option', { value: 'eh', selected: settings.defaultSite === 'eh' }, 'E-Hentai'),
+    h('option', { value: 'ex', selected: settings.defaultSite === 'ex' }, 'ExHentai'));
+  const setForm = h('form', { class: 'form' },
+    h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
+    h('label', { for: 'defSite' }, '默认站点', defSite),
+    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
+  setForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      settings = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value, defaultSite: defSite.value }, withSite: false });
+      toast('设置已保存');
+      serverDefaultSite = settings.defaultSite;
+      updateSiteButtons(serverDefaultSite);
+      refreshStatus();
+    } catch (e) { toast('保存失败：' + e.message); }
+  });
+
+  // --- app password
+  const cur = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
+  const nxt = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true, ...passcodeAttributes });
+  const pwChange = h('form', { class: 'form' },
+    h('label', { for: 'curPw' }, '当前密码', cur),
+    h('label', { for: 'newPw' }, '新密码（6 位数字）', nxt),
+    h('div', { class: 'row' },
+      h('button', { type: 'submit' }, '修改密码'),
+      h('button', { type: 'button', onclick: async () => { await api('/session/logout', { method: 'POST', body: {}, withSite: false }); showGate(); } }, '锁定应用')));
+  pwChange.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      await api('/admin/password', { method: 'POST', body: { current: cur.value, next: nxt.value }, withSite: false });
+      cur.value = nxt.value = '';
+      toast('密码已修改');
+    } catch (e) { toast('修改失败：' + e.message); }
+  });
+
+  $main.replaceChildren(
+    h('h1', { class: 'sr-only' }, '管理'),
+    h('section', { class: 'panel' }, h('h2', {}, 'EH 账号状态'), statusBox, accountActions),
+    h('section', { class: 'panel' }, h('h2', {}, '登录 E-Hentai / ExHentai'),
+      h('div', { class: 'tabs', role: 'tablist' }, tabPw, tabCk), pwForm, ckForm, loginMsg),
+    h('section', { class: 'panel' }, h('h2', {}, '网络与站点'), setForm),
+    remoteAccessPanel(),
+    h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange));
+  renderStatus(null);
+  refreshStatus();
+}
+
+// ---------- router ----------
+
+let serverDefaultSite = 'eh';
+
+async function openApp() {
+  const settings = await api('/admin/settings', { withSite: false });
+  serverDefaultSite = settings.defaultSite;
+  appAuthed = true;
+  document.getElementById('topbar').hidden = false;
+  updateSiteButtons(serverDefaultSite);
+  void api('/tags/dictionary', { withSite: false }).catch(() => {});
+}
+
+async function route() {
+  if (!appAuthed) return;
+  ++routeVersion;
+  clearReader();
+  setDrawer(false);
+  closeSearchSuggestions();
+  const { path, params } = parseHash();
+  const parts = path.split('/').filter(Boolean);
+  const navKey = parts[0] === 'list' ? (params.get('type') || 'home') : parts[0] || 'home';
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === navKey));
+  if (parts[0] === 'list') return viewList(params);
+  if (parts[0] === 'g' && parts.length >= 3) return viewGallery(parts[1], parts[2], params);
+  if (parts[0] === 'read' && parts.length >= 3) return viewReader(parts[1], parts[2], params);
+  if (parts[0] === 'history') return viewHistory();
+  if (parts[0] === 'tags') return viewMyTags();
+  if (parts[0] === 'search-guide') return viewSearchGuide();
+  if (parts[0] === 'about') return viewAbout();
+  if (parts[0] === 'admin') return viewAdmin();
+  return viewList(new URLSearchParams({ type: 'home' }));
+}
+
+document.getElementById('searchForm').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const q = document.getElementById('searchInput').value.trim();
+  closeSearchSuggestions();
+  const current = parseHash();
+  const query = new URLSearchParams({ type: 'home' });
+  if (q) query.set('search', q);
+  if (current.path === '/list') {
+    for (const key of FILTER_KEYS) if (current.params.has(key)) query.set(key, current.params.get(key));
+  }
+  go('/list?' + query);
+});
+
+const closeSearchSuggestions = attachTagSuggestions(document.getElementById('searchInput'),
+  document.getElementById('searchSuggestions'), 'search');
+
+const mobileLayout = matchMedia('(max-width: 640px)');
+const navToggle = document.getElementById('navToggle');
+const navBackdrop = document.getElementById('navBackdrop');
+const navArea = document.getElementById('primaryNavigation');
+const searchForm = document.getElementById('searchForm');
+
+function setDrawer(open, focus = false) {
+  const expanded = open && mobileLayout.matches;
+  const restoreFocus = !expanded && focus && mobileLayout.matches;
+  if (restoreFocus) navToggle.focus();
+  navToggle.setAttribute('aria-expanded', String(expanded));
+  navToggle.setAttribute('aria-label', expanded ? '折叠导航' : '展开导航');
+  document.body.classList.toggle('mobile-nav-open', expanded);
+  navBackdrop.hidden = !expanded;
+  navArea.inert = mobileLayout.matches && !expanded;
+  searchForm.inert = expanded;
+  $main.inert = expanded;
+  if (expanded && focus) (navArea.querySelector('.active') || navArea.querySelector('a')).focus({ preventScroll: true });
+}
+
+navToggle.addEventListener('click', () => setDrawer(navToggle.getAttribute('aria-expanded') !== 'true', true));
+navBackdrop.addEventListener('click', () => setDrawer(false, true));
+navArea.addEventListener('click', (event) => {
+  if (mobileLayout.matches && event.target.closest('a')) setDrawer(false, true);
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') setDrawer(false, true);
+});
+mobileLayout.addEventListener('change', () => setDrawer(false));
+setDrawer(false);
+
+document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', () => {
+  state.site = b.dataset.site;
+  localStorage.setItem('site', state.site);
+  updateSiteButtons(serverDefaultSite);
+  gcache.clear();
+  if (mobileLayout.matches) setDrawer(false, true);
+  // Gallery tokens are shared between EH and EX, so the current page can simply reload
+  route();
+}));
+
+window.addEventListener('hashchange', () => {
+  if (!appAuthed) return;
+  if (!location.hash.startsWith('#/read/')) window.scrollTo(0, 0);
+  route();
+  $main.focus({ preventScroll: true });
+});
+
+(async function init() {
+  try {
+    const session = await api('/session', { withSite: false });
+    if (!session.authed) return showGate();
+    await openApp();
+    route();
+  } catch (e) {
+    if (!routeVersion) $main.replaceChildren(errorBox(e, init));
+  }
+})();
