@@ -62,7 +62,7 @@ function img(url, width = 0) {
 }
 
 function loading() {
-  return h('div', { class: 'center', 'aria-label': '加载中' }, h('div', { class: 'spinner' }));
+  return h('div', { class: 'center', role: 'status', 'aria-label': '加载中' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }));
 }
 
 function errorBox(e, retry) {
@@ -87,6 +87,7 @@ function go(path) {
 
 function updateSiteButtons(defaultSite) {
   const cur = currentSite(defaultSite);
+  appearance.updateSite(cur, defaultSite);
   document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
 }
 
@@ -842,6 +843,7 @@ async function viewAdmin(version = routeVersion) {
     h('section', { class: 'panel' }, h('h2', {}, '网络与站点'), setForm),
     remoteAccessPanel(),
     downloadSettingsPanel(),
+    appearanceSettingsPanel(),
     readerSettingsPanel(),
     sessionsPanel(),
     h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange));
@@ -857,6 +859,7 @@ let serverDefaultSite = 'eh';
 async function openApp() {
   const settings = await api('/admin/settings', { withSite: false });
   serverDefaultSite = settings.defaultSite;
+  appearance.setPreference(settings.theme, true);
   appAuthed = true;
   document.getElementById('topbar').hidden = false;
   updateSiteButtons(serverDefaultSite);
@@ -961,7 +964,6 @@ function setDrawer(open, focus = false) {
   navToggle.setAttribute('aria-expanded', String(expanded));
   navToggle.setAttribute('aria-label', expanded ? '折叠导航' : '展开导航');
   document.body.classList.toggle('mobile-nav-open', expanded);
-  navBackdrop.hidden = !expanded;
   navArea.inert = mobileLayout.matches && !expanded;
   searchForm.inert = expanded;
   $main.inert = expanded;

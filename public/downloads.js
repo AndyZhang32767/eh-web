@@ -65,7 +65,7 @@ function setDownloadDirectory(directory) {
 function viewDownloads() {
   const version = routeVersion;
   const contents = h('div', {}, loading());
-  const availability = h('p', { class: 'muted', hidden: true }, '下载功能已停用。');
+  const availability = h('p', { class: 'warning', hidden: true }, '下载功能已停用。');
   const options = h('details', { class: 'download-options', hidden: true }, h('summary', {}, '下载设置'));
   const message = h('p', { class: 'error', role: 'alert' });
   const clear = h('button', { type: 'button', disabled: true, onclick: clearRecords }, '清除下载记录');

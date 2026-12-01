@@ -1,0 +1,334 @@
+use super::*;
+use regex::Regex;
+use std::sync::atomic::Ordering;
+use unicode_normalization::UnicodeNormalization;
+
+pub(super) const LIMIT: usize = 12 * 1024 * 1024;
+pub(super) struct Dictionary {
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    labels: HashMap<String, String>,
+    revision: Option<String>,
+}
+struct Entry {
+    namespace: &'static str,
+    name: String,
+    key: String,
+    translation: String,
+    names: Vec<String>,
+}
+fn namespace(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "language" | "l" | "lang" | "语言" | "語言" => "language",
+        "artist" | "a" | "作者" => "artist",
+        "parody" | "p" | "series" | "原作" => "parody",
+        "character" | "c" | "char" | "角色" => "character",
+        "group" | "g" | "circle" | "社团" | "社團" => "group",
+        "cosplayer" | "cos" => "cosplayer",
+        "location" | "loc" | "地点" | "地點" => "location",
+        "female" | "f" | "女性" => "female",
+        "male" | "m" | "男性" => "male",
+        "mixed" | "x" => "mixed",
+        "other" | "o" | "misc" => "other",
+        "reclass" | "r" => "reclass",
+        _ => return None,
+    })
+}
+fn normalize(s: &str) -> String {
+    s.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn split(s: &str) -> (Option<&'static str>, &str) {
+    s.split_once(':')
+        .map_or((None, s), |(ns, name)| (namespace(ns), name))
+}
+fn chinese(s: &str) -> bool {
+    matches(r"\p{Han}", s)
+}
+pub(super) fn canonical(s: &str) -> Option<String> {
+    if s.encode_utf16().count() > 205 {
+        return None;
+    }
+    let normalized = normalize(s);
+    let (ns, name) = split(&normalized);
+    if name.is_empty() || name.contains([':', '"', '$']) || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("{}:{name}", ns?))
+}
+pub(super) fn exact(key: &str) -> String {
+    if let Some((ns, name)) = key.split_once(':')
+        && name.contains(' ')
+    {
+        return format!("{ns}:\"{name}$\"");
+    }
+    format!("{key}$")
+}
+fn build(raw: &Value) -> Result<Dictionary> {
+    let rows = raw["data"]
+        .as_array()
+        .ok_or_else(|| error(400, "请导入 EhTagTranslation 的 db.text.json 文件"))?;
+    let mut entries = Vec::new();
+    let mut index = HashMap::new();
+    let mut labels = HashMap::new();
+    for row in rows {
+        let Some(data) = row["data"].as_object() else {
+            continue;
+        };
+        if row["namespace"] == "rows" {
+            labels.extend(
+                data.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v["name"].as_str()?.trim().to_owned()))),
+            );
+            continue;
+        }
+        let Some(ns) = namespace(string(&row["namespace"])) else {
+            continue;
+        };
+        for (name, value) in data {
+            let translation = string(&value["name"]).trim();
+            if translation.is_empty()
+                || translation.encode_utf16().count() > 250
+                || name.is_empty()
+                || name.encode_utf16().count() > 200
+                || name.contains([':', '"', '$', '\r', '\n'])
+            {
+                continue;
+            }
+            let key = format!("{ns}:{name}");
+            let aliases: &[&str] = match key.as_str() {
+                "language:chinese" => &["中文", "漢語", "华语", "華語"],
+                "language:japanese" => &["日文", "日語"],
+                "language:english" => &["英文", "英語"],
+                _ => &[],
+            };
+            let mut names = vec![normalize(translation)];
+            for alias in aliases {
+                let alias = normalize(alias);
+                if !names.contains(&alias) {
+                    names.push(alias)
+                }
+            }
+            let entry = Entry {
+                namespace: ns,
+                name: name.clone(),
+                key: key.clone(),
+                translation: translation.into(),
+                names,
+            };
+            if let Some(i) = index.get(&key).copied() {
+                entries[i] = entry;
+            } else {
+                index.insert(key, entries.len());
+                entries.push(entry);
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(error(400, "词库中没有可用标签"));
+    }
+    let sha = string(&raw["head"]["sha"]);
+    Ok(Dictionary {
+        entries,
+        index,
+        labels,
+        revision: matches(r"(?i)^[a-f0-9]{7,64}$", sha).then(|| sha.to_owned()),
+    })
+}
+fn current(app: &App) -> Option<Arc<Dictionary>> {
+    app.dictionary.lock().unwrap().clone()
+}
+pub(super) fn load(dir: &Path) -> Option<Arc<Dictionary>> {
+    read(&dir.join("tags.json"), Value::Null)
+        .ok()
+        .and_then(|v| build(&v).ok())
+        .map(Arc::new)
+}
+fn summary(db: Option<Arc<Dictionary>>) -> Value {
+    json!({"count":db.as_ref().map_or(0,|db|db.entries.len()),"revision":db.as_ref().and_then(|db|db.revision.as_deref())})
+}
+async fn write(app: &App, raw: Value) -> Result<Value> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = Arc::new(build(&raw)?);
+        save(&app.dir.join("tags.json"), &raw)?;
+        *app.dictionary.lock().unwrap() = Some(db.clone());
+        Ok(summary(Some(db)))
+    })
+    .await
+    .map_err(|e| error(500, e.to_string()))?
+}
+pub(super) async fn install(app: &App, raw: Value) -> Result<Value> {
+    let _lock = app
+        .updating_tags
+        .try_lock()
+        .map_err(|_| error(409, "词库正在更新，请稍后重试"))?;
+    write(app, raw).await
+}
+pub(super) async fn download(app: &App) -> Result<Value> {
+    let _lock = app
+        .updating_tags
+        .try_lock()
+        .map_err(|_| error(409, "词库正在更新，请稍后重试"))?;
+    download_locked(app).await
+}
+async fn download_locked(app: &App) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?;
+    for source in [
+        "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json",
+        "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+    ] {
+        let Ok(reply) = client
+            .get(source)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        else {
+            continue;
+        };
+        let Ok(bytes) = eh::bounded(reply, LIMIT).await else {
+            continue;
+        };
+        if let Ok(raw) = serde_json::from_slice(&bytes) {
+            return write(app, raw).await;
+        }
+    }
+    Err(error(
+        502,
+        "无法从 GitHub 下载词库，可手动导入 db.text.json",
+    ))
+}
+pub(super) async fn available(app: &App) -> Option<Arc<Dictionary>> {
+    if let Some(db) = current(app) {
+        return Some(db);
+    }
+    let _lock = app.updating_tags.lock().await;
+    if current(app).is_none() && !app.tried_dictionary.swap(true, Ordering::Relaxed) {
+        let _ = download_locked(app).await;
+    }
+    current(app)
+}
+pub(super) async fn status(app: &App) -> Value {
+    summary(available(app).await)
+}
+fn unique<'a>(db: &'a Dictionary, s: &str) -> Option<&'a str> {
+    let normalized = normalize(s);
+    let (ns, name) = split(&normalized);
+    if s.contains(':') && ns.is_none() {
+        return None;
+    }
+    let mut hits = db
+        .entries
+        .iter()
+        .filter(|e| ns.is_none_or(|ns| e.namespace == ns) && e.names.iter().any(|v| v == name));
+    let hit = hits.next()?;
+    hits.next().is_none().then_some(hit.key.as_str())
+}
+pub(super) async fn resolve_key(app: &App, s: &str) -> Option<String> {
+    let key = canonical(s);
+    if !chinese(s) {
+        return key;
+    }
+    let db = available(app).await?;
+    key.filter(|k| db.index.contains_key(k))
+        .or_else(|| unique(&db, s).map(str::to_owned))
+}
+pub(super) async fn suggest(app: &App, s: &str) -> Value {
+    if s.trim().is_empty() || s.encode_utf16().count() > 200 {
+        return json!([]);
+    }
+    let Some(db) = available(app).await else {
+        return json!([]);
+    };
+    let term = normalize(s.replace('"', "").trim_end_matches('$'));
+    let (ns, name) = split(&term);
+    if s.contains(':') && ns.is_none() {
+        return json!([]);
+    }
+    let mut ranks: [Vec<&Entry>; 3] = Default::default();
+    for e in &db.entries {
+        if ns.is_some_and(|ns| e.namespace != ns) {
+            continue;
+        }
+        let names = || std::iter::once(e.name.as_str()).chain(e.names.iter().map(String::as_str));
+        let rank = if names().any(|v| v == name) {
+            0
+        } else if names().any(|v| v.starts_with(name)) {
+            1
+        } else if names().any(|v| v.contains(name)) {
+            2
+        } else {
+            continue;
+        };
+        if ranks[rank].len() < 12 {
+            ranks[rank].push(e)
+        }
+    }
+    json!(
+        ranks
+            .into_iter()
+            .flatten()
+            .take(12)
+            .map(|e| json!({"key":e.key,"translation":e.translation,"query":exact(&e.key)}))
+            .collect::<Vec<_>>()
+    )
+}
+pub(super) async fn resolve(app: &App, s: &str) -> String {
+    if !chinese(s) || s.encode_utf16().count() > 500 {
+        return s.into();
+    }
+    let Some(db) = available(app).await else {
+        return s.into();
+    };
+    Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
+        .unwrap()
+        .replace_all(s, |c: &regex::Captures<'_>| {
+            let term = &c[0];
+            let rest = term.trim_start_matches(['~', '-']);
+            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+            let name = bare.replace('"', "");
+            if !chinese(&name) {
+                return term.to_owned();
+            }
+            unique(&db, name.trim_end_matches('$'))
+                .map(|key| format!("{}{}", &term[..term.len() - bare.len()], exact(key)))
+                .unwrap_or_else(|| term.to_owned())
+        })
+        .into_owned()
+}
+fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> {
+    let key = format!("{}:{}", namespace(ns).unwrap_or(ns), normalize(name));
+    Some(&db.entries[*db.index.get(&key)?].translation)
+}
+pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
+    let Some(db) = current(app) else { return };
+    for group in gallery["tags"].as_array_mut().into_iter().flatten() {
+        let ns = string(&group["namespace"]).to_owned();
+        if let Some(label) = db.labels.get(&ns) {
+            group["translation"] = json!(label);
+        }
+        for tag in group["tags"].as_array_mut().into_iter().flatten() {
+            if let Some(label) = translation(&db, &ns, string(&tag["name"])) {
+                tag["translation"] = json!(label);
+            }
+        }
+    }
+}
+pub(super) fn translate_mine(app: &App, data: &mut Value) {
+    let db = current(app);
+    for tag in data["tags"].as_array_mut().into_iter().flatten() {
+        if let Some(key) = canonical(string(&tag["key"])) {
+            let (ns, name) = key.split_once(':').unwrap();
+            if let Some(label) = db.as_ref().and_then(|db| translation(db, ns, name)) {
+                tag["translation"] = json!(label);
+            }
+            tag["query"] = json!(exact(&key));
+        }
+    }
+}

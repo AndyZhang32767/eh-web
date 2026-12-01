@@ -1,7 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(all(windows, feature = "standalone"))]
-mod bundle;
 #[cfg(windows)]
 mod server;
 #[cfg(windows)]

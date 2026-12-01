@@ -8,6 +8,51 @@ function resolutionSelect() {
   return numericSelect([0, 780, 1280, 1600, 2400], (value) => value ? `${value} 像素宽` : '自动（站点分辨率）');
 }
 
+let appearanceWrite = Promise.resolve();
+let appearanceRevision = 0;
+
+function appearanceSettingsPanel() {
+  const status = h('p', { class: 'appearance-status muted', role: 'status' });
+  const alternate = [
+    ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
+    ['site', '跟随站点', 'EH 经典 / EX 经典', ['eh-classic', 'ex-classic']],
+  ];
+  const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
+  const choices = {};
+  const field = h('fieldset', { class: 'theme-options' }, h('legend', { class: 'sr-only' }, '选择主题'));
+  for (const [id, label, detail, previews] of options) {
+    const radio = h('input', { type: 'radio', name: 'appearance-theme', value: id, checked: appearance.preference === id });
+    choices[id] = radio;
+    const artwork = h('span', { class: 'theme-preview', 'data-mode': id, 'aria-hidden': 'true' },
+      previews.map((theme) => h('span', { class: 'theme-swatch', 'data-theme': theme },
+        h('span', { class: 'theme-swatch-card' }, h('span', { class: 'theme-swatch-accent' })))));
+    field.append(h('label', { class: 'theme-option' }, radio, artwork,
+      h('span', { class: 'theme-option-label' }, h('strong', {}, label), h('small', {}, detail))));
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      const revision = ++appearanceRevision;
+      appearance.setPreference(id);
+      status.classList.remove('error');
+      status.textContent = '正在保存主题…';
+      appearanceWrite = appearanceWrite.then(async () => {
+        if (revision !== appearanceRevision) return;
+        try {
+          const settings = await api('/admin/settings', { method: 'POST', body: { theme: id }, withSite: false });
+          appearance.confirm(settings.theme);
+          if (revision === appearanceRevision) status.textContent = '主题已保存。';
+        } catch (error) {
+          if (revision !== appearanceRevision) return;
+          appearance.setPreference(appearance.saved);
+          choices[appearance.saved].checked = true;
+          status.classList.add('error');
+          status.textContent = '主题保存失败：' + error.message;
+        }
+      });
+    });
+  }
+  return h('section', { class: 'panel', id: 'appearanceSettings' }, h('h2', {}, '外观'), field, status);
+}
+
 function readerSettingsPanel() {
   const preload = h('input', { type: 'number', min: 0, max: 100, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();

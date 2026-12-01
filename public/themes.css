@@ -1,0 +1,153 @@
+:root,
+[data-theme="modern-dark"] {
+  color-scheme: dark;
+  --bg: #191a1d;
+  --surface: #202125;
+  --panel: #25262a;
+  --panel2: #303136;
+  --control: #34353a;
+  --hover: #3c3e44;
+  --fg: #f0eff2;
+  --secondary-text: #bcbcc4;
+  --muted: var(--secondary-text);
+  --border: #44464e;
+  --outline: #7a7c88;
+  --theme-accent: #c1b5ed;
+  --error: #ffb4ac;
+  --error-surface: #421f21;
+  --warning: #ffd08a;
+  --success: #a4d8b6;
+  --shadow: #0008;
+}
+
+[data-theme="eh-classic"] {
+  color-scheme: light;
+  --bg: #e3e0d1;
+  --surface: #d3d0c2;
+  --panel: #edebdf;
+  --panel2: #d3d0c2;
+  --control: #edeadf;
+  --hover: #dad5c7;
+  --fg: #5c0d11;
+  --secondary-text: #796c60;
+  /* Deepen the original secondary color for text on the darker classic surfaces. */
+  --muted: #605247;
+  --border: #b5afa0;
+  --outline: #817465;
+  --theme-accent: #5c0d11;
+  --error: #971e24;
+  --error-surface: #f3d8d3;
+  --warning: #735006;
+  --success: #275b3b;
+  --shadow: #31231744;
+}
+
+[data-theme="ex-classic"] {
+  color-scheme: dark;
+  --bg: #34353b;
+  --surface: #363940;
+  --panel: #3c414b;
+  --panel2: #363940;
+  --control: #4f535b;
+  --hover: #43464e;
+  --fg: #f1f1f1;
+  --secondary-text: #aaaaaa;
+  --muted: #c9c9c9;
+  --border: #5a5e67;
+  --outline: #a4a6af;
+  --theme-accent: #e0578c;
+  --error: #ffbeb7;
+  --error-surface: #502a2d;
+  --warning: #ffda9e;
+  --success: #b1e4c2;
+  --shadow: #0008;
+}
+
+[data-theme="modern-light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #eceef1;
+  --panel: #fdfdfe;
+  --panel2: #e9ebef;
+  --control: #f6f7f9;
+  --hover: #e2e5eb;
+  --fg: #22242b;
+  --secondary-text: #545963;
+  --muted: var(--secondary-text);
+  --border: #cdd0d8;
+  --outline: #747985;
+  --theme-accent: #514474;
+  --error: #a32630;
+  --error-surface: #fce3e3;
+  --warning: #745006;
+  --success: #23613e;
+  --shadow: #242c4338;
+}
+
+[data-theme="oled-black"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #101010;
+  --panel: #151515;
+  --panel2: #1d1d1d;
+  --control: #232323;
+  --hover: #303030;
+  --fg: #e9e9e9;
+  --secondary-text: #b6b6b6;
+  --muted: var(--secondary-text);
+  --border: #323232;
+  --outline: #727272;
+  --theme-accent: #aebdce;
+  --error: #ffb4ab;
+  --error-surface: #361b20;
+  --warning: #edc58c;
+  --success: #a6d4b3;
+  --shadow: #000a;
+}
+
+:root[data-site="ex"] {
+  --site-accent: #e0578c;
+  --site-on-accent: #210c16;
+}
+
+:root,
+[data-theme] {
+  --accent: var(--site-accent, var(--theme-accent));
+  --on-accent: var(--site-on-accent, #1c1529);
+  --accent-ink: color-mix(in srgb, var(--accent) 46%, var(--fg));
+  --focus: var(--accent-ink);
+  --selected: color-mix(in srgb, var(--accent) 19%, var(--panel));
+  --disabled: color-mix(in srgb, var(--fg) 42%, var(--panel2));
+  --disabled-surface: color-mix(in srgb, var(--fg) 7%, var(--panel2));
+  --reader-chrome: color-mix(in srgb, var(--surface) 95%, transparent);
+  --scrim: #0009;
+  --media-scrim: #000b;
+  --on-media: #fff;
+  --category-light-ink: #fff;
+  --category-dark-ink: #251a12;
+  --category-doujinshi: #9e2720;
+  --category-manga: #db6c24;
+  --category-artistcg: #d38f1d;
+  --category-gamecg: #7fa582;
+  --category-western: #ab9f60;
+  --category-nonh: #5fa9cf;
+  --category-imageset: #325ca2;
+  --category-cosplay: #6a32a2;
+  --category-asianporn: #a23282;
+  --category-misc: #686868;
+  --category-private: #000;
+}
+
+[data-theme="eh-classic"], [data-theme="modern-light"] {
+  --on-accent: var(--site-on-accent, #fff);
+  --accent-ink: color-mix(in srgb, var(--accent) 28%, var(--fg));
+}
+
+[data-theme="ex-classic"] {
+  --on-accent: #210c16;
+}
+
+.theme-preview[data-mode="site"] .theme-swatch[data-theme="eh-classic"] {
+  --site-accent: initial;
+  --site-on-accent: initial;
+}
