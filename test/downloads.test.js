@@ -58,21 +58,24 @@ test('downloads transcode pages, resume and safely replace a task folder', async
     assert.equal(paused.completed, 1);
     assert.equal(paused.folder, 'Test_ Gallery (2)');
     const directory = path.join(root, paused.folder);
-    assert.equal((await sharp(path.join(directory, '1.jpeg')).metadata()).format, 'jpeg');
-    await assert.rejects(fs.stat(path.join(directory, '2.jpeg')), { code: 'ENOENT' });
+    assert.equal((await sharp(path.join(directory, '00000001.jpeg')).metadata()).format, 'jpeg');
+    await assert.rejects(fs.stat(path.join(directory, '00000002.jpeg')), { code: 'ENOENT' });
+    await fs.rename(path.join(directory, '00000001.jpeg'), path.join(directory, '1.jpeg'));
 
     downloads.change(id, 'resume');
     const failed = await waitFor(id, 'error');
     assert.equal(failed.completed, 2);
     assert.equal(counters[0], 1);
-    assert.equal((await sharp(path.join(directory, '2.jpeg')).metadata()).format, 'jpeg');
+    await fs.access(path.join(directory, '00000001.jpeg'));
+    await assert.rejects(fs.stat(path.join(directory, '1.jpeg')), { code: 'ENOENT' });
+    assert.equal((await sharp(path.join(directory, '00000002.jpeg')).metadata()).format, 'jpeg');
     await fs.writeFile(path.join(directory, 'old.txt'), 'replace with the task');
     failThird = false;
     downloads.change(id, 'restart');
     assert.equal((await waitFor(id, 'completed')).completed, 3);
     assert.equal(counters[0], 2);
     await assert.rejects(fs.stat(path.join(directory, 'old.txt')), { code: 'ENOENT' });
-    assert.equal((await sharp(path.join(directory, '3.jpeg')).metadata()).format, 'jpeg');
+    assert.equal((await sharp(path.join(directory, '00000003.jpeg')).metadata()).format, 'jpeg');
     assert.equal(await fs.readFile(path.join(preexisting, 'unrelated.txt'), 'utf8'), 'untouched');
     assert.equal(downloads.enqueue('eh', { gid: '1', token }).id, id);
 
@@ -105,7 +108,7 @@ test('downloads transcode pages, resume and safely replace a task folder', async
         return new Response(wide);
       };
       const job = downloads.enqueue('eh', { gid: ascending ? '3' : '4', token });
-      const secondFile = path.join(root, ascending ? 'Parallel' : 'Parallel (2)', '2.jpeg');
+      const secondFile = path.join(root, ascending ? 'Parallel' : 'Parallel (2)', '00000002.jpeg');
       try {
         await secondPage;
         if (ascending) await assert.rejects(fs.stat(secondFile), { code: 'ENOENT' });
@@ -133,6 +136,44 @@ test('downloads transcode pages, resume and safely replace a task folder', async
     const retry = downloads.enqueue('ex', { gid: '5', token });
     assert.equal((await waitFor(retry.id, 'completed')).completed, 1);
     assert.deepEqual(skips, [undefined, 'key1', 'key2']);
+
+    downloads.applySettings({ enabled: true, concurrency: 50, resolution: 0, ascending: true });
+    eh.gallery = async () => ({ title: 'Fifty pages', pages: 50, detailPageCount: 1,
+      thumbs: Array.from({ length: 50 }, (_, index) => ({ page: index + 1, ptoken: '1234567890' })) });
+    eh.imagePage = async (site, gid, ptoken, page) => ({ src: String(page) });
+    let reached;
+    let resume;
+    let concurrent = 0;
+    const fiftyFetches = new Promise((resolve) => { reached = resolve; });
+    const permitWrites = new Promise((resolve) => { resume = resolve; });
+    eh.fetchImage = async () => {
+      if (++concurrent === 50) reached();
+      await permitWrites;
+      return new Response(images[0]);
+    };
+    const fifty = downloads.enqueue('eh', { gid: '6', token });
+    try {
+      assert.equal(await Promise.race([fiftyFetches.then(() => true), delay(2000, false, { ref: false })]), true);
+      assert.throws(() => downloads.change(fifty.id, 'remove'), { status: 409 });
+    } finally { resume(); }
+    assert.equal((await waitFor(fifty.id, 'completed')).completed, 50);
+    const names = await fs.readdir(path.join(root, 'Fifty pages'));
+    assert.deepEqual(names.filter((name) => /^\d+\.jpeg$/.test(name)).sort(),
+      Array.from({ length: 50 }, (_, index) => `${String(index + 1).padStart(8, '0')}.jpeg`));
+    assert.equal(names.some((name) => name.startsWith('.partial-')), false);
+
+    const queued = downloads.enqueue('eh', { gid: '7', token });
+    assert.throws(() => downloads.change(queued.id, 'remove'), { status: 409 });
+    assert.deepEqual(downloads.change(fifty.id, 'remove'), { removed: 1 });
+    assert.equal(downloads.list().some(({ id }) => id === fifty.id), false);
+    const count = downloads.list().length;
+    assert.deepEqual(downloads.clearRecords(), { removed: count - 1 });
+    assert.deepEqual(downloads.list().map(({ id }) => id), [queued.id]);
+    downloads.change(queued.id, 'pause');
+    assert.deepEqual(downloads.clearRecords(), { removed: 1 });
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(process.env.EH_DATA_DIR, 'downloads.json'), 'utf8')), []);
+    assert.deepEqual(await fs.readdir(path.join(root, 'Fifty pages')), names);
+    assert.equal(await fs.readFile(path.join(replacement, 'private.txt'), 'utf8'), 'keep');
   } finally {
     releaseSecond();
     await fs.rm(scratch, { recursive: true, force: true });

@@ -334,6 +334,14 @@ function sprite(s, box = { w: 100, h: 142 }) {
 
 // ---------- gallery view ----------
 
+const galleryRoute = /^#\/(?:g|read)\//;
+let galleryOrigin = history.state?.ehGalleryOrigin;
+let returnScroll;
+
+function backIcon(href, label, onclick) {
+  return h('a', { href, class: 'icon-button gallery-back', title: label, 'aria-label': label, onclick }, h('span', { 'aria-hidden': 'true' }));
+}
+
 function tagSearch(ns, name) {
   const q = name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
   return '#/list?' + new URLSearchParams({ type: 'home', search: q });
@@ -341,12 +349,16 @@ function tagSearch(ns, name) {
 
 async function viewGallery(gid, token, params, version = routeVersion) {
   const p = Math.max(0, Number(params.get('p')) || 0);
-  $main.replaceChildren(loading());
+  const from = galleryOrigin || { hash: '#/list?type=home', y: 0 };
+  const back = backIcon(from.hash, '返回', (event) => {
+    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) returnScroll = from;
+  });
+  $main.replaceChildren(back, loading());
   let g;
   try {
     g = await fetchDetailPage(gid, token, p);
   } catch (e) {
-    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewGallery(gid, token, params)));
+    if (version === routeVersion) $main.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params)));
     return;
   }
   if (version !== routeVersion) return;
@@ -387,7 +399,7 @@ async function viewGallery(gid, token, params, version = routeVersion) {
       h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
       h('p', {}, c.text))));
 
-  $main.replaceChildren(
+  $main.replaceChildren(back,
     h('div', { class: 'gallery-head' },
       g.cover ? h('img', { class: 'cover', src: img(g.cover), alt: '封面' }) : null,
       h('div', { class: 'info' },
@@ -546,7 +558,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
     document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
   });
   const bar = h('div', { class: 'reader-bar' },
-    h('a', { href: `#/g/${gid}/${token}` }, h('button', { type: 'button', tabindex: '-1' }, '‹ 返回')),
+    backIcon(`#/g/${gid}/${token}`, '返回画廊'),
     h('span', { class: 'title', title: info.title }, info.title),
     counter, jump, width, downloadButton(gid, token, info.title));
 
@@ -987,11 +999,21 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
   route();
 }));
 
-window.addEventListener('hashchange', () => {
+window.addEventListener('hashchange', async (event) => {
   if (!appAuthed) return;
+  const previous = new URL(event.oldURL).hash;
+  const destination = location.hash || '#/';
+  if (galleryRoute.test(destination)) {
+    galleryOrigin = history.state?.ehGalleryOrigin || (galleryRoute.test(previous) ? galleryOrigin : { hash: previous || '#/', y: window.scrollY });
+    if (galleryOrigin && !history.state?.ehGalleryOrigin) history.replaceState({ ...history.state, ehGalleryOrigin: galleryOrigin }, '');
+  } else galleryOrigin = undefined;
+  const scroll = returnScroll?.hash === destination ? returnScroll.y : 0;
+  returnScroll = undefined;
   if (!location.hash.startsWith('#/read/')) window.scrollTo(0, 0);
-  route();
+  const rendered = route();
   $main.focus({ preventScroll: true });
+  await rendered;
+  if (scroll && location.hash === destination) window.scrollTo(0, scroll);
 });
 
 (async function init() {

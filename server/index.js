@@ -129,7 +129,7 @@ app.post('/api/admin/downloads', wrap(async (req, res) => {
   if (!remote.canManage(req)) return res.status(403).json({ error: '请在服务所在电脑设置下载位置' });
   const { directory, ...patch } = req.body || {};
   const { enabled, concurrency, resolution, ascending } = { ...config.load().downloads, ...patch };
-  if (typeof enabled !== 'boolean' || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16 ||
+  if (typeof enabled !== 'boolean' || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 50 ||
       !RESOLUTIONS.includes(resolution) || typeof ascending !== 'boolean') {
     return res.status(400).json({ error: '下载设置无效' });
   }
@@ -149,6 +149,7 @@ app.post('/api/admin/reader-settings', (req, res) => {
 
 app.get('/api/downloads', wrap(async (req, res) => res.json(downloads.list())));
 app.post('/api/downloads', wrap(async (req, res) => res.status(202).json(downloads.enqueue(site(req), req.body || {}))));
+app.post('/api/downloads/clear', wrap(async (req, res) => res.json(downloads.clearRecords())));
 app.post('/api/downloads/:id', wrap(async (req, res) => res.json(downloads.change(req.params.id, req.body?.action))));
 
 app.post('/api/admin/settings', (req, res) => {

@@ -89,6 +89,9 @@ main:focus { outline: none; }
 
 .pager { display: flex; justify-content: center; gap: 12px; margin: 20px 0; }
 
+.gallery-back { --icon: url('icons/arrow_back.svg'); height: 44px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.gallery-back:hover { border-color: var(--accent); }
+.reader-bar .gallery-back { margin-bottom: 0; }
 .gallery-head { display: flex; gap: 20px; flex-wrap: wrap; }
 .gallery-head .cover { width: 240px; max-width: 100%; border-radius: var(--radius); background: var(--panel2); }
 .gallery-head .info { flex: 1; min-width: 280px; }

@@ -22,13 +22,13 @@ function downloadSettingsPanel(onSave) {
   const input = h('input', { name: 'directory', spellcheck: 'false', placeholder: '例如 D:\\EH Downloads' });
   const enabled = h('input', { type: 'checkbox' });
   const ascending = h('input', { type: 'checkbox' });
-  const concurrency = h('input', { type: 'number', min: 1, max: 16, step: 1, inputmode: 'numeric', required: true });
+  const concurrency = h('input', { type: 'number', min: 1, max: 50, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();
   const submit = h('button', { type: 'submit', class: 'primary' }, '保存下载设置');
   const choose = h('button', { type: 'button', hidden: !window.ipc?.postMessage, onclick: () => window.ipc.postMessage('pick-download-directory') }, '选择文件夹');
   const form = h('form', { class: 'form', hidden: true },
     h('label', { class: 'checkbox-label' }, enabled, '启用下载'), h('label', {}, '下载位置', input),
-    h('label', {}, '并发下载数量（1–16 张）', concurrency), h('label', {}, '下载图片解析度', resolution),
+    h('label', {}, '并发下载数量（1–50 张）', concurrency), h('label', {}, '下载图片解析度', resolution),
     h('label', { class: 'checkbox-label' }, ascending, '以升序下载'), h('div', { class: 'row' }, choose, submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -68,11 +68,15 @@ function viewDownloads() {
   const availability = h('p', { class: 'muted', hidden: true }, '下载功能已停用。');
   const options = h('details', { class: 'download-options', hidden: true }, h('summary', {}, '下载设置'));
   const message = h('p', { class: 'error', role: 'alert' });
+  const clear = h('button', { type: 'button', disabled: true, onclick: clearRecords }, '清除下载记录');
+  const canRemove = (job) => ['completed', 'paused', 'error'].includes(job.status);
   const busy = new Set();
+  let clearing = false;
   let snapshot;
   let request = 0;
   let timer;
-  const panel = h('section', { class: 'panel feature-panel' }, h('h1', {}, '下载管理'),
+  const panel = h('section', { class: 'panel feature-panel' },
+    h('div', { class: 'tag-actions' }, h('h1', {}, '下载管理'), clear),
     options, availability, message, contents);
   $main.replaceChildren(panel);
 
@@ -88,6 +92,7 @@ function viewDownloads() {
         options.hidden = false;
       }
       availability.hidden = settings.enabled;
+      clear.disabled = clearing || !jobs.some(canRemove);
       const next = JSON.stringify([jobs, settings.enabled]);
       if (next !== snapshot) {
         contents.replaceChildren(jobs.length ? h('ul', { class: 'download-list' }, jobs.map((job) => renderJob(job, settings.enabled)))
@@ -95,15 +100,28 @@ function viewDownloads() {
         snapshot = next;
       }
     } catch (e) {
-      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); snapshot = undefined; }
+      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); clear.disabled = true; snapshot = undefined; }
     } finally {
       if (version === routeVersion && request === serial) timer = setTimeout(refresh, 1500);
     }
   }
 
+  async function clearRecords() {
+    if (clearing || !confirm('清除已完成、已暂停和失败的下载记录？已下载的图片会保留。')) return;
+    clearing = true;
+    clear.disabled = true;
+    message.textContent = '';
+    try {
+      const { removed } = await api('/downloads/clear', { method: 'POST', body: {}, withSite: false });
+      toast(`已清除 ${removed} 条下载记录`);
+    } catch (e) { message.textContent = e.message; }
+    finally { clearing = false; void refresh(); }
+  }
+
   async function change(job, action, button) {
     if (busy.has(job.id)) return;
     if (action === 'restart' && !confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`)) return;
+    if (action === 'remove' && !confirm(`删除「${job.title}」的下载记录？已下载的图片会保留。`)) return;
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';
@@ -113,9 +131,10 @@ function viewDownloads() {
   }
 
   function renderJob(job, enabled) {
-    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && name !== 'pause', onclick: (event) => change(job, name, event.currentTarget) }, label);
+    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && ['resume', 'restart'].includes(name), onclick: (event) => change(job, name, event.currentTarget) }, label);
     const actions = ['queued', 'downloading'].includes(job.status) ? [action('pause', '暂停')]
       : ['paused', 'error'].includes(job.status) ? [action('resume', '继续下载'), action('restart', '重新下载')] : [];
+    if (canRemove(job)) actions.push(action('remove', '删除记录'));
     return h('li', { class: 'download-job' },
       h('div', { class: 'history-info' },
         h('a', { href: `#/g/${job.gid}/${job.token}`, onclick() {

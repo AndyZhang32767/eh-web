@@ -4,7 +4,7 @@ const storage = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const { jpeg } = require('./images');
+const { stageJpeg } = require('./images');
 const config = require('./config');
 const eh = require('./eh');
 
@@ -15,9 +15,9 @@ let jobs;
 let worker = false;
 let active;
 
-function save() {
+function save(value = jobs) {
   storage.mkdirSync(config.DATA_DIR, { recursive: true });
-  storage.writeFileSync(DB + '.tmp', JSON.stringify(jobs), { mode: 0o600 });
+  storage.writeFileSync(DB + '.tmp', JSON.stringify(value), { mode: 0o600 });
   storage.renameSync(DB + '.tmp', DB);
 }
 
@@ -46,6 +46,24 @@ function publicJob({ id, site, gid, token, title, folder, total, completed, stat
 
 function list() {
   return load().map(publicJob).reverse();
+}
+
+const canRemove = (job) => ['completed', 'paused', 'error'].includes(job.status);
+
+function clearRecords(id) {
+  const current = load();
+  if (id !== undefined) {
+    const job = current.find((entry) => entry.id === id);
+    if (!job) throw failure(404, '找不到下载任务');
+    if (!canRemove(job)) throw failure(409, '请先暂停或等待下载完成');
+  }
+  const remaining = current.filter((job) => !canRemove(job) || (id !== undefined && job.id !== id));
+  const removed = current.length - remaining.length;
+  if (removed) {
+    save(remaining);
+    jobs = remaining;
+  }
+  return { removed };
 }
 
 async function setDirectory(value) {
@@ -86,6 +104,7 @@ function enqueue(site, { gid, token, title } = {}) {
 }
 
 function change(id, action) {
+  if (action === 'remove') return clearRecords(id);
   const job = load().find((entry) => entry.id === id);
   if (!job) throw failure(404, '找不到下载任务');
   if (action === 'pause' && ['queued', 'downloading'].includes(job.status)) {
@@ -165,7 +184,7 @@ async function prepareFolder(job, root) {
   return directory;
 }
 
-async function downloadPage(job, ptoken, page, resolution) {
+async function downloadPage(job, root, ptoken, page, resolution, temporary) {
   let skip;
   let lastError;
   const triedKeys = new Set();
@@ -179,10 +198,13 @@ async function downloadPage(job, ptoken, page, resolution) {
       if (skip) triedKeys.add(skip);
       phase = '图片节点';
       if (/(?:^|[/-])509\.(?:gif|png|jpe?g)(?:\?|$)/i.test(info.src)) throw failure(509, '站点图片配额不足');
-      return await jpeg(await eh.fetchImage(info.src, { referer: info.referer, timeout: 30_000 }), resolution);
+      if (!await ownedFolder(root, job.folder, job.id)) throw failure(409, '下载文件夹已移动');
+      if (job.status !== 'downloading') return null;
+      await stageJpeg(await eh.fetchImage(info.src, { referer: info.referer, timeout: 30_000 }), resolution, temporary);
+      return temporary;
     } catch (e) {
       lastError = e;
-      if ([429, 509].includes(e.status) || (phase === '画廊页面' && [401, 403, 404].includes(e.status))) break;
+      if ([409, 429, 509].includes(e.status) || (phase === '画廊页面' && [401, 403, 404].includes(e.status))) break;
       if (attempt < 4 && job.status === 'downloading') await delay(300 * (attempt + 1));
     }
   }
@@ -191,16 +213,18 @@ async function downloadPage(job, ptoken, page, resolution) {
   throw failure(lastError.status || 502, `第 ${page} 页 · ${phase}：${lastError.message}${code ? ` (${code})` : ''}`);
 }
 
-async function writePage(job, root, directory, file, output) {
+async function writePage(job, root, file, output) {
   if (!output || job.status !== 'downloading') return;
   if (!await ownedFolder(root, job.folder, job.id)) throw failure(409, '下载文件夹已移动');
   if (job.status !== 'downloading') return;
-  const temp = path.join(directory, `.partial-${randomUUID()}`);
-  try {
-    await fs.writeFile(temp, output, { flag: 'wx' });
-    await fs.rename(temp, file);
-  } finally { await fs.unlink(temp).catch(() => {}); }
+  await fs.rename(output, file);
   update(job, { completed: job.completed + 1 });
+}
+
+async function hasPage(file, page) {
+  const entry = await fs.lstat(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+  if (entry && (!entry.isFile() || entry.size === 0)) throw failure(409, `第 ${page} 页的本地文件异常`);
+  return !!entry;
 }
 
 async function run(job) {
@@ -217,15 +241,25 @@ async function run(job) {
   let index = 0;
   for (let page = 1; page <= gallery.pages; page++) {
     if (job.status !== 'downloading') return;
-    const file = path.join(directory, `${page}.jpeg`);
-    const existing = await fs.lstat(file).catch((e) => { if (e.code !== 'ENOENT') throw e; });
-    if (existing && (!existing.isFile() || existing.size === 0)) throw failure(409, `第 ${page} 页的本地文件异常`);
-    if (existing) completed++;
-    else pending.push({ page, file });
+    const file = path.join(directory, `${String(page).padStart(8, '0')}.jpeg`);
+    if (await hasPage(file, page)) {
+      completed++;
+      continue;
+    }
+    const legacy = path.join(directory, `${page}.jpeg`);
+    if (legacy !== file && await hasPage(legacy, page)) {
+      if (!await ownedFolder(root, job.folder, job.id)) throw failure(409, '下载文件夹已移动');
+      await fs.rename(legacy, file);
+      completed++;
+      continue;
+    }
+    pending.push({ page, file });
   }
   update(job, { completed });
   for (let first = 0; first < pending.length && job.status === 'downloading'; first += concurrency) {
-    const batch = pending.slice(first, first + concurrency);
+    const batch = pending.slice(first, first + concurrency).map((item, i) => ({
+      ...item, temporary: path.join(directory, `.partial-${randomUUID()}-${i}.jpeg`),
+    }));
     for (const { page } of batch) {
       while (!tokens.has(page) && index + 1 < gallery.detailPageCount) {
         const detail = await eh.gallery(job.site, job.gid, job.token, ++index);
@@ -235,25 +269,23 @@ async function run(job) {
       if (!tokens.has(page)) throw failure(502, `找不到第 ${page} 页`);
     }
     if (job.status !== 'downloading') return;
-    const fetchPage = ({ page }) => downloadPage(job, tokens.get(page), page, resolution);
-    if (ascending) {
-      const results = batch.map(async (item) => {
-        try { return { image: await fetchPage(item) }; } catch (error) { return { error }; }
-      });
+    const results = batch.map(async ({ page, file, temporary }) => {
       try {
-        for (const [i, pendingResult] of results.entries()) {
-          const result = await pendingResult;
-          if (job.status !== 'downloading') return;
-          if (result.error) throw result.error;
-          await writePage(job, root, directory, batch[i].file, result.image);
-        }
-      } finally { await Promise.all(results); }
-    } else {
-      const results = await Promise.allSettled(batch.map(async (item) => {
-        await writePage(job, root, directory, item.file, await fetchPage(item));
-      }));
-      const failed = results.find((result) => result.status === 'rejected');
-      if (failed) throw failed.reason;
+        const output = await downloadPage(job, root, tokens.get(page), page, resolution, temporary);
+        if (!ascending && output) await writePage(job, root, file, output);
+        return { output };
+      } catch (error) { return { error }; }
+    });
+    try {
+      for (const [i, pendingResult] of results.entries()) {
+        const result = await pendingResult;
+        if (job.status !== 'downloading') return;
+        if (result.error) throw result.error;
+        if (ascending) await writePage(job, root, batch[i].file, result.output);
+      }
+    } finally {
+      await Promise.all(results);
+      await Promise.all(batch.map(({ temporary }) => fs.unlink(temporary).catch(() => {})));
     }
   }
   if (job.status === 'downloading') update(job, { status: 'completed' });
@@ -278,4 +310,4 @@ function schedule() {
   });
 }
 
-module.exports = { list, enqueue, change, setDirectory, applySettings, schedule };
+module.exports = { list, enqueue, change, clearRecords, setDirectory, applySettings, schedule };
