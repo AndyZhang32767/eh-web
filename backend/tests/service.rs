@@ -229,6 +229,124 @@ async fn existing_data_auth_and_admin_routes() {
         .await
         .unwrap();
     assert_eq!(entries, json!([]));
+    let hist_settings: Value = get("/api/admin/history-settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hist_settings["searchLimit"], 10);
+    assert!(
+        post("/api/search-history?site=eh", json!({"query":"中文"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        post("/api/search-history?site=ex", json!({"query":"language:japanese$"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let ex_search: Value = get("/api/search-history?site=ex")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ex_search.as_array().unwrap().len(), 2);
+    assert_eq!(ex_search[0]["query"], "language:japanese$");
+    assert_eq!(ex_search[0]["labels"], json!([{"term":"language:japanese$","label":"日语"}]));
+    assert_eq!(ex_search[1]["query"], "language:chinese$");
+    assert_eq!(ex_search[1]["labels"], json!([{"term":"language:chinese$","label":"中文"}]));
+    let nh_empty: Value = get("/api/search-history?site=nh")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nh_empty, json!([]));
+    assert!(
+        post("/api/search-history?site=nh", json!({"query":"tag:chinese"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let nh_search: Value = get("/api/search-history?site=nh")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nh_search.as_array().unwrap().len(), 1);
+    assert_eq!(nh_search[0]["query"], "tag:chinese");
+    assert_eq!(
+        post("/api/admin/history-settings", json!({"searchLimit":0}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        post("/api/admin/history-settings", json!({"searchLimit":11}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(
+        post("/api/admin/history-settings", json!({"searchLimit":1}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let ex_trimmed: Value = get("/api/search-history?site=eh")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ex_trimmed.as_array().unwrap().len(), 1);
+    assert_eq!(ex_trimmed[0]["query"], "language:japanese$");
+    assert!(
+        post("/api/search-history/clear", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let cleared_eh: Value = get("/api/search-history?site=eh")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cleared_nh: Value = get("/api/search-history?site=nh")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared_eh, json!([]));
+    assert_eq!(cleared_nh, json!([]));
     let update = post(
         "/api/admin/reader-settings",
         json!({"preload":4,"resolution":780}),

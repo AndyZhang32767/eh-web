@@ -1298,6 +1298,86 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 
 .suggestions small { color: var(--muted); }
 
+.suggestions-head {
+  padding: 6px 16px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.suggestions-empty {
+  padding: 10px 16px;
+  font-size: 13px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.suggestions li.suggestion-history-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.suggestions button.suggestion-history-btn {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  justify-content: flex-start;
+  padding: 7px 8px 7px 16px;
+}
+
+.suggestion-history-terms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.history-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--shape-full);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  border: 1px solid color-mix(in srgb, var(--primary) 26%, transparent);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.history-text {
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.suggestions button.suggestion-remove {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  margin-right: 10px;
+  padding: 0;
+  border-radius: var(--shape-full);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+
+.suggestions button.suggestion-remove::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.suggestions button.suggestion-remove:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
 .mytag-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .mytag-list { margin-top: 12px; }
 .mytag-list li { display: flex; align-items: center; gap: 12px; padding-block: 10px; border-top: 1px solid var(--outline-variant); }

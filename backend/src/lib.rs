@@ -117,6 +117,7 @@ struct StateData {
     client: Mutex<Option<(String, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
     history: Mutex<Value>,
+    search_history: Mutex<Value>,
     queue: tokio::sync::Notify,
     image_decoders: Arc<tokio::sync::Semaphore>,
     dictionary: Mutex<Option<Arc<tags::Dictionary>>>,
@@ -553,6 +554,10 @@ async fn handle(
         (&Method::GET, ["history"]) => history::entries(app, &query),
         (&Method::POST, ["history"]) => history::store(app, &body)?,
         (&Method::POST, ["history", "remove"]) => history::remove(app, &body)?,
+        (&Method::GET, ["search-history"]) => history::search_entries(app, site),
+        (&Method::POST, ["search-history"]) => history::store_search(app, site, &body)?,
+        (&Method::POST, ["search-history", "remove"]) => history::remove_search(app, site, &body)?,
+        (&Method::POST, ["search-history", "clear"]) => history::clear_search(app)?,
         (&Method::GET, ["admin", "history-settings"]) => history::settings(app),
         (&Method::POST, ["admin", "history-settings"]) => history::set_limit(app, &body)?,
         (&Method::POST, ["admin", "reader-settings"]) => {
@@ -717,6 +722,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     let history = history::load(&data_dir)?;
+    let search_history = history::load_search(&data_dir)?;
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(cfg),
@@ -724,6 +730,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         client: Mutex::default(),
         jobs: Mutex::new(jobs),
         history: Mutex::new(history),
+        search_history: Mutex::new(search_history),
         queue: tokio::sync::Notify::new(),
         image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
         dictionary: Mutex::new(dictionary),

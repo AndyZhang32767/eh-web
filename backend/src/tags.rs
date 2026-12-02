@@ -236,6 +236,25 @@ fn unique<'a>(db: &'a Dictionary, s: &str) -> Option<&'a str> {
     let hit = hits.next()?;
     hits.next().is_none().then_some(hit.key.as_str())
 }
+fn builtin_languages() -> &'static Dictionary {
+    static LANGUAGES: std::sync::OnceLock<Dictionary> = std::sync::OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        build(&json!({"data":[{"namespace":"language","data":{
+            "chinese":{"name":"中文"},
+            "english":{"name":"英语"},
+            "japanese":{"name":"日语"}
+        }}]}))
+        .expect("valid built-in language tags")
+    })
+}
+fn resolve_unique<'a>(db: Option<&'a Dictionary>, s: &str) -> Option<&'a str> {
+    db.and_then(|db| unique(db, s))
+        .or_else(|| unique(builtin_languages(), s))
+}
+fn lookup_translation<'a>(db: Option<&'a Dictionary>, ns: &str, name: &str) -> Option<&'a str> {
+    db.and_then(|db| translation(db, ns, name))
+        .or_else(|| translation(builtin_languages(), ns, name))
+}
 pub(super) async fn resolve_key(app: &App, s: &str) -> Option<String> {
     let key = canonical(s);
     if !chinese(s) {
@@ -251,18 +270,8 @@ pub(super) fn suggest(app: &App, s: &str) -> Value {
     }
     // The app loads the full dictionary in the background. Keep common language
     // suggestions available while that network request is pending or offline.
-    static LANGUAGES: std::sync::OnceLock<Dictionary> = std::sync::OnceLock::new();
     let db = current(app);
-    let db = db.as_deref().unwrap_or_else(|| {
-        LANGUAGES.get_or_init(|| {
-            build(&json!({"data":[{"namespace":"language","data":{
-                "chinese":{"name":"中文"},
-                "english":{"name":"英语"},
-                "japanese":{"name":"日语"}
-            }}]}))
-            .expect("valid built-in language tags")
-        })
-    });
+    let db = db.as_deref().unwrap_or(builtin_languages());
     let term = normalize(s.replace('"', "").trim_end_matches('$'));
     let (ns, name) = split(&term);
     if s.contains(':') && ns.is_none() {
@@ -296,13 +305,7 @@ pub(super) fn suggest(app: &App, s: &str) -> Value {
             .collect::<Vec<_>>()
     )
 }
-pub(super) async fn resolve(app: &App, s: &str) -> String {
-    if !chinese(s) || s.encode_utf16().count() > 500 {
-        return s.into();
-    }
-    let Some(db) = available(app).await else {
-        return s.into();
-    };
+fn resolve_with_db(db: Option<&Dictionary>, s: &str) -> String {
     Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
         .unwrap()
         .replace_all(s, |c: &regex::Captures<'_>| {
@@ -313,11 +316,27 @@ pub(super) async fn resolve(app: &App, s: &str) -> String {
             if !chinese(&name) {
                 return term.to_owned();
             }
-            unique(&db, name.trim_end_matches('$'))
+            resolve_unique(db, name.trim_end_matches('$'))
                 .map(|key| format!("{}{}", &term[..term.len() - bare.len()], exact(key)))
                 .unwrap_or_else(|| term.to_owned())
         })
         .into_owned()
+}
+pub(super) async fn resolve(app: &App, s: &str) -> String {
+    if !chinese(s) || s.encode_utf16().count() > 500 {
+        return s.into();
+    }
+    let Some(db) = available(app).await else {
+        return s.into();
+    };
+    resolve_with_db(Some(&db), s)
+}
+pub(super) fn resolve_local(app: &App, s: &str) -> String {
+    if !chinese(s) || s.encode_utf16().count() > 500 {
+        return s.into();
+    }
+    let db = current(app);
+    resolve_with_db(db.as_deref(), s)
 }
 fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> {
     let key = format!("{}:{}", namespace(ns).unwrap_or(ns), normalize(name));
@@ -340,18 +359,68 @@ pub(super) fn search_labels(app: &App, query: &str) -> Value {
             let captures = exact.captures(bare)?;
             let ns = namespace(&normalize(&captures[1]))?;
             let name = normalize(captures.get(2).or_else(|| captures.get(3))?.as_str());
-            let label = db.as_deref().and_then(|db| translation(db, ns, &name)).or(
-                match (ns, name.as_str()) {
-                    ("language", "chinese") => Some("中文"),
-                    ("language", "english") => Some("英语"),
-                    ("language", "japanese") => Some("日语"),
-                    _ => None,
-                },
-            )?;
+            let label = lookup_translation(db.as_deref(), ns, &name)?;
             Some(json!({"term":term,"label":format!("{}{label}", &term[..term.len()-bare.len()])}))
         })
         .collect();
     json!(labels)
+}
+
+fn history_labels_with_db(db: Option<&Dictionary>, query: &str) -> Value {
+    if query.encode_utf16().count() > 500 {
+        return json!([]);
+    }
+    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let labels: Vec<_> = terms
+        .find_iter(query)
+        .filter_map(|found| {
+            let term = found.as_str();
+            let rest = term.trim_start_matches(['~', '-']);
+            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+            let prefix = &term[..term.len() - bare.len()];
+            let label = match bare.split_once(':') {
+                Some((raw_ns, raw_val)) if !raw_ns.is_empty() && !raw_ns.contains('"') => {
+                    let norm_ns = normalize(raw_ns);
+                    let val = normalize(raw_val.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        return None;
+                    }
+                    if let Some(ns) = namespace(&norm_ns) {
+                        lookup_translation(db, ns, &val).or_else(|| {
+                            if !chinese(&val) {
+                                return None;
+                            }
+                            let key = resolve_unique(db, &format!("{ns}:{val}"))?;
+                            let (k_ns, k_name) = key.split_once(':')?;
+                            lookup_translation(db, k_ns, k_name)
+                        })?
+                    } else if norm_ns == "tag" || norm_ns == "tags" {
+                        let d = db?;
+                        let ns = find_nh_tag_namespace(d, &val)?;
+                        translation(d, ns, &val)?
+                    } else {
+                        return None;
+                    }
+                }
+                _ => {
+                    let val = normalize(bare.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() || !chinese(&val) {
+                        return None;
+                    }
+                    let key = resolve_unique(db, &val)?;
+                    let (ns, name) = key.split_once(':')?;
+                    lookup_translation(db, ns, name)?
+                }
+            };
+            Some(json!({"term":term,"label":format!("{prefix}{label}")}))
+        })
+        .collect();
+    json!(labels)
+}
+
+pub(super) fn history_labels(app: &App, query: &str) -> Value {
+    let db = current(app);
+    history_labels_with_db(db.as_deref(), query)
 }
 pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
     let Some(db) = current(app) else { return };
@@ -681,5 +750,26 @@ mod tests {
         assert_eq!(res["query"], "female:schoolgirl$ -artist:baret$");
         assert_eq!(res["mapped"], true);
         assert_eq!(res["dropped"], json!(["uploader:alice", "reclass:misc$"]));
+    }
+
+    #[test]
+    fn resolve_local_and_history_labels_cover_eh_and_nh() {
+        let db = sample_db();
+        assert_eq!(resolve_with_db(None, "中文 -日语"), "language:chinese$ -language:japanese$");
+        assert_eq!(resolve_with_db(Some(&db), "女学生"), "female:schoolgirl$");
+
+        assert_eq!(
+            history_labels_with_db(
+                Some(&db),
+                r#"language:chinese$ -f:"big breasts$" female:schoolgirl ~tag:schoolgirl 中文 title:unknown"#
+            ),
+            json!([
+                {"term":"language:chinese$","label":"中文"},
+                {"term":"-f:\"big breasts$\"","label":"-巨乳"},
+                {"term":"female:schoolgirl","label":"女学生"},
+                {"term":"~tag:schoolgirl","label":"~女学生"},
+                {"term":"中文","label":"中文"}
+            ])
+        );
     }
 }

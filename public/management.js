@@ -79,23 +79,46 @@ function readerSettingsPanel() {
 
 function historySettingsPanel() {
   const limit = h('input', { type: 'number', min: 0, max: 2000, step: 1, inputmode: 'numeric', required: true });
+  const searchLimit = h('input', { type: 'number', min: 1, max: 10, step: 1, inputmode: 'numeric', required: true });
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存历史设置');
+  const clearSearchBtn = h('button', { type: 'button' }, '清除搜索记录');
   const status = h('p', { class: 'muted', role: 'status' });
   const form = h('form', { class: 'form' },
-    h('label', {}, '保留条数（0–2000，0 为关闭并清空）', limit), status, save);
+    h('label', {}, '浏览记录（0–2000，0 为关闭并清空）', limit),
+    h('label', {}, '搜索记录（1–10 条）', searchLimit),
+    status,
+    h('div', { class: 'row' }, save, clearSearchBtn));
   let savedLimit;
+  let savedSearchLimit;
   api('/admin/history-settings', { withSite: false }).then(data => {
     savedLimit = limit.value = data.limit;
+    savedSearchLimit = searchLimit.value = data.searchLimit ?? 10;
     save.disabled = false;
   }, error => { status.textContent = error.message; });
+  clearSearchBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('确定清除 EH/EX 与 Nhentai 的全部搜索记录？', { title: '清除搜索记录', confirmText: '清除', danger: true })) return;
+    clearSearchBtn.disabled = true;
+    try {
+      await api('/search-history/clear', { method: 'POST', body: {}, withSite: false });
+      status.textContent = '已清除全部搜索记录。';
+      toast('已清除全部搜索记录');
+    } catch (error) {
+      status.textContent = '清除失败：' + error.message;
+    } finally {
+      clearSearchBtn.disabled = false;
+    }
+  });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const next = Number(limit.value);
-    if (next < savedLimit && !await m3Confirm('减少保留条数会删除超出上限的旧记录。确定保存？', { title: '修改历史上限', confirmText: '保存', danger: true })) return;
+    const nextSearch = Number(searchLimit.value);
+    if ((next < savedLimit || nextSearch < savedSearchLimit)
+        && !await m3Confirm('减少保留条数会删除超出上限的旧记录。确定保存？', { title: '修改历史上限', confirmText: '保存', danger: true })) return;
     save.disabled = true;
     try {
-      const data = await api('/admin/history-settings', { method: 'POST', body: { limit: next }, withSite: false });
+      const data = await api('/admin/history-settings', { method: 'POST', body: { limit: next, searchLimit: nextSearch }, withSite: false });
       savedLimit = limit.value = data.limit;
+      savedSearchLimit = searchLimit.value = data.searchLimit ?? nextSearch;
       status.textContent = '历史设置已保存。';
     } catch (error) { status.textContent = '保存失败：' + error.message; }
     finally { save.disabled = false; }

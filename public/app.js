@@ -466,6 +466,10 @@ async function viewList(params, version = routeVersion) {
   else searchTokens.set(search || (params.get('tag') || ''));
   searchNavigation = undefined;
   searchDirty = false;
+  if (!params.has('next') && !params.has('prev')) {
+    const recordQuery = (search || params.get('tag') || '').trim();
+    if (recordQuery) saveSearchHistory(recordQuery);
+  }
 
   const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
@@ -662,9 +666,28 @@ function backIcon(href, label, onclick) {
   return h('a', { href, class: 'icon-button gallery-back', title: label, 'aria-label': label, onclick }, h('span', { 'aria-hidden': 'true' }));
 }
 
+function tagSearchQuery(ns, name) {
+  return name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
+}
+
 function tagSearch(ns, name) {
-  const q = name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
-  return '#/list?' + new URLSearchParams({ type: 'home', search: q });
+  return '#/list?' + new URLSearchParams({ type: 'home', search: tagSearchQuery(ns, name) });
+}
+
+let pendingSearchSave = Promise.resolve();
+let lastSavedSearch = { key: '', ts: 0 };
+
+function saveSearchHistory(query) {
+  const trimmed = String(query || '').trim();
+  if (!trimmed) return;
+  const site = currentSite();
+  const bucket = site === 'nh' ? 'nh' : 'eh';
+  const key = `${bucket}:${trimmed.toLowerCase()}`;
+  const now = Date.now();
+  if (lastSavedSearch.key === key && now - lastSavedSearch.ts < 1500) return;
+  lastSavedSearch = { key, ts: now };
+  const req = api('/search-history', { method: 'POST', body: { query: trimmed } }).catch(() => {});
+  pendingSearchSave = pendingSearchSave.then(() => req, () => req);
 }
 
 async function viewGallery(gid, token, params, opts = {}) {
@@ -752,9 +775,15 @@ async function viewGallery(gid, token, params, opts = {}) {
   const tags = h('div', { class: 'tags' });
   for (const group of g.tags) {
     tags.append(h('div', { class: 'ns', title: group.namespace }, group.translation || group.namespace),
-      h('div', { class: 'list' }, group.tags.map((t) => h('a', {
-        class: 'tag' + (t.weak ? ' weak' : ''), href: tagSearch(t.ns || group.namespace, t.name), title: `${t.ns || group.namespace}:${t.name}`,
-      }, t.translation || t.name))));
+      h('div', { class: 'list' }, group.tags.map((t) => {
+        const ns = t.ns || group.namespace;
+        return h('a', {
+          class: 'tag' + (t.weak ? ' weak' : ''),
+          href: tagSearch(ns, t.name),
+          title: `${ns}:${t.name}`,
+          onclick: () => saveSearchHistory(tagSearchQuery(ns, t.name)),
+        }, t.translation || t.name);
+      })));
   }
 
   const thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
@@ -1715,6 +1744,7 @@ async function route(opts = {}) {
 document.getElementById('searchForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const q = searchTokens.value().trim();
+  if (q) saveSearchHistory(q);
   closeSearchSuggestions();
   const current = parseHash();
   const query = new URLSearchParams({ type: 'home' });
@@ -1738,15 +1768,32 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
 
 const searchInput = document.getElementById('searchInput');
 const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
-const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(searchInput,
-  document.getElementById('searchSuggestions'), 'search', searchTokens.select);
+const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(
+  searchInput,
+  document.getElementById('searchSuggestions'),
+  'search',
+  searchTokens.select,
+  {
+    isEmpty: () => !searchTokens.value().trim(),
+    getSite: () => currentSite(),
+    beforeHistoryFetch: () => pendingSearchSave,
+    onHistorySelect: (query) => {
+      searchTokens.set(query);
+      searchDirty = true;
+      window.syncEhSearchUi?.();
+      document.getElementById('searchForm').requestSubmit();
+    },
+  },
+);
 searchInput.addEventListener('input', () => { searchDirty = true; });
 window.clearEhSearch = () => {
   searchDirty = true;
   searchTokens.set('');
-  closeSearchSuggestions();
   window.syncEhSearchUi?.();
+  searchInput.focus({ preventScroll: true });
+  refreshSearchSuggestions();
 };
+window.refreshEhSearchSuggestions = () => refreshSearchSuggestions();
 
 const mobileLayout = matchMedia('(max-width: 640px)');
 const navToggle = document.getElementById('navToggle');

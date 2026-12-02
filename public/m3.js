@@ -723,7 +723,11 @@ function initSearchClearButton() {
   window.syncEhSearchUi = () => sync();
 
   box.addEventListener('click', (ev) => {
-    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) input.focus();
+    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) {
+      const wasFocused = document.activeElement === input;
+      input.focus();
+      if (wasFocused) window.refreshEhSearchSuggestions?.();
+    }
   });
   box.addEventListener('focusin', () => sync(true));
   box.addEventListener('focusout', (ev) => sync(Boolean(ev.relatedTarget && box.contains(ev.relatedTarget))));
