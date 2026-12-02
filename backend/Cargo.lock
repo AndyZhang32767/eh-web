@@ -457,7 +457,7 @@ checksum = "b2972feb8dffe7bc8c5463b1dacda1b0dfbed3710e50f977d965429692d74cd8"
 
 [[package]]
 name = "eh-web"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "axum-server",

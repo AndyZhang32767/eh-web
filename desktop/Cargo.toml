@@ -1,6 +1,6 @@
 [package]
 name = "eh-web-desktop"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -19,3 +19,9 @@ tempfile = "3"
 url = "2.5"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

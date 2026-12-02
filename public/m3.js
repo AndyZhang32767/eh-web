@@ -982,6 +982,30 @@ function ensureNavIndicator() {
   return { nav, indicator };
 }
 
+function positionSlidingIndicator(container, indicator, target, { animate = true, ready = false, visible = true } = {}) {
+  if (!container || !indicator || !container.isConnected) return false;
+  if (!target || target.offsetWidth <= 0 || target.offsetHeight <= 0) {
+    indicator.classList.remove('visible');
+    return false;
+  }
+  const containerRect = container.getBoundingClientRect();
+  const itemRect = target.getBoundingClientRect();
+  const x = itemRect.left - containerRect.left;
+  const y = itemRect.top - containerRect.top;
+  const shouldSlide = animate && ready && window.AppMotion?.full();
+  if (!shouldSlide) indicator.classList.add('no-transition');
+  indicator.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  indicator.style.width = `${itemRect.width}px`;
+  indicator.style.height = `${itemRect.height}px`;
+  if (!shouldSlide) {
+    void indicator.offsetWidth;
+    indicator.classList.remove('no-transition');
+  }
+  indicator.classList.toggle('visible', visible);
+  return true;
+}
+window.positionSlidingIndicator = positionSlidingIndicator;
+
 function syncNavIndicator(animate = true) {
   const ctx = ensureNavIndicator();
   if (!ctx) return;
@@ -994,33 +1018,12 @@ function syncNavIndicator(animate = true) {
   const active = nav.querySelector('a.active');
   const brand = document.querySelector('.topbar .brand');
   const activeVisible = Boolean(active && active.offsetWidth > 0 && active.offsetHeight > 0);
-  const brandVisible = Boolean(brand && brand.offsetWidth > 0 && brand.offsetHeight > 0);
-
-  const target = activeVisible ? active : (brandVisible ? brand : null);
-  if (!target) {
-    indicator.classList.remove('visible');
-    navIndicatorReady = false;
-    return;
-  }
-
-  const navRect = nav.getBoundingClientRect();
-  const itemRect = target.getBoundingClientRect();
-  const x = itemRect.left - navRect.left;
-  const y = itemRect.top - navRect.top;
-  const w = itemRect.width;
-  const h = itemRect.height;
-
-  const shouldSlide = animate && navIndicatorReady && window.AppMotion?.full();
-  if (!shouldSlide) indicator.classList.add('no-transition');
-  indicator.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-  indicator.style.width = `${w}px`;
-  indicator.style.height = `${h}px`;
-  if (!shouldSlide) {
-    void indicator.offsetWidth;
-    indicator.classList.remove('no-transition');
-  }
-  indicator.classList.toggle('visible', activeVisible);
-  navIndicatorReady = true;
+  const target = activeVisible ? active : brand;
+  navIndicatorReady = positionSlidingIndicator(nav, indicator, target, {
+    animate,
+    ready: navIndicatorReady,
+    visible: activeVisible,
+  });
 }
 
 window.addEventListener('resize', () => syncNavIndicator(false));
