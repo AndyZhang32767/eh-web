@@ -664,7 +664,7 @@ body.has-overlay {
 }
 
 .layer-gallery {
-  z-index: 15;
+  z-index: 25;
   box-shadow: var(--elev-3);
 }
 
@@ -686,7 +686,7 @@ body.has-overlay {
 .layer-gallery .view-layer-content {
   max-width: 1400px;
   margin: 0 auto;
-  padding: calc(var(--topbar-offset, 68px) + 14px) 20px 28px;
+  padding: 18px 20px 28px;
 }
 
 @keyframes layer-enter {
@@ -2360,7 +2360,7 @@ dialog.m3-dialog {
   main { padding: 12px; }
 
   .layer-gallery .view-layer-content {
-    padding: calc(var(--topbar-offset, 66px) + 12px) 12px calc(24px + env(safe-area-inset-bottom, 0px));
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(24px + env(safe-area-inset-bottom, 0px));
   }
 
   @keyframes layer-enter {

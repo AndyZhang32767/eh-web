@@ -38,29 +38,40 @@ function syncTopbarOffset() {
 }
 window.addEventListener('resize', syncTopbarOffset, { passive: true });
 
+let savedOverlayScrollY = 0;
+
 function syncLayerInert() {
   const drawerOpen = document.body.classList.contains('mobile-nav-open');
+  const topbar = document.getElementById('topbar');
   if (readerLayer) {
     $main.inert = true;
+    if (topbar) topbar.inert = true;
     if (galleryLayer) galleryLayer.el.inert = true;
     readerLayer.el.inert = false;
   } else if (galleryLayer) {
     $main.inert = true;
+    if (topbar) topbar.inert = true;
     galleryLayer.el.inert = drawerOpen;
   } else {
     $main.inert = drawerOpen;
+    if (topbar) topbar.inert = false;
   }
 }
 
 function syncOverlayBodyState() {
   const hasOverlay = Boolean(galleryLayer || readerLayer);
   if (hasOverlay && !document.body.classList.contains('has-overlay')) {
+    savedOverlayScrollY = window.scrollY;
     const sbw = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
     document.documentElement.style.setProperty('--overlay-scrollbar-w', `${sbw}px`);
     document.body.classList.add('has-overlay');
   } else if (!hasOverlay && document.body.classList.contains('has-overlay')) {
     document.body.classList.remove('has-overlay');
     document.documentElement.style.removeProperty('--overlay-scrollbar-w');
+    if (savedOverlayScrollY > 0 && Math.abs(window.scrollY - savedOverlayScrollY) > 2) {
+      window.scrollTo(0, savedOverlayScrollY);
+    }
+    savedOverlayScrollY = 0;
   }
   document.body.classList.toggle('reading', Boolean(readerLayer));
   syncLayerInert();
@@ -698,7 +709,6 @@ async function viewGallery(gid, token, params, opts = {}) {
   if (!reusing) {
     closeGalleryLayer(true);
     const created = createViewLayer('gallery', Boolean(opts.noEnterAnim));
-    syncTopbarOffset();
     $layerHost.append(created.el);
     galleryLayer = {
       ...created,
@@ -1654,7 +1664,12 @@ async function viewRandom(version = routeVersion) {
 }
 
 function normalizeHash(raw) {
-  return raw && raw !== '#' && raw !== '#/' ? raw : '#/list?type=home';
+  if (!raw || raw === '#' || raw === '#/') return '#/list?type=home';
+  const body = raw.startsWith('#') ? raw.slice(1) : raw;
+  const [path, qs] = body.split('?');
+  if (!qs) return '#' + path;
+  const canonical = new URLSearchParams(qs).toString();
+  return canonical ? `#${path}?${canonical}` : '#' + path;
 }
 
 function navKeyFor(parts, params) {
@@ -1690,9 +1705,9 @@ async function route(opts = {}) {
   if (parts[0] === 'g' && parts.length >= 3) {
     closeReaderLayer(false);
     setActiveNav(baseRoute?.navKey || '', false);
+    if (document.activeElement === searchInput) searchInput.blur();
     const p = Math.max(0, Number(params.get('p')) || 0);
     if (!opts.forceBase && galleryLayer && galleryLayer.site === site && galleryLayer.gid === parts[1] && galleryLayer.token === parts[2] && galleryLayer.p === p) {
-      syncTopbarOffset();
       syncOverlayBodyState();
       galleryLayer.scrollEl.focus({ preventScroll: true });
       return;
@@ -1997,7 +2012,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
 
 window.addEventListener('hashchange', async (event) => {
   if (!appAuthed) return;
-  const previous = new URL(event.oldURL).hash;
+  const previous = event.oldURL ? new URL(event.oldURL).hash : '';
   const destination = location.hash || '#/';
   if (galleryRoute.test(destination)) {
     const prevOrigin = previous && previous !== '#/random' ? previous : '#/';

@@ -433,13 +433,21 @@ async fn handle(
             )
                 .into_response());
         }
+        let cache_control = if name.ends_with(".js") || name.ends_with(".css") {
+            "no-cache"
+        } else {
+            "public, max-age=3600"
+        };
         return Ok((
-            [(
-                header::CONTENT_TYPE,
-                mime_guess::from_path(name)
-                    .first_or_octet_stream()
-                    .to_string(),
-            )],
+            [
+                (
+                    header::CONTENT_TYPE,
+                    mime_guess::from_path(name)
+                        .first_or_octet_stream()
+                        .to_string(),
+                ),
+                (header::CACHE_CONTROL, cache_control.to_owned()),
+            ],
             if parts.method == Method::HEAD {
                 Body::empty()
             } else {
