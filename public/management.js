@@ -15,7 +15,7 @@ function appearanceSettingsPanel() {
   const status = h('p', { class: 'appearance-status muted', role: 'status' });
   const alternate = [
     ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
-    ['site', '跟随站点', 'EH / EX / NH 经典', ['eh-classic', 'ex-classic', 'nh-classic']],
+    ['site', '跟随站点', 'EH / EX / NH / JM 经典', ['eh-classic', 'ex-classic', 'nh-classic', 'jm-classic']],
   ];
   const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
   const choices = {};
@@ -31,7 +31,9 @@ function appearanceSettingsPanel() {
     radio.addEventListener('change', () => {
       if (!radio.checked) return;
       const revision = ++appearanceRevision;
-      void appearance.transitionTheme(radio.closest('label'), () => appearance.setPreference(id));
+      void appearance.transitionTheme(radio.closest('label'), () => appearance.setPreference(id), () => {
+        /* Release previous theme snapshot overlay after circular reveal finishes. */
+      });
       status.classList.remove('error');
       status.textContent = '正在保存主题…';
       appearanceWrite = appearanceWrite.then(async () => {
@@ -136,7 +138,7 @@ function sessionsPanel() {
     try {
       const sessions = await api('/admin/sessions', { withSite: false });
       body.replaceChildren(h('ul', { class: 'download-list' }, sessions.map((session) => h('li', { class: 'download-job' },
-        h('div', { class: 'history-info' }, h('strong', {}, session.current ? '当前会话' : session.ip || '其他会话'),
+        h('div', { class: 'history-info' }, h('strong', {}, session.current ? '当前会话' : session.remark || session.ip || '其他会话'),
           h('span', { class: 'muted' }, session.agent || '未知浏览器'),
           h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`)),
         h('button', { type: 'button', onclick: (event) => revoke(session, event.currentTarget) }, session.current ? '退出当前会话' : '踢除')))));
@@ -154,4 +156,121 @@ function sessionsPanel() {
   }
   void load();
   return h('section', { class: 'panel' }, h('h2', {}, '登录会话'), refresh, status, body);
+}
+
+function userManagementPanel() {
+  const list = h('ul', { class: 'history-list user-list', 'aria-label': '普通用户' });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const add = h('button', { class: 'primary', type: 'button', onclick: () => showEditor() }, '添加账号');
+
+  async function load() {
+    try {
+      const users = await api('/admin/users', { withSite: false });
+      list.replaceChildren(...users.map(user => h('li', { class: 'history-item' },
+        h('strong', { class: 'user-remark' }, user.remark),
+        h('div', { class: 'user-actions' },
+          h('button', { type: 'button', onclick: () => showEditor(user) }, '更改密码'),
+          h('button', { type: 'button', onclick: () => remove(user, false) }, '删除记录'),
+          h('button', { type: 'button', class: 'm3-danger-btn', onclick: () => remove(user, true) }, '删除账号')))));
+      status.textContent = users.length ? '' : '暂无普通用户';
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  function showEditor(user) {
+    const title = user ? '更改密码' : '添加账号';
+    const remark = h('input', { id: 'accountRemark', required: true, maxlength: 80, autocomplete: 'off' });
+    const password = h('input', { id: 'accountPassword', type: 'password', required: true,
+      minlength: 6, maxlength: 128, autocomplete: 'new-password' });
+    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
+    const error = h('p', { class: 'error', role: 'alert' });
+    const dialog = h('dialog', { class: 'panel m3-dialog', 'aria-label': title });
+    const close = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+      else dialog.remove();
+    };
+    const form = h('form', { class: 'form' },
+      h('h2', {}, title),
+      user ? h('p', { class: 'm3-dialog-body' }, user.remark) : h('label', { for: 'accountRemark' }, '备注名', remark),
+      h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
+      error,
+      h('div', { class: 'm3-dialog-actions' },
+        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
+        const body = user ? { password: password.value } : { remark: remark.value.trim(), password: password.value };
+        await api(path, { method: 'POST', body, withSite: false });
+        password.value = '';
+        close();
+        toast(user ? '密码已更改' : '账号已添加');
+        await load();
+      } catch (e) { error.textContent = e.message; }
+      finally { submit.disabled = false; }
+    });
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+    (user ? password : remark).focus();
+  }
+
+  async function remove(user, account) {
+    const title = account ? '删除账号' : '删除记录';
+    const message = account
+      ? `删除「${user.remark}」的账号、历史和收藏？当前登录会话也会退出。`
+      : `清除「${user.remark}」的阅读历史和搜索历史？`;
+    if (!await m3Confirm(message, { title, confirmText: '删除', danger: true })) return;
+    try {
+      await api(`/admin/users/${user.id}/${account ? 'delete' : 'clear-history'}`, {
+        method: 'POST', body: {}, withSite: false,
+      });
+      toast(account ? '账号已删除' : '记录已删除');
+      await load();
+    } catch (error) { toast(error.message); }
+  }
+
+  void load();
+  return h('section', { class: 'panel' },
+    h('div', { class: 'user-management-heading' }, h('h2', {}, '用户管理'), add), list, status);
+}
+
+function accountPasswordPanel(admin) {
+  const current = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
+  const next = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true,
+    ...(admin ? passcodeAttributes : { minlength: 6, maxlength: 128 }) });
+  const submit = h('button', { class: 'primary', type: 'submit' }, '修改密码');
+  const form = h('form', { class: 'form' },
+    h('label', { for: 'curPw' }, '当前密码', current),
+    h('label', { for: 'newPw' }, admin ? '新密码（6 位数字）' : '新密码', next),
+    h('div', { class: 'row' }, submit, h('button', { type: 'button', onclick: async () => {
+      if (!await m3Confirm('确定退出当前账号？', { title: '退出登录', confirmText: '退出' })) return;
+      try {
+        await api('/session/logout', { method: 'POST', body: {}, withSite: false });
+        showGate();
+      } catch (error) { toast(error.message); }
+    } }, '退出登录')));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    try {
+      await api(admin ? '/admin/password' : '/session/password', {
+        method: 'POST', body: { current: current.value, next: next.value }, withSite: false,
+      });
+      current.value = next.value = '';
+      toast('密码已修改');
+    } catch (error) { toast(error.message); }
+    finally { submit.disabled = false; }
+  });
+  return h('section', { class: 'panel' }, h('h2', {}, '修改密码'), form);
+}
+
+function viewUserAccount() {
+  $main.replaceChildren(accountPasswordPanel(false));
 }

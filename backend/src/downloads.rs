@@ -143,26 +143,33 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(409, "请先在电脑端的「管理 → 下载设置」选择下载位置"));
     }
     let (gid, token) = (string(&body["gid"]), string(&body["token"]));
-    let valid = if site == "nh" {
-        nh::valid_gallery(gid, token)
-    } else {
-        matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token)
+    let valid = match site {
+        "nh" => nh::valid_gallery(gid, token),
+        "jm" => jm::valid_gallery(gid, token),
+        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token),
     };
     if !valid {
         return Err(error(400, "画廊编号无效"));
     }
+    let jm_album = site == "jm";
     let row = edit(app, |jobs| {
-        if let Some(row) = jobs
-            .iter()
-            .find(|j| j["site"] == site && j["gid"] == gid && j["token"] == token)
-        {
+        if let Some(row) = jobs.iter().find(|j| {
+            j["site"] == site
+                && j["gid"] == gid
+                && if jm_album {
+                    j["jmAlbum"] == true
+                } else {
+                    j["token"] == token
+                }
+        }) {
             return Ok(public(row));
         }
         let title = body["title"]
             .as_str()
             .map(|t| t.chars().take(500).collect())
             .unwrap_or_else(|| format!("画廊 {gid}"));
-        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,
+        let token = if jm_album { gid } else { token };
+        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"jmAlbum":jm_album,
             "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false});
         let row = public(&job);
         jobs.push(job);
@@ -214,23 +221,30 @@ fn active(app: &App, id: &str) -> bool {
         .iter()
         .any(|job| job["id"] == id && job["status"] == "downloading")
 }
-fn folder_name(title: &str, gid: &str) -> String {
+fn folder_name(root: &Path, title: &str, fallback: &str, reserve: usize) -> String {
     let cleaned: String = title
         .chars()
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                '_'
+                ' '
             } else {
                 c
             }
         })
         .collect();
+    // Reserve space within Windows MAX_PATH (259 UTF-16 code units excluding NUL)
+    // for '\', duplicate suffix " (1000)", and child filenames like "\.eh-web-download" / "\00000001.jpeg".
+    let root_utf16 = root.to_string_lossy().encode_utf16().count();
+    let max_utf16 = 259usize.saturating_sub(root_utf16 + reserve).clamp(16, 180);
     let mut value = String::new();
+    let mut utf16 = 0usize;
     for c in cleaned.trim().chars() {
-        if value.len() + c.len_utf8() > 230 {
+        let next_utf16 = utf16 + c.len_utf16();
+        if next_utf16 > max_utf16 || value.len() + c.len_utf8() > 230 {
             break;
         }
         value.push(c);
+        utf16 = next_utf16;
     }
     value.truncate(value.trim_end_matches([' ', '.']).len());
     if matches(
@@ -238,9 +252,13 @@ fn folder_name(title: &str, gid: &str) -> String {
         &value,
     ) {
         value.insert(0, '_');
+        while value.encode_utf16().count() > max_utf16 || value.len() > 230 {
+            value.pop();
+        }
+        value.truncate(value.trim_end_matches([' ', '.']).len());
     }
     if value.is_empty() {
-        format!("画廊 {gid}")
+        fallback.to_owned()
     } else {
         value
     }
@@ -284,11 +302,17 @@ fn create_folder(folder: &Path, id: &str) -> io::Result<()> {
         .open(marker)?
         .write_all(id.as_bytes())
 }
-fn prepare(app: &App, job: &Value, root: &Path, title: &str) -> Result<PathBuf> {
+fn prepare(app: &App, job: &Value, root: &Path, title: &str, multi: bool) -> Result<PathBuf> {
     let id = string(&job["id"]);
     let name = string(&job["folder"]);
     if name.is_empty() {
-        let base = folder_name(title, string(&job["gid"]));
+        let reserve = if multi { 76 } else { 36 };
+        let base = folder_name(
+            root,
+            title,
+            &format!("画廊 {}", job["gid"].as_str().unwrap_or_default()),
+            reserve,
+        );
         for index in 1..=1000 {
             let name = if index == 1 {
                 base.clone()
@@ -346,7 +370,7 @@ async fn fetch_page(
     page: u64,
     token: &str,
     width: u32,
-    directory: &Path,
+    folder: &str,
 ) -> Result<Option<tempfile::NamedTempFile>> {
     let (id, site, gid) = (
         string(&job["id"]),
@@ -364,6 +388,8 @@ async fn fetch_page(
         let result = async {
             let info = if site == "nh" {
                 nh::page(app, gid, token, &page.to_string()).await?
+            } else if site == "jm" {
+                jm::page(app, gid, token, &page.to_string()).await?
             } else {
                 eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
             };
@@ -377,18 +403,28 @@ async fn fetch_page(
                 String::new()
             };
             phase = "图片节点";
-            let src = string(&info["src"]);
+            let src = if site == "jm" {
+                string(&info["rawUrl"])
+            } else {
+                string(&info["src"])
+            };
             if matches(r"(?i)(?:^|[/-])509\.(?:gif|png|jpe?g)(?:\?|$)", src) {
                 return Err(error(509, "站点图片配额不足"));
             }
             let reply = eh::image(app, src, info["referer"].as_str(), 30).await?;
             let root = Path::new(string(&job["root"]));
-            let name = directory
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or_default();
-            let folder = owned(root, name, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
-            images::stage(app, reply, width, &folder).await.map(Some)
+            let folder = owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
+            let descramble = if site == "jm" {
+                let aid = info["jm"]["aid"].as_u64().unwrap_or(0);
+                let img = string(&info["jm"]["img"]);
+                let sid = info["jm"]["sid"].as_u64().unwrap_or(0);
+                jm::scramble_num(aid, img, sid)
+            } else {
+                0
+            };
+            images::stage_with_descramble(app, reply, width, descramble, &folder)
+                .await
+                .map(Some)
         }
         .await;
         match result {
@@ -413,6 +449,7 @@ fn commit_page(
     id: &str,
     root: &Path,
     folder: &str,
+    chapter: Option<(&str, &str)>,
     path: &Path,
     staged: tempfile::NamedTempFile,
 ) -> Result<()> {
@@ -421,11 +458,46 @@ fn commit_page(
         if row["status"] != "downloading" {
             return Ok(());
         }
-        owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
+        output_directory(root, folder, id, chapter)?;
         staged.persist_noclobber(path).map_err(|e| e.error)?;
         row["completed"] = json!(row["completed"].as_u64().unwrap_or(0) + 1);
         Ok(())
     })
+}
+fn output_directory(
+    root: &Path,
+    folder: &str,
+    id: &str,
+    chapter: Option<(&str, &str)>,
+) -> Result<PathBuf> {
+    let album = owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
+    match chapter {
+        Some((name, token)) => owned(&album, name, &format!("{id}:{token}"))?
+            .ok_or_else(|| error(409, "章节文件夹已移动")),
+        None => Ok(album),
+    }
+}
+
+fn chapter_folder_name(
+    album: &Path,
+    chapter: &Value,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    let fallback = format!("第{}话", string(&chapter["sort"]));
+    let base = folder_name(album, string(&chapter["name"]), &fallback, 43);
+    let mut name = base.clone();
+    for index in 1.. {
+        if used.insert(name.to_lowercase()) {
+            break;
+        }
+        let token = string(&chapter["id"]);
+        name = if index == 1 {
+            format!("{base} ({token})")
+        } else {
+            format!("{base} ({token}-{index})")
+        };
+    }
+    name
 }
 fn collect_tokens(gallery: &Value, tokens: &mut HashMap<u64, String>) {
     for thumb in gallery["thumbs"].as_array().into_iter().flatten() {
@@ -447,23 +519,113 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     }
     let gallery = if site == "nh" {
         nh::gallery(app, gid, token).await?
+    } else if site == "jm" {
+        jm::gallery(app, gid, token).await?
     } else {
         eh::gallery(app, site, gid, token, 0).await?
     };
     if !active(app, id) {
         return Ok(());
     }
-    let total = gallery["pages"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| error(502, "画廊没有可下载的页面"))?;
     let title = string(&gallery["title"]);
-    patch(app, id, json!({"title":title,"total":total}))?;
-    let directory = prepare(app, job, root, title)?;
+    let jm_chapters = gallery["chapters"]
+        .as_array()
+        .filter(|chapters| site == "jm" && chapters.len() > 1);
+    let active_chapter = string(&gallery["activeChapter"]);
+    let gallery_pages = gallery["pages"].as_u64().unwrap_or(0);
+    let mut chapter_pages = Vec::new();
+    if let Some(chapters) = jm_chapters {
+        let mut counts = stream::iter(chapters.clone())
+            .map(|chapter| async move {
+                let token = string(&chapter["id"]);
+                let name = string(&chapter["name"]);
+                let pages = if token == active_chapter && gallery_pages > 0 {
+                    Ok(gallery_pages)
+                } else {
+                    jm::chapter_page_count(app, token).await
+                };
+                match pages {
+                    Ok(pages) if pages > 0 => Ok(pages),
+                    Ok(_) => Err(error(502, format!("{name}没有可下载的页面"))),
+                    Err(e) => Err(error(e.0, format!("{name}：{}", e.1))),
+                }
+            })
+            .buffered(3);
+        while let Some(pages) = counts.next().await {
+            if !active(app, id) {
+                return Ok(());
+            }
+            chapter_pages.push(pages?);
+        }
+    }
+    let total = if jm_chapters.is_some() {
+        chapter_pages.iter().sum()
+    } else {
+        gallery_pages
+    };
+    if total == 0 {
+        return Err(error(502, "画廊没有可下载的页面"));
+    }
+    let directory = prepare(app, job, root, title, jm_chapters.is_some())?;
     let folder = directory
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or_else(|| error(409, "下载文件夹无效"))?;
+    patch(app, id, json!({"title":title,"total":total,"completed":0}))?;
+    if let Some(chapters) = jm_chapters {
+        let mut used = std::collections::HashSet::new();
+        for (chapter, pages) in chapters.iter().zip(chapter_pages) {
+            if !active(app, id) {
+                return Ok(());
+            }
+            let token = string(&chapter["id"]);
+            let name = chapter_folder_name(&directory, chapter, &mut used);
+            let album = output_directory(root, folder, id, None)?;
+            let owner = format!("{id}:{token}");
+            if owned(&album, &name, &owner)?.is_none() {
+                create_folder(&album.join(&name), &owner)?;
+            }
+            let legacy = job["jmAlbum"] != true && token == active_chapter;
+            download_pages(
+                app,
+                job,
+                folder,
+                Some((&name, token)),
+                pages,
+                &gallery,
+                legacy,
+            )
+            .await
+            .map_err(|e| {
+                error(
+                    e.0,
+                    format!("{}：{}", chapter["name"].as_str().unwrap_or_default(), e.1),
+                )
+            })?;
+        }
+    } else {
+        download_pages(app, job, folder, None, total, &gallery, false).await?;
+    }
+    Ok(())
+}
+
+async fn download_pages(
+    app: &App,
+    job: &Value,
+    folder: &str,
+    chapter: Option<(&str, &str)>,
+    total: u64,
+    gallery: &Value,
+    migrate_flat_pages: bool,
+) -> Result<()> {
+    let (id, site, gid, token) = (
+        string(&job["id"]),
+        string(&job["site"]),
+        string(&job["gid"]),
+        string(&job["token"]),
+    );
+    let root = Path::new(string(&job["root"]));
+    let directory = output_directory(root, folder, id, chapter)?;
     let mut completed = 0;
     let mut pending = Vec::new();
     for page in 1..=total {
@@ -477,16 +639,39 @@ async fn run(app: &App, job: &Value) -> Result<()> {
         }
         let old = directory.join(format!("{page}.jpeg"));
         if old != path && has_page(&old, page)? {
-            owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
+            output_directory(root, folder, id, chapter)?;
             fs::rename(old, path)?;
             completed += 1;
             continue;
         }
+        if migrate_flat_pages {
+            let album = output_directory(root, folder, id, None)?;
+            for legacy in [
+                album.join(format!("{page:08}.jpeg")),
+                album.join(format!("{page}.jpeg")),
+            ] {
+                if has_page(&legacy, page)? {
+                    output_directory(root, folder, id, chapter)?;
+                    fs::rename(legacy, &path)?;
+                    completed += 1;
+                    break;
+                }
+            }
+            if has_page(&path, page)? {
+                continue;
+            }
+        }
         pending.push((page, path));
     }
-    patch(app, id, json!({"completed":completed}))?;
+    edit(app, |jobs| {
+        let row = find(jobs, id)?;
+        row["completed"] = json!(row["completed"].as_u64().unwrap_or(0) + completed);
+        Ok(())
+    })?;
     let mut tokens = HashMap::new();
-    collect_tokens(&gallery, &mut tokens);
+    if chapter.is_none() {
+        collect_tokens(gallery, &mut tokens);
+    }
     let mut index = 0;
     let details = gallery["detailPageCount"].as_u64().unwrap_or(1);
     let settings = app.config()["downloads"].clone();
@@ -498,6 +683,9 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             return Ok(());
         }
         for (page, _) in batch {
+            if chapter.is_some() {
+                break;
+            }
             while !tokens.contains_key(page) && index + 1 < details {
                 index += 1;
                 let result = eh::gallery(app, site, gid, token, index).await?;
@@ -511,12 +699,11 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             }
         }
         let work = stream::iter(batch.iter().map(|(page, path)| {
-            let token = &tokens[page];
-            let directory = &directory;
+            let token = chapter.map_or_else(|| tokens[page].as_str(), |(_, token)| token);
             async move {
                 (
                     path,
-                    fetch_page(app, job, *page, token, width, directory).await,
+                    fetch_page(app, job, *page, token, width, folder).await,
                 )
             }
         }));
@@ -534,7 +721,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             let result = result.and_then(|picture| {
                 if let Some(picture) = picture {
                     if failure.is_none() || !ordered {
-                        commit_page(app, id, root, folder, path, picture)
+                        commit_page(app, id, root, folder, chapter, path, picture)
                     } else {
                         Ok(())
                     }
@@ -594,6 +781,50 @@ pub(super) async fn worker(app: App) {
                 eprintln!("Unable to persist download queue: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_windows_folder_names_with_spaces_and_truncation() {
+        let root = Path::new(r"D:\Downloads");
+        assert_eq!(
+            folder_name(root, "A<b>c:d\"e/f\\g|h?i*j\n...", "画廊 123", 36),
+            "A b c d e f g h i j"
+        );
+        assert_eq!(folder_name(root, "CON", "画廊 123", 36), "_CON");
+        assert_eq!(folder_name(root, "   :<>?*  ", "画廊 456", 36), "画廊 456");
+
+        let deep_root = Path::new(
+            r"C:\Users\Administrator\Documents\MyVeryLongDownloadsDirectory\Archive\Subfolder\DeepPath\Sub",
+        );
+        let long_title = "测".repeat(200);
+        let name = folder_name(deep_root, &long_title, "画廊 789", 36);
+        let full_len = deep_root.to_string_lossy().encode_utf16().count()
+            + 1
+            + name.encode_utf16().count()
+            + r" (1000)\.eh-web-download".encode_utf16().count();
+        assert!(full_len <= 259, "full_len={full_len} exceeded MAX_PATH");
+        assert!(name.starts_with("测测测"));
+    }
+
+    #[test]
+    fn jm_chapter_folders_distinguish_duplicate_titles_and_keep_unnamed_chapter_numbers() {
+        let album = Path::new(r"D:\Downloads\Album");
+        let mut used = std::collections::HashSet::new();
+        for (chapter, expected) in [
+            (json!({"id":"101","name":"Part/One","sort":"1"}), "Part One"),
+            (
+                json!({"id":"102","name":"part:one","sort":"2"}),
+                "part one (102)",
+            ),
+            (json!({"id":"103","name":"","sort":"3"}), "第3话"),
+        ] {
+            assert_eq!(chapter_folder_name(album, &chapter, &mut used), expected);
         }
     }
 }

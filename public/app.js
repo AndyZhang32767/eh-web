@@ -10,6 +10,7 @@ const state = {
   galleryLayout: localStorage.getItem('galleryLayout') === 'list' ? 'list' : 'cards',
 };
 let appAuthed = false;
+let appAdmin = false;
 let routeVersion = 0;
 let galleryVersion = 0;
 let readerVersion = 0;
@@ -22,6 +23,7 @@ let suppressNextEnterAnim = false;
 let siteSwitchSeq = 0;
 let siteStatus = null;
 let nhSiteStatus = null;
+let jmSiteStatus = null;
 
 function clearListObserver() {
   listCleanup?.();
@@ -62,12 +64,9 @@ function syncOverlayBodyState() {
   const hasOverlay = Boolean(galleryLayer || readerLayer);
   if (hasOverlay && !document.body.classList.contains('has-overlay')) {
     savedOverlayScrollY = window.scrollY;
-    const sbw = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
-    document.documentElement.style.setProperty('--overlay-scrollbar-w', `${sbw}px`);
     document.body.classList.add('has-overlay');
   } else if (!hasOverlay && document.body.classList.contains('has-overlay')) {
     document.body.classList.remove('has-overlay');
-    document.documentElement.style.removeProperty('--overlay-scrollbar-w');
     if (savedOverlayScrollY > 0 && Math.abs(window.scrollY - savedOverlayScrollY) > 2) {
       window.scrollTo(0, savedOverlayScrollY);
     }
@@ -181,7 +180,11 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
 }
 
 function img(url, width = 0) {
-  return '/api/img?u=' + encodeURIComponent(url) + (width ? `&width=${width}` : '');
+  const raw = String(url || '');
+  if (raw.startsWith('/api/img?')) {
+    return width && !raw.includes('&width=') ? `${raw}&width=${width}` : raw;
+  }
+  return '/api/img?u=' + encodeURIComponent(raw) + (width ? `&width=${width}` : '');
 }
 
 function loading() {
@@ -213,20 +216,27 @@ function updateSiteButtons(defaultSite) {
   appearance.updateSite(cur, defaultSite);
   document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
   const isNh = cur === 'nh';
-  const icon = isNh ? 'nh.svg' : 'app.ico';
+  const isJm = cur === 'jm';
+  const icon = isJm ? 'jm-icon.png' : isNh ? 'nh.svg' : 'app.ico';
   for (const id of ['brandIcon', 'navToggleIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
   }
   for (const id of ['brandLabel', 'drawerLabel']) {
     const el = document.getElementById(id);
-    if (el) el.textContent = isNh ? 'Nhentai' : 'EH Web';
+    if (el) el.textContent = isJm ? '18comic' : isNh ? 'Nhentai' : 'EH Web';
   }
   const brandLink = document.querySelector('.topbar .brand');
-  if (brandLink) brandLink.setAttribute('aria-label', isNh ? 'Nhentai 首页' : 'EH Web 首页');
+  if (brandLink) brandLink.setAttribute('aria-label', isJm ? '18comic 首页' : isNh ? 'Nhentai 首页' : 'EH Web 首页');
+  const popularNav = document.querySelector('[data-nav="popular"]');
+  if (popularNav) {
+    popularNav.textContent = isJm ? '每周' : '热门';
+    popularNav.setAttribute('href', '#/list?type=popular');
+  }
   const watchedNav = document.querySelector('[data-nav="watched"]');
   if (watchedNav) {
-    watchedNav.textContent = isNh ? '随机' : '订阅';
+    watchedNav.hidden = !appAdmin && !isJm && !isNh;
+    watchedNav.textContent = isJm ? '推荐' : isNh ? '随机' : '订阅';
     watchedNav.setAttribute('href', isNh ? '#/random' : '#/list?type=watched');
   }
   const favNav = document.querySelector('[data-nav="favorites"]');
@@ -239,15 +249,18 @@ function updateSiteButtons(defaultSite) {
 
 function currentSite(defaultSite = serverDefaultSite) {
   const raw = state.site || defaultSite;
-  return raw === 'ex' || raw === 'nh' ? raw : 'eh';
+  return raw === 'ex' || raw === 'nh' || raw === 'jm' ? raw : 'eh';
 }
 
 // ---------- app password gate ----------
 
 async function showGate() {
   appAuthed = false;
+  appAdmin = false;
+  lastSavedSearch = { key: '', ts: 0 };
   siteStatus = null;
   nhSiteStatus = null;
+  jmSiteStatus = null;
   if (desktopWebLogin) window.ipc.postMessage('cancel-web-login');
   const version = ++routeVersion;
   setDrawer(false);
@@ -266,20 +279,26 @@ async function showGate() {
   if (version !== routeVersion) return;
   const setup = s.setup;
   const pw = h('input', { type: 'password', id: 'gatePw', required: true,
-    ...(setup ? passcodeAttributes : {}), autocomplete: setup ? 'new-password' : 'current-password' });
+    ...(setup || s.desktopOnly ? passcodeAttributes : {}),
+    autocomplete: setup ? 'new-password' : 'current-password' });
   const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入');
   const form = h('form', { class: 'form' },
-    h('label', { for: 'gatePw' }, setup ? '设置访问密码（6 位数字）' : '访问密码', pw),
+    h('label', { for: 'gatePw' }, setup ? '设置管理员密码（6 位数字）' : '密码', pw),
     err,
-    h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入'));
+    submit);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     err.textContent = '';
+    submit.disabled = true;
     try {
-      await api(setup ? '/session/setup' : '/session/login', { method: 'POST', body: { password: pw.value }, withSite: false });
-      await openApp();
+      const session = await api(setup ? '/session/setup' : '/session/login', {
+        method: 'POST', body: { password: pw.value }, withSite: false,
+      });
+      await openApp(session);
       if (setup && location.hash !== '#/admin') go('/admin'); else route();
     } catch (e) { err.textContent = e.message; }
+    finally { submit.disabled = false; }
   });
   $main.replaceChildren(h('div', { class: 'panel gate' },
     h('h2', {}, setup ? '首次使用' : 'EH Web'),
@@ -374,7 +393,75 @@ function nhSearchFilters(params) {
   return panel;
 }
 
+const JM_CATEGORIES = [
+  ['0', '全部'], ['doujin', '同人'], ['single', '单本'], ['short', '短篇'],
+  ['another', '其他'], ['hanman', '韩漫'], ['meiman', '美漫'], ['doujin_cosplay', 'Cosplay'], ['3D', '3D'],
+];
+const JM_SORTS = [
+  ['mr', '最新上传'], ['mv', '最多浏览'], ['mv_t', '今日热门'], ['mv_w', '本周热门'],
+  ['mv_m', '本月热门'], ['mp', '最多图片'], ['tf', '最多喜欢'],
+];
+
+function jmSearchFilters(params) {
+  let activeCat = params.get('cats') || '0';
+  const catsField = h('fieldset', {}, h('legend', {}, '18comic 分类'));
+  const catBtns = JM_CATEGORIES.map(([key, label]) => {
+    const btn = h('button', {
+      type: 'button',
+      class: 'm3-filter-chip',
+      'aria-pressed': String(activeCat === key),
+      onclick() {
+        activeCat = key;
+        catBtns.forEach((b, idx) => b.setAttribute('aria-pressed', String(JM_CATEGORIES[idx][0] === activeCat)));
+      },
+    }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label));
+    return btn;
+  });
+  catsField.append(h('div', { class: 'filters' }, catBtns));
+
+  const savedSort = params.get('sort') || 'mr';
+  const sortSelect = h('select', { name: 'sort' },
+    JM_SORTS.map(([value, label]) => h('option', { value, selected: savedSort === value }, label)));
+
+  const legend = h('div', { class: 'jm-search-legend' },
+    h('span', {}, '多条件语法：'),
+    h('span', { class: 'jm-cond-badge jm-cond-and' }, '+词条 = 并且（包含搜尋）'),
+    h('span', { class: 'jm-cond-badge jm-cond-not' }, '-词条 = 排除搜尋'),
+    h('span', { class: 'jm-cond-badge jm-cond-or' }, '无符号 = 我都要搜尋（包含）'));
+
+  const form = h('form', { class: 'form' },
+    catsField,
+    h('fieldset', {}, h('legend', {}, '排序与搜索说明'),
+      h('div', { class: 'filter-values' }, h('label', {}, '排序方式', sortSelect)),
+      legend),
+    h('div', { class: 'row' },
+      h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
+      h('button', { type: 'button', onclick: () => apply(false) }, '清除筛选')));
+
+  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
+    h('h2', { id: 'searchFiltersHeading' }, '分类与排序'), form);
+
+  function apply(withValues) {
+    const query = new URLSearchParams(params);
+    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
+    if (withValues) {
+      if (activeCat && activeCat !== '0') query.set('cats', activeCat);
+      if (sortSelect.value && sortSelect.value !== 'mr') query.set('sort', sortSelect.value);
+    }
+    setSearchFiltersOpen(false);
+    const target = '/list?' + query;
+    if (location.hash === '#' + target) route({ forceBase: true });
+    else go(target);
+  }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    apply(true);
+  });
+  return panel;
+}
+
 function searchFilters(params) {
+  if (currentSite() === 'jm') return jmSearchFilters(params);
   if (currentSite() === 'nh') return nhSearchFilters(params);
   const keys = CATS.map(([key]) => key);
   const selected = keys.filter((key) => (params.get('cats') || '').split(',').includes(key));
@@ -471,30 +558,33 @@ let searchNavigation;
 
 async function viewList(params, version = routeVersion) {
   clearListObserver();
-  const type = params.get('type') || 'home';
-  const search = params.get('search') || '';
+  let activeParams = new URLSearchParams(params);
+  let subLoadSeq = 0;
+  let subResizeObserver = null;
+  const type = activeParams.get('type') || 'home';
+  const search = activeParams.get('search') || '';
   if (searchNavigation === location.hash) void searchTokens.refresh();
-  else searchTokens.set(search || (params.get('tag') || ''));
+  else searchTokens.set(search || (activeParams.get('tag') || ''));
   searchNavigation = undefined;
   searchDirty = false;
-  if (!params.has('next') && !params.has('prev')) {
-    const recordQuery = (search || params.get('tag') || '').trim();
+  if (!activeParams.has('next') && !activeParams.has('prev')) {
+    const recordQuery = (search || activeParams.get('tag') || '').trim();
     if (recordQuery) saveSearchHistory(recordQuery);
   }
 
-  const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
-  const toolbar = type === 'favorites' && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
-  const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(params) : null;
-  const heading = { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
+  const toolbar = type === 'favorites' && appAdmin && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
+  const subBar = currentSite() === 'jm' && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
+  const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(activeParams) : null;
+  const heading = { home: '首页', popular: currentSite() === 'jm' ? '每周' : '热门', watched: currentSite() === 'jm' ? '推荐' : '订阅', favorites: '收藏', tag: '标签：' + (activeParams.get('tag') || '') }[type] || '列表';
   const results = h('div', {}, loading());
-  $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results].filter(Boolean));
-  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => params.has(key)));
+  $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, subBar, advanced, results].filter(Boolean));
+  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => activeParams.has(key)));
   if (advanced) filterToggle.setAttribute('aria-controls', advanced.id);
   setSearchFiltersOpen(openFiltersOnList && !!advanced);
   openFiltersOnList = false;
 
-  const qs = new URLSearchParams(params);
+  const qs = new URLSearchParams(activeParams);
   qs.set('type', type);
   let data;
   try {
@@ -505,113 +595,242 @@ async function viewList(params, version = routeVersion) {
   }
   if (version !== routeVersion) return;
 
-  if (type === 'favorites' && currentSite() !== 'nh') {
+  if (toolbar) {
     favSelect.hidden = false;
-    const cur = params.get('favcat') || 'all';
-    favSelect.append(h('option', { value: 'all', selected: cur === 'all' }, '全部收藏'));
-    (data.favCats || []).forEach((c) => favSelect.append(h('option', { value: String(c.index), selected: cur === String(c.index) }, `${c.name} (${c.count})`)));
+    const cur = activeParams.get('favcat') || 'all';
+    const hasAll = (data.favCats || []).some((c) => String(c.index) === '0');
+    if (!hasAll) favSelect.append(h('option', { value: 'all', selected: cur === 'all' }, '全部收藏'));
+    (data.favCats || []).forEach((c) => favSelect.append(h('option', { value: String(c.index), selected: cur === String(c.index) || (cur === 'all' && String(c.index) === '0') }, `${c.name} (${c.count})`)));
     favSelect.addEventListener('change', () => {
       const p = new URLSearchParams({ type: 'favorites' });
-      if (favSelect.value !== 'all') p.set('favcat', favSelect.value);
+      if (favSelect.value !== 'all' && favSelect.value !== '0') p.set('favcat', favSelect.value);
       go('/list?' + p);
     });
   }
 
-  const seen = new Set();
-  const appendGalleries = (items) => {
-    const frag = document.createDocumentFragment();
-    let added = 0;
-    for (const g of items) {
-      const key = `${g.gid}:${g.token}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      frag.append(galleryCard(g));
-      added++;
-    }
-    if (added) grid.append(frag);
-    return added;
-  };
-  appendGalleries(data.galleries || []);
-
-  const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
-  let nextCursor = data.next || null;
-  let loadingMore = false;
-  let loadFailed = false;
-  let loadError = null;
   let io = null;
-
-  const renderFooter = () => {
-    if (loadingMore) {
-      footer.replaceChildren(
-        h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
-        h('span', { class: 'muted' }, '正在加载下一页…'),
-      );
-    } else if (loadFailed) {
-      footer.replaceChildren(
-        h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
-        h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
-      );
-    } else if (!nextCursor && seen.size > 0) {
-      footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
-    } else {
-      footer.replaceChildren();
-    }
+  const disconnectIo = () => {
+    io?.disconnect();
+    io = null;
+  };
+  listCleanup = () => {
+    disconnectIo();
+    subResizeObserver?.disconnect();
+    subResizeObserver = null;
   };
 
-  const loadNextPage = async (manual = false) => {
-    if (!nextCursor || loadingMore || version !== routeVersion) return;
-    if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
-    loadingMore = true;
-    loadFailed = false;
-    loadError = null;
-    renderFooter();
-    const cursorUsed = nextCursor;
-    const nextQs = new URLSearchParams(params);
-    nextQs.set('type', type);
-    nextQs.delete('prev');
-    nextQs.set('next', cursorUsed);
-    try {
-      const more = await api('/list?' + nextQs);
-      if (version !== routeVersion) return;
-      appendGalleries(more.galleries || []);
-      nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
-      loadingMore = false;
-      renderFooter();
-      if (!nextCursor) {
-        io?.disconnect();
-      } else {
-        requestAnimationFrame(() => {
-          if (version === routeVersion && !galleryLayer && !readerLayer && footer.isConnected
-              && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
-            void loadNextPage();
-          }
-        });
+  const renderResultsData = (resData, currentParams, reqSeq = subLoadSeq) => {
+    disconnectIo();
+    const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
+    const seen = new Set();
+    const appendGalleries = (items) => {
+      const frag = document.createDocumentFragment();
+      let added = 0;
+      for (const g of items) {
+        const key = `${g.gid}:${g.token}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        frag.append(galleryCard(g));
+        added++;
       }
-    } catch (e) {
-      if (version !== routeVersion) return;
-      loadingMore = false;
-      loadFailed = true;
-      loadError = e;
+      if (added) grid.append(frag);
+      return added;
+    };
+    appendGalleries(resData.galleries || []);
+
+    const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
+    let nextCursor = resData.next || null;
+    let loadingMore = false;
+    let loadFailed = false;
+    let loadError = null;
+
+    const renderFooter = () => {
+      if (loadingMore) {
+        footer.replaceChildren(
+          h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
+          h('span', { class: 'muted' }, '正在加载下一页…'),
+        );
+      } else if (loadFailed) {
+        footer.replaceChildren(
+          h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
+          h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
+        );
+      } else if (!nextCursor && seen.size > 0) {
+        footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
+      } else {
+        footer.replaceChildren();
+      }
+    };
+
+    const loadNextPage = async (manual = false) => {
+      if (!nextCursor || loadingMore || version !== routeVersion || reqSeq !== subLoadSeq) return;
+      if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
+      loadingMore = true;
+      loadFailed = false;
+      loadError = null;
       renderFooter();
+      const cursorUsed = nextCursor;
+      const nextQs = new URLSearchParams(currentParams);
+      nextQs.set('type', type);
+      nextQs.delete('prev');
+      nextQs.set('next', cursorUsed);
+      try {
+        const more = await api('/list?' + nextQs);
+        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
+        appendGalleries(more.galleries || []);
+        nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
+        loadingMore = false;
+        renderFooter();
+        if (!nextCursor) {
+          disconnectIo();
+        } else {
+          requestAnimationFrame(() => {
+            if (version === routeVersion && reqSeq === subLoadSeq && !galleryLayer && !readerLayer && footer.isConnected
+                && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
+              void loadNextPage();
+            }
+          });
+        }
+      } catch (e) {
+        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
+        loadingMore = false;
+        loadFailed = true;
+        loadError = e;
+        renderFooter();
+      }
+    };
+
+    if (nextCursor) {
+      io = new IntersectionObserver((entries) => {
+        if (entries.some((en) => en.isIntersecting)) void loadNextPage();
+      }, { rootMargin: '0px 0px 420px 0px' });
+      io.observe(footer);
+    }
+
+    const content = [];
+    if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(resData.notice) || '没有结果'));
+    content.push(grid);
+    if (seen.size || nextCursor) {
+      renderFooter();
+      content.push(footer);
+    }
+    results.replaceChildren(...content);
+  };
+
+  const switchSubtoolbar = async (nextParams) => {
+    activeParams = new URLSearchParams(nextParams);
+    const destHash = '#/list?' + activeParams;
+    if (location.hash !== destHash) history.replaceState(history.state, '', destHash);
+    if (baseRoute && baseRoute.site === currentSite()) baseRoute.hash = normalizeHash(destHash);
+    const seq = ++subLoadSeq;
+    disconnectIo();
+    results.replaceChildren(loading());
+    const nextQs = new URLSearchParams(activeParams);
+    nextQs.set('type', type);
+    try {
+      const nextData = await api('/list?' + nextQs);
+      if (version !== routeVersion || seq !== subLoadSeq) return;
+      renderResultsData(nextData, activeParams, seq);
+    } catch (e) {
+      if (version === routeVersion && seq === subLoadSeq) {
+        results.replaceChildren(errorBox(e, () => void switchSubtoolbar(activeParams)));
+      }
     }
   };
 
-  if (nextCursor) {
-    io = new IntersectionObserver((entries) => {
-      if (entries.some((en) => en.isIntersecting)) void loadNextPage();
-    }, { rootMargin: '0px 0px 420px 0px' });
-    io.observe(footer);
-    listCleanup = () => io?.disconnect();
+  const buildSubTabs = (items, activeId, onSelect) => {
+    const indicator = h('span', { class: 'nav-indicator jm-subtoolbar-indicator', 'aria-hidden': 'true' });
+    const tabsWrap = h('div', { class: 'jm-subtoolbar-tabs has-indicator', role: 'tablist' }, indicator);
+    let ready = false;
+    const syncIndicator = (animate = true) => {
+      if (!tabsWrap.isConnected) return;
+      const activeBtn = tabsWrap.querySelector('.jm-subtoolbar-tab.active');
+      if (!activeBtn || activeBtn.offsetWidth <= 0 || activeBtn.offsetHeight <= 0) {
+        indicator.classList.remove('visible');
+        ready = false;
+        return;
+      }
+      const wrapRect = tabsWrap.getBoundingClientRect();
+      const itemRect = activeBtn.getBoundingClientRect();
+      const x = itemRect.left - wrapRect.left;
+      const y = itemRect.top - wrapRect.top;
+      const shouldSlide = animate && ready && window.AppMotion?.full();
+      if (!shouldSlide) indicator.classList.add('no-transition');
+      indicator.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      indicator.style.width = `${itemRect.width}px`;
+      indicator.style.height = `${itemRect.height}px`;
+      if (!shouldSlide) {
+        void indicator.offsetWidth;
+        indicator.classList.remove('no-transition');
+      }
+      indicator.classList.add('visible');
+      ready = true;
+    };
+    const tabButtons = items.map((item) => {
+      const isActive = String(item.id) === String(activeId);
+      const btn = h('button', {
+        type: 'button',
+        role: 'tab',
+        class: `jm-subtoolbar-tab${isActive ? ' active' : ''}`,
+        'aria-selected': String(isActive),
+        onclick() {
+          if (btn.classList.contains('active')) return;
+          tabButtons.forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', String(on));
+          });
+          syncIndicator(true);
+          onSelect(item.id);
+        },
+      }, item.title);
+      return btn;
+    });
+    tabsWrap.append(...tabButtons);
+    if (typeof ResizeObserver === 'function') {
+      subResizeObserver?.disconnect();
+      subResizeObserver = new ResizeObserver(() => syncIndicator(false));
+      subResizeObserver.observe(tabsWrap);
+    }
+    return { tabsWrap, syncIndicator };
+  };
+
+  if (subBar && data.weekFilters) {
+    const wf = data.weekFilters;
+    subBar.hidden = false;
+    let curWeekId = String(wf.selectedId || '0');
+    let curWeekType = String(wf.selectedType || 'all');
+    if (wf.categories?.length) {
+      const weekSel = h('select', { 'aria-label': '每周期数' },
+        wf.categories.map((c) => h('option', { value: c.id, selected: String(c.id) === curWeekId }, c.title)));
+      weekSel.addEventListener('change', () => {
+        curWeekId = weekSel.value;
+        const p = new URLSearchParams({ type: 'popular', weekId: curWeekId });
+        if (curWeekType) p.set('weekType', curWeekType);
+        void switchSubtoolbar(p);
+      });
+      subBar.append(weekSel);
+    }
+    if (wf.types?.length) {
+      const { tabsWrap, syncIndicator } = buildSubTabs(wf.types, curWeekType, (nextType) => {
+        curWeekType = String(nextType);
+        void switchSubtoolbar(new URLSearchParams({ type: 'popular', weekId: curWeekId, weekType: curWeekType }));
+      });
+      subBar.append(tabsWrap);
+      requestAnimationFrame(() => syncIndicator(false));
+    }
   }
 
-  const content = [];
-  if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(data.notice) || '没有结果'));
-  content.push(grid);
-  if (seen.size || nextCursor) {
-    renderFooter();
-    content.push(footer);
+  if (subBar && data.promoteSections?.length) {
+    subBar.hidden = false;
+    const { tabsWrap, syncIndicator } = buildSubTabs(data.promoteSections, data.selectedPromoteId, (nextPromoteId) => {
+      void switchSubtoolbar(new URLSearchParams({ type: 'watched', promoteId: String(nextPromoteId) }));
+    });
+    subBar.append(tabsWrap);
+    requestAnimationFrame(() => syncIndicator(false));
   }
-  results.replaceChildren(...content);
+
+  renderResultsData(data, activeParams, subLoadSeq);
 }
 
 // ---------- gallery cache (shared with reader) ----------
@@ -619,6 +838,13 @@ async function viewList(params, version = routeVersion) {
 const gcache = new Map();
 
 function cacheKey(gid, token) { return `${currentSite()}:${gid}:${token}`; }
+
+function clearSiteCache(sitePrefix) {
+  const prefix = `${sitePrefix}:`;
+  for (const key of gcache.keys()) {
+    if (key.startsWith(prefix)) gcache.delete(key);
+  }
+}
 
 function getEntry(gid, token) {
   const k = cacheKey(gid, token);
@@ -630,6 +856,9 @@ function fetchDetailPage(gid, token, p) {
   const e = getEntry(gid, token);
   if (!e.fetched.has(p)) {
     const pr = api(`/gallery/${gid}/${token}?p=${p}`).then((info) => {
+      if (info.site === 'jm' && info.pages === 0) {
+        e.fetched.delete(p);
+      }
       // Thumbs per detail page is only reliable from a non-last page; page 0 is used when possible
       if (!e.perPage && (p < info.detailPageCount - 1 || info.detailPageCount === 1)) e.perPage = Math.max(info.thumbs.length, 1);
       info.thumbs.forEach((t) => e.ptokens.set(t.page, t.ptoken));
@@ -654,6 +883,20 @@ async function ptokenFor(gid, token, page) {
 
 function sprite(s, box = { w: 100, h: 142 }) {
   if (!s || !s.url) return h('div', { class: 'sprite-wrap' });
+  if (s.nativeSrc) {
+    const wrap = h('div', { class: 'sprite-wrap jm-thumb', 'aria-hidden': 'true' });
+    const image = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
+    image.onload = () => {
+      const rendered = renderJmImage(image, s.segments);
+      if (rendered !== image) {
+        rendered.style.width = Math.min(box.w, box.h * image.naturalWidth / image.naturalHeight) + 'px';
+        image.replaceWith(rendered);
+      }
+    };
+    image.src = s.nativeSrc;
+    wrap.append(image);
+    return wrap;
+  }
   const el = h('div', { class: 'sprite', role: 'img', 'aria-hidden': 'true' });
   const w = s.w || 100, hh = s.h || 142;
   const scale = Math.min(box.w / w, box.h / hh, 1);
@@ -667,6 +910,32 @@ function sprite(s, box = { w: 100, h: 142 }) {
   return h('div', { class: 'sprite-wrap' }, el);
 }
 
+function renderJmImage(image, segments) {
+  const height = image.naturalHeight;
+  if (!Number.isInteger(segments) || segments <= 1 || segments > height) return image;
+  const remainder = height % segments;
+  const step = Math.floor(height / segments);
+  const strips = Array.from({ length: segments }, (_, i) => {
+    const stripHeight = step + (i === 0 ? remainder : 0);
+    const sourceY = height - step * (i + 1) - remainder;
+    const destY = i === 0 ? 0 : step * i + remainder;
+    return h('span', { class: 'jm-image-strip', 'aria-hidden': 'true', style: {
+      top: `${100 * destY / height}%`,
+      height: `${100 * stripHeight / height}%`,
+      backgroundSize: `100% ${100 * height / stripHeight}%`,
+      backgroundPosition: `0 ${100 * sourceY / (height - stripHeight)}%`,
+    } });
+  });
+  const rendered = h('div', {
+    class: 'jm-image',
+    role: 'img',
+    'aria-label': image.alt,
+    style: { aspectRatio: `${image.naturalWidth} / ${height}` },
+  }, strips);
+  rendered.style.setProperty('--jm-image-src', `url("${image.src}")`);
+  return rendered;
+}
+
 // ---------- gallery view ----------
 
 const galleryRoute = /^#\/(?:g|read)\//;
@@ -678,6 +947,10 @@ function backIcon(href, label, onclick) {
 }
 
 function tagSearchQuery(ns, name) {
+  if (currentSite() === 'jm') {
+    const clean = String(name || '').trim().replaceAll('"', '');
+    return /\s/.test(clean) ? `+"${clean}"` : `+${clean}`;
+  }
   return name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
 }
 
@@ -692,7 +965,7 @@ function saveSearchHistory(query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return;
   const site = currentSite();
-  const bucket = site === 'nh' ? 'nh' : 'eh';
+  const bucket = site === 'nh' ? 'nh' : site === 'jm' ? 'jm' : 'eh';
   const key = `${bucket}:${trimmed.toLowerCase()}`;
   const now = Date.now();
   if (lastSavedSearch.key === key && now - lastSavedSearch.ts < 1500) return;
@@ -702,6 +975,7 @@ function saveSearchHistory(query) {
 }
 
 async function viewGallery(gid, token, params, opts = {}) {
+  setDrawer(false);
   const p = Math.max(0, Number(params.get('p')) || 0);
   const site = currentSite();
   const currentHash = location.hash || `#/g/${gid}/${token}`;
@@ -744,7 +1018,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   let g, historyList;
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
-      getHistory({ site, gid, token }).catch(() => [])]);
+      getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
       contentEl.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params, opts)));
@@ -752,8 +1026,9 @@ async function viewGallery(gid, token, params, opts = {}) {
     return;
   }
   if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-  const savedPage = historyList[0]?.page;
-  const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
+  const activeToken = g.activeChapter || token;
+  const savedPage = historyList.find((entry) => entry.token === activeToken)?.page;
+  const progress = Math.min(g.pages, savedPage ?? (appAdmin ? Number(localStorage.getItem(`progress:${gid}`)) || 0 : 0));
 
   const kv = h('dl', { class: 'kv' });
   const add = (k, v) => { if (v) kv.append(h('dt', {}, k), h('dd', {}, v)); };
@@ -762,24 +1037,25 @@ async function viewGallery(gid, token, params, opts = {}) {
   for (const [k, v] of Object.entries(g.info)) add(k, v);
   if (g.rating !== null) add('评分', `${g.rating} (${g.ratingCount})`);
 
-  const isNh = currentSite() === 'nh';
-  let nhFavorited = Boolean(g.favorited);
-  const favBtn = isNh
+  const isNh = site === 'nh';
+  const isJm = site === 'jm';
+  let favToggleState = Boolean(g.favorited);
+  const favBtn = (!appAdmin || isNh || isJm)
     ? h('button', { type: 'button', async onclick(event) {
       const btn = event.currentTarget;
       btn.disabled = true;
       try {
-        const res = await api(`/favorite/${gid}/${token}`, { method: 'POST', body: { favorited: !nhFavorited } });
-        nhFavorited = Boolean(res.favorited);
-        btn.textContent = nhFavorited ? '♥ 已收藏' : '♡ 收藏';
+        const res = await api(`/favorite/${gid}/${activeToken}`, { method: 'POST', body: { favorited: !favToggleState } });
+        favToggleState = Boolean(res.favorited);
+        btn.textContent = favToggleState ? '♥ 已收藏' : '♡ 收藏';
         gcache.delete(cacheKey(gid, token));
-        toast(nhFavorited ? '已收藏' : '已取消收藏');
+        toast(favToggleState ? '已收藏' : '已取消收藏');
       } catch (e) {
         toast('操作失败：' + e.message);
       } finally {
         btn.disabled = false;
       }
-    } }, nhFavorited ? '♥ 已收藏' : '♡ 收藏')
+    } }, favToggleState ? '♥ 已收藏' : '♡ 收藏')
     : h('button', { type: 'button', onclick: () => openFavDialog(gid, token, favBtn) }, g.favorited ? '♥ ' + g.favoriteName : '♡ 收藏');
 
   const tags = h('div', { class: 'tags' });
@@ -796,8 +1072,21 @@ async function viewGallery(gid, token, params, opts = {}) {
       })));
   }
 
-  const thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
-    h('a', { href: `#/read/${gid}/${token}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
+  const chapters = isJm ? g.chapters || [] : [];
+  const listChapters = chapters.length > 1;
+  const chapterPages = new Map(historyList.map((entry) => [entry.token, entry.page]));
+  const readPath = (chapter, page) => `/read/${gid}/${chapter}?page=${page}`;
+  let chaptersBar = null;
+  if (listChapters) {
+    const chapterRows = chapters.map((ch) => h('details', { name: 'jm-chapters', class: 'jm-chapter' },
+      h('summary', {}, ch.name),
+      h('div', { class: 'jm-chapter-actions' },
+        h('button', { type: 'button', class: 'primary', onclick: () => go(readPath(ch.id, chapterPages.get(ch.id) || 1)) }, '阅读'))));
+    chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
+  }
+
+  const thumbs = listChapters ? null : h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
+    h('a', { href: `#/read/${gid}/${activeToken}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
 
   const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
   if (g.detailPageCount > 1) {
@@ -815,11 +1104,13 @@ async function viewGallery(gid, token, params, opts = {}) {
 
   const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' },
     progress >= 1 ? `继续 ${progress}页` : '开始阅读');
-  const readLink = h('a', { href: `#/read/${gid}/${token}?page=${progress >= 1 ? progress : 1}` }, readBtn);
-  targetLayer.updateProgress = (page) => {
+  const readLink = h('a', { href: `#/read/${gid}/${activeToken}?page=${progress >= 1 ? progress : 1}` }, readBtn);
+  targetLayer.updateProgress = (chapter, page) => {
+    chapterPages.set(chapter, page);
+    if (chapter !== activeToken || listChapters) return;
     const clamped = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
     readBtn.textContent = `继续 ${clamped}页`;
-    readLink.setAttribute('href', `#/read/${gid}/${token}?page=${clamped}`);
+    readLink.setAttribute('href', `#/read/${gid}/${activeToken}?page=${clamped}`);
   };
 
   let coverEl = null;
@@ -834,6 +1125,12 @@ async function viewGallery(gid, token, params, opts = {}) {
     if (coverEl.complete) syncCoverRatio();
   }
 
+  const originUrl = isJm
+    ? `https://18comic.vip/album/${gid}/`
+    : isNh
+      ? `https://nhentai.net/g/${gid}/`
+      : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
+
   contentEl.replaceChildren(back,
     h('div', { class: 'gallery-head' },
       coverEl,
@@ -842,11 +1139,11 @@ async function viewGallery(gid, token, params, opts = {}) {
         g.titleJpn ? h('h2', {}, g.titleJpn) : null,
         kv,
         h('div', { class: 'actions' },
-          readLink,
-          downloadButton(gid, token, g.title),
+          listChapters ? null : readLink,
+          downloadButton(gid, activeToken, g.title),
           favBtn,
-          h('a', { href: isNh ? `https://nhentai.net/g/${gid}/` : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
-    tags, thumbs, pager, comments);
+          h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
+    chaptersBar, tags, thumbs, pager, comments);
   targetLayer.scrollEl.focus({ preventScroll: true });
 }
 
@@ -903,8 +1200,8 @@ function legacyHistory() {
   try {
     const value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
     return Array.isArray(value) ? value.filter((entry) => entry &&
-      ['eh', 'ex', 'nh'].includes(entry.site) && typeof entry.gid === 'string' && /^\d{1,16}$/.test(entry.gid) &&
-      typeof entry.token === 'string' && (entry.site === 'nh' ? /^\d{1,16}$/.test(entry.token) : /^[\da-f]{10}$/i.test(entry.token)) &&
+      ['eh', 'ex', 'nh', 'jm'].includes(entry.site) && typeof entry.gid === 'string' && /^\d{1,16}$/.test(entry.gid) &&
+      typeof entry.token === 'string' && (entry.site === 'nh' || entry.site === 'jm' ? /^\d{1,16}$/.test(entry.token) : /^[\da-f]{10}$/i.test(entry.token)) &&
       typeof entry.title === 'string' && Number.isSafeInteger(entry.page) && Number.isSafeInteger(entry.total) &&
       entry.page >= 1 && entry.page <= entry.total && entry.total <= 1_000_000 &&
       Number.isSafeInteger(entry.time) && entry.time >= 0 && entry.time <= 8.64e15) : [];
@@ -914,6 +1211,7 @@ function legacyHistory() {
 }
 
 function migrateHistory() {
+  if (!appAdmin) return Promise.resolve();
   if (historyMigration) return historyMigration;
   const entries = legacyHistory().map(entry => ({
     ...entry, token: entry.token.toLowerCase(), title: Array.from(entry.title).slice(0, 500).join(''),
@@ -921,6 +1219,7 @@ function migrateHistory() {
   if (!entries.length) return Promise.resolve();
   historyMigration = (async () => {
     for (let i = 0; i < entries.length; i += 20) {
+      if (!appAdmin) return;
       await api('/history', { method: 'POST', body: { entries: entries.slice(i, i + 20) }, withSite: false });
     }
     localStorage.removeItem(HISTORY_KEY);
@@ -956,7 +1255,7 @@ async function viewHistory(version = routeVersion) {
   }
   if (version !== routeVersion) return;
   const heading = h('div', { class: 'history-heading' },
-    h('h1', {}, '历史'), h('span', { class: 'muted' }, site === 'nh' ? 'nhentai' : site === 'ex' ? 'ExHentai' : 'E-Hentai'));
+    h('h1', {}, '历史'), h('span', { class: 'muted' }, site === 'jm' ? '18comic' : site === 'nh' ? 'nhentai' : site === 'ex' ? 'ExHentai' : 'E-Hentai'));
   const list = h('ul', { class: 'history-list' });
   const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
   for (const entry of entries) {
@@ -977,7 +1276,7 @@ async function viewHistory(version = routeVersion) {
     list.append(h('li', { class: 'history-item' },
       h('div', { class: 'history-info' },
         h('a', { href: `#/g/${gallery}` }, entry.title),
-        h('span', { class: 'muted' }, `第 ${entry.page} / ${entry.total} 页 · ${dateFormat.format(entry.time)}`)),
+        h('span', { class: 'muted' }, `第 ${entry.page} / ${entry.total} 页 · ${dateFormat.format(entry.time)}${entry.cloud ? ' · 云端' : ''}`)),
       h('div', { class: 'history-actions' },
         h('a', { class: 'history-resume', href: `#/read/${gallery}?page=${entry.page}` }, '继续阅读'),
         h('button', { type: 'button', onclick: remove, 'aria-label': `移除 ${entry.title} 的阅读记录` }, '移除'))));
@@ -1003,7 +1302,8 @@ async function viewReader(gid, token, params, opts = {}) {
   const site = currentSite();
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
-  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
+  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid
+    && (galleryLayer.token === token || (site === 'jm' && opts.fromGallery)));
   $layerHost.append(layerEl);
   readerLayer = {
     el: layerEl,
@@ -1015,32 +1315,6 @@ async function viewReader(gid, token, params, opts = {}) {
   };
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
-
-  let info, preferences;
-  try {
-    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
-  } catch (e) {
-    if (version === readerVersion && readerLayer?.el === layerEl) {
-      scrollEl.replaceChildren(errorBox(e, () => viewReader(gid, token, params, opts)));
-    }
-    return;
-  }
-  if (version !== readerVersion || readerLayer?.el !== layerEl) return;
-  const total = info.pages;
-  if (!Number.isSafeInteger(total) || total < 1) {
-    scrollEl.replaceChildren(errorBox(new Error('没有可阅读的页面')));
-    return;
-  }
-  const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
-  const start = clampPage(params.get('page'));
-  const saveProgress = (page) => {
-    saveHistory({ site, gid, token, title: info.title, page, total });
-    if (galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token) {
-      galleryLayer.updateProgress?.(page);
-    }
-  };
-  document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
-
   const backHash = matchingGallery ? galleryLayer.hash : `#/g/${gid}/${token}`;
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -1049,6 +1323,34 @@ async function viewReader(gid, token, params, opts = {}) {
       history.back();
     }
   });
+
+  let info, preferences;
+  try {
+    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
+  } catch (e) {
+    if (version === readerVersion && readerLayer?.el === layerEl) {
+      scrollEl.replaceChildren(backBtn, errorBox(e, () => viewReader(gid, token, params, opts)));
+    }
+    return;
+  }
+  if (version !== readerVersion || readerLayer?.el !== layerEl) return;
+  const chapterToken = site === 'jm' ? info.activeChapter || token : token;
+  const total = info.pages;
+  if (!Number.isSafeInteger(total) || total < 1) {
+    const error = new Error(site === 'jm' ? 'JM 暂未返回该章节的图片' : '没有可阅读的页面');
+    scrollEl.replaceChildren(backBtn, errorBox(error, site === 'jm' ? () => viewReader(gid, token, params, opts) : undefined));
+    return;
+  }
+  const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
+  const start = clampPage(params.get('page'));
+  const saveProgress = (page) => {
+    saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+    if (matchingGallery) {
+      galleryLayer?.updateProgress?.(chapterToken, page);
+    }
+  };
+  document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
+
   const counter = h('span', { 'aria-live': 'off' }, `${start} / ${total}`);
   const jump = h('input', { type: 'number', min: 1, max: total, value: start, 'aria-label': '跳转页码', style: { width: '80px' } });
   const width = h('select', { 'aria-label': '阅读宽度' }, [600, 900, 1200, 1600, 9999].map((w) =>
@@ -1061,7 +1363,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const bar = h('div', { class: 'reader-bar' },
     backBtn,
     h('span', { class: 'title', title: info.title }, info.title),
-    h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, token, info.title)));
+    h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, chapterToken, info.title)));
 
   const bottomCounter = h('span', { class: 'reader-bottom-counter', 'aria-live': 'off' }, `${start} / ${total}`);
   const sliderDisabled = total <= 1;
@@ -1132,22 +1434,24 @@ async function viewReader(gid, token, params, opts = {}) {
   async function loadPage(n, nl, autoRetried = false) {
     const el = pages[n - 1];
     try {
-      const ptoken = await ptokenFor(gid, token, n);
+      const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
       if (version !== readerVersion) return;
       const pageQuery = new URLSearchParams();
       if (nl) pageQuery.set('nl', nl);
-      if (preferences.resolution) pageQuery.set('width', preferences.resolution);
+      if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
       const data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
       if (version !== readerVersion) return;
       await new Promise((resolve, reject) => {
-        const im = h('img', { src: img(data.src, preferences.resolution), alt: `第 ${n} 页`, decoding: 'async' });
+        const im = h('img', { alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
-          el.replaceChildren(im, h('span', { class: 'num' }, n));
+          const rendered = data.nativeSrc ? renderJmImage(im, data.segments) : im;
+          el.replaceChildren(rendered, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
           status.set(n, 'done');
           resolve();
         };
         im.onerror = () => reject(Object.assign(new Error('图片加载失败'), { nl: data.nl }));
+        im.src = data.nativeSrc || img(data.src, preferences.resolution);
       });
     } catch (e) {
       if (version !== readerVersion) return;
@@ -1326,8 +1630,9 @@ if (desktopWebLogin) {
   };
 }
 
-async function viewAdmin(version = routeVersion, section = parseHash().params.get('section')) {
-  $main.replaceChildren(loading());
+async function viewAdmin(version = routeVersion, section = parseHash().params.get('section'), opts = {}) {
+  const keepExisting = Boolean(opts.keepContent && $main.querySelector('.admin-content'));
+  if (!keepExisting) $main.replaceChildren(loading());
   let settings;
   try { settings = await api('/admin/settings', { withSite: false }); }
   catch (e) {
@@ -1336,10 +1641,11 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   }
   if (version !== routeVersion) return;
 
-  // --- account status (EH & NH unified card)
-  let siteTab = currentSite() === 'nh' ? 'nh' : 'eh';
+  // --- account status (EH, NH & JM unified card)
+  let siteTab = currentSite() === 'jm' ? 'jm' : currentSite() === 'nh' ? 'nh' : 'eh';
   const tabSiteEh = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'eh'), id: 'tab-site-eh' }, 'E-Hentai / ExHentai');
   const tabSiteNh = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'nh'), id: 'tab-site-nh' }, 'Nhentai');
+  const tabSiteJm = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'jm'), id: 'tab-site-jm' }, '18comic (JM)');
 
   const statusBox = h('div', {});
   const renderStatus = (st = siteStatus) => {
@@ -1538,6 +1844,242 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     }
   });
 
+  // --- JM account, API line & image CDN tab
+  const jmStatusBox = h('div', {});
+  const jmLogoutBtn = h('button', { type: 'button', disabled: !settings.jm?.loggedIn, onclick: async () => {
+    if (!await m3Confirm('确定退出 18comic 账号？已保存的登录会话将被清除。', { title: '退出 18comic', confirmText: '退出', danger: true })) return;
+    try {
+      const r = await api('/admin/jm/logout', { method: 'POST', body: {}, withSite: false });
+      settings = r.settings;
+      jmSiteStatus = null;
+      jmLoginMsg.textContent = '';
+      jmLoginMsg.className = '';
+      renderJmStatus();
+      toast('已退出 18comic');
+    } catch (e) { toast(e.message); }
+  } }, '退出 18comic');
+  const formatJmCdnLabel = (cdnVal, st) => {
+    if (cdnVal === 'main') return '主线路直连（不使用 CDN）';
+    if (cdnVal) return `${cdnVal}（手动指定）`;
+    return st?.imgHost ? `自动（当前：${st.imgHost}）` : '自动（服务器推荐图床）';
+  };
+  const renderJmStatus = (st = jmSiteStatus) => {
+    const jm = settings.jm || {};
+    jmLogoutBtn.disabled = !jm.loggedIn;
+    const keepInfo = jm.keepAlive || {};
+    const keepText = jm.autoKeepAlive
+      ? (keepInfo.lastMessage
+        ? `自动保活：已开启（${keepInfo.lastMessage}）`
+        : '自动保活：已开启（:10 测速选优并检活 / :40 检活 / 00:10 刷新线路）')
+      : '自动保活：未开启';
+    const credWarn = jm.autoKeepAlive && !jm.hasSavedPassword
+      ? h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据')
+      : null;
+    jmStatusBox.replaceChildren(
+      h('p', {}, jm.loggedIn
+        ? `已登录：${jm.username || '18comic 用户'}${jm.uid ? ` · UID ${jm.uid}` : ''}`
+        : '未登录 18comic 账号（登录后可同步收藏夹与云端浏览历史）'),
+      h('div', { class: 'status-row' }, statusLine('18comic 站点', st)),
+      h('p', { class: 'muted' }, `API 线路：${jm.apiDomain || 'www.cdnutc.club'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`),
+      h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnLabel(jm.imgCdn || '', st)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`),
+      h('p', { class: 'muted' }, keepText),
+      credWarn);
+  };
+  const refreshJmStatus = async (event) => {
+    const button = event.currentTarget;
+    const checkedSettings = settings;
+    button.disabled = true;
+    button.textContent = '检测中…';
+    try {
+      const status = await api('/admin/jm/status', { withSite: false });
+      if (jmStatusBox.isConnected && version === routeVersion && checkedSettings === settings) {
+        jmSiteStatus = status;
+        renderJmStatus();
+      }
+    } catch (error) {
+      if (version === routeVersion && checkedSettings === settings) toast('检测失败：' + error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = '检测站点';
+    }
+  };
+  const jmActions = h('div', { class: 'row' },
+    h('button', { type: 'button', onclick: refreshJmStatus }, '检测站点'),
+    jmLogoutBtn);
+  const jmUser = h('input', { id: 'jmUser', autocomplete: 'username', required: true });
+  const jmPass = h('input', { id: 'jmPass', type: 'password', autocomplete: 'current-password', required: true });
+  const jmLoginMsg = h('p', { role: 'status' });
+  const jmSubmitBtn = h('button', { class: 'primary', type: 'submit' }, '登录 18comic');
+  const jmForm = h('form', { class: 'form' },
+    h('label', { for: 'jmUser' }, '18comic 用户名', jmUser),
+    h('label', { for: 'jmPass' }, '密码', jmPass),
+    h('div', { class: 'row' }, jmSubmitBtn));
+  jmForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    jmSubmitBtn.disabled = true;
+    jmLoginMsg.textContent = '登录中…';
+    jmLoginMsg.className = '';
+    try {
+      const r = await api('/admin/jm/login', { method: 'POST', body: { username: jmUser.value.trim(), password: jmPass.value }, withSite: false });
+      settings = r.settings;
+      jmPass.value = '';
+      jmSiteStatus = { ok: true };
+      renderJmStatus();
+      jmLoginMsg.textContent = '登录成功，已同步收藏与历史权限。';
+      toast('18comic 登录成功');
+    } catch (e) {
+      jmLoginMsg.textContent = '登录失败：' + e.message;
+      jmLoginMsg.className = 'error';
+    } finally {
+      jmSubmitBtn.disabled = false;
+    }
+  });
+
+  const jmApiSelect = h('select', { id: 'jmApiSelect' });
+  const jmApiCustom = h('input', { id: 'jmApiCustom', placeholder: 'www.cdnutc.club', spellcheck: 'false' });
+  const jmApiCustomRow = h('div', { hidden: true }, h('label', { for: 'jmApiCustom' }, '自定义 API 域名', jmApiCustom));
+  const jmCdnSelect = h('select', { id: 'jmCdnSelect' });
+  const jmCdnCustom = h('input', { id: 'jmCdnCustom', placeholder: 'cdn-msp3.jmapiproxy3.cc', spellcheck: 'false' });
+  const jmCdnCustomRow = h('div', { hidden: true }, h('label', { for: 'jmCdnCustom' }, '自定义图片 CDN 域名', jmCdnCustom));
+
+  const syncJmLineSelectors = (apiLines, imgCdns, curApi, curCdn) => {
+    const apiList = Array.isArray(apiLines) ? apiLines : [];
+    const cdnList = Array.isArray(imgCdns) ? imgCdns : [];
+    const apiOpts = apiList.map((item) => h('option', { value: item.domain }, item.label ? `${item.label} · ${item.domain}` : item.domain));
+    apiOpts.push(h('option', { value: '__custom__' }, '自定义 API 域名…'));
+    jmApiSelect.replaceChildren(...apiOpts);
+    const hasApi = Boolean(curApi && apiList.some((x) => x.domain === curApi));
+    if (hasApi) {
+      jmApiSelect.value = curApi;
+      jmApiCustom.value = curApi;
+      jmApiCustomRow.hidden = true;
+    } else if (curApi) {
+      jmApiSelect.value = '__custom__';
+      jmApiCustom.value = curApi;
+      jmApiCustomRow.hidden = false;
+    } else if (apiList.length) {
+      jmApiSelect.value = apiList[0].domain;
+      jmApiCustom.value = '';
+      jmApiCustomRow.hidden = true;
+    }
+
+    const cdnOpts = [
+      h('option', { value: '' }, '自动（服务器推荐图床）'),
+      h('option', { value: 'main' }, '主线路直连（不使用 CDN）'),
+      ...cdnList.map((item) => h('option', { value: item.domain }, item.label ? `${item.label} · ${item.domain}` : item.domain)),
+      h('option', { value: '__custom__' }, '自定义 CDN 域名…'),
+    ];
+    jmCdnSelect.replaceChildren(...cdnOpts);
+    if (!curCdn || curCdn === 'main' || cdnList.some((x) => x.domain === curCdn)) {
+      jmCdnSelect.value = curCdn || '';
+      jmCdnCustom.value = curCdn && curCdn !== 'main' ? curCdn : '';
+      jmCdnCustomRow.hidden = true;
+    } else {
+      jmCdnSelect.value = '__custom__';
+      jmCdnCustom.value = curCdn;
+      jmCdnCustomRow.hidden = false;
+    }
+  };
+  syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
+
+  jmApiSelect.addEventListener('change', () => {
+    const isCustom = jmApiSelect.value === '__custom__';
+    jmApiCustomRow.hidden = !isCustom;
+    if (isCustom && !jmApiCustom.value) jmApiCustom.value = settings.jm?.apiDomain || '';
+  });
+  jmCdnSelect.addEventListener('change', () => {
+    const isCustom = jmCdnSelect.value === '__custom__';
+    jmCdnCustomRow.hidden = !isCustom;
+  });
+
+  const jmRefreshLinesBtn = h('button', { type: 'button' }, '刷新官方线路');
+  jmRefreshLinesBtn.addEventListener('click', async () => {
+    jmRefreshLinesBtn.disabled = true;
+    jmRefreshLinesBtn.textContent = '刷新中…';
+    try {
+      const r = await api('/admin/jm/lines?refresh=1', { withSite: false });
+      const selectedApi = jmApiSelect.value === '__custom__' ? jmApiCustom.value.trim() : jmApiSelect.value;
+      const selectedCdn = jmCdnSelect.value === '__custom__' ? jmCdnCustom.value.trim() : jmCdnSelect.value;
+      settings.jm = { ...(settings.jm || {}), apiLines: r.apiLines, imgCdns: r.imgCdns };
+      syncJmLineSelectors(r.apiLines, r.imgCdns, selectedApi, selectedCdn);
+      if (r.refreshed) toast(`已获取 ${(r.apiLines || []).length} 条 API 线路`);
+      else toast(r.error ? `已保留内置线路（${r.error}）` : '已使用当前线路列表');
+    } catch (e) {
+      toast('刷新失败：' + e.message);
+    } finally {
+      jmRefreshLinesBtn.disabled = false;
+      jmRefreshLinesBtn.textContent = '刷新官方线路';
+    }
+  });
+
+  const jmAutoKeepAlive = h('input', { id: 'jmAutoKeepAlive', type: 'checkbox', checked: Boolean(settings.jm?.autoKeepAlive) });
+  jmAutoKeepAlive.addEventListener('change', async () => {
+    const nextVal = jmAutoKeepAlive.checked;
+    jmAutoKeepAlive.disabled = true;
+    try {
+      const r = await api('/admin/jm/settings', { method: 'POST', body: { autoKeepAlive: nextVal }, withSite: false });
+      settings = r.settings;
+      jmAutoKeepAlive.checked = Boolean(settings.jm?.autoKeepAlive);
+      renderJmStatus();
+      toast(nextVal ? '已开启 18comic 自动保持连接' : '已关闭 18comic 自动保持连接');
+    } catch (e) {
+      jmAutoKeepAlive.checked = !nextVal;
+      toast('更新失败：' + e.message);
+    } finally {
+      jmAutoKeepAlive.disabled = false;
+    }
+  });
+
+  const jmTcpingBtn = h('button', { type: 'button' }, '立即测速优选');
+  jmTcpingBtn.addEventListener('click', async () => {
+    jmTcpingBtn.disabled = true;
+    jmTcpingBtn.textContent = '测速中…';
+    try {
+      const r = await api('/admin/jm/tcping', { method: 'POST', body: {}, withSite: false });
+      if (r.settings) settings = r.settings;
+      syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
+      jmSiteStatus = { ok: Boolean(r.ok) };
+      renderJmStatus();
+      const apiText = r.bestApi ? `${r.bestApi} (${r.bestApiMs}ms)` : '未切换';
+      const cdnText = r.bestCdn ? `${r.bestCdn} (${r.bestCdnMs}ms)` : '未切换';
+      toast(`测速完成 · API ${apiText} · CDN ${cdnText} · ${r.loginStatus || ''}`);
+    } catch (e) {
+      toast('测速失败：' + e.message);
+    } finally {
+      jmTcpingBtn.disabled = false;
+      jmTcpingBtn.textContent = '立即测速优选';
+    }
+  });
+
+  const jmDomainSaveBtn = h('button', { type: 'submit', class: 'primary' }, '保存线路与 CDN');
+  const jmDomainForm = h('form', { class: 'form' },
+    h('label', { for: 'jmApiSelect' }, 'API 线路', jmApiSelect),
+    jmApiCustomRow,
+    h('label', { for: 'jmCdnSelect' }, '图片 CDN', jmCdnSelect),
+    jmCdnCustomRow,
+    h('label', { class: 'checkbox-label' }, jmAutoKeepAlive, '自动保持连接'),
+    h('p', { class: 'muted' }, '开启后：每小时 :10 分 TCPing 优选节点并检活，:40 分自动检查/重登账号，每天 00:10 刷新官方线路与 CDN 列表。'),
+    h('div', { class: 'row' }, jmDomainSaveBtn, jmRefreshLinesBtn, jmTcpingBtn));
+  jmDomainForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    jmDomainSaveBtn.disabled = true;
+    const chosenApi = jmApiSelect.value === '__custom__' ? jmApiCustom.value.trim() : jmApiSelect.value;
+    const chosenCdn = jmCdnSelect.value === '__custom__' ? jmCdnCustom.value.trim() : jmCdnSelect.value;
+    try {
+      const r = await api('/admin/jm/settings', { method: 'POST', body: { apiDomain: chosenApi, imgCdn: chosenCdn, autoKeepAlive: jmAutoKeepAlive.checked }, withSite: false });
+      settings = r.settings;
+      jmAutoKeepAlive.checked = Boolean(settings.jm?.autoKeepAlive);
+      syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
+      jmSiteStatus = null;
+      renderJmStatus();
+      toast('18comic 线路与 CDN 设置已保存');
+    } catch (e) {
+      toast('保存失败：' + e.message);
+    } finally {
+      jmDomainSaveBtn.disabled = false;
+    }
+  });
+
   const ehPane = h('div', { role: 'tabpanel', 'aria-labelledby': 'tab-site-eh', hidden: siteTab !== 'eh' },
     statusBox, accountActions,
     h('hr', { class: 'panel-divider' }),
@@ -1550,31 +2092,43 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     h('hr', { class: 'panel-divider' }),
     h('h3', { class: 'panel-subhead' }, '登录 Nhentai'),
     nhForm, nhLoginMsg);
+  const jmPane = h('div', { role: 'tabpanel', 'aria-labelledby': 'tab-site-jm', hidden: siteTab !== 'jm' },
+    jmStatusBox, jmActions,
+    h('hr', { class: 'panel-divider' }),
+    h('h3', { class: 'panel-subhead' }, '登录 18comic (JM)'),
+    jmForm, jmLoginMsg,
+    h('hr', { class: 'panel-divider' }),
+    h('h3', { class: 'panel-subhead' }, '线路与 CDN 设置'),
+    jmDomainForm);
 
   const selectSiteTab = (target) => {
     siteTab = target;
     tabSiteEh.setAttribute('aria-selected', String(target === 'eh'));
     tabSiteNh.setAttribute('aria-selected', String(target === 'nh'));
+    tabSiteJm.setAttribute('aria-selected', String(target === 'jm'));
     ehPane.hidden = target !== 'eh';
     nhPane.hidden = target !== 'nh';
-    const activeTab = target === 'eh' ? tabSiteEh : tabSiteNh;
+    jmPane.hidden = target !== 'jm';
+    const activeTab = target === 'jm' ? tabSiteJm : target === 'eh' ? tabSiteEh : tabSiteNh;
     window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
   };
   tabSiteEh.addEventListener('click', () => selectSiteTab('eh'));
   tabSiteNh.addEventListener('click', () => selectSiteTab('nh'));
+  tabSiteJm.addEventListener('click', () => selectSiteTab('jm'));
 
   const accountPanel = h('section', { class: 'panel' },
     h('div', { class: 'account-card-head' },
       h('h2', {}, '站点账号'),
-      h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh)),
-    ehPane, nhPane);
+      h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh, tabSiteJm)),
+    ehPane, nhPane, jmPane);
 
   // --- settings
   const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
   const defSite = h('select', { id: 'defSite' },
     h('option', { value: 'eh', selected: settings.defaultSite === 'eh' }, 'E-Hentai'),
     h('option', { value: 'ex', selected: settings.defaultSite === 'ex' }, 'ExHentai'),
-    h('option', { value: 'nh', selected: settings.defaultSite === 'nh' }, 'nhentai'));
+    h('option', { value: 'nh', selected: settings.defaultSite === 'nh' }, 'nhentai'),
+    h('option', { value: 'jm', selected: settings.defaultSite === 'jm' }, '18comic (JM)'));
   const setForm = h('form', { class: 'form' },
     h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
     h('label', { for: 'defSite' }, '默认站点', defSite),
@@ -1590,27 +2144,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     } catch (e) { toast('保存失败：' + e.message); }
   });
 
-  // --- app password
-  const cur = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
-  const nxt = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true, ...passcodeAttributes });
-  const pwChange = h('form', { class: 'form' },
-    h('label', { for: 'curPw' }, '当前密码', cur),
-    h('label', { for: 'newPw' }, '新密码（6 位数字）', nxt),
-    h('div', { class: 'row' },
-      h('button', { type: 'submit' }, '修改密码'),
-      h('button', { type: 'button', onclick: async () => {
-        if (!await m3Confirm('确定退出登录并锁定应用？下次进入需要重新输入访问密码。', { title: '退出登录', confirmText: '退出', danger: true })) return;
-        await api('/session/logout', { method: 'POST', body: {}, withSite: false });
-        showGate();
-      } }, '锁定应用')));
-  pwChange.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      await api('/admin/password', { method: 'POST', body: { current: cur.value, next: nxt.value }, withSite: false });
-      cur.value = nxt.value = '';
-      toast('密码已修改');
-    } catch (e) { toast('修改失败：' + e.message); }
-  });
 
   $main.replaceChildren(h('div', { class: 'admin-content' },
     h('h1', { class: 'sr-only' }, '管理'),
@@ -1624,22 +2157,27 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     dictionary,
     myTags.element,
     sessionsPanel(),
-    h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange)));
+    userManagementPanel(),
+    accountPasswordPanel(true)));
   if (section === 'downloads') document.getElementById('downloadSettings')?.scrollIntoView();
   else if (section === 'tags') document.getElementById('myTagsSettings')?.scrollIntoView();
   renderStatus();
   renderNhStatus();
+  renderJmStatus();
 }
 
 // ---------- router ----------
 
 let serverDefaultSite = 'eh';
 
-async function openApp() {
-  const settings = await api('/admin/settings', { withSite: false });
+async function openApp(session) {
+  const settings = await api('/preferences', { withSite: false });
+  appAdmin = session.admin === true;
   serverDefaultSite = settings.defaultSite;
   appearance.setPreference(settings.theme, true);
   appAuthed = true;
+  document.querySelector('[data-nav="downloads"]').hidden = !appAdmin;
+  document.querySelector('[data-nav="admin"]').textContent = appAdmin ? '管理' : '账号';
   document.getElementById('topbar').hidden = false;
   syncTopbarOffset();
   updateSiteButtons(serverDefaultSite);
@@ -1693,6 +2231,10 @@ async function route(opts = {}) {
   const parts = path.split('/').filter(Boolean);
   const site = currentSite();
   const destHash = normalizeHash(location.hash);
+  if (!appAdmin && (['downloads', 'tags'].includes(parts[0])
+    || (parts[0] === 'list' && params.get('type') === 'watched' && ['eh', 'ex'].includes(site)))) {
+    return go('/list?type=home');
+  }
 
   if (parts[0] === 'read' && parts.length >= 3) {
     setActiveNav(baseRoute?.navKey || '', false);
@@ -1749,10 +2291,12 @@ async function route(opts = {}) {
   if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'history') return viewHistory();
   if (parts[0] === 'downloads') return viewDownloads();
-  if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags');
+  if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags', opts);
   if (parts[0] === 'search-guide') return viewSearchGuide();
   if (parts[0] === 'about') return viewAbout();
-  if (parts[0] === 'admin') return viewAdmin();
+  if (parts[0] === 'admin') {
+    return appAdmin ? viewAdmin(routeVersion, params.get('section'), opts) : viewUserAccount();
+  }
   return viewList(new URLSearchParams({ type: 'home' }));
 }
 
@@ -1782,7 +2326,7 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
 });
 
 const searchInput = document.getElementById('searchInput');
-const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
+const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'), () => currentSite());
 const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(
   searchInput,
   document.getElementById('searchSuggestions'),
@@ -1868,7 +2412,7 @@ filterToggle.addEventListener('click', () => {
 function setDrawer(open, focus = false) {
   const expanded = open && mobileLayout.matches;
   const restoreFocus = !expanded && focus && mobileLayout.matches;
-  if (restoreFocus) navToggle.focus();
+  if (restoreFocus) navToggle.focus({ preventScroll: true });
   navToggle.setAttribute('aria-expanded', String(expanded));
   navToggle.setAttribute('aria-label', expanded ? '折叠导航' : '展开导航');
   document.body.classList.toggle('mobile-nav-open', expanded);
@@ -1882,10 +2426,30 @@ function setDrawer(open, focus = false) {
 navToggle.addEventListener('click', () => setDrawer(navToggle.getAttribute('aria-expanded') !== 'true', true));
 navBackdrop.addEventListener('click', () => setDrawer(false, true));
 navArea.addEventListener('click', (event) => {
-  if (event.target.closest('a[data-nav="watched"]') && currentSite() === 'nh' && location.hash === '#/random') {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  const link = event.target.closest('a[data-nav]');
+  if (!link) return;
+  const navKey = link.dataset.nav;
+  const site = currentSite();
+  if (navKey === 'watched' && site === 'nh' && location.hash === '#/random') {
     event.preventDefault();
+    if (mobileLayout.matches) setDrawer(false, false);
     void viewRandom();
+    return;
   }
+  const isSameActiveBase = !galleryLayer && !readerLayer
+    && baseRoute && baseRoute.site === site && baseRoute.navKey === navKey;
+  if (isSameActiveBase) {
+    const destHash = normalizeHash(link.getAttribute('href') || '');
+    const keepCurrentHome = navKey === 'home' && baseRoute.hash === destHash;
+    const keepCurrentTab = navKey !== 'home' && !(navKey === 'watched' && site === 'nh');
+    if (keepCurrentHome || keepCurrentTab) {
+      event.preventDefault();
+      if (mobileLayout.matches) setDrawer(false, false);
+      return;
+    }
+  }
+  if (mobileLayout.matches) setDrawer(false, false);
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') setDrawer(false, true);
@@ -1922,12 +2486,13 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
   const rawCountries = prev === 'nh'
     ? (params.get('countries') || baseParsed?.params.get('countries') || '')
     : '';
+  const sameEhFamily = (prev === 'eh' || prev === 'ex') && (next === 'eh' || next === 'ex');
 
   let mappedSearch = rawSearch;
   let mapNotice = '';
-  if (rawSearch || rawCountries) {
+  if (!sameEhFamily && (rawSearch || rawCountries)) {
     try {
-      const qs = new URLSearchParams({ site: next, q: rawSearch });
+      const qs = new URLSearchParams({ from: prev, site: next, q: rawSearch });
       if (rawCountries) qs.set('countries', rawCountries);
       const res = await api('/tags/map?' + qs, { withSite: false });
       mappedSearch = (res.query || '').trim();
@@ -1942,9 +2507,8 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     localStorage.setItem('site', state.site);
     updateSiteButtons(serverDefaultSite);
     window.animateConnectedButtonGroup?.(group, b);
-    gcache.clear();
     const cur = parseHash();
-    const crossNh = (prev === 'nh') !== (next === 'nh');
+    const crossEngine = (prev === 'nh') !== (next === 'nh') || (prev === 'jm') !== (next === 'jm');
     const syncListFilters = (keep) => {
       const curFilters = document.getElementById('searchFilters');
       if (curFilters) {
@@ -1956,11 +2520,15 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
         filterToggle.toggleAttribute('data-active', FILTER_KEYS.some((k) => keep.has(k)));
       }
     };
-    if (crossNh && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
+    const resolveListType = (origType) => (
+      (next === 'nh' && origType === 'watched')
+      || (mappedSearch && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
+    ) ? 'home' : origType;
+    if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
       clearOverlayStack(true);
       baseRoute = null;
       const origType = baseParsed?.path === '/list' ? (baseParsed.params.get('type') || 'home') : 'home';
-      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
       if (mappedSearch) keep.set('search', mappedSearch);
       if (mapNotice) toast(mapNotice);
@@ -1972,9 +2540,9 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     }
     if (cur.path === '/list' || cur.path === '/') {
       const origType = cur.params.get('type') || 'home';
-      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
-      if (!crossNh) {
+      if (!crossEngine) {
         for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
       }
       if (mappedSearch) keep.set('search', mappedSearch);
@@ -1991,23 +2559,36 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       }
       return;
     }
-    if (!crossNh && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/'))) {
+    if (!crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/'))) {
       const prevBaseHash = baseRoute?.hash;
       baseRoute = null;
       if (prevBaseHash) galleryOrigin = { hash: prevBaseHash, y: 0 };
-      if (mappedSearch) searchTokens.set(mappedSearch);
+      if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
       if (mapNotice) toast(mapNotice);
       suppressNextEnterAnim = true;
       route({ forceBase: true, noEnterAnim: true });
       return;
     }
-    if (mappedSearch) searchTokens.set(mappedSearch);
+    if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
     if (mapNotice) toast(mapNotice);
     openFiltersOnList = wasFiltersOpen;
+    const currentNormalized = normalizeHash(location.hash);
+    const sameBaseMounted = Boolean(!galleryLayer && !readerLayer && baseRoute && baseRoute.hash === currentNormalized);
+    if (sameBaseMounted && (cur.path === '/admin' || cur.path === '/tags') && $main.querySelector('.admin-content')) {
+      baseRoute.site = next;
+      const targetTabId = next === 'jm' ? 'tab-site-jm' : next === 'nh' ? 'tab-site-nh' : 'tab-site-eh';
+      const targetTab = document.getElementById(targetTabId);
+      if (targetTab && targetTab.getAttribute('aria-selected') !== 'true') targetTab.click();
+      return;
+    }
+    if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide'].includes(cur.path)) {
+      baseRoute.site = next;
+      return;
+    }
     suppressNextEnterAnim = true;
-    route({ forceBase: true, noEnterAnim: true });
+    route({ forceBase: true, noEnterAnim: true, keepContent: true });
   };
-  void appearance.transitionTheme(b, applySwitch);
+  void appearance.transitionTheme(b, applySwitch, () => clearSiteCache(prev));
 }));
 
 window.addEventListener('hashchange', async (event) => {
@@ -2034,7 +2615,7 @@ window.addEventListener('hashchange', async (event) => {
   try {
     const session = await api('/session', { withSite: false });
     if (!session.authed) return showGate();
-    await openApp();
+    await openApp(session);
     route();
   } catch (e) {
     if (!routeVersion) $main.replaceChildren(errorBox(e, init));

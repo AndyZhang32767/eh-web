@@ -16,7 +16,7 @@ fn url(s: &str) -> Result<Url> {
 fn join(base: &Url, path: &str) -> Result<Url> {
     base.join(path).map_err(|e| error(502, e.to_string()))
 }
-fn domain(host: &str, root: &str) -> bool {
+pub(super) fn domain(host: &str, root: &str) -> bool {
     host == root || host.strip_suffix(root).is_some_and(|s| s.ends_with('.'))
 }
 fn cookie_host(u: &Url) -> bool {
@@ -397,7 +397,7 @@ pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Valu
         return Err(error(400, "最低评分须为 2 到 5 星"));
     }
     if let Some(search) = query.get_mut("search") {
-        let mapped = tags::map_query(app, site, search, "").await;
+        let mapped = tags::map_query(app, "", site, search, "").await;
         *search = string(&mapped["query"]).to_owned();
     }
     let parser::Listing { items, mut fields } =
@@ -695,6 +695,16 @@ fn allowed_image(u: &Url) -> bool {
         _ => false,
     }
 }
+fn allowed_image_for(app: &App, u: &Url) -> bool {
+    if allowed_image(u) {
+        return true;
+    }
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return false;
+    }
+    matches!(u.host(), Some(url::Host::Domain(host)) if jm::allowed_image_host(app, host))
+}
 pub(super) async fn image(
     app: &App,
     source: &str,
@@ -704,10 +714,17 @@ pub(super) async fn image(
     let mut target = url(source)?;
 
     for _ in 0..4 {
-        if !allowed_image(&target) {
+        if !allowed_image_for(app, &target) {
             return Err(error(400, "Image host not allowed"));
         }
-        let default = if target
+        let is_jm = target
+            .host_str()
+            .is_some_and(|host| jm::allowed_image_host(app, host));
+        let jm_ref;
+        let default = if is_jm {
+            jm_ref = jm::referer_for(app);
+            jm_ref.as_str()
+        } else if target
             .host_str()
             .is_some_and(|host| domain(host, "nhentai.net"))
         {
@@ -720,11 +737,19 @@ pub(super) async fn image(
         } else {
             "https://e-hentai.org/"
         };
-        let reply = request(app, Method::GET, target.clone(), Some(&Query::new()))?
+        let mut req = request(app, Method::GET, target.clone(), Some(&Query::new()))?
             .header(header::REFERER, referer.unwrap_or(default))
-            .timeout(Duration::from_secs(seconds))
-            .send()
-            .await?;
+            .timeout(Duration::from_secs(seconds));
+        if is_jm {
+            req = req
+                .header(header::USER_AGENT, jm::user_agent())
+                .header("X-Requested-With", "com.JMComic3.app")
+                .header(
+                    header::ACCEPT,
+                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                );
+        }
+        let reply = req.send().await?;
         if let Some(loc) = location(&reply) {
             target = join(&target, loc)?;
         } else {
@@ -778,15 +803,23 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
         ));
     }
     let width = width(q(query, "width").parse().ok()).unwrap_or(0);
+    let jm_aid: u64 = q(query, "jm_aid").parse().unwrap_or(0);
+    let jm_img = q(query, "jm_img");
+    let jm_sid: u64 = q(query, "jm_sid").parse().unwrap_or(0);
+    let descramble = if jm_aid > 0 && !jm_img.is_empty() {
+        jm::scramble_num(jm_aid, jm_img, jm_sid)
+    } else {
+        0
+    };
     let headers = [
         (header::CACHE_CONTROL, "private, max-age=86400"),
         (header::CONTENT_SECURITY_POLICY, "sandbox"),
     ];
-    if width > 0 {
+    if descramble > 1 || width > 0 {
         return Ok((
             headers,
             [(header::CONTENT_TYPE, "image/jpeg")],
-            images::jpeg(app, reply, width).await?,
+            images::jpeg_with_descramble(app, reply, width, descramble).await?,
         )
             .into_response());
     }

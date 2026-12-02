@@ -31,8 +31,11 @@ pub(super) fn settings(app: &App) -> Value {
     })
 }
 
-pub(super) fn entries(app: &App, query: &Query) -> Value {
-    let history = app.history.lock().unwrap();
+pub(super) fn entries(app: &App, user: Option<&str>, query: &Query) -> Result<Value> {
+    let history = match user {
+        Some(id) => users::read_record(app, id, "history", json!({"entries":[]}))?,
+        None => app.history.lock().unwrap().clone(),
+    };
     let entries: Vec<_> = history["entries"]
         .as_array()
         .unwrap()
@@ -45,15 +48,59 @@ pub(super) fn entries(app: &App, query: &Query) -> Value {
             })
         })
         .collect();
-    json!(entries)
+    Ok(json!(entries))
 }
 
-fn update(app: &App, change: impl FnOnce(&mut Value)) -> Result<()> {
+pub(super) fn entries_with_jm(app: &App, query: &Query, cloud: Vec<Value>) -> Value {
+    let mut merged: Vec<Value> = {
+        let history = app.history.lock().unwrap();
+        history["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                ["site", "gid", "token"].into_iter().all(|field| {
+                    query
+                        .get(field)
+                        .is_none_or(|value| entry[field] == value.as_str())
+                })
+            })
+            .cloned()
+            .collect()
+    };
+    for remote in cloud {
+        let gid = string(&remote["gid"]);
+        if gid.is_empty() {
+            continue;
+        }
+        if let Some(existing) = merged.iter_mut().find(|e| string(&e["gid"]) == gid) {
+            let rt = remote["time"].as_u64().unwrap_or(0);
+            let lt = existing["time"].as_u64().unwrap_or(0);
+            if rt > lt {
+                existing["time"] = json!(rt);
+            }
+            existing["cloud"] = json!(true);
+        } else {
+            merged.push(remote);
+        }
+    }
+    merged.sort_by_key(|entry| std::cmp::Reverse(entry["time"].as_u64()));
+    json!(merged)
+}
+
+fn update(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let apply = |next: &mut Value| {
+        change(next);
+        let limit = limit(next);
+        next["entries"].as_array_mut().unwrap().truncate(limit);
+        Ok(())
+    };
+    if let Some(id) = user {
+        return users::update_record(app, id, "history", json!({"entries":[]}), apply);
+    }
     let mut history = app.history.lock().unwrap();
     let mut next = history.clone();
-    change(&mut next);
-    let limit = limit(&next);
-    next["entries"].as_array_mut().unwrap().truncate(limit);
+    apply(&mut next)?;
     if next != *history {
         save(&app.dir.join("history.json"), &next)?;
         *history = next;
@@ -70,14 +117,14 @@ pub(super) fn set_limit(app: &App, body: &Value) -> Result<Value> {
             .as_u64()
             .filter(|n| *n <= MAX_LIMIT)
             .ok_or_else(|| error(400, "请输入 0–2000 之间的浏览记录条数"))?;
-        update(app, |history| history["limit"] = json!(n))?;
+        update(app, None, |history| history["limit"] = json!(n))?;
     }
     if let Some(raw_search) = body.get("searchLimit") {
         let n = raw_search
             .as_u64()
             .filter(|n| (MIN_SEARCH_LIMIT..=MAX_SEARCH_LIMIT).contains(n))
             .ok_or_else(|| error(400, "请输入 1–10 之间的搜索记录条数"))?;
-        update_search(app, |search| search["limit"] = json!(n))?;
+        update_search(app, None, |search| search["limit"] = json!(n))?;
     }
     Ok(settings(app))
 }
@@ -95,6 +142,7 @@ fn valid_key(entry: &Value) -> Result<(&str, &str, &str)> {
     let ok = match site {
         "eh" | "ex" => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
         "nh" => nh::valid_gallery(gid, token),
+        "jm" => jm::valid_gallery(gid, token),
         _ => false,
     };
     if !ok {
@@ -103,9 +151,9 @@ fn valid_key(entry: &Value) -> Result<(&str, &str, &str)> {
     Ok((site, gid, token))
 }
 
-pub(super) fn remove(app: &App, body: &Value) -> Result<Value> {
+pub(super) fn remove(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
     let entry_key = valid_key(body)?;
-    update(app, |history| {
+    update(app, user, |history| {
         history["entries"]
             .as_array_mut()
             .unwrap()
@@ -133,13 +181,13 @@ fn record(raw: &Value) -> Result<Value> {
     )
 }
 
-pub(super) fn store(app: &App, body: &Value) -> Result<Value> {
+pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
     let records = body["entries"]
         .as_array()
         .filter(|entries| entries.len() <= 20)
         .ok_or_else(|| error(400, "单次最多写入 20 条阅读历史"))?;
     let records: Vec<_> = records.iter().map(record).collect::<Result<_>>()?;
-    update(app, |history| {
+    update(app, user, |history| {
         if limit(history) == 0 {
             return;
         }
@@ -158,10 +206,14 @@ pub(super) fn store(app: &App, body: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
-// ---------- search history (EH/EX separate from NH) ----------
+// ---------- search history (EH/EX, NH, JM separate) ----------
 
 fn search_bucket(site: &str) -> &'static str {
-    if site == "nh" { "nh" } else { "eh" }
+    match site {
+        "nh" => "nh",
+        "jm" => "jm",
+        _ => "eh",
+    }
 }
 
 fn search_limit(search: &Value) -> usize {
@@ -173,13 +225,16 @@ fn search_limit(search: &Value) -> usize {
 
 pub(super) fn load_search(dir: &Path) -> Result<Value> {
     let path = dir.join("search_history.json");
-    let mut search = read(&path, json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[]}))?;
+    let mut search = read(
+        &path,
+        json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[]}),
+    )?;
     if !search.is_object() {
         return Err(error(500, "无法读取搜索记录"));
     }
     let limit = search_limit(&search);
     search["limit"] = json!(limit);
-    for bucket in ["eh", "nh"] {
+    for bucket in ["eh", "nh", "jm"] {
         if !search[bucket].is_array() {
             search[bucket] = json!([]);
         }
@@ -188,17 +243,24 @@ pub(super) fn load_search(dir: &Path) -> Result<Value> {
     Ok(search)
 }
 
-fn update_search(app: &App, change: impl FnOnce(&mut Value)) -> Result<()> {
+fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let apply = |next: &mut Value| {
+        change(next);
+        let limit = search_limit(next);
+        for bucket in ["eh", "nh", "jm"] {
+            if !next[bucket].is_array() {
+                next[bucket] = json!([]);
+            }
+            next[bucket].as_array_mut().unwrap().truncate(limit);
+        }
+        Ok(())
+    };
+    if let Some(id) = user {
+        return users::update_record(app, id, "search", json!({"eh":[],"nh":[],"jm":[]}), apply);
+    }
     let mut search = app.search_history.lock().unwrap();
     let mut next = search.clone();
-    change(&mut next);
-    let limit = search_limit(&next);
-    for bucket in ["eh", "nh"] {
-        if !next[bucket].is_array() {
-            next[bucket] = json!([]);
-        }
-        next[bucket].as_array_mut().unwrap().truncate(limit);
-    }
+    apply(&mut next)?;
     if next != *search {
         save(&app.dir.join("search_history.json"), &next)?;
         *search = next;
@@ -206,10 +268,14 @@ fn update_search(app: &App, change: impl FnOnce(&mut Value)) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn search_entries(app: &App, site: &str) -> Value {
+pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Result<Value> {
+    let bucket = search_bucket(site);
     let items: Vec<(String, u64)> = {
-        let search = app.search_history.lock().unwrap();
-        search[search_bucket(site)]
+        let search = match user {
+            Some(id) => users::read_record(app, id, "search", json!({}))?,
+            None => app.search_history.lock().unwrap().clone(),
+        };
+        search[bucket]
             .as_array()
             .into_iter()
             .flatten()
@@ -223,29 +289,42 @@ pub(super) fn search_entries(app: &App, site: &str) -> Value {
             })
             .collect()
     };
-    json!(
+    Ok(json!(
         items
             .into_iter()
             .map(|(query, time)| {
-                let labels = tags::history_labels(app, &query);
+                let labels = if bucket == "jm" {
+                    tags::jm_history_labels(&query)
+                } else {
+                    tags::history_labels(app, &query)
+                };
                 json!({"query":query,"time":time,"labels":labels})
             })
             .collect::<Vec<_>>()
-    )
+    ))
 }
 
-pub(super) fn store_search(app: &App, site: &str, body: &Value) -> Result<Value> {
+pub(super) fn store_search(
+    app: &App,
+    user: Option<&str>,
+    site: &str,
+    body: &Value,
+) -> Result<Value> {
     let raw = string(&body["query"]).trim().to_owned();
     if raw.is_empty() || raw.encode_utf16().count() > 500 {
         return Err(error(400, "搜索关键词无效"));
     }
-    let resolved = tags::resolve_local(app, &raw).trim().to_owned();
+    let bucket = search_bucket(site);
+    let resolved = if bucket == "jm" {
+        raw
+    } else {
+        tags::resolve_local(app, &raw).trim().to_owned()
+    };
     if resolved.is_empty() || resolved.encode_utf16().count() > 500 {
         return Err(error(400, "搜索关键词无效"));
     }
-    let bucket = search_bucket(site);
     let stamp = now();
-    update_search(app, |search| {
+    update_search(app, user, |search| {
         let arr = search[bucket].as_array_mut().unwrap();
         arr.retain(|entry| !string(&entry["query"]).eq_ignore_ascii_case(&resolved));
         arr.insert(0, json!({"query":resolved,"time":stamp}));
@@ -253,13 +332,18 @@ pub(super) fn store_search(app: &App, site: &str, body: &Value) -> Result<Value>
     Ok(json!({"ok":true}))
 }
 
-pub(super) fn remove_search(app: &App, site: &str, body: &Value) -> Result<Value> {
+pub(super) fn remove_search(
+    app: &App,
+    user: Option<&str>,
+    site: &str,
+    body: &Value,
+) -> Result<Value> {
     let query = string(&body["query"]).trim().to_owned();
     if query.is_empty() {
         return Err(error(400, "搜索关键词无效"));
     }
     let bucket = search_bucket(site);
-    update_search(app, |search| {
+    update_search(app, user, |search| {
         if let Some(arr) = search[bucket].as_array_mut() {
             arr.retain(|entry| string(&entry["query"]) != query);
         }
@@ -267,10 +351,11 @@ pub(super) fn remove_search(app: &App, site: &str, body: &Value) -> Result<Value
     Ok(json!({"ok":true}))
 }
 
-pub(super) fn clear_search(app: &App) -> Result<Value> {
-    update_search(app, |search| {
+pub(super) fn clear_search(app: &App, user: Option<&str>) -> Result<Value> {
+    update_search(app, user, |search| {
         search["eh"] = json!([]);
         search["nh"] = json!([]);
+        search["jm"] = json!([]);
     })?;
     Ok(json!({"ok":true}))
 }
@@ -280,25 +365,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_buckets_separate_eh_ex_and_nh() {
+    fn search_buckets_separate_eh_ex_nh_and_jm() {
         assert_eq!(search_bucket("eh"), "eh");
         assert_eq!(search_bucket("ex"), "eh");
         assert_eq!(search_bucket("nh"), "nh");
+        assert_eq!(search_bucket("jm"), "jm");
     }
 
     #[test]
-    fn load_search_defaults_clamps_and_truncates_both_buckets() {
+    fn load_search_defaults_clamps_and_truncates_all_buckets() {
         let dir = tempfile::tempdir().unwrap();
         let initial = load_search(dir.path()).unwrap();
         assert_eq!(DEFAULT_SEARCH_LIMIT, 10);
-        assert_eq!(initial, json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[]}));
+        assert_eq!(
+            initial,
+            json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[]})
+        );
 
         std::fs::write(
             dir.path().join("search_history.json"),
             json!({
                 "limit": 0,
                 "eh": [{"query":"a","time":2},{"query":"b","time":1}],
-                "nh": [{"query":"c","time":2},{"query":"d","time":1}]
+                "nh": [{"query":"c","time":2},{"query":"d","time":1}],
+                "jm": [{"query":"+e","time":2},{"query":"f","time":1}]
             })
             .to_string(),
         )
@@ -307,14 +397,18 @@ mod tests {
         assert_eq!(clamped_min["limit"], 1);
         assert_eq!(clamped_min["eh"].as_array().unwrap().len(), 1);
         assert_eq!(clamped_min["nh"].as_array().unwrap().len(), 1);
+        assert_eq!(clamped_min["jm"].as_array().unwrap().len(), 1);
 
-        let entries: Vec<_> = (0..12).map(|i| json!({"query": format!("q{i}"), "time": i})).collect();
+        let entries: Vec<_> = (0..12)
+            .map(|i| json!({"query": format!("q{i}"), "time": i}))
+            .collect();
         std::fs::write(
             dir.path().join("search_history.json"),
             json!({
                 "limit": 50,
                 "eh": entries,
-                "nh": entries
+                "nh": entries,
+                "jm": entries
             })
             .to_string(),
         )
@@ -323,5 +417,6 @@ mod tests {
         assert_eq!(clamped_max["limit"], 10);
         assert_eq!(clamped_max["eh"].as_array().unwrap().len(), 10);
         assert_eq!(clamped_max["nh"].as_array().unwrap().len(), 10);
+        assert_eq!(clamped_max["jm"].as_array().unwrap().len(), 10);
     }
 }

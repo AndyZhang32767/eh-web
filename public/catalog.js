@@ -89,19 +89,28 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       lastActiveCandidate = null;
     }
   }
+  const isJm = () => (extra.getSite?.() || '') === 'jm';
   function query() {
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
-    const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
+    const operator = mode === 'search'
+      ? (isJm() ? last.match(/^[+-]?/)[0] : last.match(/^[~-]?(?:weak:)?/)[0])
+      : '';
     return { raw, last, operator, term: last.slice(operator.length).trim() };
+  }
+  function formatEntryQuery(entry) {
+    if (!isJm()) return entry.query;
+    const label = String(entry.translation || '').trim().replaceAll('"', '');
+    return /\s/.test(label) ? `"${label}"` : label;
   }
   function replacement(entry) {
     if (!keyboardSearch) return entry.key;
     const { raw, last, operator } = query();
-    return `${raw.slice(0, -last.length)}${operator}${entry.query} `;
+    return `${raw.slice(0, -last.length)}${operator}${formatEntryQuery(entry)} `;
   }
   function applyCandidate(prefixBeforeTerm, operator, entry) {
-    const next = `${prefixBeforeTerm}${operator}${entry.query} `;
+    const queryPart = formatEntryQuery(entry);
+    const next = `${prefixBeforeTerm}${operator}${queryPart} `;
     if (input.maxLength >= 0 && next.length > input.maxLength) return false;
     input.value = next;
     input.focus();
@@ -109,17 +118,21 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     pendingDoubleSpace = null;
     lastActiveCandidate = null;
     close();
-    onSelect?.(operator, entry);
+    onSelect?.(operator, { ...entry, completedQuery: queryPart });
     return true;
   }
   function renderHistoryTerms(rawQuery, labels) {
-    const labelMap = new Map((labels || []).map(({ term, label }) => [term, label]));
+    const labelMap = new Map((labels || []).map((item) => [item.term, item]));
     const container = h('div', { class: 'suggestion-history-terms' });
     const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) || [];
     for (const tok of tokens) {
-      const label = labelMap.get(tok);
-      if (label) container.append(h('span', { class: 'history-tag-chip', title: tok }, label));
-      else container.append(h('span', { class: 'history-text' }, tok));
+      const info = labelMap.get(tok);
+      if (info?.label) {
+        const cond = info.kind ? ` jm-cond-${info.kind}` : '';
+        container.append(h('span', { class: `history-tag-chip${cond}`, title: tok }, info.label));
+      } else {
+        container.append(h('span', { class: 'history-text' }, tok));
+      }
     }
     return container;
   }
@@ -133,7 +146,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     const controller = new AbortController();
     request = controller;
     const site = extra.getSite?.() || 'eh';
-    const siteLabel = site === 'nh' ? 'Nhentai' : 'EH / EX';
+    const siteLabel = site === 'jm' ? '18comic' : site === 'nh' ? 'Nhentai' : 'EH / EX';
     void (async () => {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
@@ -373,17 +386,31 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   return { close, refresh };
 }
 
-function bindSearchTokens(input, display) {
+function bindSearchTokens(input, display, getSite) {
   let request;
   let timer;
   let prefix = [];
   const placeholder = input.placeholder;
+  const isJm = () => getSite?.() === 'jm';
   const committedText = () => prefix.map(part => part.raw).join('');
   const value = () => committedText() + input.value;
 
+  function jmTokenMeta(term) {
+    const condClass = term.startsWith('+') ? 'jm-cond-and' : term.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or';
+    const stripped = term.replace(/^[+-]/, '').replaceAll('"', '').trim();
+    if (!stripped) return null;
+    const prefixOp = term.startsWith('+') ? '+' : term.startsWith('-') ? '-' : '';
+    return { label: `${prefixOp}${stripped}`, condClass };
+  }
+
   function render() {
     display.replaceChildren(...prefix.map(part => part.label
-      ? h('button', { type: 'button', class: 'search-token', title: part.raw.trim(), onclick: editAll }, part.label)
+      ? h('button', {
+        type: 'button',
+        class: `search-token${part.condClass ? ` ${part.condClass}` : ''}`,
+        title: part.raw.trim(),
+        onclick: editAll,
+      }, part.label)
       : h('span', { class: 'search-token-text' }, part.raw)));
     display.hidden = prefix.length === 0;
     input.placeholder = prefix.length ? '' : placeholder;
@@ -407,7 +434,7 @@ function bindSearchTokens(input, display) {
     input.dispatchEvent(new Event('input'));
   }
 
-  function commit(raw, labels) {
+  function commit(raw, labels, condClasses = null) {
     if (!input.value.startsWith(raw)) return;
     const additions = [];
     let end = 0;
@@ -420,7 +447,7 @@ function bindSearchTokens(input, display) {
       // Move the original separator with the chip, so the outgoing search stays unchanged.
       const next = termEnd + (raw.slice(termEnd).match(/^\s*/)?.[0].length || 0);
       if (end < start) additions.push({ raw: raw.slice(end, start) });
-      additions.push({ raw: raw.slice(start, next), label });
+      additions.push({ raw: raw.slice(start, next), label, condClass: condClasses?.get(term) || '' });
       end = next;
     }
     if (!end) return;
@@ -437,8 +464,25 @@ function bindSearchTokens(input, display) {
     if (focused) input.dispatchEvent(new Event('input'));
   }
 
+  function commitJm(raw = input.value) {
+    const labels = new Map();
+    const condClasses = new Map();
+    for (const found of raw.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
+      const term = found[0];
+      const meta = jmTokenMeta(term);
+      if (!meta) continue;
+      labels.set(term, meta.label);
+      condClasses.set(term, meta.condClass);
+    }
+    if (labels.size) commit(raw, labels, condClasses);
+  }
+
   async function refresh(raw = input.value) {
     cancel();
+    if (isJm()) {
+      commitJm(raw);
+      return;
+    }
     if (!raw.includes('$')) return;
     const controller = new AbortController();
     request = controller;
@@ -454,6 +498,10 @@ function bindSearchTokens(input, display) {
     if (event.isComposing) return;
     const raw = input.value;
     const complete = raw.slice(0, raw.length - lastSearchTerm(raw).length);
+    if (isJm()) {
+      if (complete.trim()) timer = setTimeout(() => commitJm(complete), 40);
+      return;
+    }
     if (complete.includes('$')) timer = setTimeout(() => refresh(complete), 90);
   });
   input.addEventListener('blur', () => void refresh());
@@ -484,8 +532,12 @@ function bindSearchTokens(input, display) {
     select(operator, entry) {
       cancel();
       const raw = input.value;
-      const term = operator + entry.query;
-      commit(raw, new Map([[term, operator + entry.translation]]));
+      const queryPart = entry.completedQuery || entry.query;
+      const term = operator + queryPart;
+      const condClass = isJm()
+        ? (operator.startsWith('+') ? 'jm-cond-and' : operator.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or')
+        : '';
+      commit(raw, new Map([[term, operator + entry.translation]]), condClass ? new Map([[term, condClass]]) : null);
     },
   };
 }
@@ -515,7 +567,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.0.4'),
+    h('p', { class: 'muted' }, '版本 v1.2.0'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',

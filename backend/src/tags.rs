@@ -418,6 +418,37 @@ fn history_labels_with_db(db: Option<&Dictionary>, query: &str) -> Value {
     json!(labels)
 }
 
+pub(super) fn jm_history_labels(query: &str) -> Value {
+    if query.encode_utf16().count() > 500 {
+        return json!([]);
+    }
+    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let labels: Vec<_> = terms
+        .find_iter(query)
+        .filter_map(|found| {
+            let term = found.as_str();
+            let (kind, body) = if let Some(rest) = term.strip_prefix('+') {
+                ("and", rest)
+            } else if let Some(rest) = term.strip_prefix('-') {
+                ("not", rest)
+            } else {
+                ("or", term)
+            };
+            let clean = body.replace('"', "").trim().to_owned();
+            if clean.is_empty() {
+                return None;
+            }
+            let prefix = match kind {
+                "and" => "+",
+                "not" => "-",
+                _ => "",
+            };
+            Some(json!({"term": term, "label": format!("{prefix}{clean}"), "kind": kind}))
+        })
+        .collect();
+    json!(labels)
+}
+
 pub(super) fn history_labels(app: &App, query: &str) -> Value {
     let db = current(app);
     history_labels_with_db(db.as_deref(), query)
@@ -493,13 +524,17 @@ fn quote_term(prefix: Option<&str>, val: &str) -> String {
     }
 }
 
-fn parse_term_ops(term: &str) -> (bool, &'static str, &'static str, &str) {
+fn parse_term_ops(term: &str) -> (bool, &'static str, bool, &'static str, &str) {
     let mut rest = term;
     let mut has_or = false;
+    let mut has_plus = false;
     let mut negate = "";
     loop {
         if let Some(r) = rest.strip_prefix('~') {
             has_or = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('+') {
+            has_plus = true;
             rest = r;
         } else if let Some(r) = rest.strip_prefix('-') {
             negate = "-";
@@ -512,28 +547,66 @@ fn parse_term_ops(term: &str) -> (bool, &'static str, &'static str, &str) {
         Some(r) => ("weak:", r),
         None => ("", rest),
     };
-    (has_or, negate, weak_prefix, bare)
+    (has_or, negate, has_plus, weak_prefix, bare)
+}
+
+fn quote_jm(prefix: &str, val: &str) -> String {
+    let clean = val.trim().replace('"', "");
+    if clean.contains(char::is_whitespace) {
+        format!("{prefix}\"{clean}\"")
+    } else {
+        format!("{prefix}{clean}")
+    }
 }
 
 pub(super) fn map_query_with_db(
     db: Option<&Dictionary>,
+    from_site: &str,
     target_site: &str,
     resolved: &str,
     raw: &str,
     countries: &str,
 ) -> Value {
+    if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
+        || (from_site == "jm" && target_site == "jm")
+    {
+        return json!({"query": raw.trim(), "mapped": false, "dropped": []});
+    }
+
+    let token_re = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+
+    if from_site == "jm" {
+        let mut out = Vec::new();
+        let mut dropped = Vec::new();
+        let mut mapped = false;
+        for found in token_re.find_iter(raw) {
+            let term = found.as_str();
+            if term.starts_with('-') {
+                dropped.push(term.to_owned());
+                mapped = true;
+                continue;
+            }
+            let stripped = term.trim_start_matches(['+', '-']);
+            if stripped != term {
+                mapped = true;
+            }
+            if !stripped.is_empty() {
+                out.push(stripped.to_owned());
+            }
+        }
+        return json!({"query": out.join(" "), "mapped": mapped, "dropped": dropped});
+    }
+
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     let mut mapped = resolved.trim() != raw.trim();
     let mut has_language = false;
     let to_nh = target_site == "nh";
+    let to_jm = target_site == "jm";
 
-    for found in Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
-        .unwrap()
-        .find_iter(resolved)
-    {
+    for found in token_re.find_iter(resolved) {
         let term = found.as_str();
-        let (has_or, negate, weak_prefix, bare) = parse_term_ops(term);
+        let (has_or, negate, has_plus, weak_prefix, bare) = parse_term_ops(term);
         let ops = format!("{}{}{}", if has_or { "~" } else { "" }, negate, weak_prefix);
         let split = match bare.split_once(':') {
             Some((ns, val)) if !ns.is_empty() && !ns.contains('"') => {
@@ -542,8 +615,66 @@ pub(super) fn map_query_with_db(
             _ => None,
         };
 
-        if to_nh {
-            if has_or || !weak_prefix.is_empty() {
+        if to_jm {
+            if !weak_prefix.is_empty() || split.is_some() || has_or || !has_plus {
+                mapped = true;
+            }
+            let jm_prefix = if negate == "-" { "-" } else { "+" };
+            match split {
+                Some((p, _))
+                    if matches!(
+                        p.as_str(),
+                        "uploader"
+                            | "comment"
+                            | "favnote"
+                            | "gid"
+                            | "reclass"
+                            | "pages"
+                            | "favorites"
+                            | "uploaded"
+                            | "category"
+                    ) || namespace(&p) == Some("reclass") =>
+                {
+                    dropped.push(term.to_owned());
+                    mapped = true;
+                }
+                Some((p, rest)) if matches!(p.as_str(), "tag" | "tags") => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else {
+                        let zh = db
+                            .and_then(|d| find_nh_tag_namespace(d, &val).and_then(|ns| translation(d, ns, &val)))
+                            .unwrap_or(&val);
+                        out.push(quote_jm(jm_prefix, zh));
+                        mapped = true;
+                    }
+                }
+                Some((p, rest)) if namespace(&p).is_some() => {
+                    let ns = namespace(&p).unwrap();
+                    if ns == "language" {
+                        has_language = true;
+                    }
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else {
+                        let zh = lookup_translation(db, ns, &val).unwrap_or(&val);
+                        out.push(quote_jm(jm_prefix, zh));
+                        mapped = true;
+                    }
+                }
+                _ => {
+                    let clean = bare.replace('"', "").trim().to_owned();
+                    if !clean.is_empty() {
+                        out.push(quote_jm(jm_prefix, &clean));
+                    }
+                }
+            }
+        } else if to_nh {
+            if has_or || has_plus || !weak_prefix.is_empty() {
                 mapped = true;
             }
             match split {
@@ -589,9 +720,23 @@ pub(super) fn map_query_with_db(
                         out.push(emitted);
                     }
                 }
-                _ => out.push(format!("{negate}{bare}")),
+                _ => {
+                    let clean = bare.replace('"', "");
+                    let trimmed = clean.trim().trim_end_matches('$');
+                    if chinese(trimmed)
+                        && let Some(key) = resolve_unique(db, trimmed)
+                    {
+                        out.push(format!("{negate}{}", exact(key)));
+                        mapped = true;
+                    } else {
+                        out.push(format!("{negate}{bare}"));
+                    }
+                }
             }
         } else {
+            if has_plus {
+                mapped = true;
+            }
             match split {
                 Some((p, _)) if matches!(p.as_str(), "pages" | "favorites" | "uploaded") => {
                     dropped.push(term.to_owned());
@@ -634,7 +779,20 @@ pub(super) fn map_query_with_db(
                         out.push(emitted);
                     }
                 }
-                _ => out.push(term.to_owned()),
+                _ => {
+                    let clean = bare.replace('"', "");
+                    let trimmed = clean.trim().trim_end_matches('$');
+                    if chinese(trimmed)
+                        && let Some(key) = resolve_unique(db, trimmed)
+                    {
+                        out.push(format!("{ops}{}", exact(key)));
+                        mapped = true;
+                    } else if has_plus {
+                        out.push(format!("{ops}{bare}"));
+                    } else {
+                        out.push(term.to_owned());
+                    }
+                }
             }
         }
     }
@@ -654,7 +812,13 @@ pub(super) fn map_query_with_db(
                 selected.push(lang);
             }
         }
-        if selected.len() == 1 {
+        if to_jm {
+            for lang in selected {
+                let zh = lookup_translation(db, "language", lang).unwrap_or(lang);
+                out.push(quote_jm("+", zh));
+                mapped = true;
+            }
+        } else if selected.len() == 1 {
             out.push(format!("language:{}$", selected[0]));
             mapped = true;
         } else if selected.len() == 2 {
@@ -669,17 +833,30 @@ pub(super) fn map_query_with_db(
 
 pub(super) async fn map_query(
     app: &App,
+    from_site: &str,
     target_site: &str,
     raw: &str,
     countries: &str,
 ) -> Value {
+    if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
+        || from_site == "jm"
+    {
+        return map_query_with_db(None, from_site, target_site, raw, raw, countries);
+    }
     let resolved = resolve(app, raw).await;
-    let db = if resolved.contains("tag:") || resolved.contains("tags:") {
+    let db = if target_site == "jm" || resolved.contains("tag:") || resolved.contains("tags:") {
         available(app).await
     } else {
         current(app)
     };
-    map_query_with_db(db.as_deref(), target_site, &resolved, raw, countries)
+    map_query_with_db(
+        db.as_deref(),
+        from_site,
+        target_site,
+        &resolved,
+        raw,
+        countries,
+    )
 }
 
 pub(super) fn translate_mine(app: &App, data: &mut Value) {
@@ -718,6 +895,7 @@ mod tests {
         let db = sample_db();
         let res = map_query_with_db(
             Some(&db),
+            "nh",
             "eh",
             r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
             r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
@@ -730,11 +908,22 @@ mod tests {
         assert_eq!(res["mapped"], true);
         assert_eq!(res["dropped"], json!(["pages:>20"]));
 
-        let multi = map_query_with_db(Some(&db), "ex", "language:english", "language:english", "cn,jp");
+        let multi = map_query_with_db(Some(&db), "nh", "ex", "language:english", "language:english", "cn,jp");
         assert_eq!(multi["query"], "language:english$");
 
-        let two_countries = map_query_with_db(Some(&db), "eh", "", "", "cn,jp");
+        let two_countries = map_query_with_db(Some(&db), "nh", "eh", "", "", "cn,jp");
         assert_eq!(two_countries["query"], "~language:chinese$ ~language:japanese$");
+
+        let eh_to_ex = map_query_with_db(
+            Some(&db),
+            "eh",
+            "ex",
+            r#"female:schoolgirl$ "raw phrase" -language:chinese$"#,
+            r#"female:schoolgirl$ "raw phrase" -language:chinese$"#,
+            "",
+        );
+        assert_eq!(eh_to_ex["query"], r#"female:schoolgirl$ "raw phrase" -language:chinese$"#);
+        assert_eq!(eh_to_ex["mapped"], false);
     }
 
     #[test]
@@ -742,6 +931,7 @@ mod tests {
         let db = sample_db();
         let res = map_query_with_db(
             Some(&db),
+            "eh",
             "nh",
             r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
             r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
@@ -771,5 +961,48 @@ mod tests {
                 {"term":"中文","label":"中文"}
             ])
         );
+
+        assert_eq!(
+            jm_history_labels(r#"+全彩 -人妻 纯爱"#),
+            json!([
+                {"term":"+全彩","label":"+全彩","kind":"and"},
+                {"term":"-人妻","label":"-人妻","kind":"not"},
+                {"term":"纯爱","label":"纯爱","kind":"or"}
+            ])
+        );
+
+        let to_jm = map_query_with_db(
+            Some(&db),
+            "eh",
+            "jm",
+            r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
+            r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
+            "",
+        );
+        assert_eq!(to_jm["query"], "+女学生 -中文 +巨乳");
+        assert_eq!(to_jm["dropped"], json!(["uploader:alice"]));
+
+        let from_jm = map_query_with_db(
+            Some(&db),
+            "jm",
+            "eh",
+            "+女学生 -中文 +全彩 纯爱",
+            "+女学生 -中文 +全彩 纯爱",
+            "",
+        );
+        assert_eq!(from_jm["query"], "女学生 全彩 纯爱");
+        assert_eq!(from_jm["dropped"], json!(["-中文"]));
+        assert_eq!(from_jm["mapped"], true);
+
+        let from_jm_to_nh = map_query_with_db(
+            Some(&db),
+            "jm",
+            "nh",
+            "+女学生 -人妻 纯爱",
+            "+女学生 -人妻 纯爱",
+            "",
+        );
+        assert_eq!(from_jm_to_nh["query"], "女学生 纯爱");
+        assert_eq!(from_jm_to_nh["dropped"], json!(["-人妻"]));
     }
 }
