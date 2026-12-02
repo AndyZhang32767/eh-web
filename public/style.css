@@ -409,7 +409,7 @@ input:disabled, select:disabled, textarea:disabled {
   background: var(--fg);
 }
 
-.search-query.has-value .search-leading-icon {
+.search-query.is-focused .search-leading-icon {
   flex-basis: 0;
   width: 0;
   margin-inline: 0;
@@ -433,7 +433,7 @@ input:disabled, select:disabled, textarea:disabled {
   position: absolute;
   left: 40px;
   top: 50%;
-  transform: translate(0, -50%);
+  transform: translateY(-50%);
   color: var(--muted);
   pointer-events: none;
   user-select: none;
@@ -444,7 +444,12 @@ input:disabled, select:disabled, textarea:disabled {
   opacity: 1;
   transition:
     opacity var(--motion-effects-duration) var(--motion-effects),
-    transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast);
+    left var(--motion-spatial-fast-duration) var(--motion-spatial-fast);
+}
+
+.search-query.is-focused .search-placeholder {
+  left: 14px;
+  max-width: calc(100% - 58px);
 }
 
 .search-query .search-submit {
@@ -505,7 +510,7 @@ input:disabled, select:disabled, textarea:disabled {
 
 .search-query.has-value .search-placeholder {
   opacity: 0;
-  transform: translate(-18px, -50%);
+  transform: translateY(-50%);
 }
 
 .search-query input:focus-visible { box-shadow: none; }
@@ -1893,7 +1898,7 @@ dialog.m3-dialog {
   pointer-events: none;
 }
 
-/* Search Bar Clear Button (directional slide in/out) */
+/* Search Bar Clear Button (fade in when populated & focused, fade out otherwise) */
 .search-clear {
   flex: 0 0 0px;
   width: 0;
@@ -1908,12 +1913,11 @@ dialog.m3-dialog {
   background: transparent;
   color: var(--muted);
   opacity: 0;
-  transform: translateX(20px);
+  transform: none;
   pointer-events: none;
   visibility: hidden;
   transition:
     opacity var(--motion-effects-duration) var(--motion-effects),
-    transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     width var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     flex-basis var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     margin var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
@@ -1926,12 +1930,11 @@ dialog.m3-dialog {
   width: 28px;
   margin-left: 2px;
   opacity: 1;
-  transform: translateX(0);
+  transform: none;
   pointer-events: auto;
   visibility: visible;
   transition:
     opacity var(--motion-effects-duration) var(--motion-effects),
-    transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     width var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     flex-basis var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
     margin var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
@@ -2419,8 +2422,9 @@ dialog.m3-dialog {
     box-shadow: none;
   }
   .search-leading-icon { margin-inline: 2px 4px; }
-  .search-query.has-value .search-leading-icon { margin-inline: 0; }
+  .search-query.is-focused .search-leading-icon { margin-inline: 0; }
   .search-placeholder { left: 32px; max-width: calc(100% - 44px); }
+  .search-query.is-focused .search-placeholder { left: 10px; max-width: calc(100% - 56px); }
   .search-query input { min-height: 42px; }
   .search-clear { height: 32px; min-height: 32px; }
   .search-clear.is-visible { width: 32px; flex-basis: 32px; }
