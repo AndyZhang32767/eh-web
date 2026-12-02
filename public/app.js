@@ -548,31 +548,33 @@ let searchNavigation;
 
 async function viewList(params, version = routeVersion) {
   clearListObserver();
-  const type = params.get('type') || 'home';
-  const search = params.get('search') || '';
+  let activeParams = new URLSearchParams(params);
+  let subLoadSeq = 0;
+  let subResizeObserver = null;
+  const type = activeParams.get('type') || 'home';
+  const search = activeParams.get('search') || '';
   if (searchNavigation === location.hash) void searchTokens.refresh();
-  else searchTokens.set(search || (params.get('tag') || ''));
+  else searchTokens.set(search || (activeParams.get('tag') || ''));
   searchNavigation = undefined;
   searchDirty = false;
-  if (!params.has('next') && !params.has('prev')) {
-    const recordQuery = (search || params.get('tag') || '').trim();
+  if (!activeParams.has('next') && !activeParams.has('prev')) {
+    const recordQuery = (search || activeParams.get('tag') || '').trim();
     if (recordQuery) saveSearchHistory(recordQuery);
   }
 
-  const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
   const toolbar = type === 'favorites' && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
   const subBar = currentSite() === 'jm' && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
-  const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(params) : null;
-  const heading = { home: '首页', popular: currentSite() === 'jm' ? '每周' : '热门', watched: currentSite() === 'jm' ? '推荐' : '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
+  const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(activeParams) : null;
+  const heading = { home: '首页', popular: currentSite() === 'jm' ? '每周' : '热门', watched: currentSite() === 'jm' ? '推荐' : '订阅', favorites: '收藏', tag: '标签：' + (activeParams.get('tag') || '') }[type] || '列表';
   const results = h('div', {}, loading());
   $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, subBar, advanced, results].filter(Boolean));
-  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => params.has(key)));
+  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => activeParams.has(key)));
   if (advanced) filterToggle.setAttribute('aria-controls', advanced.id);
   setSearchFiltersOpen(openFiltersOnList && !!advanced);
   openFiltersOnList = false;
 
-  const qs = new URLSearchParams(params);
+  const qs = new URLSearchParams(activeParams);
   qs.set('type', type);
   let data;
   try {
@@ -585,7 +587,7 @@ async function viewList(params, version = routeVersion) {
 
   if (type === 'favorites' && currentSite() !== 'nh') {
     favSelect.hidden = false;
-    const cur = params.get('favcat') || 'all';
+    const cur = activeParams.get('favcat') || 'all';
     const hasAll = (data.favCats || []).some((c) => String(c.index) === '0');
     if (!hasAll) favSelect.append(h('option', { value: 'all', selected: cur === 'all' }, '全部收藏'));
     (data.favCats || []).forEach((c) => favSelect.append(h('option', { value: String(c.index), selected: cur === String(c.index) || (cur === 'all' && String(c.index) === '0') }, `${c.name} (${c.count})`)));
@@ -596,143 +598,229 @@ async function viewList(params, version = routeVersion) {
     });
   }
 
+  let io = null;
+  const disconnectIo = () => {
+    io?.disconnect();
+    io = null;
+  };
+  listCleanup = () => {
+    disconnectIo();
+    subResizeObserver?.disconnect();
+    subResizeObserver = null;
+  };
+
+  const renderResultsData = (resData, currentParams, reqSeq = subLoadSeq) => {
+    disconnectIo();
+    const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
+    const seen = new Set();
+    const appendGalleries = (items) => {
+      const frag = document.createDocumentFragment();
+      let added = 0;
+      for (const g of items) {
+        const key = `${g.gid}:${g.token}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        frag.append(galleryCard(g));
+        added++;
+      }
+      if (added) grid.append(frag);
+      return added;
+    };
+    appendGalleries(resData.galleries || []);
+
+    const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
+    let nextCursor = resData.next || null;
+    let loadingMore = false;
+    let loadFailed = false;
+    let loadError = null;
+
+    const renderFooter = () => {
+      if (loadingMore) {
+        footer.replaceChildren(
+          h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
+          h('span', { class: 'muted' }, '正在加载下一页…'),
+        );
+      } else if (loadFailed) {
+        footer.replaceChildren(
+          h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
+          h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
+        );
+      } else if (!nextCursor && seen.size > 0) {
+        footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
+      } else {
+        footer.replaceChildren();
+      }
+    };
+
+    const loadNextPage = async (manual = false) => {
+      if (!nextCursor || loadingMore || version !== routeVersion || reqSeq !== subLoadSeq) return;
+      if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
+      loadingMore = true;
+      loadFailed = false;
+      loadError = null;
+      renderFooter();
+      const cursorUsed = nextCursor;
+      const nextQs = new URLSearchParams(currentParams);
+      nextQs.set('type', type);
+      nextQs.delete('prev');
+      nextQs.set('next', cursorUsed);
+      try {
+        const more = await api('/list?' + nextQs);
+        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
+        appendGalleries(more.galleries || []);
+        nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
+        loadingMore = false;
+        renderFooter();
+        if (!nextCursor) {
+          disconnectIo();
+        } else {
+          requestAnimationFrame(() => {
+            if (version === routeVersion && reqSeq === subLoadSeq && !galleryLayer && !readerLayer && footer.isConnected
+                && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
+              void loadNextPage();
+            }
+          });
+        }
+      } catch (e) {
+        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
+        loadingMore = false;
+        loadFailed = true;
+        loadError = e;
+        renderFooter();
+      }
+    };
+
+    if (nextCursor) {
+      io = new IntersectionObserver((entries) => {
+        if (entries.some((en) => en.isIntersecting)) void loadNextPage();
+      }, { rootMargin: '0px 0px 420px 0px' });
+      io.observe(footer);
+    }
+
+    const content = [];
+    if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(resData.notice) || '没有结果'));
+    content.push(grid);
+    if (seen.size || nextCursor) {
+      renderFooter();
+      content.push(footer);
+    }
+    results.replaceChildren(...content);
+  };
+
+  const switchSubtoolbar = async (nextParams) => {
+    activeParams = new URLSearchParams(nextParams);
+    const destHash = '#/list?' + activeParams;
+    if (location.hash !== destHash) history.replaceState(history.state, '', destHash);
+    if (baseRoute && baseRoute.site === currentSite()) baseRoute.hash = normalizeHash(destHash);
+    const seq = ++subLoadSeq;
+    disconnectIo();
+    results.replaceChildren(loading());
+    const nextQs = new URLSearchParams(activeParams);
+    nextQs.set('type', type);
+    try {
+      const nextData = await api('/list?' + nextQs);
+      if (version !== routeVersion || seq !== subLoadSeq) return;
+      renderResultsData(nextData, activeParams, seq);
+    } catch (e) {
+      if (version === routeVersion && seq === subLoadSeq) {
+        results.replaceChildren(errorBox(e, () => void switchSubtoolbar(activeParams)));
+      }
+    }
+  };
+
+  const buildSubTabs = (items, activeId, onSelect) => {
+    const indicator = h('span', { class: 'nav-indicator jm-subtoolbar-indicator', 'aria-hidden': 'true' });
+    const tabsWrap = h('div', { class: 'jm-subtoolbar-tabs has-indicator', role: 'tablist' }, indicator);
+    let ready = false;
+    const syncIndicator = (animate = true) => {
+      if (!tabsWrap.isConnected) return;
+      const activeBtn = tabsWrap.querySelector('.jm-subtoolbar-tab.active');
+      if (!activeBtn || activeBtn.offsetWidth <= 0 || activeBtn.offsetHeight <= 0) {
+        indicator.classList.remove('visible');
+        ready = false;
+        return;
+      }
+      const wrapRect = tabsWrap.getBoundingClientRect();
+      const itemRect = activeBtn.getBoundingClientRect();
+      const x = itemRect.left - wrapRect.left;
+      const y = itemRect.top - wrapRect.top;
+      const shouldSlide = animate && ready && window.AppMotion?.full();
+      if (!shouldSlide) indicator.classList.add('no-transition');
+      indicator.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      indicator.style.width = `${itemRect.width}px`;
+      indicator.style.height = `${itemRect.height}px`;
+      if (!shouldSlide) {
+        void indicator.offsetWidth;
+        indicator.classList.remove('no-transition');
+      }
+      indicator.classList.add('visible');
+      ready = true;
+    };
+    const tabButtons = items.map((item) => {
+      const isActive = String(item.id) === String(activeId);
+      const btn = h('button', {
+        type: 'button',
+        role: 'tab',
+        class: `jm-subtoolbar-tab${isActive ? ' active' : ''}`,
+        'aria-selected': String(isActive),
+        onclick() {
+          if (btn.classList.contains('active')) return;
+          tabButtons.forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', String(on));
+          });
+          syncIndicator(true);
+          onSelect(item.id);
+        },
+      }, item.title);
+      return btn;
+    });
+    tabsWrap.append(...tabButtons);
+    if (typeof ResizeObserver === 'function') {
+      subResizeObserver?.disconnect();
+      subResizeObserver = new ResizeObserver(() => syncIndicator(false));
+      subResizeObserver.observe(tabsWrap);
+    }
+    return { tabsWrap, syncIndicator };
+  };
+
   if (subBar && data.weekFilters) {
     const wf = data.weekFilters;
     subBar.hidden = false;
+    let curWeekId = String(wf.selectedId || '0');
+    let curWeekType = String(wf.selectedType || 'all');
     if (wf.categories?.length) {
       const weekSel = h('select', { 'aria-label': '每周期数' },
-        wf.categories.map((c) => h('option', { value: c.id, selected: String(c.id) === String(wf.selectedId) }, c.title)));
+        wf.categories.map((c) => h('option', { value: c.id, selected: String(c.id) === curWeekId }, c.title)));
       weekSel.addEventListener('change', () => {
-        const p = new URLSearchParams({ type: 'popular', weekId: weekSel.value });
-        if (wf.selectedType) p.set('weekType', wf.selectedType);
-        go('/list?' + p);
+        curWeekId = weekSel.value;
+        const p = new URLSearchParams({ type: 'popular', weekId: curWeekId });
+        if (curWeekType) p.set('weekType', curWeekType);
+        void switchSubtoolbar(p);
       });
       subBar.append(weekSel);
     }
-    for (const t of (wf.types || [])) {
-      const active = String(t.id) === String(wf.selectedType);
-      subBar.append(h('button', {
-        type: 'button',
-        class: `m3-filter-chip`,
-        'aria-pressed': String(active),
-        onclick() {
-          const p = new URLSearchParams({ type: 'popular', weekId: wf.selectedId || '0', weekType: t.id });
-          go('/list?' + p);
-        },
-      }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, t.title)));
+    if (wf.types?.length) {
+      const { tabsWrap, syncIndicator } = buildSubTabs(wf.types, curWeekType, (nextType) => {
+        curWeekType = String(nextType);
+        void switchSubtoolbar(new URLSearchParams({ type: 'popular', weekId: curWeekId, weekType: curWeekType }));
+      });
+      subBar.append(tabsWrap);
+      requestAnimationFrame(() => syncIndicator(false));
     }
   }
 
   if (subBar && data.promoteSections?.length) {
     subBar.hidden = false;
-    for (const sec of data.promoteSections) {
-      const active = String(sec.id) === String(data.selectedPromoteId);
-      subBar.append(h('button', {
-        type: 'button',
-        class: 'm3-filter-chip',
-        'aria-pressed': String(active),
-        onclick() {
-          go('/list?' + new URLSearchParams({ type: 'watched', promoteId: sec.id }));
-        },
-      }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, sec.title)));
-    }
+    const { tabsWrap, syncIndicator } = buildSubTabs(data.promoteSections, data.selectedPromoteId, (nextPromoteId) => {
+      void switchSubtoolbar(new URLSearchParams({ type: 'watched', promoteId: String(nextPromoteId) }));
+    });
+    subBar.append(tabsWrap);
+    requestAnimationFrame(() => syncIndicator(false));
   }
 
-  const seen = new Set();
-  const appendGalleries = (items) => {
-    const frag = document.createDocumentFragment();
-    let added = 0;
-    for (const g of items) {
-      const key = `${g.gid}:${g.token}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      frag.append(galleryCard(g));
-      added++;
-    }
-    if (added) grid.append(frag);
-    return added;
-  };
-  appendGalleries(data.galleries || []);
-
-  const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
-  let nextCursor = data.next || null;
-  let loadingMore = false;
-  let loadFailed = false;
-  let loadError = null;
-  let io = null;
-
-  const renderFooter = () => {
-    if (loadingMore) {
-      footer.replaceChildren(
-        h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
-        h('span', { class: 'muted' }, '正在加载下一页…'),
-      );
-    } else if (loadFailed) {
-      footer.replaceChildren(
-        h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
-        h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
-      );
-    } else if (!nextCursor && seen.size > 0) {
-      footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
-    } else {
-      footer.replaceChildren();
-    }
-  };
-
-  const loadNextPage = async (manual = false) => {
-    if (!nextCursor || loadingMore || version !== routeVersion) return;
-    if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
-    loadingMore = true;
-    loadFailed = false;
-    loadError = null;
-    renderFooter();
-    const cursorUsed = nextCursor;
-    const nextQs = new URLSearchParams(params);
-    nextQs.set('type', type);
-    nextQs.delete('prev');
-    nextQs.set('next', cursorUsed);
-    try {
-      const more = await api('/list?' + nextQs);
-      if (version !== routeVersion) return;
-      appendGalleries(more.galleries || []);
-      nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
-      loadingMore = false;
-      renderFooter();
-      if (!nextCursor) {
-        io?.disconnect();
-      } else {
-        requestAnimationFrame(() => {
-          if (version === routeVersion && !galleryLayer && !readerLayer && footer.isConnected
-              && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
-            void loadNextPage();
-          }
-        });
-      }
-    } catch (e) {
-      if (version !== routeVersion) return;
-      loadingMore = false;
-      loadFailed = true;
-      loadError = e;
-      renderFooter();
-    }
-  };
-
-  if (nextCursor) {
-    io = new IntersectionObserver((entries) => {
-      if (entries.some((en) => en.isIntersecting)) void loadNextPage();
-    }, { rootMargin: '0px 0px 420px 0px' });
-    io.observe(footer);
-    listCleanup = () => io?.disconnect();
-  }
-
-  const content = [];
-  if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(data.notice) || '没有结果'));
-  content.push(grid);
-  if (seen.size || nextCursor) {
-    renderFooter();
-    content.push(footer);
-  }
-  results.replaceChildren(...content);
+  renderResultsData(data, activeParams, subLoadSeq);
 }
 
 // ---------- gallery cache (shared with reader) ----------

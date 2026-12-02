@@ -628,13 +628,69 @@ input:disabled, select:disabled, textarea:disabled {
 .jm-subtoolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 12px;
   align-items: center;
   margin-bottom: 12px;
 }
 
-.jm-subtoolbar .m3-filter-chip {
-  height: 32px;
+.jm-subtoolbar-tabs {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 22px;
+  background: #ffffff;
+  border: 1px solid color-mix(in srgb, #ff7a00 24%, #dedee3);
+}
+
+button.jm-subtoolbar-tab {
+  position: relative;
+  z-index: 1;
+  min-height: 34px;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: var(--shape-full);
+  background: transparent;
+  color: #333333;
+  font-weight: 500;
+  box-shadow: none;
+  transition:
+    background-color var(--dur-short-4) var(--motion-standard),
+    color var(--dur-short-4) var(--motion-standard),
+    transform var(--dur-short-4) var(--motion-expressive-fast);
+}
+
+button.jm-subtoolbar-tab:not(:disabled):hover {
+  background: color-mix(in srgb, #ff7a00 12%, transparent);
+  color: #ff7a00;
+}
+
+button.jm-subtoolbar-tab:not(:disabled):active {
+  border-radius: var(--shape-full);
+  transform: scale(0.96);
+}
+
+button.jm-subtoolbar-tab.active {
+  background: #ff7a00;
+  color: #ffffff;
+  text-shadow: 0 0 0.45px currentColor;
+}
+
+.jm-subtoolbar-tabs.has-indicator button.jm-subtoolbar-tab.active {
+  background: transparent;
+  color: #ffffff;
+}
+
+.jm-subtoolbar-tabs.has-indicator button.jm-subtoolbar-tab.active:hover {
+  background: color-mix(in srgb, #ffffff 10%, transparent);
+  color: #ffffff;
+}
+
+.jm-subtoolbar-tabs .nav-indicator.jm-subtoolbar-indicator {
+  background: #ff7a00;
+  box-shadow: 0 2px 8px color-mix(in srgb, #ff7a00 32%, transparent);
 }
 
 .jm-search-legend {

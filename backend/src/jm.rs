@@ -1383,6 +1383,12 @@ fn has_next_page(page: u64, count: usize, total: u64) -> bool {
     count >= 20
 }
 
+fn is_hidden_promote_section(title: &str) -> bool {
+    let t = title.trim();
+    t == "連載更新→右滑看更多→"
+        || ((t.contains("連載更新") || t.contains("连载更新")) && t.contains("右滑看更多"))
+}
+
 pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
     let setting = ensure_setting(app).await?;
     let img_host = effective_img_host(app, &setting.img_host);
@@ -1543,7 +1549,8 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
                     .map(str::to_owned)
                     .or_else(|| b["id"].as_u64().map(|n| n.to_string()))?;
                 let title = string(&b["title"]).trim();
-                (!title.is_empty()).then(|| json!({"id": id, "title": title}))
+                (!title.is_empty() && !is_hidden_promote_section(title))
+                    .then(|| json!({"id": id, "title": title}))
             })
             .collect();
 
@@ -1579,11 +1586,16 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
         } else {
             let chosen = blocks
                 .iter()
+                .filter(|b| !is_hidden_promote_section(string(&b["title"])))
                 .find(|b| {
                     b["id"].as_str().is_some_and(|s| s == selected_id)
                         || b["id"].as_u64().is_some_and(|n| n.to_string() == selected_id)
                 })
-                .or_else(|| blocks.first());
+                .or_else(|| {
+                    blocks
+                        .iter()
+                        .find(|b| !is_hidden_promote_section(string(&b["title"])))
+                });
             let items = chosen
                 .and_then(|b| b["content"].as_array().or_else(|| b["list"].as_array()))
                 .cloned()
@@ -2121,5 +2133,13 @@ mod tests {
         assert_eq!(scheduled_task_for(slot(15, 40)), KeepAliveTask::CheckLoginOnly);
         assert_eq!(scheduled_task_for(slot(0, 40)), KeepAliveTask::CheckLoginOnly);
         assert_eq!(scheduled_task_for(slot(15, 0)), KeepAliveTask::None);
+    }
+
+    #[test]
+    fn hidden_promote_section_is_filtered_out() {
+        assert!(is_hidden_promote_section("連載更新→右滑看更多→"));
+        assert!(is_hidden_promote_section("连载更新→右滑看更多→"));
+        assert!(!is_hidden_promote_section("C108同人精選"));
+        assert!(!is_hidden_promote_section("最新漢化"));
     }
 }
