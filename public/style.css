@@ -259,6 +259,7 @@ input:disabled, select:disabled, textarea:disabled {
 .brand {
   position: relative;
   z-index: 1;
+  --brand-logo-w: 59px;
   flex: 0 0 156px;
   width: 156px;
   display: inline-flex;
@@ -284,16 +285,17 @@ input:disabled, select:disabled, textarea:disabled {
 .brand img {
   flex: 0 0 auto;
   display: block;
+  width: 28px;
   height: 28px;
-  width: auto;
-  border-radius: var(--shape-sm);
-  object-fit: contain;
+  margin-inline: calc((var(--brand-logo-w) - 28px) / 2);
+  border-radius: 6px;
+  object-fit: cover;
 }
 
 .nav-toggle img,
 .drawer-header img {
   object-fit: contain;
-  border-radius: var(--shape-sm);
+  border-radius: 6px;
 }
 
 :root[data-site="nh"] .brand img,
@@ -306,6 +308,13 @@ input:disabled, select:disabled, textarea:disabled {
   padding: 3px 6px;
 }
 
+:root[data-site="nh"] .brand img,
+.ui-transition-snapshot[data-site="nh"] .brand img {
+  width: var(--brand-logo-w);
+  margin-inline: 0;
+  object-fit: contain;
+}
+
 :root[data-site="jm"] .brand img,
 :root[data-site="jm"] .nav-toggle img,
 :root[data-site="jm"] .drawer-header img,
@@ -314,7 +323,6 @@ input:disabled, select:disabled, textarea:disabled {
 .ui-transition-snapshot[data-site="jm"] .drawer-header img {
   background: transparent;
   padding: 0;
-  border-radius: 50%;
 }
 
 .brand:hover { background: var(--hover); color: var(--fg); }
@@ -2623,38 +2631,28 @@ dialog.m3-dialog {
     padding: 0;
     border: 0;
     background: transparent;
-    border-radius: 50%;
+    border-radius: var(--shape-md);
     overflow: hidden;
   }
   .nav-toggle img {
     width: 36px;
     height: 36px;
     aspect-ratio: 1 / 1;
-    border-radius: 50%;
+    border-radius: 8px;
     object-fit: cover;
     display: block;
     box-sizing: border-box;
-    -webkit-clip-path: circle(16px at 50% 50%);
-    clip-path: circle(16px at 50% 50%);
   }
   :root[data-site="nh"] .nav-toggle img,
   .ui-transition-snapshot[data-site="nh"] .nav-toggle img {
     width: 36px;
     height: 36px;
     aspect-ratio: 1 / 1;
-    border-radius: 50%;
+    border-radius: 8px;
     object-fit: contain;
     padding: 6px;
     box-sizing: border-box;
     background: #1f1f1f;
-    -webkit-clip-path: circle(16px at 50% 50%);
-    clip-path: circle(16px at 50% 50%);
-  }
-  :root[data-site="jm"] .nav-toggle img,
-  .ui-transition-snapshot[data-site="jm"] .nav-toggle img {
-    object-fit: contain;
-    -webkit-clip-path: none;
-    clip-path: none;
   }
   .nav-toggle[aria-expanded="true"] { background: var(--secondary-container); border-color: transparent; }
 

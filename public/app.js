@@ -217,7 +217,7 @@ function updateSiteButtons(defaultSite) {
   document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
   const isNh = cur === 'nh';
   const isJm = cur === 'jm';
-  const icon = isJm ? 'jm-icon.png' : isNh ? 'nh.svg' : 'app.ico';
+  const icon = isJm ? 'jm-icon.jpg' : isNh ? 'nh.svg' : 'app.ico';
   for (const id of ['brandIcon', 'navToggleIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
