@@ -29,14 +29,16 @@ pub(super) fn descramble_image(picture: image::DynamicImage, num: u32) -> image:
 }
 
 fn convert_with(
-    source: impl BufRead + Seek,
+    mut source: impl BufRead + Seek,
     width: u32,
     descramble: u32,
-    destination: impl Write,
+    mut destination: impl Write,
+    preserve_jpeg: bool,
 ) -> Result<()> {
     use image::{GenericImageView, ImageDecoder};
     let image_error = |e: image::ImageError| error(502, e.to_string());
-    let mut reader = image::ImageReader::new(source).with_guessed_format()?;
+    let mut reader = image::ImageReader::new(&mut source).with_guessed_format()?;
+    let is_jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
@@ -46,6 +48,19 @@ fn convert_with(
         return Err(error(502, "图片超过像素大小上限"));
     }
     let orientation = decoder.orientation().map_err(image_error)?;
+    if preserve_jpeg && is_jpeg && descramble <= 1 {
+        use image::metadata::Orientation::*;
+        let oriented_width = match orientation {
+            Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => h,
+            _ => w,
+        };
+        if width == 0 || oriented_width <= width {
+            drop(decoder);
+            source.rewind()?;
+            io::copy(&mut source, &mut destination)?;
+            return Ok(());
+        }
+    }
     let mut picture = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
     picture.apply_orientation(orientation);
     picture = descramble_image(picture, descramble);
@@ -69,7 +84,7 @@ fn convert_with(
 
 #[cfg(test)]
 fn convert(source: impl BufRead + Seek, width: u32, destination: impl Write) -> Result<()> {
-    convert_with(source, width, 0, destination)
+    convert_with(source, width, 0, destination, false)
 }
 
 fn check(reply: &reqwest::Response) -> Result<()> {
@@ -103,7 +118,7 @@ pub(super) async fn jpeg_with_descramble(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut output = Vec::new();
-        convert_with(Cursor::new(bytes), width, descramble, &mut output)?;
+        convert_with(Cursor::new(bytes), width, descramble, &mut output, false)?;
         Ok(output)
     })
     .await
@@ -143,7 +158,7 @@ pub(super) async fn stage_with_descramble(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         raw.rewind()?;
-        convert_with(BufReader::new(raw), width, descramble, out.as_file())?;
+        convert_with(BufReader::new(raw), width, descramble, out.as_file(), true)?;
         out.as_file().sync_all()?;
         Ok(out)
     })
@@ -171,6 +186,31 @@ mod tests {
             assert_eq!(image.dimensions(), expected);
             assert_eq!(image.get_pixel(0, 0).0, [255; 3]);
         }
+    }
+
+    #[test]
+    fn download_keeps_jpeg_bytes_unless_image_processing_is_needed() {
+        let source = image::RgbImage::from_fn(900, 18, |x, y| image::Rgb([x as u8, y as u8, 30]));
+        let mut encoded = Cursor::new(Vec::new());
+        source.write_to(&mut encoded, ImageFormat::Jpeg).unwrap();
+        let input = encoded.into_inner();
+        for width in [0, 1280] {
+            let mut output = Vec::new();
+            convert_with(Cursor::new(&input), width, 0, &mut output, true).unwrap();
+            assert_eq!(output, input);
+        }
+        let mut resized = Vec::new();
+        convert_with(Cursor::new(&input), 780, 0, &mut resized, true).unwrap();
+        assert_eq!(image::load_from_memory(&resized).unwrap().width(), 780);
+        let mut restored = Vec::new();
+        convert_with(Cursor::new(&input), 0, 2, &mut restored, true).unwrap();
+        assert_ne!(restored, input);
+        let mut png = Cursor::new(Vec::new());
+        source.write_to(&mut png, ImageFormat::Png).unwrap();
+        png.rewind().unwrap();
+        let mut converted = Vec::new();
+        convert_with(png, 0, 0, &mut converted, true).unwrap();
+        assert_eq!(image::guess_format(&converted).unwrap(), ImageFormat::Jpeg);
     }
 
     #[test]

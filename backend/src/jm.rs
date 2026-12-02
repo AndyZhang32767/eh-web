@@ -5,6 +5,7 @@
 //! to `jcon.lib`.
 
 use super::*;
+use futures_util::{StreamExt, stream};
 use std::{
     collections::HashSet,
     sync::OnceLock,
@@ -641,7 +642,10 @@ async fn request_api_on_domain(
         .header("token", token)
         .header("tokenparam", tokenparam);
 
-    let mut cookie_pairs: Vec<String> = {
+    let anonymous_alternate = cookie_override == Some("") && host != api_domain(app);
+    let mut cookie_pairs: Vec<String> = if anonymous_alternate {
+        Vec::new()
+    } else {
         let jar = ANON_COOKIES.get_or_init(Default::default).lock().unwrap();
         jar.iter().map(|(k, v)| format!("{k}={v}")).collect()
     };
@@ -661,7 +665,9 @@ async fn request_api_on_domain(
 
     let reply = req.send().await?;
     let captured_avs = extract_avs(reply.headers());
-    record_anon_cookies(reply.headers());
+    if !anonymous_alternate {
+        record_anon_cookies(reply.headers());
+    }
     let status = reply.status();
     let challenge = reply
         .headers()
@@ -1752,13 +1758,70 @@ fn invalidate_album(gid: &str) {
 }
 
 async fn raw_chapter(app: &App, chapter_id: &str) -> Result<Value> {
+    let domain = api_domain(app);
+    let cache_key = format!("{domain}:{chapter_id}");
     let cache = cache_bucket(&CHAPTER_CACHE);
-    if let Some((time, value)) = cache.lock().unwrap().get(chapter_id)
+    if let Some((time, value)) = cache.lock().unwrap().get(&cache_key)
         && time.elapsed() < CACHE_TTL
     {
         return Ok(value.clone());
     }
-    let value = get_api(app, EP_CHAPTER, &[("id", chapter_id.to_owned())]).await?;
+    let query = [("id", chapter_id.to_owned())];
+    let primary = request_api_on_domain(
+        app,
+        &domain,
+        Method::GET,
+        EP_CHAPTER,
+        &query,
+        None,
+        false,
+        None,
+    )
+    .await
+    .map(|(value, _)| value);
+    let value = match primary {
+        Ok(value) if chapter_images(&value).next().is_some() => value,
+        Err(err) if err.0 < 500 => return Err(err),
+        incomplete => {
+            // Some lines return chapter metadata with an empty image list.
+            let mut seen = HashSet::from([domain]);
+            let hosts = std::iter::once(ffi::default_api_domain())
+                .chain(ffi::api_domains())
+                .filter(|host| !host.is_empty() && seen.insert(host.clone()))
+                .take(3);
+            let query = &query;
+            let mut attempts = stream::iter(hosts)
+                .map(|host| async move {
+                    request_api_on_domain(
+                        app,
+                        &host,
+                        Method::GET,
+                        EP_CHAPTER,
+                        query,
+                        None,
+                        false,
+                        Some(""),
+                    )
+                    .await
+                })
+                .buffer_unordered(3);
+            let fallback = tokio::time::timeout(Duration::from_secs(8), async {
+                while let Some(attempt) = attempts.next().await {
+                    if let Ok((value, _)) = attempt
+                        && chapter_images(&value).next().is_some()
+                    {
+                        return Some(value);
+                    }
+                }
+                None
+            })
+            .await;
+            match fallback {
+                Ok(Some(value)) => value,
+                _ => return incomplete,
+            }
+        }
+    };
     let mut cache = cache.lock().unwrap();
     if cache.len() >= CACHE_SIZE {
         cache.retain(|_, (time, _)| time.elapsed() < CACHE_TTL);
@@ -1766,8 +1829,22 @@ async fn raw_chapter(app: &App, chapter_id: &str) -> Result<Value> {
             cache.clear();
         }
     }
-    cache.insert(chapter_id.to_owned(), (Instant::now(), value.clone()));
+    cache.insert(cache_key, (Instant::now(), value.clone()));
     Ok(value)
+}
+
+fn chapter_images(chapter: &Value) -> impl Iterator<Item = &str> {
+    chapter["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+pub(super) async fn chapter_page_count(app: &App, chapter_id: &str) -> Result<u64> {
+    Ok(chapter_images(&raw_chapter(app, chapter_id).await?).count() as u64)
 }
 
 fn percent_encode(raw: &str) -> String {
@@ -1782,6 +1859,10 @@ fn jm_img_proxy(raw_url: &str, aid: u64, img_name: &str, sid: u64) -> String {
     )
 }
 
+fn native_image_proxy(raw_url: &str) -> String {
+    format!("/api/img?u={}", percent_encode(raw_url))
+}
+
 pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
     if !valid_gallery(gid, token) {
         return Err(error(400, "Invalid gallery id"));
@@ -1794,16 +1875,15 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|s| {
+        .enumerate()
+        .filter_map(|(index, s)| {
             let cid = id_str(&s["id"])?;
-            let sort = string(&s["sort"]).trim().to_owned();
+            let sort = id_str(&s["sort"]).unwrap_or_else(|| (index + 1).to_string());
             let name = string(&s["name"]).trim().to_owned();
             let label = if !name.is_empty() {
                 name
-            } else if !sort.is_empty() {
-                format!("第 {sort} 话")
             } else {
-                format!("章节 {cid}")
+                format!("第{sort}话")
             };
             Some(json!({"id": cid, "sort": sort, "name": label}))
         })
@@ -1828,29 +1908,28 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
         .as_u64()
         .or_else(|| chapter["scramble_id"].as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(setting.scramble_id);
-    let images = chapter["images"].as_array().cloned().unwrap_or_default();
-    let thumbs: Vec<_> = images
-        .iter()
+    let thumbs: Vec<_> = chapter_images(&chapter)
         .enumerate()
-        .filter_map(|(idx, img_val)| {
-            let name = img_val.as_str()?.trim();
-            if name.is_empty() {
-                return None;
-            }
+        .map(|(idx, name)| {
             let page_num = idx + 1;
-            let raw_url = format!("{img_host}{}", ffi::media_path(MEDIA_PHOTO_FILE, aid_num, name));
-            Some(json!({
+            let raw_url = format!(
+                "{img_host}{}",
+                ffi::media_path(MEDIA_PHOTO_FILE, aid_num, name)
+            );
+            json!({
                 "page": page_num,
                 "ptoken": chapter_id,
                 "title": format!("第 {page_num} 页"),
                 "sprite": {
                     "url": jm_img_proxy(&raw_url, aid_num, name, sid),
+                    "nativeSrc": native_image_proxy(&raw_url),
+                    "segments": scramble_num(aid_num, name, sid),
                     "x": 0,
                     "y": 0,
                     "w": 100,
                     "h": 142
                 }
-            }))
+            })
         })
         .collect();
 
@@ -1965,12 +2044,8 @@ pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Resul
     let setting = ensure_setting(app).await?;
     let img_host = effective_img_host(app, &setting.img_host);
     let chapter = raw_chapter(app, token).await?;
-    let images = chapter["images"].as_array().cloned().unwrap_or_default();
-    let name = images
-        .get(number.saturating_sub(1))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let name = chapter_images(&chapter)
+        .nth(number.saturating_sub(1))
         .ok_or_else(|| error(404, format!("找不到第 {number} 页")))?;
     let aid_num: u64 = token.parse().unwrap_or(0);
     let sid = chapter["scramble_id"]
@@ -1982,6 +2057,8 @@ pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Resul
     let referer = referer_for(app);
     Ok(json!({
         "src": proxied,
+        "nativeSrc": native_image_proxy(&raw_url),
+        "segments": scramble_num(aid_num, name, sid),
         "rawUrl": raw_url,
         "nl": null,
         "referer": referer,
@@ -2046,6 +2123,16 @@ pub(super) async fn watch_list(app: &App) -> Vec<Value> {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn chapter_pages_use_only_nonempty_image_names() {
+        let chapter = json!({"images": [" 00001.webp ", null, "", "00002.webp"]});
+        assert_eq!(
+            chapter_images(&chapter).collect::<Vec<_>>(),
+            ["00001.webp", "00002.webp"]
+        );
+        assert!(chapter_images(&json!({"images": []})).next().is_none());
+    }
 
     #[test]
     fn extract_avs_prefers_last_valid_cookie() {

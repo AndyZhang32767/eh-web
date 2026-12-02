@@ -3,7 +3,7 @@
  ### E-Hentai / ExHentai 的 Windows 端应用，兼容 Nhentai 和 Jmcomic
  ### 可以通过 web 向局域网提供Eh/Ex的接入服务
 
-<a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="450" height="450" alt="EH Web 图标"></a>
+<a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="400" height="400" alt="EH Web 图标"></a>
 
 iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访问服务，并设置远程访问密码以防止意外发生。
 

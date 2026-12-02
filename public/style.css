@@ -715,17 +715,24 @@ button.jm-subtoolbar-tab.active {
 }
 
 .jm-chapters {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
   gap: 8px;
   margin: 14px 0;
 }
 
-.jm-chapter-btn {
-  min-height: 34px;
-  padding: 5px 12px;
+.jm-chapter {
+  border: 1px solid var(--outline-variant);
   border-radius: var(--shape-md);
-  font-size: 13px;
+  background: var(--panel);
+}
+
+.jm-chapter summary {
+  cursor: pointer;
+  padding: 10px 12px;
+}
+
+.jm-chapter-actions {
+  padding: 0 12px 10px;
 }
 
 .nav-controls {
@@ -1377,6 +1384,14 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 .thumbs a:hover { background: var(--panel); color: var(--fg); transform: translateY(-2px); }
 .sprite { background-repeat: no-repeat; border-radius: var(--shape-sm); }
 .sprite-wrap { width: 100px; height: 142px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.jm-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.jm-image { position: relative; width: 100%; overflow: hidden; }
+.jm-image-strip {
+  position: absolute;
+  inset-inline: 0;
+  background-image: var(--jm-image-src);
+  background-repeat: no-repeat;
+}
 
 .comments { margin-top: 22px; }
 .comments h2 { font-size: 16px; font-weight: 600; margin: 0 0 10px; }

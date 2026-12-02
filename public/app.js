@@ -846,6 +846,9 @@ function fetchDetailPage(gid, token, p) {
   const e = getEntry(gid, token);
   if (!e.fetched.has(p)) {
     const pr = api(`/gallery/${gid}/${token}?p=${p}`).then((info) => {
+      if (info.site === 'jm' && info.pages === 0) {
+        e.fetched.delete(p);
+      }
       // Thumbs per detail page is only reliable from a non-last page; page 0 is used when possible
       if (!e.perPage && (p < info.detailPageCount - 1 || info.detailPageCount === 1)) e.perPage = Math.max(info.thumbs.length, 1);
       info.thumbs.forEach((t) => e.ptokens.set(t.page, t.ptoken));
@@ -870,6 +873,20 @@ async function ptokenFor(gid, token, page) {
 
 function sprite(s, box = { w: 100, h: 142 }) {
   if (!s || !s.url) return h('div', { class: 'sprite-wrap' });
+  if (s.nativeSrc) {
+    const wrap = h('div', { class: 'sprite-wrap jm-thumb', 'aria-hidden': 'true' });
+    const image = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
+    image.onload = () => {
+      const rendered = renderJmImage(image, s.segments);
+      if (rendered !== image) {
+        rendered.style.width = Math.min(box.w, box.h * image.naturalWidth / image.naturalHeight) + 'px';
+        image.replaceWith(rendered);
+      }
+    };
+    image.src = s.nativeSrc;
+    wrap.append(image);
+    return wrap;
+  }
   const el = h('div', { class: 'sprite', role: 'img', 'aria-hidden': 'true' });
   const w = s.w || 100, hh = s.h || 142;
   const scale = Math.min(box.w / w, box.h / hh, 1);
@@ -881,6 +898,32 @@ function sprite(s, box = { w: 100, h: 142 }) {
     flex: 'none',
   });
   return h('div', { class: 'sprite-wrap' }, el);
+}
+
+function renderJmImage(image, segments) {
+  const height = image.naturalHeight;
+  if (!Number.isInteger(segments) || segments <= 1 || segments > height) return image;
+  const remainder = height % segments;
+  const step = Math.floor(height / segments);
+  const strips = Array.from({ length: segments }, (_, i) => {
+    const stripHeight = step + (i === 0 ? remainder : 0);
+    const sourceY = height - step * (i + 1) - remainder;
+    const destY = i === 0 ? 0 : step * i + remainder;
+    return h('span', { class: 'jm-image-strip', 'aria-hidden': 'true', style: {
+      top: `${100 * destY / height}%`,
+      height: `${100 * stripHeight / height}%`,
+      backgroundSize: `100% ${100 * height / stripHeight}%`,
+      backgroundPosition: `0 ${100 * sourceY / (height - stripHeight)}%`,
+    } });
+  });
+  const rendered = h('div', {
+    class: 'jm-image',
+    role: 'img',
+    'aria-label': image.alt,
+    style: { aspectRatio: `${image.naturalWidth} / ${height}` },
+  }, strips);
+  rendered.style.setProperty('--jm-image-src', `url("${image.src}")`);
+  return rendered;
 }
 
 // ---------- gallery view ----------
@@ -965,7 +1008,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   let g, historyList;
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
-      getHistory({ site, gid, token }).catch(() => [])]);
+      getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
       contentEl.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params, opts)));
@@ -973,7 +1016,8 @@ async function viewGallery(gid, token, params, opts = {}) {
     return;
   }
   if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-  const savedPage = historyList[0]?.page;
+  const activeToken = g.activeChapter || token;
+  const savedPage = historyList.find((entry) => entry.token === activeToken)?.page;
   const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
 
   const kv = h('dl', { class: 'kv' });
@@ -983,9 +1027,8 @@ async function viewGallery(gid, token, params, opts = {}) {
   for (const [k, v] of Object.entries(g.info)) add(k, v);
   if (g.rating !== null) add('评分', `${g.rating} (${g.ratingCount})`);
 
-  const isNh = currentSite() === 'nh';
-  const isJm = currentSite() === 'jm';
-  const activeToken = g.activeChapter || token;
+  const isNh = site === 'nh';
+  const isJm = site === 'jm';
   let favToggleState = Boolean(g.favorited);
   const favBtn = (isNh || isJm)
     ? h('button', { type: 'button', async onclick(event) {
@@ -1019,13 +1062,20 @@ async function viewGallery(gid, token, params, opts = {}) {
       })));
   }
 
-  const chaptersBar = isJm && g.chapters?.length > 1
-    ? h('section', { class: 'jm-chapters', 'aria-label': '章节列表' },
-      g.chapters.map((ch) => h('a', { href: `#/g/${gid}/${ch.id}` },
-        h('button', { type: 'button', tabindex: '-1', class: `jm-chapter-btn${ch.active ? ' primary' : ''}` }, ch.name))))
-    : null;
+  const chapters = isJm ? g.chapters || [] : [];
+  const listChapters = chapters.length > 1;
+  const chapterPages = new Map(historyList.map((entry) => [entry.token, entry.page]));
+  const readPath = (chapter, page) => `/read/${gid}/${chapter}?page=${page}`;
+  let chaptersBar = null;
+  if (listChapters) {
+    const chapterRows = chapters.map((ch) => h('details', { name: 'jm-chapters', class: 'jm-chapter' },
+      h('summary', {}, ch.name),
+      h('div', { class: 'jm-chapter-actions' },
+        h('button', { type: 'button', class: 'primary', onclick: () => go(readPath(ch.id, chapterPages.get(ch.id) || 1)) }, '阅读'))));
+    chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
+  }
 
-  const thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
+  const thumbs = listChapters ? null : h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
     h('a', { href: `#/read/${gid}/${activeToken}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
 
   const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
@@ -1045,7 +1095,9 @@ async function viewGallery(gid, token, params, opts = {}) {
   const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' },
     progress >= 1 ? `继续 ${progress}页` : '开始阅读');
   const readLink = h('a', { href: `#/read/${gid}/${activeToken}?page=${progress >= 1 ? progress : 1}` }, readBtn);
-  targetLayer.updateProgress = (page) => {
+  targetLayer.updateProgress = (chapter, page) => {
+    chapterPages.set(chapter, page);
+    if (chapter !== activeToken || listChapters) return;
     const clamped = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
     readBtn.textContent = `继续 ${clamped}页`;
     readLink.setAttribute('href', `#/read/${gid}/${activeToken}?page=${clamped}`);
@@ -1077,7 +1129,7 @@ async function viewGallery(gid, token, params, opts = {}) {
         g.titleJpn ? h('h2', {}, g.titleJpn) : null,
         kv,
         h('div', { class: 'actions' },
-          readLink,
+          listChapters ? null : readLink,
           downloadButton(gid, activeToken, g.title),
           favBtn,
           h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
@@ -1238,7 +1290,8 @@ async function viewReader(gid, token, params, opts = {}) {
   const site = currentSite();
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
-  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
+  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid
+    && (galleryLayer.token === token || (site === 'jm' && opts.fromGallery)));
   $layerHost.append(layerEl);
   readerLayer = {
     el: layerEl,
@@ -1250,32 +1303,6 @@ async function viewReader(gid, token, params, opts = {}) {
   };
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
-
-  let info, preferences;
-  try {
-    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
-  } catch (e) {
-    if (version === readerVersion && readerLayer?.el === layerEl) {
-      scrollEl.replaceChildren(errorBox(e, () => viewReader(gid, token, params, opts)));
-    }
-    return;
-  }
-  if (version !== readerVersion || readerLayer?.el !== layerEl) return;
-  const total = info.pages;
-  if (!Number.isSafeInteger(total) || total < 1) {
-    scrollEl.replaceChildren(errorBox(new Error('没有可阅读的页面')));
-    return;
-  }
-  const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
-  const start = clampPage(params.get('page'));
-  const saveProgress = (page) => {
-    saveHistory({ site, gid, token, title: info.title, page, total });
-    if (galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token) {
-      galleryLayer.updateProgress?.(page);
-    }
-  };
-  document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
-
   const backHash = matchingGallery ? galleryLayer.hash : `#/g/${gid}/${token}`;
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -1284,6 +1311,34 @@ async function viewReader(gid, token, params, opts = {}) {
       history.back();
     }
   });
+
+  let info, preferences;
+  try {
+    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
+  } catch (e) {
+    if (version === readerVersion && readerLayer?.el === layerEl) {
+      scrollEl.replaceChildren(backBtn, errorBox(e, () => viewReader(gid, token, params, opts)));
+    }
+    return;
+  }
+  if (version !== readerVersion || readerLayer?.el !== layerEl) return;
+  const chapterToken = site === 'jm' ? info.activeChapter || token : token;
+  const total = info.pages;
+  if (!Number.isSafeInteger(total) || total < 1) {
+    const error = new Error(site === 'jm' ? 'JM 暂未返回该章节的图片' : '没有可阅读的页面');
+    scrollEl.replaceChildren(backBtn, errorBox(error, site === 'jm' ? () => viewReader(gid, token, params, opts) : undefined));
+    return;
+  }
+  const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
+  const start = clampPage(params.get('page'));
+  const saveProgress = (page) => {
+    saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+    if (matchingGallery) {
+      galleryLayer?.updateProgress?.(chapterToken, page);
+    }
+  };
+  document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
+
   const counter = h('span', { 'aria-live': 'off' }, `${start} / ${total}`);
   const jump = h('input', { type: 'number', min: 1, max: total, value: start, 'aria-label': '跳转页码', style: { width: '80px' } });
   const width = h('select', { 'aria-label': '阅读宽度' }, [600, 900, 1200, 1600, 9999].map((w) =>
@@ -1296,7 +1351,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const bar = h('div', { class: 'reader-bar' },
     backBtn,
     h('span', { class: 'title', title: info.title }, info.title),
-    h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, token, info.title)));
+    h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, chapterToken, info.title)));
 
   const bottomCounter = h('span', { class: 'reader-bottom-counter', 'aria-live': 'off' }, `${start} / ${total}`);
   const sliderDisabled = total <= 1;
@@ -1367,22 +1422,24 @@ async function viewReader(gid, token, params, opts = {}) {
   async function loadPage(n, nl, autoRetried = false) {
     const el = pages[n - 1];
     try {
-      const ptoken = await ptokenFor(gid, token, n);
+      const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
       if (version !== readerVersion) return;
       const pageQuery = new URLSearchParams();
       if (nl) pageQuery.set('nl', nl);
-      if (preferences.resolution) pageQuery.set('width', preferences.resolution);
+      if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
       const data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
       if (version !== readerVersion) return;
       await new Promise((resolve, reject) => {
-        const im = h('img', { src: img(data.src, preferences.resolution), alt: `第 ${n} 页`, decoding: 'async' });
+        const im = h('img', { alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
-          el.replaceChildren(im, h('span', { class: 'num' }, n));
+          const rendered = data.nativeSrc ? renderJmImage(im, data.segments) : im;
+          el.replaceChildren(rendered, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
           status.set(n, 'done');
           resolve();
         };
         im.onerror = () => reject(Object.assign(new Error('图片加载失败'), { nl: data.nl }));
+        im.src = data.nativeSrc || img(data.src, preferences.resolution);
       });
     } catch (e) {
       if (version !== readerVersion) return;
