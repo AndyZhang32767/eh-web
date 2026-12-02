@@ -1136,10 +1136,17 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 .gallery-back:hover { border-color: var(--focus); }
 .reader-bar .gallery-back { margin-bottom: 0; }
 
-.gallery-head { display: flex; gap: 22px; flex-wrap: wrap; }
+.gallery-head { display: flex; gap: 22px; flex-wrap: wrap; align-items: flex-start; }
 .gallery-head .cover {
-  width: 240px;
-  max-width: 100%;
+  --cover-h: 340px;
+  display: block;
+  flex: 0 0 auto;
+  width: min(calc(var(--cover-h) * var(--cover-ratio, 0.71)), 50%, 50vw);
+  height: auto;
+  max-width: min(50%, 50vw);
+  max-height: var(--cover-h);
+  aspect-ratio: var(--cover-ratio, auto);
+  object-fit: contain;
   border-radius: var(--shape-lg);
   background: var(--panel2);
   box-shadow: var(--elev-2);
@@ -2461,7 +2468,7 @@ dialog.m3-dialog {
   .search-filters.panel { padding: 0; }
   .filter-flags label { min-height: 40px; }
   .gallery-head .info { min-width: 0; flex-basis: 100%; }
-  .gallery-head .cover { width: min(240px, 100%); }
+  .gallery-head .cover { --cover-h: 240px; }
   .gallery-head .actions { flex-direction: row-reverse; justify-content: flex-start; }
   .kv dd, .tags .list { min-width: 0; overflow-wrap: anywhere; }
   .tags { grid-template-columns: minmax(0, 1fr); }

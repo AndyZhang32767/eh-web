@@ -783,9 +783,21 @@ async function viewGallery(gid, token, params, opts = {}) {
     readLink.setAttribute('href', `#/read/${gid}/${token}?page=${clamped}`);
   };
 
+  let coverEl = null;
+  if (g.cover) {
+    coverEl = h('img', { class: 'cover', src: img(g.cover), alt: '封面' });
+    const syncCoverRatio = () => {
+      if (coverEl.naturalWidth > 0 && coverEl.naturalHeight > 0) {
+        coverEl.style.setProperty('--cover-ratio', String(coverEl.naturalWidth / coverEl.naturalHeight));
+      }
+    };
+    coverEl.addEventListener('load', syncCoverRatio);
+    if (coverEl.complete) syncCoverRatio();
+  }
+
   contentEl.replaceChildren(back,
     h('div', { class: 'gallery-head' },
-      g.cover ? h('img', { class: 'cover', src: img(g.cover), alt: '封面' }) : null,
+      coverEl,
       h('div', { class: 'info' },
         h('h1', {}, g.title),
         g.titleJpn ? h('h2', {}, g.titleJpn) : null,
