@@ -216,7 +216,7 @@ function updateSiteButtons(defaultSite) {
   document.querySelectorAll('.site-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.site === cur)));
   const isNh = cur === 'nh';
   const isJm = cur === 'jm';
-  const icon = isJm ? 'jm-favicon.ico' : isNh ? 'nh.svg' : 'app.ico';
+  const icon = isJm ? 'jm-icon.png' : isNh ? 'nh.svg' : 'app.ico';
   for (const id of ['brandIcon', 'navToggleIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
@@ -922,6 +922,7 @@ function saveSearchHistory(query) {
 }
 
 async function viewGallery(gid, token, params, opts = {}) {
+  setDrawer(false);
   const p = Math.max(0, Number(params.get('p')) || 0);
   const site = currentSite();
   const currentHash = location.hash || `#/g/${gid}/${token}`;
@@ -2353,7 +2354,7 @@ filterToggle.addEventListener('click', () => {
 function setDrawer(open, focus = false) {
   const expanded = open && mobileLayout.matches;
   const restoreFocus = !expanded && focus && mobileLayout.matches;
-  if (restoreFocus) navToggle.focus();
+  if (restoreFocus) navToggle.focus({ preventScroll: true });
   navToggle.setAttribute('aria-expanded', String(expanded));
   navToggle.setAttribute('aria-label', expanded ? '折叠导航' : '展开导航');
   document.body.classList.toggle('mobile-nav-open', expanded);
@@ -2367,10 +2368,30 @@ function setDrawer(open, focus = false) {
 navToggle.addEventListener('click', () => setDrawer(navToggle.getAttribute('aria-expanded') !== 'true', true));
 navBackdrop.addEventListener('click', () => setDrawer(false, true));
 navArea.addEventListener('click', (event) => {
-  if (event.target.closest('a[data-nav="watched"]') && currentSite() === 'nh' && location.hash === '#/random') {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  const link = event.target.closest('a[data-nav]');
+  if (!link) return;
+  const navKey = link.dataset.nav;
+  const site = currentSite();
+  if (navKey === 'watched' && site === 'nh' && location.hash === '#/random') {
     event.preventDefault();
+    if (mobileLayout.matches) setDrawer(false, false);
     void viewRandom();
+    return;
   }
+  const isSameActiveBase = !galleryLayer && !readerLayer
+    && baseRoute && baseRoute.site === site && baseRoute.navKey === navKey;
+  if (isSameActiveBase) {
+    const destHash = normalizeHash(link.getAttribute('href') || '');
+    const keepCurrentHome = navKey === 'home' && baseRoute.hash === destHash;
+    const keepCurrentTab = navKey !== 'home' && !(navKey === 'watched' && site === 'nh');
+    if (keepCurrentHome || keepCurrentTab) {
+      event.preventDefault();
+      if (mobileLayout.matches) setDrawer(false, false);
+      return;
+    }
+  }
+  if (mobileLayout.matches) setDrawer(false, false);
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') setDrawer(false, true);
@@ -2407,12 +2428,13 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
   const rawCountries = prev === 'nh'
     ? (params.get('countries') || baseParsed?.params.get('countries') || '')
     : '';
+  const sameEhFamily = (prev === 'eh' || prev === 'ex') && (next === 'eh' || next === 'ex');
 
   let mappedSearch = rawSearch;
   let mapNotice = '';
-  if (rawSearch || rawCountries) {
+  if (!sameEhFamily && (rawSearch || rawCountries)) {
     try {
-      const qs = new URLSearchParams({ site: next, q: rawSearch });
+      const qs = new URLSearchParams({ from: prev, site: next, q: rawSearch });
       if (rawCountries) qs.set('countries', rawCountries);
       const res = await api('/tags/map?' + qs, { withSite: false });
       mappedSearch = (res.query || '').trim();
@@ -2440,11 +2462,15 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
         filterToggle.toggleAttribute('data-active', FILTER_KEYS.some((k) => keep.has(k)));
       }
     };
+    const resolveListType = (origType) => (
+      (next === 'nh' && origType === 'watched')
+      || (mappedSearch && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
+    ) ? 'home' : origType;
     if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
       clearOverlayStack(true);
       baseRoute = null;
       const origType = baseParsed?.path === '/list' ? (baseParsed.params.get('type') || 'home') : 'home';
-      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
       if (mappedSearch) keep.set('search', mappedSearch);
       if (mapNotice) toast(mapNotice);
@@ -2456,7 +2482,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     }
     if (cur.path === '/list' || cur.path === '/') {
       const origType = cur.params.get('type') || 'home';
-      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
       if (!crossEngine) {
         for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
@@ -2479,15 +2505,28 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       const prevBaseHash = baseRoute?.hash;
       baseRoute = null;
       if (prevBaseHash) galleryOrigin = { hash: prevBaseHash, y: 0 };
-      if (mappedSearch) searchTokens.set(mappedSearch);
+      if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
       if (mapNotice) toast(mapNotice);
       suppressNextEnterAnim = true;
       route({ forceBase: true, noEnterAnim: true });
       return;
     }
-    if (mappedSearch) searchTokens.set(mappedSearch);
+    if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
     if (mapNotice) toast(mapNotice);
     openFiltersOnList = wasFiltersOpen;
+    const currentNormalized = normalizeHash(location.hash);
+    const sameBaseMounted = Boolean(!galleryLayer && !readerLayer && baseRoute && baseRoute.hash === currentNormalized);
+    if (sameBaseMounted && (cur.path === '/admin' || cur.path === '/tags') && $main.querySelector('.admin-content')) {
+      baseRoute.site = next;
+      const targetTabId = next === 'jm' ? 'tab-site-jm' : next === 'nh' ? 'tab-site-nh' : 'tab-site-eh';
+      const targetTab = document.getElementById(targetTabId);
+      if (targetTab && targetTab.getAttribute('aria-selected') !== 'true') targetTab.click();
+      return;
+    }
+    if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide'].includes(cur.path)) {
+      baseRoute.site = next;
+      return;
+    }
     suppressNextEnterAnim = true;
     route({ forceBase: true, noEnterAnim: true, keepContent: true });
   };

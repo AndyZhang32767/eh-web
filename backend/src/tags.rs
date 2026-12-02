@@ -561,11 +561,42 @@ fn quote_jm(prefix: &str, val: &str) -> String {
 
 pub(super) fn map_query_with_db(
     db: Option<&Dictionary>,
+    from_site: &str,
     target_site: &str,
     resolved: &str,
     raw: &str,
     countries: &str,
 ) -> Value {
+    if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
+        || (from_site == "jm" && target_site == "jm")
+    {
+        return json!({"query": raw.trim(), "mapped": false, "dropped": []});
+    }
+
+    let token_re = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+
+    if from_site == "jm" {
+        let mut out = Vec::new();
+        let mut dropped = Vec::new();
+        let mut mapped = false;
+        for found in token_re.find_iter(raw) {
+            let term = found.as_str();
+            if term.starts_with('-') {
+                dropped.push(term.to_owned());
+                mapped = true;
+                continue;
+            }
+            let stripped = term.trim_start_matches(['+', '-']);
+            if stripped != term {
+                mapped = true;
+            }
+            if !stripped.is_empty() {
+                out.push(stripped.to_owned());
+            }
+        }
+        return json!({"query": out.join(" "), "mapped": mapped, "dropped": dropped});
+    }
+
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     let mut mapped = resolved.trim() != raw.trim();
@@ -573,10 +604,7 @@ pub(super) fn map_query_with_db(
     let to_nh = target_site == "nh";
     let to_jm = target_site == "jm";
 
-    for found in Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
-        .unwrap()
-        .find_iter(resolved)
-    {
+    for found in token_re.find_iter(resolved) {
         let term = found.as_str();
         let (has_or, negate, has_plus, weak_prefix, bare) = parse_term_ops(term);
         let ops = format!("{}{}{}", if has_or { "~" } else { "" }, negate, weak_prefix);
@@ -588,18 +616,10 @@ pub(super) fn map_query_with_db(
         };
 
         if to_jm {
-            if !weak_prefix.is_empty() || split.is_some() {
+            if !weak_prefix.is_empty() || split.is_some() || has_or || !has_plus {
                 mapped = true;
             }
-            let jm_prefix = if negate == "-" {
-                "-"
-            } else if has_or {
-                ""
-            } else if has_plus || split.is_some() {
-                "+"
-            } else {
-                ""
-            };
+            let jm_prefix = if negate == "-" { "-" } else { "+" };
             match split {
                 Some((p, _))
                     if matches!(
@@ -777,7 +797,7 @@ pub(super) fn map_query_with_db(
         }
     }
 
-    if !to_nh && !to_jm && !countries.is_empty() && !has_language {
+    if !to_nh && !countries.is_empty() && !has_language {
         let mut selected = Vec::new();
         for code in countries.split(',') {
             let lang = match code {
@@ -792,7 +812,13 @@ pub(super) fn map_query_with_db(
                 selected.push(lang);
             }
         }
-        if selected.len() == 1 {
+        if to_jm {
+            for lang in selected {
+                let zh = lookup_translation(db, "language", lang).unwrap_or(lang);
+                out.push(quote_jm("+", zh));
+                mapped = true;
+            }
+        } else if selected.len() == 1 {
             out.push(format!("language:{}$", selected[0]));
             mapped = true;
         } else if selected.len() == 2 {
@@ -807,17 +833,30 @@ pub(super) fn map_query_with_db(
 
 pub(super) async fn map_query(
     app: &App,
+    from_site: &str,
     target_site: &str,
     raw: &str,
     countries: &str,
 ) -> Value {
+    if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
+        || from_site == "jm"
+    {
+        return map_query_with_db(None, from_site, target_site, raw, raw, countries);
+    }
     let resolved = resolve(app, raw).await;
-    let db = if resolved.contains("tag:") || resolved.contains("tags:") {
+    let db = if target_site == "jm" || resolved.contains("tag:") || resolved.contains("tags:") {
         available(app).await
     } else {
         current(app)
     };
-    map_query_with_db(db.as_deref(), target_site, &resolved, raw, countries)
+    map_query_with_db(
+        db.as_deref(),
+        from_site,
+        target_site,
+        &resolved,
+        raw,
+        countries,
+    )
 }
 
 pub(super) fn translate_mine(app: &App, data: &mut Value) {
@@ -856,6 +895,7 @@ mod tests {
         let db = sample_db();
         let res = map_query_with_db(
             Some(&db),
+            "nh",
             "eh",
             r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
             r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
@@ -868,11 +908,22 @@ mod tests {
         assert_eq!(res["mapped"], true);
         assert_eq!(res["dropped"], json!(["pages:>20"]));
 
-        let multi = map_query_with_db(Some(&db), "ex", "language:english", "language:english", "cn,jp");
+        let multi = map_query_with_db(Some(&db), "nh", "ex", "language:english", "language:english", "cn,jp");
         assert_eq!(multi["query"], "language:english$");
 
-        let two_countries = map_query_with_db(Some(&db), "eh", "", "", "cn,jp");
+        let two_countries = map_query_with_db(Some(&db), "nh", "eh", "", "", "cn,jp");
         assert_eq!(two_countries["query"], "~language:chinese$ ~language:japanese$");
+
+        let eh_to_ex = map_query_with_db(
+            Some(&db),
+            "eh",
+            "ex",
+            r#"female:schoolgirl$ "raw phrase" -language:chinese$"#,
+            r#"female:schoolgirl$ "raw phrase" -language:chinese$"#,
+            "",
+        );
+        assert_eq!(eh_to_ex["query"], r#"female:schoolgirl$ "raw phrase" -language:chinese$"#);
+        assert_eq!(eh_to_ex["mapped"], false);
     }
 
     #[test]
@@ -880,6 +931,7 @@ mod tests {
         let db = sample_db();
         let res = map_query_with_db(
             Some(&db),
+            "eh",
             "nh",
             r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
             r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
@@ -921,21 +973,36 @@ mod tests {
 
         let to_jm = map_query_with_db(
             Some(&db),
+            "eh",
             "jm",
             r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
             r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
             "",
         );
-        assert_eq!(to_jm["query"], "+女学生 -中文 巨乳");
+        assert_eq!(to_jm["query"], "+女学生 -中文 +巨乳");
         assert_eq!(to_jm["dropped"], json!(["uploader:alice"]));
 
         let from_jm = map_query_with_db(
             Some(&db),
+            "jm",
             "eh",
-            "+女学生 -中文",
-            "+女学生 -中文",
+            "+女学生 -中文 +全彩 纯爱",
+            "+女学生 -中文 +全彩 纯爱",
             "",
         );
-        assert_eq!(from_jm["query"], "female:schoolgirl$ -language:chinese$");
+        assert_eq!(from_jm["query"], "女学生 全彩 纯爱");
+        assert_eq!(from_jm["dropped"], json!(["-中文"]));
+        assert_eq!(from_jm["mapped"], true);
+
+        let from_jm_to_nh = map_query_with_db(
+            Some(&db),
+            "jm",
+            "nh",
+            "+女学生 -人妻 纯爱",
+            "+女学生 -人妻 纯爱",
+            "",
+        );
+        assert_eq!(from_jm_to_nh["query"], "女学生 纯爱");
+        assert_eq!(from_jm_to_nh["dropped"], json!(["-人妻"]));
     }
 }

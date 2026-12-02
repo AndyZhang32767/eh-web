@@ -214,23 +214,30 @@ fn active(app: &App, id: &str) -> bool {
         .iter()
         .any(|job| job["id"] == id && job["status"] == "downloading")
 }
-fn folder_name(title: &str, gid: &str) -> String {
+fn folder_name(root: &Path, title: &str, gid: &str) -> String {
     let cleaned: String = title
         .chars()
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                '_'
+                ' '
             } else {
                 c
             }
         })
         .collect();
+    // Reserve space within Windows MAX_PATH (259 UTF-16 code units excluding NUL)
+    // for '\', duplicate suffix " (1000)", and child filenames like "\.eh-web-download" / "\00000001.jpeg".
+    let root_utf16 = root.to_string_lossy().encode_utf16().count();
+    let max_utf16 = 259usize.saturating_sub(root_utf16 + 36).clamp(16, 180);
     let mut value = String::new();
+    let mut utf16 = 0usize;
     for c in cleaned.trim().chars() {
-        if value.len() + c.len_utf8() > 230 {
+        let next_utf16 = utf16 + c.len_utf16();
+        if next_utf16 > max_utf16 || value.len() + c.len_utf8() > 230 {
             break;
         }
         value.push(c);
+        utf16 = next_utf16;
     }
     value.truncate(value.trim_end_matches([' ', '.']).len());
     if matches(
@@ -238,6 +245,10 @@ fn folder_name(title: &str, gid: &str) -> String {
         &value,
     ) {
         value.insert(0, '_');
+        while value.encode_utf16().count() > max_utf16 || value.len() > 230 {
+            value.pop();
+        }
+        value.truncate(value.trim_end_matches([' ', '.']).len());
     }
     if value.is_empty() {
         format!("画廊 {gid}")
@@ -288,7 +299,7 @@ fn prepare(app: &App, job: &Value, root: &Path, title: &str) -> Result<PathBuf> 
     let id = string(&job["id"]);
     let name = string(&job["folder"]);
     if name.is_empty() {
-        let base = folder_name(title, string(&job["gid"]));
+        let base = folder_name(root, title, string(&job["gid"]));
         for index in 1..=1000 {
             let name = if index == 1 {
                 base.clone()
@@ -613,5 +624,31 @@ pub(super) async fn worker(app: App) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_windows_folder_names_with_spaces_and_truncation() {
+        let root = Path::new(r"D:\Downloads");
+        assert_eq!(
+            folder_name(root, "A<b>c:d\"e/f\\g|h?i*j\n...", "123"),
+            "A b c d e f g h i j"
+        );
+        assert_eq!(folder_name(root, "CON", "123"), "_CON");
+        assert_eq!(folder_name(root, "   :<>?*  ", "456"), "画廊 456");
+
+        let deep_root = Path::new(r"C:\Users\Administrator\Documents\MyVeryLongDownloadsDirectory\Archive\Subfolder\DeepPath\Sub");
+        let long_title = "测".repeat(200);
+        let name = folder_name(deep_root, &long_title, "789");
+        let full_len = deep_root.to_string_lossy().encode_utf16().count()
+            + 1
+            + name.encode_utf16().count()
+            + r" (1000)\.eh-web-download".encode_utf16().count();
+        assert!(full_len <= 259, "full_len={full_len} exceeded MAX_PATH");
+        assert!(name.starts_with("测测测"));
     }
 }

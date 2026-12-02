@@ -294,6 +294,7 @@ input:disabled, select:disabled, textarea:disabled {
 .ui-transition-snapshot[data-site="jm"] .drawer-header img {
   background: transparent;
   padding: 0;
+  border-radius: 50%;
 }
 
 .brand:hover { background: var(--hover); color: var(--fg); }
@@ -2635,6 +2636,12 @@ dialog.m3-dialog {
     background: #1f1f1f;
     -webkit-clip-path: circle(16px at 50% 50%);
     clip-path: circle(16px at 50% 50%);
+  }
+  :root[data-site="jm"] .nav-toggle img,
+  .ui-transition-snapshot[data-site="jm"] .nav-toggle img {
+    object-fit: contain;
+    -webkit-clip-path: none;
+    clip-path: none;
   }
   .nav-toggle[aria-expanded="true"] { background: var(--secondary-container); border-color: transparent; }
 

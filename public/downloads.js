@@ -4,7 +4,7 @@ const DOWNLOAD_STATUS = {
   queued: '待下载', downloading: '下载中', pausing: '正在暂停', paused: '已暂停', error: '下载失败', completed: '已完成',
 };
 const SITE_SOURCE = {
-  jm: { icon: 'jm-favicon.ico', label: '18comic' },
+  jm: { icon: 'jm-icon.png', label: '18comic' },
   nh: { icon: 'nh-favicon.png', label: 'Nhentai' },
   ex: { icon: 'eh-favicon.ico', label: 'ExHentai' },
   eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
