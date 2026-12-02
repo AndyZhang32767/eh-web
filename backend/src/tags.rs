@@ -406,6 +406,213 @@ pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
         }
     }
 }
+fn find_nh_tag_namespace(db: &Dictionary, name: &str) -> Option<&'static str> {
+    ["female", "male", "mixed", "other", "cosplayer", "location"]
+        .into_iter()
+        .find(|ns| translation(db, ns, name).is_some())
+}
+
+fn quote_term(prefix: Option<&str>, val: &str) -> String {
+    let quoted = if val.contains(char::is_whitespace) {
+        format!("\"{val}\"")
+    } else {
+        val.to_owned()
+    };
+    match prefix {
+        Some(ns) => format!("{ns}:{quoted}"),
+        None => quoted,
+    }
+}
+
+fn parse_term_ops(term: &str) -> (bool, &'static str, &'static str, &str) {
+    let mut rest = term;
+    let mut has_or = false;
+    let mut negate = "";
+    loop {
+        if let Some(r) = rest.strip_prefix('~') {
+            has_or = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('-') {
+            negate = "-";
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let (weak_prefix, bare) = match rest.strip_prefix("weak:") {
+        Some(r) => ("weak:", r),
+        None => ("", rest),
+    };
+    (has_or, negate, weak_prefix, bare)
+}
+
+pub(super) fn map_query_with_db(
+    db: Option<&Dictionary>,
+    target_site: &str,
+    resolved: &str,
+    raw: &str,
+    countries: &str,
+) -> Value {
+    let mut out = Vec::new();
+    let mut dropped = Vec::new();
+    let mut mapped = resolved.trim() != raw.trim();
+    let mut has_language = false;
+    let to_nh = target_site == "nh";
+
+    for found in Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
+        .unwrap()
+        .find_iter(resolved)
+    {
+        let term = found.as_str();
+        let (has_or, negate, weak_prefix, bare) = parse_term_ops(term);
+        let ops = format!("{}{}{}", if has_or { "~" } else { "" }, negate, weak_prefix);
+        let split = match bare.split_once(':') {
+            Some((ns, val)) if !ns.is_empty() && !ns.contains('"') => {
+                Some((ns.to_lowercase(), val))
+            }
+            _ => None,
+        };
+
+        if to_nh {
+            if has_or || !weak_prefix.is_empty() {
+                mapped = true;
+            }
+            match split {
+                Some((p, _))
+                    if matches!(
+                        p.as_str(),
+                        "uploader" | "comment" | "favnote" | "gid" | "reclass"
+                    ) || namespace(&p) == Some("reclass") =>
+                {
+                    dropped.push(term.to_owned());
+                    mapped = true;
+                }
+                Some((p, rest)) if matches!(p.as_str(), "tag" | "tags") => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else if let Some(ns) = db.and_then(|db| find_nh_tag_namespace(db, &val)) {
+                        let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    } else {
+                        let emitted = format!("{negate}{}", quote_term(Some("tag"), &val));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    }
+                }
+                Some((p, rest)) if namespace(&p).is_some() => {
+                    let ns = namespace(&p).unwrap();
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else {
+                        let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    }
+                }
+                _ => out.push(format!("{negate}{bare}")),
+            }
+        } else {
+            match split {
+                Some((p, _)) if matches!(p.as_str(), "pages" | "favorites" | "uploaded") => {
+                    dropped.push(term.to_owned());
+                    mapped = true;
+                }
+                Some((p, rest)) if p == "category" => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    mapped = true;
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                    } else {
+                        out.push(format!("{ops}{}", quote_term(None, &val)));
+                    }
+                }
+                Some((p, rest)) if matches!(p.as_str(), "tag" | "tags") => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    mapped = true;
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                    } else if let Some(ns) = db.and_then(|db| find_nh_tag_namespace(db, &val)) {
+                        out.push(format!("{ops}{}", exact(&format!("{ns}:{val}"))));
+                    } else {
+                        out.push(format!("{ops}{}", quote_term(None, &val)));
+                    }
+                }
+                Some((p, rest)) if namespace(&p).is_some() => {
+                    let ns = namespace(&p).unwrap();
+                    if ns == "language" {
+                        has_language = true;
+                    }
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else {
+                        let emitted = format!("{ops}{}", exact(&format!("{ns}:{val}")));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    }
+                }
+                _ => out.push(term.to_owned()),
+            }
+        }
+    }
+
+    if !to_nh && !countries.is_empty() && !has_language {
+        let mut selected = Vec::new();
+        for code in countries.split(',') {
+            let lang = match code {
+                "cn" => Some("chinese"),
+                "jp" => Some("japanese"),
+                "us" => Some("english"),
+                _ => None,
+            };
+            if let Some(lang) = lang
+                && !selected.contains(&lang)
+            {
+                selected.push(lang);
+            }
+        }
+        if selected.len() == 1 {
+            out.push(format!("language:{}$", selected[0]));
+            mapped = true;
+        } else if selected.len() == 2 {
+            out.push(format!("~language:{}$", selected[0]));
+            out.push(format!("~language:{}$", selected[1]));
+            mapped = true;
+        }
+    }
+
+    json!({"query": out.join(" "), "mapped": mapped, "dropped": dropped})
+}
+
+pub(super) async fn map_query(
+    app: &App,
+    target_site: &str,
+    raw: &str,
+    countries: &str,
+) -> Value {
+    let resolved = resolve(app, raw).await;
+    let db = if resolved.contains("tag:") || resolved.contains("tags:") {
+        available(app).await
+    } else {
+        current(app)
+    };
+    map_query_with_db(db.as_deref(), target_site, &resolved, raw, countries)
+}
+
 pub(super) fn translate_mine(app: &App, data: &mut Value) {
     let db = current(app);
     for tag in data["tags"].as_array_mut().into_iter().flatten() {
@@ -416,5 +623,63 @@ pub(super) fn translate_mine(app: &App, data: &mut Value) {
             }
             tag["query"] = json!(exact(&key));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_db() -> Dictionary {
+        build(&json!({
+            "data": [
+                {"namespace": "language", "data": {"chinese": {"name": "中文"}}},
+                {"namespace": "female", "data": {
+                    "schoolgirl": {"name": "女学生"},
+                    "big breasts": {"name": "巨乳"}
+                }},
+                {"namespace": "artist", "data": {"baret": {"name": "baret"}}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn maps_nh_tags_and_countries_to_eh() {
+        let db = sample_db();
+        let res = map_query_with_db(
+            Some(&db),
+            "eh",
+            r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
+            r#"tag:schoolgirl tag:"big breasts" tag:unknown pages:>20"#,
+            "cn",
+        );
+        assert_eq!(
+            res["query"],
+            r#"female:schoolgirl$ female:"big breasts$" unknown language:chinese$"#
+        );
+        assert_eq!(res["mapped"], true);
+        assert_eq!(res["dropped"], json!(["pages:>20"]));
+
+        let multi = map_query_with_db(Some(&db), "ex", "language:english", "language:english", "cn,jp");
+        assert_eq!(multi["query"], "language:english$");
+
+        let two_countries = map_query_with_db(Some(&db), "eh", "", "", "cn,jp");
+        assert_eq!(two_countries["query"], "~language:chinese$ ~language:japanese$");
+    }
+
+    #[test]
+    fn maps_eh_query_to_nh_preserving_compatible_tags() {
+        let db = sample_db();
+        let res = map_query_with_db(
+            Some(&db),
+            "nh",
+            r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
+            r#"uploader:alice ~female:schoolgirl$ reclass:misc$ -artist:baret"#,
+            "",
+        );
+        assert_eq!(res["query"], "female:schoolgirl$ -artist:baret$");
+        assert_eq!(res["mapped"], true);
+        assert_eq!(res["dropped"], json!(["uploader:alice", "reclass:misc$"]));
     }
 }

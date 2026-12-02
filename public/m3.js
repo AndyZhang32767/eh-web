@@ -695,15 +695,39 @@ function initSearchClearButton() {
   button.tabIndex = -1;
   button.setAttribute('aria-hidden', 'true');
 
-  const sync = () => {
+  const submitBtn = box.querySelector('.search-submit');
+  if (submitBtn) {
+    submitBtn.tabIndex = -1;
+    submitBtn.setAttribute('aria-hidden', 'true');
+  }
+
+  const sync = (focusedOverride) => {
     const hasContent = Boolean(input.value.length > 0 || (tokens && !tokens.hidden && tokens.childElementCount > 0));
+    const isFocused = typeof focusedOverride === 'boolean' ? focusedOverride : box.contains(document.activeElement);
+    const showClear = hasContent && isFocused;
+
     box.classList.toggle('has-value', hasContent);
-    button.classList.toggle('is-visible', hasContent);
-    button.tabIndex = hasContent ? 0 : -1;
-    button.setAttribute('aria-hidden', String(!hasContent));
+    box.classList.toggle('is-focused', isFocused);
+
+    button.classList.toggle('is-visible', showClear);
+    button.tabIndex = showClear ? 0 : -1;
+    button.setAttribute('aria-hidden', String(!showClear));
+
+    if (submitBtn) {
+      submitBtn.classList.toggle('is-visible', isFocused);
+      submitBtn.tabIndex = isFocused ? 0 : -1;
+      submitBtn.setAttribute('aria-hidden', String(!isFocused));
+    }
   };
 
-  window.syncEhSearchUi = sync;
+  window.syncEhSearchUi = () => sync();
+
+  box.addEventListener('click', (ev) => {
+    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) input.focus();
+  });
+  box.addEventListener('focusin', () => sync(true));
+  box.addEventListener('focusout', (ev) => sync(Boolean(ev.relatedTarget && box.contains(ev.relatedTarget))));
+  if (submitBtn) submitBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
 
   button.addEventListener('mousedown', (ev) => ev.preventDefault());
   button.addEventListener('click', () => {
@@ -723,7 +747,6 @@ function initSearchClearButton() {
   if (tokens) {
     new MutationObserver(sync).observe(tokens, { childList: true, attributes: true, attributeFilter: ['hidden'] });
   }
-  const submitBtn = box.querySelector('.search-submit');
   if (submitBtn) box.insertBefore(button, submitBtn);
   else box.append(button);
   sync();
