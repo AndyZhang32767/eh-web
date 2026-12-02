@@ -1,0 +1,197 @@
+use super::*;
+
+fn directory(app: &App, id: &str) -> Result<PathBuf> {
+    let parsed = uuid::Uuid::parse_str(id).map_err(|_| error(404, "找不到普通用户"))?;
+    Ok(app.dir.join("users").join(parsed.to_string()))
+}
+
+pub(super) fn list(cfg: &Value) -> Value {
+    let mut users: Vec<_> = cfg["users"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, user)| json!({"id":id,"remark":user["remark"]}))
+        .collect();
+    users.sort_by(|a, b| string(&a["remark"]).cmp(string(&b["remark"])));
+    json!(users)
+}
+
+pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
+    let remark = string(&body["remark"]).trim();
+    if remark.is_empty() || remark.chars().count() > 80 || remark.chars().any(char::is_control) {
+        return Err(error(400, "请输入 1–80 个字符的备注名"));
+    }
+    let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = directory(app, &id)?;
+    app.update(|cfg| {
+        let hash = prepared.into_hash(cfg)?;
+        fs::create_dir_all(&dir)?;
+        cfg["users"][&id] = json!({"remark":remark,"passwordHash":hash});
+        Ok(json!({"id":id,"remark":remark}))
+    })
+}
+
+fn exists(cfg: &Value, id: &str) -> Result<()> {
+    if !cfg["users"][id].is_object() {
+        return Err(error(404, "找不到普通用户"));
+    }
+    Ok(())
+}
+
+pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> Result<Value> {
+    match action {
+        "password" => {
+            let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
+            app.update(|cfg| {
+                exists(cfg, id)?;
+                let hash = prepared.into_hash(cfg)?;
+                cfg["users"][id]["passwordHash"] = json!(hash);
+                auth::revoke_user_sessions(cfg, Some(id));
+                Ok(())
+            })?;
+        }
+        "clear-history" => {
+            edit_records(app, id, |records| {
+                records.remove("history");
+                records.remove("search");
+                Ok(())
+            })?;
+        }
+        "delete" => {
+            let _guard = app.user_records.lock().unwrap();
+            let dir = directory(app, id)?;
+            app.update(|cfg| {
+                exists(cfg, id)?;
+                cfg["users"].as_object_mut().unwrap().remove(id);
+                auth::revoke_user_sessions(cfg, Some(id));
+                Ok(())
+            })?;
+            if let Err(e) = fs::remove_file(dir.join("records.json"))
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            if let Err(e) = fs::remove_dir(dir)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(e.into());
+            }
+        }
+        _ => return Err(error(404, "不支持的用户操作")),
+    }
+    Ok(json!({"ok":true}))
+}
+
+fn edit_records<T>(
+    app: &App,
+    id: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<T>,
+) -> Result<T> {
+    let _guard = app.user_records.lock().unwrap();
+    exists(&app.config(), id)?;
+    let dir = directory(app, id)?;
+    let path = dir.join("records.json");
+    let records = read(&path, json!({}))?;
+    let mut next = records
+        .as_object()
+        .ok_or_else(|| error(500, "无法读取用户记录"))?
+        .clone();
+    let result = edit(&mut next)?;
+    let next = Value::Object(next);
+    if next != records {
+        fs::create_dir_all(dir)?;
+        save(&path, &next)?;
+    }
+    Ok(result)
+}
+
+pub(super) fn read_record(app: &App, id: &str, field: &str, default: Value) -> Result<Value> {
+    let _guard = app.user_records.lock().unwrap();
+    exists(&app.config(), id)?;
+    let records = read(&directory(app, id)?.join("records.json"), json!({}))?;
+    Ok(records.get(field).cloned().unwrap_or(default))
+}
+
+pub(super) fn update_record<T>(
+    app: &App,
+    id: &str,
+    field: &str,
+    default: Value,
+    edit: impl FnOnce(&mut Value) -> Result<T>,
+) -> Result<T> {
+    edit_records(app, id, |records| {
+        edit(records.entry(field).or_insert(default))
+    })
+}
+
+pub(super) fn favorites(app: &App, user: &str, site: &str) -> Result<Value> {
+    let items = read_record(app, user, "favorites", json!([]))?;
+    Ok(json!({"galleries":items.as_array().into_iter().flatten()
+        .filter(|item| item["site"] == site).collect::<Vec<_>>()}))
+}
+
+fn favorite_matches(item: &Value, site: &str, gid: &str, token: &str) -> bool {
+    item["site"] == site && item["gid"] == gid && (site == "jm" || item["token"] == token)
+}
+
+pub(super) fn is_favorite(
+    app: &App,
+    user: &str,
+    site: &str,
+    gid: &str,
+    token: &str,
+) -> Result<bool> {
+    Ok(read_record(app, user, "favorites", json!([]))?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| favorite_matches(item, site, gid, token)))
+}
+
+pub(super) async fn favorite(
+    app: &App,
+    user: &str,
+    site: &str,
+    gid: &str,
+    token: &str,
+    body: &Value,
+) -> Result<Value> {
+    let valid = match site {
+        "nh" => nh::valid_gallery(gid, token),
+        "jm" => jm::valid_gallery(gid, token),
+        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
+    };
+    if !valid {
+        return Err(error(400, "画廊编号无效"));
+    }
+    let want = body["favorited"]
+        .as_bool()
+        .ok_or_else(|| error(400, "无效的收藏操作"))?;
+    if want == is_favorite(app, user, site, gid, token)? {
+        return Ok(json!({"favorited":want}));
+    }
+    let item = if want {
+        let g = gallery_data(app, site, gid, token, 0).await?;
+        Some(
+            json!({"site":site,"gid":gid,"token":if site == "jm" {gid} else {token},
+            "title":g["title"],"titleJpn":g["titleJpn"],"thumb":g["cover"],"category":g["category"],
+            "pages":g["pages"],"rating":g["rating"],"uploader":g["uploader"]}),
+        )
+    } else {
+        None
+    };
+    update_record(app, user, "favorites", json!([]), |items| {
+        let items = items
+            .as_array_mut()
+            .ok_or_else(|| error(500, "无法读取收藏夹"))?;
+        items.retain(|item| !favorite_matches(item, site, gid, token));
+        if let Some(item) = item {
+            items.insert(0, item);
+        }
+        Ok(json!({"favorited":want}))
+    })
+}

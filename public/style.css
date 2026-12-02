@@ -46,6 +46,20 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 
+.user-management-heading, .user-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.user-management-heading { justify-content: space-between; }
+.user-management-heading h2 { margin: 0; }
+.user-list .history-item { align-items: center; }
+.user-remark { overflow-wrap: anywhere; }
+:root[data-motion="full"] .user-list > li {
+  animation: surface-in var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+}
+
 html {
   font-size: 16px; /* 1.0x standard scale */
   scrollbar-gutter: stable;

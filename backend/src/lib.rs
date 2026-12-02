@@ -7,6 +7,7 @@ mod jm;
 mod nh;
 mod parser;
 mod tags;
+mod users;
 
 use axum::{
     Router,
@@ -115,10 +116,12 @@ struct StateData {
     dir: PathBuf,
     config: Mutex<Value>,
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
+    password_checks: Arc<tokio::sync::Semaphore>,
     client: Mutex<Option<(String, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
     history: Mutex<Value>,
     search_history: Mutex<Value>,
+    user_records: Mutex<()>,
     queue: tokio::sync::Notify,
     image_decoders: Arc<tokio::sync::Semaphore>,
     dictionary: Mutex<Option<Arc<tags::Dictionary>>>,
@@ -186,20 +189,20 @@ fn settings(app: &App) -> Value {
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
     json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"username":c["username"],"cookies":{
-        "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
-        "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
-        "jm":{
-            "loggedIn":!jm_avs.is_empty(),
-            "username":c["jm"]["username"],
-            "uid":c["jm"]["uid"],
-            "apiDomain":jm::api_domain(app),
-            "imgCdn":jm::img_cdn_setting(app),
-            "autoKeepAlive":c["jm"]["autoKeepAlive"].as_bool().unwrap_or(false),
-            "hasSavedPassword":!string(&c["jm"]["password"]).is_empty(),
-            "keepAlive":jm::keep_alive_info(),
-            "apiLines":jm::preset_api_lines(),
-            "imgCdns":jm::preset_img_cdns(),
-        }})
+    "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
+    "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
+    "jm":{
+        "loggedIn":!jm_avs.is_empty(),
+        "username":c["jm"]["username"],
+        "uid":c["jm"]["uid"],
+        "apiDomain":jm::api_domain(app),
+        "imgCdn":jm::img_cdn_setting(app),
+        "autoKeepAlive":c["jm"]["autoKeepAlive"].as_bool().unwrap_or(false),
+        "hasSavedPassword":!string(&c["jm"]["password"]).is_empty(),
+        "keepAlive":jm::keep_alive_info(),
+        "apiLines":jm::preset_api_lines(),
+        "imgCdns":jm::preset_img_cdns(),
+    }})
 }
 
 fn valid_theme(theme: &str) -> bool {
@@ -398,6 +401,18 @@ async fn dispatch(
     result
 }
 
+async fn gallery_data(app: &App, site: &str, gid: &str, token: &str, page: u64) -> Result<Value> {
+    match site {
+        "nh" => nh::gallery(app, gid, token).await,
+        "jm" => jm::gallery(app, gid, token).await,
+        _ => {
+            let mut data = eh::gallery(app, site, gid, token, page).await?;
+            tags::translate_gallery(app, &mut data);
+            Ok(data)
+        }
+    }
+}
+
 async fn handle(
     app: &App,
     local: bool,
@@ -407,6 +422,7 @@ async fn handle(
 ) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
+    let desktop_only = app.desktop && local;
     if !path.starts_with("/api/") {
         if !matches!(parts.method, Method::GET | Method::HEAD) {
             return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
@@ -421,7 +437,7 @@ async fn handle(
                 Body::empty()
             } else {
                 let html = String::from_utf8_lossy(&asset.data);
-                match auth::current(app, &parts.headers, peer.ip())? {
+                match auth::current(app, &parts.headers, peer.ip(), desktop_only)? {
                     Some(_) => {
                         let config = app.config();
                         let theme = saved_theme(&config);
@@ -504,8 +520,18 @@ async fn handle(
             serde_json::from_slice(&bytes).map_err(|_| error(400, "JSON 格式不正确"))?
         }
     };
-    let session = auth::current(app, headers, peer.ip())?;
-    if let Some(r) = auth::route(app, &parts, &body, peer.ip(), tls, session.as_deref()).await? {
+    let session = auth::current(app, headers, peer.ip(), desktop_only)?;
+    if let Some(r) = auth::route(
+        app,
+        &parts,
+        &body,
+        peer.ip(),
+        tls,
+        desktop_only,
+        session.as_ref(),
+    )
+    .await?
+    {
         return Ok(r);
     }
     let Some(session) = session else {
@@ -520,7 +546,26 @@ async fn handle(
         _ => string(&cfg["defaultSite"]),
     };
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
+    let user = session.user.as_deref();
+    if user.is_some()
+        && matches!(
+            segments.as_slice(),
+            ["admin" | "downloads", ..]
+                | ["tags", "mine", ..]
+                | ["tags", "dictionary", "update" | "import"]
+        )
+    {
+        return Err(error(403, "仅管理员可使用此功能"));
+    }
     let data = match (method, segments.as_slice()) {
+        (&Method::GET, ["preferences"]) => {
+            json!({"theme":cfg["theme"],"defaultSite":cfg["defaultSite"]})
+        }
+        (&Method::GET, ["admin", "users"]) => users::list(&cfg),
+        (&Method::POST, ["admin", "users"]) => users::create(app, &body).await?,
+        (&Method::POST, ["admin", "users", id, action]) => {
+            users::manage(app, id, action, &body).await?
+        }
         (&Method::GET, ["admin", "settings"]) => settings(app),
         (&Method::POST, ["admin", "settings"]) => {
             let mut patch = json!({});
@@ -548,10 +593,10 @@ async fn handle(
             app.patch(patch)?;
             settings(app)
         }
-        (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session),
+        (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session.id),
         (&Method::POST, ["admin", "sessions", id]) => {
             auth::revoke(app, id)?;
-            let current = *id == session;
+            let current = *id == session.id;
             let mut res = response(json!({"current":current}));
             if current {
                 auth::clear(&mut res);
@@ -578,21 +623,24 @@ async fn handle(
         (&Method::POST, ["admin", "downloads"]) => downloads::settings(app, local, &body)?,
         (&Method::GET, ["reader-settings"]) => cfg["reader"].clone(),
         (&Method::GET, ["history"]) => {
-            if query.get("site").is_some_and(|s| s == "jm")
+            if user.is_none()
+                && query.get("site").is_some_and(|s| s == "jm")
                 && !query.contains_key("gid")
                 && !query.contains_key("token")
             {
                 history::entries_with_jm(app, &query, jm::watch_list(app).await)
             } else {
-                history::entries(app, &query)
+                history::entries(app, user, &query)?
             }
         }
-        (&Method::POST, ["history"]) => history::store(app, &body)?,
-        (&Method::POST, ["history", "remove"]) => history::remove(app, &body)?,
-        (&Method::GET, ["search-history"]) => history::search_entries(app, site),
-        (&Method::POST, ["search-history"]) => history::store_search(app, site, &body)?,
-        (&Method::POST, ["search-history", "remove"]) => history::remove_search(app, site, &body)?,
-        (&Method::POST, ["search-history", "clear"]) => history::clear_search(app)?,
+        (&Method::POST, ["history"]) => history::store(app, user, &body)?,
+        (&Method::POST, ["history", "remove"]) => history::remove(app, user, &body)?,
+        (&Method::GET, ["search-history"]) => history::search_entries(app, user, site)?,
+        (&Method::POST, ["search-history"]) => history::store_search(app, user, site, &body)?,
+        (&Method::POST, ["search-history", "remove"]) => {
+            history::remove_search(app, user, site, &body)?
+        }
+        (&Method::POST, ["search-history", "clear"]) => history::clear_search(app, user)?,
         (&Method::GET, ["admin", "history-settings"]) => history::settings(app),
         (&Method::POST, ["admin", "history-settings"]) => history::set_limit(app, &body)?,
         (&Method::POST, ["admin", "reader-settings"]) => {
@@ -670,7 +718,14 @@ async fn handle(
             result
         }
         (&Method::GET, ["list"]) => {
-            if site == "nh" {
+            if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
+                users::favorites(app, id, site)?
+            } else if user.is_some()
+                && matches!(site, "eh" | "ex")
+                && q(&query, "type") == "watched"
+            {
+                return Err(error(403, "仅管理员可查看站点订阅"));
+            } else if site == "nh" {
                 nh::list(app, query).await?
             } else if site == "jm" {
                 jm::list(app, query).await?
@@ -686,16 +741,13 @@ async fn handle(
             }
         }
         (&Method::GET, ["gallery", gid, token]) => {
-            if site == "nh" {
-                nh::gallery(app, gid, token).await?
-            } else if site == "jm" {
-                jm::gallery(app, gid, token).await?
-            } else {
-                let mut data =
-                    eh::gallery(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
-                tags::translate_gallery(app, &mut data);
-                data
+            let mut data =
+                gallery_data(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
+            if let Some(id) = user {
+                data["favorited"] = json!(users::is_favorite(app, id, site, gid, token)?);
+                data["favoriteName"] = Value::Null;
             }
+            data
         }
         (&Method::GET, ["tags", "dictionary"]) => tags::status(app).await,
         (&Method::POST, ["tags", "dictionary", "update"]) => tags::download(app).await?,
@@ -735,7 +787,9 @@ async fn handle(
             }
         }
         (&Method::GET, ["favorite", gid, token]) => {
-            if site == "nh" {
+            if let Some(id) = user {
+                json!({"favorited":users::is_favorite(app, id, site, gid, token)?})
+            } else if site == "nh" {
                 nh::favorite(app, gid, token, None).await?
             } else if site == "jm" {
                 jm::favorite(app, gid, token, None).await?
@@ -744,7 +798,9 @@ async fn handle(
             }
         }
         (&Method::POST, ["favorite", gid, token]) => {
-            if site == "nh" {
+            if let Some(id) = user {
+                users::favorite(app, id, site, gid, token, &body).await?
+            } else if site == "nh" {
                 nh::favorite(app, gid, token, Some(&body)).await?
             } else if site == "jm" {
                 jm::favorite(app, gid, token, Some(&body)).await?
@@ -774,7 +830,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"sessions":{},"cookies":cookies(),"username":"",
+        "reader":{"preload":5,"resolution":0},"sessions":{},"users":{},"cookies":cookies(),"username":"",
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     let mut defaults = cfg.clone();
@@ -801,10 +857,12 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         dir: data_dir,
         config: Mutex::new(cfg),
         attempts: Mutex::default(),
+        password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         client: Mutex::default(),
         jobs: Mutex::new(jobs),
         history: Mutex::new(history),
         search_history: Mutex::new(search_history),
+        user_records: Mutex::default(),
         queue: tokio::sync::Notify::new(),
         image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
         dictionary: Mutex::new(dictionary),

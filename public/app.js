@@ -10,6 +10,7 @@ const state = {
   galleryLayout: localStorage.getItem('galleryLayout') === 'list' ? 'list' : 'cards',
 };
 let appAuthed = false;
+let appAdmin = false;
 let routeVersion = 0;
 let galleryVersion = 0;
 let readerVersion = 0;
@@ -234,6 +235,7 @@ function updateSiteButtons(defaultSite) {
   }
   const watchedNav = document.querySelector('[data-nav="watched"]');
   if (watchedNav) {
+    watchedNav.hidden = !appAdmin && !isJm && !isNh;
     watchedNav.textContent = isJm ? '推荐' : isNh ? '随机' : '订阅';
     watchedNav.setAttribute('href', isNh ? '#/random' : '#/list?type=watched');
   }
@@ -254,6 +256,8 @@ function currentSite(defaultSite = serverDefaultSite) {
 
 async function showGate() {
   appAuthed = false;
+  appAdmin = false;
+  lastSavedSearch = { key: '', ts: 0 };
   siteStatus = null;
   nhSiteStatus = null;
   jmSiteStatus = null;
@@ -275,20 +279,26 @@ async function showGate() {
   if (version !== routeVersion) return;
   const setup = s.setup;
   const pw = h('input', { type: 'password', id: 'gatePw', required: true,
-    ...(setup ? passcodeAttributes : {}), autocomplete: setup ? 'new-password' : 'current-password' });
+    ...(setup || s.desktopOnly ? passcodeAttributes : {}),
+    autocomplete: setup ? 'new-password' : 'current-password' });
   const err = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入');
   const form = h('form', { class: 'form' },
-    h('label', { for: 'gatePw' }, setup ? '设置访问密码（6 位数字）' : '访问密码', pw),
+    h('label', { for: 'gatePw' }, setup ? '设置管理员密码（6 位数字）' : '密码', pw),
     err,
-    h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入'));
+    submit);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     err.textContent = '';
+    submit.disabled = true;
     try {
-      await api(setup ? '/session/setup' : '/session/login', { method: 'POST', body: { password: pw.value }, withSite: false });
-      await openApp();
+      const session = await api(setup ? '/session/setup' : '/session/login', {
+        method: 'POST', body: { password: pw.value }, withSite: false,
+      });
+      await openApp(session);
       if (setup && location.hash !== '#/admin') go('/admin'); else route();
     } catch (e) { err.textContent = e.message; }
+    finally { submit.disabled = false; }
   });
   $main.replaceChildren(h('div', { class: 'panel gate' },
     h('h2', {}, setup ? '首次使用' : 'EH Web'),
@@ -563,7 +573,7 @@ async function viewList(params, version = routeVersion) {
   }
 
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
-  const toolbar = type === 'favorites' && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
+  const toolbar = type === 'favorites' && appAdmin && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
   const subBar = currentSite() === 'jm' && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
   const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(activeParams) : null;
   const heading = { home: '首页', popular: currentSite() === 'jm' ? '每周' : '热门', watched: currentSite() === 'jm' ? '推荐' : '订阅', favorites: '收藏', tag: '标签：' + (activeParams.get('tag') || '') }[type] || '列表';
@@ -585,7 +595,7 @@ async function viewList(params, version = routeVersion) {
   }
   if (version !== routeVersion) return;
 
-  if (type === 'favorites' && currentSite() !== 'nh') {
+  if (toolbar) {
     favSelect.hidden = false;
     const cur = activeParams.get('favcat') || 'all';
     const hasAll = (data.favCats || []).some((c) => String(c.index) === '0');
@@ -1018,7 +1028,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   if (version !== galleryVersion || galleryLayer !== targetLayer) return;
   const activeToken = g.activeChapter || token;
   const savedPage = historyList.find((entry) => entry.token === activeToken)?.page;
-  const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
+  const progress = Math.min(g.pages, savedPage ?? (appAdmin ? Number(localStorage.getItem(`progress:${gid}`)) || 0 : 0));
 
   const kv = h('dl', { class: 'kv' });
   const add = (k, v) => { if (v) kv.append(h('dt', {}, k), h('dd', {}, v)); };
@@ -1030,7 +1040,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   const isNh = site === 'nh';
   const isJm = site === 'jm';
   let favToggleState = Boolean(g.favorited);
-  const favBtn = (isNh || isJm)
+  const favBtn = (!appAdmin || isNh || isJm)
     ? h('button', { type: 'button', async onclick(event) {
       const btn = event.currentTarget;
       btn.disabled = true;
@@ -1201,6 +1211,7 @@ function legacyHistory() {
 }
 
 function migrateHistory() {
+  if (!appAdmin) return Promise.resolve();
   if (historyMigration) return historyMigration;
   const entries = legacyHistory().map(entry => ({
     ...entry, token: entry.token.toLowerCase(), title: Array.from(entry.title).slice(0, 500).join(''),
@@ -1208,6 +1219,7 @@ function migrateHistory() {
   if (!entries.length) return Promise.resolve();
   historyMigration = (async () => {
     for (let i = 0; i < entries.length; i += 20) {
+      if (!appAdmin) return;
       await api('/history', { method: 'POST', body: { entries: entries.slice(i, i + 20) }, withSite: false });
     }
     localStorage.removeItem(HISTORY_KEY);
@@ -2132,27 +2144,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     } catch (e) { toast('保存失败：' + e.message); }
   });
 
-  // --- app password
-  const cur = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
-  const nxt = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true, ...passcodeAttributes });
-  const pwChange = h('form', { class: 'form' },
-    h('label', { for: 'curPw' }, '当前密码', cur),
-    h('label', { for: 'newPw' }, '新密码（6 位数字）', nxt),
-    h('div', { class: 'row' },
-      h('button', { type: 'submit' }, '修改密码'),
-      h('button', { type: 'button', onclick: async () => {
-        if (!await m3Confirm('确定退出登录并锁定应用？下次进入需要重新输入访问密码。', { title: '退出登录', confirmText: '退出', danger: true })) return;
-        await api('/session/logout', { method: 'POST', body: {}, withSite: false });
-        showGate();
-      } }, '锁定应用')));
-  pwChange.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      await api('/admin/password', { method: 'POST', body: { current: cur.value, next: nxt.value }, withSite: false });
-      cur.value = nxt.value = '';
-      toast('密码已修改');
-    } catch (e) { toast('修改失败：' + e.message); }
-  });
 
   $main.replaceChildren(h('div', { class: 'admin-content' },
     h('h1', { class: 'sr-only' }, '管理'),
@@ -2166,7 +2157,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     dictionary,
     myTags.element,
     sessionsPanel(),
-    h('section', { class: 'panel' }, h('h2', {}, '应用访问密码'), pwChange)));
+    userManagementPanel(),
+    accountPasswordPanel(true)));
   if (section === 'downloads') document.getElementById('downloadSettings')?.scrollIntoView();
   else if (section === 'tags') document.getElementById('myTagsSettings')?.scrollIntoView();
   renderStatus();
@@ -2178,11 +2170,14 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
 let serverDefaultSite = 'eh';
 
-async function openApp() {
-  const settings = await api('/admin/settings', { withSite: false });
+async function openApp(session) {
+  const settings = await api('/preferences', { withSite: false });
+  appAdmin = session.admin === true;
   serverDefaultSite = settings.defaultSite;
   appearance.setPreference(settings.theme, true);
   appAuthed = true;
+  document.querySelector('[data-nav="downloads"]').hidden = !appAdmin;
+  document.querySelector('[data-nav="admin"]').textContent = appAdmin ? '管理' : '账号';
   document.getElementById('topbar').hidden = false;
   syncTopbarOffset();
   updateSiteButtons(serverDefaultSite);
@@ -2236,6 +2231,10 @@ async function route(opts = {}) {
   const parts = path.split('/').filter(Boolean);
   const site = currentSite();
   const destHash = normalizeHash(location.hash);
+  if (!appAdmin && (['downloads', 'tags'].includes(parts[0])
+    || (parts[0] === 'list' && params.get('type') === 'watched' && ['eh', 'ex'].includes(site)))) {
+    return go('/list?type=home');
+  }
 
   if (parts[0] === 'read' && parts.length >= 3) {
     setActiveNav(baseRoute?.navKey || '', false);
@@ -2295,7 +2294,9 @@ async function route(opts = {}) {
   if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags', opts);
   if (parts[0] === 'search-guide') return viewSearchGuide();
   if (parts[0] === 'about') return viewAbout();
-  if (parts[0] === 'admin') return viewAdmin(routeVersion, params.get('section'), opts);
+  if (parts[0] === 'admin') {
+    return appAdmin ? viewAdmin(routeVersion, params.get('section'), opts) : viewUserAccount();
+  }
   return viewList(new URLSearchParams({ type: 'home' }));
 }
 
@@ -2614,7 +2615,7 @@ window.addEventListener('hashchange', async (event) => {
   try {
     const session = await api('/session', { withSite: false });
     if (!session.authed) return showGate();
-    await openApp();
+    await openApp(session);
     route();
   } catch (e) {
     if (!routeVersion) $main.replaceChildren(errorBox(e, init));

@@ -6,6 +6,11 @@ use subtle::ConstantTimeEq;
 
 const TTL: u64 = 30 * 24 * 3600 * 1000;
 
+pub(super) struct Session {
+    pub id: String,
+    pub user: Option<String>,
+}
+
 fn digest(password: &str, salt: &[u8]) -> [u8; 64] {
     let mut out = [0; 64];
     scrypt::scrypt(
@@ -37,12 +42,51 @@ fn verify(password: &str, stored: &str) -> bool {
         _ => false,
     }
 }
-fn signature(cfg: &Value, value: &str) -> String {
+fn password_hash<'a>(cfg: &'a Value, user: Option<&str>) -> &'a str {
+    match user {
+        Some(id) => string(&cfg["users"][id]["passwordHash"]),
+        None => string(&cfg["passwordHash"]),
+    }
+}
+
+type Credentials = Vec<(Option<String>, String)>;
+
+fn credentials(cfg: &Value) -> Credentials {
+    let mut entries = vec![(None, password_hash(cfg, None).to_owned())];
+    entries.extend(
+        cfg["users"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, user)| (Some(id.clone()), string(&user["passwordHash"]).to_owned())),
+    );
+    entries
+}
+
+fn admin_passcode(password: &str) -> bool {
+    password.len() == 6 && password.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(super) struct PreparedPassword {
+    credentials: Credentials,
+    hash: String,
+}
+
+impl PreparedPassword {
+    pub fn into_hash(self, cfg: &Value) -> Result<String> {
+        if credentials(cfg) != self.credentials {
+            return Err(error(409, "账号密码已更新，请重试"));
+        }
+        Ok(self.hash)
+    }
+}
+
+fn signature(cfg: &Value, value: &str, user: Option<&str>) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(string(&cfg["secret"]).as_bytes()).unwrap();
-    mac.update(format!("{value}.{}", string(&cfg["passwordHash"])).as_bytes());
+    mac.update(format!("{value}.{}", password_hash(cfg, user)).as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
-fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64) -> Value {
+fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64, user: Option<&str>) -> Value {
     let agent: String = headers
         .get(header::USER_AGENT)
         .and_then(|h| h.to_str().ok())
@@ -50,7 +94,7 @@ fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64) -> Value {
         .chars()
         .take(240)
         .collect();
-    json!({"expires":expiry,"lastSeen":now(),"ip":peer.to_string(),"agent":agent})
+    json!({"expires":expiry,"lastSeen":now(),"ip":peer.to_string(),"agent":agent,"user":user})
 }
 fn store(cfg: &mut Value, id: &str, value: Value) {
     if !cfg["sessions"].is_object() {
@@ -82,7 +126,18 @@ fn revoke_in(cfg: &mut Value, id: &str) -> Result<()> {
 pub(super) fn revoke(app: &App, id: &str) -> Result<()> {
     app.update(|cfg| revoke_in(cfg, id))
 }
-pub(super) fn current(app: &App, headers: &HeaderMap, ip: IpAddr) -> Result<Option<String>> {
+pub(super) fn revoke_user_sessions(cfg: &mut Value, user: Option<&str>) {
+    if let Some(sessions) = cfg["sessions"].as_object_mut() {
+        sessions.retain(|_, session| session["user"].as_str() != user);
+    }
+}
+
+pub(super) fn current(
+    app: &App,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    desktop_only: bool,
+) -> Result<Option<Session>> {
     let Some(token) = headers
         .get(header::COOKIE)
         .and_then(|h| h.to_str().ok())
@@ -111,16 +166,21 @@ pub(super) fn current(app: &App, headers: &HeaderMap, ip: IpAddr) -> Result<Opti
         return Ok(None);
     }
     let cfg = app.config();
-    if string(&cfg["passwordHash"]).is_empty()
-        || !bool::from(signature(&cfg, value).as_bytes().ct_eq(sig.as_bytes()))
-    {
-        return Ok(None);
-    }
     let key = id
         .map(str::to_owned)
         .unwrap_or_else(|| format!("legacy-{}", hex::encode(Sha256::digest(token.as_bytes()))));
     let old = &cfg["sessions"][&key];
-    if old["revoked"] == true || (id.is_some() && old.is_null()) {
+    let user = old["user"].as_str().map(str::to_owned);
+    if old["revoked"] == true
+        || (id.is_some() && old.is_null())
+        || (desktop_only && user.is_some())
+        || password_hash(&cfg, user.as_deref()).is_empty()
+        || !bool::from(
+            signature(&cfg, value, user.as_deref())
+                .as_bytes()
+                .ct_eq(sig.as_bytes()),
+        )
+    {
         return Ok(None);
     }
     if now().saturating_sub(old["lastSeen"].as_u64().unwrap_or(0)) >= 60_000 {
@@ -128,15 +188,20 @@ pub(super) fn current(app: &App, headers: &HeaderMap, ip: IpAddr) -> Result<Opti
             let old = &cfg["sessions"][&key];
             if old["revoked"] == true
                 || (id.is_some() && old.is_null())
-                || !bool::from(signature(cfg, value).as_bytes().ct_eq(sig.as_bytes()))
+                || old["user"].as_str() != user.as_deref()
+                || !bool::from(
+                    signature(cfg, value, user.as_deref())
+                        .as_bytes()
+                        .ct_eq(sig.as_bytes()),
+                )
             {
                 return Ok(None);
             }
-            store(cfg, &key, record(headers, ip, expires));
-            Ok(Some(key))
+            store(cfg, &key, record(headers, ip, expires, user.as_deref()));
+            Ok(Some(Session { id: key, user }))
         });
     }
-    Ok(Some(key))
+    Ok(Some(Session { id: key, user }))
 }
 pub(super) fn list(app: &App, current: &str) -> Value {
     let cfg = app.config();
@@ -149,6 +214,7 @@ pub(super) fn list(app: &App, current: &str) -> Value {
             let mut row = row.clone();
             row["id"] = json!(id);
             row["current"] = json!(id == current);
+            row["remark"] = cfg["users"][string(&row["user"])]["remark"].clone();
             sessions.push(row);
         }
     }
@@ -163,46 +229,89 @@ pub(super) fn clear(res: &mut Response) {
             .unwrap(),
     );
 }
+pub(super) async fn prepare_password(
+    app: &App,
+    password: &str,
+    admin: bool,
+) -> Result<PreparedPassword> {
+    if admin {
+        if !admin_passcode(password) {
+            return Err(error(400, "请输入 6 位数字作为管理员密码"));
+        }
+    } else if !(6..=128).contains(&password.chars().count()) {
+        return Err(error(400, "请输入 6–128 个字符的密码"));
+    }
+    let credentials = credentials(&app.config());
+    let password = password.to_owned();
+    let permit = app
+        .password_checks
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("password checks are open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if credentials
+            .iter()
+            .any(|(_, stored)| verify(&password, stored))
+        {
+            return Err(error(409, "此密码已被使用，请换一个密码"));
+        }
+        let hash = hash(&password);
+        Ok(PreparedPassword { credentials, hash })
+    })
+    .await
+    .map_err(|e| error(500, e.to_string()))?
+}
+
 pub(super) async fn route(
     app: &App,
     parts: &axum::http::request::Parts,
     body: &Value,
     ip: IpAddr,
     tls: bool,
-    current: Option<&str>,
+    desktop_only: bool,
+    current: Option<&Session>,
 ) -> Result<Option<Response>> {
     let path = parts.uri.path().trim_end_matches('/');
-    let method = parts.method.clone();
-    if method == Method::GET && path == "/api/session" {
-        return Ok(Some(response(
-            json!({"setup":string(&app.config()["passwordHash"]).is_empty(),"authed":current.is_some()}),
-        )));
+    if parts.method == Method::GET && path == "/api/session" {
+        let mut res = response(json!({
+            "setup": password_hash(&app.config(), None).is_empty(),
+            "authed": current.is_some(),
+            "desktopOnly": desktop_only,
+            "admin": current.is_some_and(|s| s.user.is_none()),
+        }));
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+        return Ok(Some(res));
     }
-    if method != Method::POST {
+    if parts.method != Method::POST {
         return Ok(None);
     }
     if path == "/api/session/logout" {
-        if let Some(id) = current {
-            let _ = revoke(app, id);
+        if let Some(session) = current {
+            let _ = revoke(app, &session.id);
         }
         let mut res = response(json!({"ok":true}));
         clear(&mut res);
         return Ok(Some(res));
     }
     let cfg = app.config();
-    let stored = string(&cfg["passwordHash"]).to_owned();
-    let valid = |pw: &str| pw.len() == 6 && pw.bytes().all(|b| b.is_ascii_digit());
-    let invalid = || error(400, "请输入 6 位数字作为访问密码");
-    let next = match path {
+    let setup = path == "/api/session/setup";
+    let changing = matches!(path, "/api/admin/password" | "/api/session/password");
+    let login = path == "/api/session/login";
+    let password = string(&body[if changing { "current" } else { "password" }]);
+    let login_credentials = if login && !desktop_only {
+        Some(credentials(&cfg))
+    } else {
+        None
+    };
+    let user = match path {
         "/api/session/setup" => {
-            if !stored.is_empty() {
+            if !password_hash(&cfg, None).is_empty() {
                 return Err(error(409, "Already set up"));
             }
-            let pw = string(&body["password"]);
-            if !valid(pw) {
-                return Err(invalid());
-            }
-            Some(pw.to_owned())
+            None
         }
         "/api/session/login" => {
             let blocked = {
@@ -216,63 +325,105 @@ pub(super) async fn route(
             if blocked {
                 return Err(error(429, "Too many attempts, try again later"));
             }
-            None
-        }
-        "/api/admin/password" => {
-            if current.is_none() {
-                return Err(error(401, "Login required"));
+            if desktop_only && !admin_passcode(password) {
+                return Err(error(403, "桌面端仅支持管理员登录"));
             }
-            Some(string(&body["next"]).to_owned())
+            if !(6..=128).contains(&password.chars().count()) {
+                return Err(error(401, "密码错误"));
+            }
+            let candidates = login_credentials
+                .clone()
+                .unwrap_or_else(|| vec![(None, password_hash(&cfg, None).to_owned())]);
+            let password = password.to_owned();
+            let permit = app
+                .password_checks
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("password checks are open");
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut matched = candidates.into_iter().filter(|(user, stored)| {
+                    (user.is_some() || admin_passcode(&password)) && verify(&password, stored)
+                });
+                let (user, _) = matched.next().ok_or_else(|| error(401, "密码错误"))?;
+                if matched.next().is_some() {
+                    return Err(error(401, "此密码无法登录，请由管理员重置密码"));
+                }
+                Ok(user)
+            })
+            .await
+            .map_err(|e| error(500, e.to_string()))??
+        }
+        "/api/admin/password" | "/api/session/password" => {
+            let session = current.ok_or_else(|| error(401, "Unauthorized"))?;
+            if (path == "/api/admin/password") != session.user.is_none() {
+                return Err(error(403, "请使用当前账号的密码设置"));
+            }
+            let password = password.to_owned();
+            let expected = password_hash(&cfg, session.user.as_deref()).to_owned();
+            if !tokio::task::spawn_blocking(move || verify(&password, &expected))
+                .await
+                .map_err(|e| error(500, e.to_string()))?
+            {
+                return Err(error(401, "当前密码错误"));
+            }
+            session.user.clone()
         }
         _ => return Ok(None),
     };
-    let password = string(
-        &body[if path == "/api/admin/password" {
-            "current"
-        } else {
-            "password"
-        }],
-    )
-    .to_owned();
-    let setup = path == "/api/session/setup";
-    let expected = stored.clone();
-    let changing = path == "/api/admin/password";
-    let hash = tokio::task::spawn_blocking(move || {
-        if !setup && !verify(&password, &expected) {
-            return Err(error(
-                401,
-                if changing {
-                    "Current password is wrong"
-                } else {
-                    "Wrong password"
-                },
-            ));
-        }
-        if next.as_deref().is_some_and(|pw| !valid(pw)) {
-            return Err(invalid());
-        }
-        Ok(next.map(|pw| hash(&pw)))
-    })
-    .await
-    .map_err(|e| error(500, e.to_string()))??;
+    let stored = password_hash(&cfg, user.as_deref()).to_owned();
+    let next = if setup {
+        Some(password)
+    } else if changing {
+        Some(string(&body["next"]))
+    } else {
+        None
+    };
+    let prepared = match next {
+        Some(next) => Some(prepare_password(app, next, user.is_none()).await?),
+        None => None,
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let expires = now() + TTL;
     let value = format!("{id}.{expires}");
     let sig = app.update(|cfg| {
-        if cfg["passwordHash"] != stored {
+        if password_hash(cfg, user.as_deref()) != stored
+            || login_credentials
+                .as_ref()
+                .is_some_and(|known| *known != credentials(cfg))
+        {
             return Err(error(409, "Password changed, retry"));
         }
-        if let Some(id) = current {
-            let _ = revoke_in(cfg, id);
+        if changing
+            && let Some(session) = current
+            && cfg["sessions"][&session.id]["expires"]
+                .as_u64()
+                .unwrap_or(0)
+                <= now()
+        {
+            return Err(error(401, "Unauthorized"));
         }
-        if let Some(hash) = hash {
-            cfg["passwordHash"] = json!(hash);
-            cfg["sessions"] = json!({});
+        if let Some(session) = current {
+            let _ = revoke_in(cfg, &session.id);
         }
-        store(cfg, &id, record(&parts.headers, ip, expires));
-        Ok(signature(cfg, &value))
+        if let Some(prepared) = prepared {
+            let hash = prepared.into_hash(cfg)?;
+            if let Some(user) = &user {
+                cfg["users"][user]["passwordHash"] = json!(hash);
+            } else {
+                cfg["passwordHash"] = json!(hash);
+            }
+            revoke_user_sessions(cfg, user.as_deref());
+        }
+        store(
+            cfg,
+            &id,
+            record(&parts.headers, ip, expires, user.as_deref()),
+        );
+        Ok(signature(cfg, &value, user.as_deref()))
     })?;
-    let mut res = response(json!({"ok":true}));
+    let mut res = response(json!({"ok":true,"admin":user.is_none()}));
     res.headers_mut().insert(
         header::SET_COOKIE,
         format!(

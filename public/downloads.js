@@ -11,6 +11,7 @@ const SITE_SOURCE = {
 };
 
 function downloadButton(gid, token, title) {
+  if (!appAdmin) return null;
   const site = currentSite();
   return h('button', { type: 'button', onclick: async (event) => {
     const button = event.currentTarget;
