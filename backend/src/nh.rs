@@ -3,7 +3,6 @@
 //! The frontend keeps using E-Hentai search syntax so confirmed tags still render as
 //! chips; queries are converted to nhentai syntax here, right before the request.
 use super::*;
-use regex::Regex;
 use std::{
     collections::HashSet,
     sync::OnceLock,
@@ -228,8 +227,7 @@ fn quote(negate: &str, namespace: Option<&str>, value: &str) -> String {
 }
 
 pub(super) fn convert_query(s: &str) -> String {
-    Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
-        .unwrap()
+    token_regex()
         .find_iter(s)
         .filter_map(|term| convert_term(term.as_str()))
         .collect::<Vec<_>>()

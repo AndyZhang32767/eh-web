@@ -743,28 +743,12 @@ async function viewList(params, version = routeVersion) {
     const tabsWrap = h('div', { class: 'jm-subtoolbar-tabs has-indicator', role: 'tablist' }, indicator);
     let ready = false;
     const syncIndicator = (animate = true) => {
-      if (!tabsWrap.isConnected) return;
       const activeBtn = tabsWrap.querySelector('.jm-subtoolbar-tab.active');
-      if (!activeBtn || activeBtn.offsetWidth <= 0 || activeBtn.offsetHeight <= 0) {
-        indicator.classList.remove('visible');
-        ready = false;
-        return;
-      }
-      const wrapRect = tabsWrap.getBoundingClientRect();
-      const itemRect = activeBtn.getBoundingClientRect();
-      const x = itemRect.left - wrapRect.left;
-      const y = itemRect.top - wrapRect.top;
-      const shouldSlide = animate && ready && window.AppMotion?.full();
-      if (!shouldSlide) indicator.classList.add('no-transition');
-      indicator.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-      indicator.style.width = `${itemRect.width}px`;
-      indicator.style.height = `${itemRect.height}px`;
-      if (!shouldSlide) {
-        void indicator.offsetWidth;
-        indicator.classList.remove('no-transition');
-      }
-      indicator.classList.add('visible');
-      ready = true;
+      ready = window.positionSlidingIndicator?.(tabsWrap, indicator, activeBtn, {
+        animate,
+        ready,
+        visible: true,
+      }) ?? false;
     };
     const tabButtons = items.map((item) => {
       const isActive = String(item.id) === String(activeId);

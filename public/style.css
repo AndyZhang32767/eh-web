@@ -57,7 +57,9 @@
 .user-list .history-item { align-items: center; }
 .user-remark { overflow-wrap: anywhere; }
 :root[data-motion="full"] .user-list > li {
-  animation: surface-in var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+  --enter-y: -6px;
+  --enter-scale: 0.99;
+  animation: m3-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
 }
 
 html {
@@ -257,9 +259,12 @@ input:disabled, select:disabled, textarea:disabled {
 .brand {
   position: relative;
   z-index: 1;
-  flex: 0 0 auto;
+  flex: 0 0 156px;
+  width: 156px;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
+  white-space: nowrap;
   gap: 8px;
   padding: 4px 12px 4px 6px;
   border-radius: var(--shape-full);
@@ -277,6 +282,7 @@ input:disabled, select:disabled, textarea:disabled {
 .brand.is-home { color: var(--accent-ink); }
 
 .brand img {
+  flex: 0 0 auto;
   display: block;
   height: 28px;
   width: auto;
@@ -583,7 +589,8 @@ input:disabled, select:disabled, textarea:disabled {
   font-size: 12px;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
-  animation: chip-in var(--dur-short-4) var(--motion-expressive-fast) both;
+  --enter-scale: 0.85;
+  animation: m3-enter var(--dur-short-4) var(--motion-expressive-fast) both;
 }
 
 .search-token.jm-cond-and,
@@ -693,12 +700,12 @@ button.jm-subtoolbar-tab.active {
   text-shadow: 0 0 0.45px currentColor;
 }
 
-.jm-subtoolbar-tabs.has-indicator button.jm-subtoolbar-tab.active {
+.jm-subtoolbar-tabs.has-indicator:has(> .jm-subtoolbar-indicator.visible) button.jm-subtoolbar-tab.active {
   background: transparent;
   color: #ffffff;
 }
 
-.jm-subtoolbar-tabs.has-indicator button.jm-subtoolbar-tab.active:hover {
+.jm-subtoolbar-tabs.has-indicator:has(> .jm-subtoolbar-indicator.visible) button.jm-subtoolbar-tab.active:hover {
   background: color-mix(in srgb, #ffffff 10%, transparent);
   color: #ffffff;
 }
@@ -828,7 +835,8 @@ main:focus { outline: none; }
 
 /* View entrance animation */
 main > * {
-  animation: view-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+  --enter-y: 8px;
+  animation: m3-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
 }
 
 main.no-enter-anim > *,
@@ -885,25 +893,13 @@ body.has-overlay {
 }
 
 @keyframes layer-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 22px, 0) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
+  from { opacity: 0; transform: var(--layer-enter-from, translate3d(0, 22px, 0) scale(0.99)); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes layer-leave {
-  from {
-    opacity: 1;
-    transform: none;
-  }
-  to {
-    opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(0.99);
-  }
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: var(--layer-leave-to, translate3d(0, 18px, 0) scale(0.99)); }
 }
 
 /* M3 Icon Buttons */
@@ -2162,9 +2158,18 @@ dialog.m3-dialog {
   z-index: 95;
   max-width: 90vw;
 }
-#toast.show { display: block; animation: toast-in var(--dur-medium-2) var(--motion-emphasized-decelerate) both; }
+#toast.show {
+  display: block;
+  --enter-y: 14px;
+  --enter-scale: 0.96;
+  animation: m3-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+}
 
-.search-filters:not([hidden]) { animation: surface-in var(--dur-medium-2) var(--motion-emphasized-decelerate) both; }
+.search-filters:not([hidden]) {
+  --enter-y: -6px;
+  --enter-scale: 0.99;
+  animation: m3-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+}
 
 .spinner {
   width: 30px;
@@ -2178,16 +2183,10 @@ dialog.m3-dialog {
 
 /* M3 Keyframes */
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes view-enter { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
-@keyframes surface-in { from { opacity: 0; translate: 0 -6px; scale: 0.99; } to { opacity: 1; translate: 0 0; scale: 1; } }
-@keyframes toast-in { from { opacity: 0; translate: 0 14px; scale: 0.96; } to { opacity: 1; translate: 0 0; scale: 1; } }
-@keyframes chip-in { from { opacity: 0; scale: 0.85; } to { opacity: 1; scale: 1; } }
-@keyframes m3-menu-in { from { opacity: 0; transform: scaleY(0.9) translateY(-4px); } to { opacity: 1; transform: scaleY(1) translateY(0); } }
-@keyframes m3-menu-out { from { opacity: 1; transform: scaleY(1); } to { opacity: 0; transform: scaleY(0.94); } }
-@keyframes dialog-in { from { opacity: 0; transform: scale(0.92) translateY(12px); } to { opacity: 1; transform: scale(1) translateY(0); } }
-@keyframes dialog-out { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(0.95) translateY(6px); } }
-@keyframes backdrop-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes backdrop-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes m3-enter {
+  from { opacity: 0; translate: 0 var(--enter-y, 0px); scale: var(--enter-scale, 1); }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
 
 .center { display: flex; justify-content: center; padding: 40px; }
 
@@ -2578,7 +2577,9 @@ dialog.m3-dialog {
   transition-delay: 0s !important;
   scroll-behavior: auto !important;
 }
-
+:root[data-motion="reduced"] .card:hover,
+:root[data-motion="reduced"] .card:hover .thumb img,
+:root[data-motion="reduced"] button:active { transform: none !important; }
 :root[data-motion="reduced"] .view-layer,
 :root[data-motion="reduced"] .view-layer.is-leaving { animation: none !important; }
 
@@ -2592,26 +2593,9 @@ dialog.m3-dialog {
     padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(24px + env(safe-area-inset-bottom, 0px));
   }
 
-  @keyframes layer-enter {
-    from {
-      opacity: 0;
-      transform: translate3d(24%, 0, 0);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  @keyframes layer-leave {
-    from {
-      opacity: 1;
-      transform: none;
-    }
-    to {
-      opacity: 0;
-      transform: translate3d(24%, 0, 0);
-    }
+  .view-layer {
+    --layer-enter-from: translate3d(24%, 0, 0);
+    --layer-leave-to: translate3d(24%, 0, 0);
   }
 
   .topbar {
@@ -2733,7 +2717,7 @@ dialog.m3-dialog {
     transition: opacity 280ms var(--motion-emphasized-decelerate), visibility 0s;
   }
 
-  .nav-indicator { display: none; }
+  .topbar nav .nav-indicator { display: none; }
   .topbar nav { display: grid; gap: 4px; }
   .topbar nav.has-indicator a.active { background: var(--secondary-container); }
   .topbar nav a, .topbar .drawer-only {
@@ -2843,14 +2827,4 @@ dialog.m3-dialog {
   }
   .mytag-list li { flex-wrap: wrap; }
   .mytag-options { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-  .card:hover, .card:hover .thumb img, button:active { transform: none !important; }
-  .view-layer, .view-layer.is-leaving { animation: none !important; }
 }

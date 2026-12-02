@@ -1,5 +1,4 @@
 use super::*;
-use regex::Regex;
 use std::sync::atomic::Ordering;
 use unicode_normalization::UnicodeNormalization;
 
@@ -306,8 +305,7 @@ pub(super) fn suggest(app: &App, s: &str) -> Value {
     )
 }
 fn resolve_with_db(db: Option<&Dictionary>, s: &str) -> String {
-    Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#)
-        .unwrap()
+    token_regex()
         .replace_all(s, |c: &regex::Captures<'_>| {
             let term = &c[0];
             let rest = term.trim_start_matches(['~', '-']);
@@ -348,8 +346,8 @@ pub(super) fn search_labels(app: &App, query: &str) -> Value {
         return json!([]);
     }
     let db = current(app);
-    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
-    let exact = Regex::new(r#"^([^:]+):(?:"([^"]+)\$"|([^"\s]+)\$)$"#).unwrap();
+    let terms = token_regex();
+    let exact = cached_regex(r#"^([^:]+):(?:"([^"]+)\$"|([^"\s]+)\$)$"#);
     let labels: Vec<_> = terms
         .find_iter(query)
         .filter_map(|found| {
@@ -370,7 +368,7 @@ fn history_labels_with_db(db: Option<&Dictionary>, query: &str) -> Value {
     if query.encode_utf16().count() > 500 {
         return json!([]);
     }
-    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let terms = token_regex();
     let labels: Vec<_> = terms
         .find_iter(query)
         .filter_map(|found| {
@@ -422,7 +420,7 @@ pub(super) fn jm_history_labels(query: &str) -> Value {
     if query.encode_utf16().count() > 500 {
         return json!([]);
     }
-    let terms = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let terms = token_regex();
     let labels: Vec<_> = terms
         .find_iter(query)
         .filter_map(|found| {
@@ -573,7 +571,7 @@ pub(super) fn map_query_with_db(
         return json!({"query": raw.trim(), "mapped": false, "dropped": []});
     }
 
-    let token_re = Regex::new(r#"(?:[^\s"]+|"[^"]*")+"#).unwrap();
+    let token_re = token_regex();
 
     if from_site == "jm" {
         let mut out = Vec::new();

@@ -24,7 +24,7 @@ use std::{
     env, fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -70,10 +70,23 @@ fn string(v: &Value) -> &str {
 fn q<'a>(query: &'a Query, key: &str) -> &'a str {
     query.get(key).map(String::as_str).unwrap_or_default()
 }
-fn matches(pattern: &str, s: &str) -> bool {
-    regex::Regex::new(pattern)
-        .expect("valid pattern")
-        .is_match(s)
+fn cached_regex(pattern: &'static str) -> &'static regex::Regex {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, &'static regex::Regex>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(&re) = cache.get(pattern) {
+        return re;
+    }
+    let re: &'static regex::Regex = Box::leak(Box::new(
+        regex::Regex::new(pattern).expect("valid pattern"),
+    ));
+    cache.insert(pattern, re);
+    re
+}
+fn token_regex() -> &'static regex::Regex {
+    cached_regex(r#"(?:[^\s"]+|"[^"]*")+"#)
+}
+fn matches(pattern: &'static str, s: &str) -> bool {
+    cached_regex(pattern).is_match(s)
 }
 fn now() -> u64 {
     SystemTime::now()

@@ -188,7 +188,7 @@ pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<S
     let pass = q(&got, "ipb_pass_hash");
     if member.is_empty() || pass.is_empty() {
         let body = reply.text().await?;
-        let re=regex::Regex::new(r#"<span class="postcolor">([^<]+)</span>|(?s:<div class="errorwrap">.*?<p>([^<]+)</p>)"#).unwrap();
+        let re = cached_regex(r#"<span class="postcolor">([^<]+)</span>|(?s:<div class="errorwrap">.*?<p>([^<]+)</p>)"#);
         let detail = re
             .captures(&body)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
@@ -785,7 +785,7 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
             .await
             .ok()
             .map(|b| {
-                let re = regex::Regex::new(r"<[^>]+>").unwrap();
+                let re = cached_regex(r"<[^>]+>");
                 re.replace_all(&String::from_utf8_lossy(&b), " ")
                     .trim()
                     .chars()

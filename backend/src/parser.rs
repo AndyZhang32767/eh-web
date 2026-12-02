@@ -1,15 +1,23 @@
 use super::*;
-use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
 
+fn cached_selector(selector: &str) -> &'static Selector {
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static Selector>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(&sel) = cache.get(selector) {
+        return sel;
+    }
+    let sel: &'static Selector =
+        Box::leak(Box::new(Selector::parse(selector).expect("valid selector")));
+    cache.insert(selector.to_owned(), sel);
+    sel
+}
 fn select<'a>(root: ElementRef<'a>, selector: &str) -> impl Iterator<Item = ElementRef<'a>> {
-    root.select(&Selector::parse(selector).expect("valid selector"))
-        .collect::<Vec<_>>()
-        .into_iter()
+    root.select(cached_selector(selector))
 }
 fn first<'a>(root: ElementRef<'a>, selector: &str) -> Option<ElementRef<'a>> {
-    select(root, selector).next()
+    root.select(cached_selector(selector)).next()
 }
 fn attr<'a>(root: ElementRef<'a>, selector: &str, key: &str) -> Option<&'a str> {
     first(root, selector)?.attr(key)
@@ -24,10 +32,9 @@ fn text(el: ElementRef<'_>) -> String {
 fn field(root: ElementRef<'_>, selector: &str) -> String {
     first(root, selector).map(text).unwrap_or_default()
 }
-fn capture<'a>(pattern: &str, source: &'a str) -> Option<&'a str> {
+fn capture<'a>(pattern: &'static str, source: &'a str) -> Option<&'a str> {
     Some(
-        Regex::new(pattern)
-            .unwrap()
+        cached_regex(pattern)
             .captures(source)?
             .get(1)?
             .as_str(),
@@ -42,7 +49,7 @@ pub(super) fn list(html: &str) -> Listing {
     let doc = Html::parse_document(html);
     let root = doc.root_element();
     let mut seen = HashSet::new();
-    let re = Regex::new(r"https?://(?:e-|ex)hentai\.org/g/(\d+)/([0-9a-f]{10})/").unwrap();
+    let re = cached_regex(r"https?://(?:e-|ex)hentai\.org/g/(\d+)/([0-9a-f]{10})/");
     let items: Vec<_> = select(root, "a[href]")
         .filter_map(|a| {
             let m = re.captures(a.attr("href")?)?;
@@ -87,7 +94,7 @@ fn sprite(style: &str) -> Value {
     let Some(url) = capture(r"url\(([^)]+)\)", style) else {
         return Value::Null;
     };
-    let re = Regex::new(r"\)\s*(-?\d+)(?:px)?\s+(-?\d+)(?:px)?").unwrap();
+    let re = cached_regex(r"\)\s*(-?\d+)(?:px)?\s+(-?\d+)(?:px)?");
     let pos = re.captures(style);
     let position = |i: usize| {
         pos.as_ref()
@@ -139,7 +146,7 @@ pub(super) fn gallery(html: &str) -> Result<Value> {
             json!({"namespace":if namespace.is_empty(){"misc"}else{&namespace},"tags":tags})
         })
         .collect();
-    let re = Regex::new(r"/s/([0-9a-f]{10})/\d+-(\d+)").unwrap();
+    let re = cached_regex(r"/s/([0-9a-f]{10})/\d+-(\d+)");
     let thumbs:Vec<_>=select(root,"#gdt a[href]").filter_map(|a| {
         let m=re.captures(a.attr("href")?)?;
         let page=m[2].parse::<u64>().ok()?;
@@ -158,7 +165,7 @@ pub(super) fn gallery(html: &str) -> Result<Value> {
         .parse::<u64>()
         .unwrap_or(1)
         .saturating_sub(1);
-    let br = Regex::new(r"(?i)<br\s*/?>").unwrap();
+    let br = cached_regex(r"(?i)<br\s*/?>");
     let comments:Vec<_>=select(root,"#cdiv .c1").map(|e|{
         let body=first(e,".c6").map(|e|e.inner_html()).unwrap_or_default();
         let doc=Html::parse_fragment(&br.replace_all(&body,"\n"));
@@ -202,7 +209,7 @@ pub(super) fn page(html: &str) -> Result<Value> {
     let handler = attr(root, "#loadfail", "onclick")
         .or_else(|| attr(root, "a[onclick*='nl(']", "onclick"))
         .unwrap_or_default();
-    let re = Regex::new(r#"\bnl\s*\(\s*(?:'([\w-]+)'|"([\w-]+)")\s*\)"#).unwrap();
+    let re = cached_regex(r#"\bnl\s*\(\s*(?:'([\w-]+)'|"([\w-]+)")\s*\)"#);
     let key = |source| {
         re.captures(source)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
