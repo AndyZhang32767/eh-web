@@ -637,6 +637,9 @@ async fn handle(
         (&Method::POST, ["tags", "dictionary", "import"]) => tags::install(app, body).await?,
         (&Method::GET, ["tags", "suggest"]) => tags::suggest(app, q(&query, "q")),
         (&Method::GET, ["tags", "search-labels"]) => tags::search_labels(app, q(&query, "q")),
+        (&Method::GET, ["tags", "map"]) => {
+            tags::map_query(app, site, q(&query, "q"), q(&query, "countries")).await
+        }
         (&Method::GET, ["tags", "mine"]) => eh::my_tags(app, site, q(&query, "set"), None).await?,
         (&Method::POST, ["tags", "mine"]) => {
             eh::my_tags(app, site, q(&query, "set"), Some(&body)).await?

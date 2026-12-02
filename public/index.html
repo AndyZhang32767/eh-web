@@ -48,6 +48,7 @@
     <form class="search" id="searchForm" role="search">
       <label class="sr-only" for="searchInput">搜索</label>
       <div class="search-query">
+        <span class="search-leading-icon" aria-hidden="true"></span>
         <div id="searchTokens" class="search-tokens" aria-label="已确认标签" hidden></div>
         <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" enterkeyhint="search" aria-controls="searchSuggestions">
         <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
@@ -59,6 +60,7 @@
   </header>
 
   <main id="main" tabindex="-1"></main>
+  <div id="layerHost" class="layer-host"></div>
 
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="m3.js"></script>

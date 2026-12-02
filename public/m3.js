@@ -695,15 +695,28 @@ function initSearchClearButton() {
   button.tabIndex = -1;
   button.setAttribute('aria-hidden', 'true');
 
+  const submitBtn = box.querySelector('.search-submit');
+  if (submitBtn) {
+    submitBtn.tabIndex = -1;
+    submitBtn.setAttribute('aria-hidden', 'true');
+  }
+
   const sync = () => {
     const hasContent = Boolean(input.value.length > 0 || (tokens && !tokens.hidden && tokens.childElementCount > 0));
     box.classList.toggle('has-value', hasContent);
-    button.classList.toggle('is-visible', hasContent);
-    button.tabIndex = hasContent ? 0 : -1;
-    button.setAttribute('aria-hidden', String(!hasContent));
+    for (const actionBtn of [button, submitBtn]) {
+      if (!actionBtn) continue;
+      actionBtn.classList.toggle('is-visible', hasContent);
+      actionBtn.tabIndex = hasContent ? 0 : -1;
+      actionBtn.setAttribute('aria-hidden', String(!hasContent));
+    }
   };
 
   window.syncEhSearchUi = sync;
+
+  box.addEventListener('click', (ev) => {
+    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) input.focus();
+  });
 
   button.addEventListener('mousedown', (ev) => ev.preventDefault());
   button.addEventListener('click', () => {
@@ -723,7 +736,6 @@ function initSearchClearButton() {
   if (tokens) {
     new MutationObserver(sync).observe(tokens, { childList: true, attributes: true, attributeFilter: ['hidden'] });
   }
-  const submitBtn = box.querySelector('.search-submit');
   if (submitBtn) box.insertBefore(button, submitBtn);
   else box.append(button);
   sync();

@@ -2,6 +2,7 @@
 /* EH Web frontend — vanilla JS SPA, hash routing. All DOM is built with textContent (no innerHTML) to avoid XSS. */
 
 const $main = document.getElementById('main');
+const $layerHost = document.getElementById('layerHost');
 const desktopWebLogin = window.ehDesktopWebLogin === true && typeof window.ipc?.postMessage === 'function';
 const state = {
   site: localStorage.getItem('site') || null, // null = server default
@@ -10,8 +11,114 @@ const state = {
 };
 let appAuthed = false;
 let routeVersion = 0;
+let galleryVersion = 0;
+let readerVersion = 0;
+let baseRoute = null;
+let galleryLayer = null;
+let readerLayer = null;
+let listCleanup = null;
+let searchDirty = false;
+let siteSwitchSeq = 0;
 let siteStatus = null;
 let nhSiteStatus = null;
+
+function clearListObserver() {
+  listCleanup?.();
+  listCleanup = null;
+}
+
+function syncTopbarOffset() {
+  const topbar = document.getElementById('topbar');
+  if (!topbar || topbar.hidden) return;
+  const rect = topbar.getBoundingClientRect();
+  if (rect.height > 0) {
+    document.documentElement.style.setProperty('--topbar-offset', `${Math.ceil(rect.bottom)}px`);
+  }
+}
+window.addEventListener('resize', syncTopbarOffset, { passive: true });
+
+function syncLayerInert() {
+  const drawerOpen = document.body.classList.contains('mobile-nav-open');
+  if (readerLayer) {
+    $main.inert = true;
+    if (galleryLayer) galleryLayer.el.inert = true;
+    readerLayer.el.inert = false;
+  } else if (galleryLayer) {
+    $main.inert = true;
+    galleryLayer.el.inert = drawerOpen;
+  } else {
+    $main.inert = drawerOpen;
+  }
+}
+
+function syncOverlayBodyState() {
+  const hasOverlay = Boolean(galleryLayer || readerLayer);
+  if (hasOverlay && !document.body.classList.contains('has-overlay')) {
+    const sbw = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+    document.documentElement.style.setProperty('--overlay-scrollbar-w', `${sbw}px`);
+    document.body.classList.add('has-overlay');
+  } else if (!hasOverlay && document.body.classList.contains('has-overlay')) {
+    document.body.classList.remove('has-overlay');
+    document.documentElement.style.removeProperty('--overlay-scrollbar-w');
+  }
+  document.body.classList.toggle('reading', Boolean(readerLayer));
+  syncLayerInert();
+}
+
+function createViewLayer(kind) {
+  const scrollEl = h('div', { class: 'view-layer-scroll', tabindex: '-1' });
+  const el = h('div', { class: `view-layer layer-${kind}` }, scrollEl);
+  if (kind === 'gallery') {
+    const contentEl = h('div', { class: 'view-layer-content' });
+    scrollEl.append(contentEl);
+    return { el, scrollEl, contentEl };
+  }
+  return { el, scrollEl };
+}
+
+function removeLayerEl(el, immediate = false) {
+  if (!el || !el.isConnected) return;
+  if (immediate || !window.AppMotion?.full()) {
+    el.remove();
+    return;
+  }
+  el.inert = true;
+  el.classList.add('is-leaving');
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    el.remove();
+  };
+  el.addEventListener('animationend', finish, { once: true });
+  setTimeout(finish, 260);
+}
+
+function closeReaderLayer(immediate = false) {
+  ++readerVersion;
+  clearReader();
+  if (readerLayer) {
+    const el = readerLayer.el;
+    readerLayer = null;
+    removeLayerEl(el, immediate);
+  }
+  syncOverlayBodyState();
+}
+
+function closeGalleryLayer(immediate = false) {
+  ++galleryVersion;
+  if (galleryLayer) {
+    const el = galleryLayer.el;
+    galleryLayer = null;
+    removeLayerEl(el, immediate);
+  }
+  syncOverlayBodyState();
+}
+
+function clearOverlayStack(immediate = true) {
+  closeReaderLayer(immediate);
+  closeGalleryLayer(immediate);
+}
 
 // ---------- helpers ----------
 
@@ -132,7 +239,9 @@ async function showGate() {
   if (desktopWebLogin) window.ipc.postMessage('cancel-web-login');
   const version = ++routeVersion;
   setDrawer(false);
-  clearReader();
+  clearListObserver();
+  clearOverlayStack(true);
+  baseRoute = null;
   gcache.clear();
   document.getElementById('topbar').hidden = true;
   $main.replaceChildren(loading());
@@ -239,7 +348,7 @@ function nhSearchFilters(params) {
     }
     setSearchFiltersOpen(false);
     const target = '/list?' + query;
-    if (location.hash === '#' + target) route();
+    if (location.hash === '#' + target) route({ forceBase: true });
     else go(target);
   }
   form.addEventListener('submit', (event) => {
@@ -297,7 +406,7 @@ function searchFilters(params) {
     }
     setSearchFiltersOpen(false);
     const target = '/list?' + query;
-    if (location.hash === '#' + target) route();
+    if (location.hash === '#' + target) route({ forceBase: true });
     else go(target);
   }
   form.addEventListener('submit', (event) => {
@@ -349,17 +458,18 @@ function galleryCard(g) {
 let searchNavigation;
 
 async function viewList(params, version = routeVersion) {
+  clearListObserver();
   const type = params.get('type') || 'home';
   const search = params.get('search') || '';
   if (searchNavigation === location.hash) void searchTokens.refresh();
   else searchTokens.set(search || (params.get('tag') || ''));
   searchNavigation = undefined;
+  searchDirty = false;
 
   const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
   const toolbar = type === 'favorites' && currentSite() !== 'nh' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
   const advanced = ['home', 'watched', 'tag'].includes(type) ? searchFilters(params) : null;
-  const pager = h('div', { class: 'pager' });
   const heading = { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', tag: '标签：' + (params.get('tag') || '') }[type] || '列表';
   const results = h('div', {}, loading());
   $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, advanced, results].filter(Boolean));
@@ -391,20 +501,100 @@ async function viewList(params, version = routeVersion) {
     });
   }
 
-  data.galleries.forEach((g) => grid.append(galleryCard(g)));
-  const mk = (label, key, val) => {
-    const p = new URLSearchParams(params);
-    p.delete('next'); p.delete('prev');
-    p.set(key, val);
-    return h('a', { href: '#/list?' + p }, h('button', { type: 'button', tabindex: '-1' }, label));
+  const seen = new Set();
+  const appendGalleries = (items) => {
+    const frag = document.createDocumentFragment();
+    let added = 0;
+    for (const g of items) {
+      const key = `${g.gid}:${g.token}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      frag.append(galleryCard(g));
+      added++;
+    }
+    if (added) grid.append(frag);
+    return added;
   };
-  if (data.prev) pager.append(mk('‹ 上一页', 'prev', data.prev));
-  if (data.next) pager.append(mk('下一页 ›', 'next', data.next));
+  appendGalleries(data.galleries || []);
+
+  const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
+  let nextCursor = data.next || null;
+  let loadingMore = false;
+  let loadFailed = false;
+  let loadError = null;
+  let io = null;
+
+  const renderFooter = () => {
+    if (loadingMore) {
+      footer.replaceChildren(
+        h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
+        h('span', { class: 'muted' }, '正在加载下一页…'),
+      );
+    } else if (loadFailed) {
+      footer.replaceChildren(
+        h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
+        h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
+      );
+    } else if (!nextCursor && seen.size > 0) {
+      footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
+    } else {
+      footer.replaceChildren();
+    }
+  };
+
+  const loadNextPage = async (manual = false) => {
+    if (!nextCursor || loadingMore || version !== routeVersion) return;
+    if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
+    loadingMore = true;
+    loadFailed = false;
+    loadError = null;
+    renderFooter();
+    const cursorUsed = nextCursor;
+    const nextQs = new URLSearchParams(params);
+    nextQs.set('type', type);
+    nextQs.delete('prev');
+    nextQs.set('next', cursorUsed);
+    try {
+      const more = await api('/list?' + nextQs);
+      if (version !== routeVersion) return;
+      appendGalleries(more.galleries || []);
+      nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
+      loadingMore = false;
+      renderFooter();
+      if (!nextCursor) {
+        io?.disconnect();
+      } else {
+        requestAnimationFrame(() => {
+          if (version === routeVersion && !galleryLayer && !readerLayer && footer.isConnected
+              && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
+            void loadNextPage();
+          }
+        });
+      }
+    } catch (e) {
+      if (version !== routeVersion) return;
+      loadingMore = false;
+      loadFailed = true;
+      loadError = e;
+      renderFooter();
+    }
+  };
+
+  if (nextCursor) {
+    io = new IntersectionObserver((entries) => {
+      if (entries.some((en) => en.isIntersecting)) void loadNextPage();
+    }, { rootMargin: '0px 0px 420px 0px' });
+    io.observe(footer);
+    listCleanup = () => io?.disconnect();
+  }
 
   const content = [];
-  if (!data.galleries.length) content.push(h('p', { class: 'muted' }, galleryText(data.notice) || '没有结果'));
+  if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(data.notice) || '没有结果'));
   content.push(grid);
-  if (pager.childElementCount) content.push(pager);
+  if (seen.size || nextCursor) {
+    renderFooter();
+    content.push(footer);
+  }
   results.replaceChildren(...content);
 }
 
@@ -476,23 +666,59 @@ function tagSearch(ns, name) {
   return '#/list?' + new URLSearchParams({ type: 'home', search: q });
 }
 
-async function viewGallery(gid, token, params, version = routeVersion) {
+async function viewGallery(gid, token, params, opts = {}) {
   const p = Math.max(0, Number(params.get('p')) || 0);
-  const from = galleryOrigin || { hash: '#/list?type=home', y: 0 };
-  const back = backIcon(from.hash, '返回', (event) => {
-    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) returnScroll = from;
+  const site = currentSite();
+  const currentHash = location.hash || `#/g/${gid}/${token}`;
+  const reusing = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
+  if (!reusing) {
+    closeGalleryLayer(true);
+    const created = createViewLayer('gallery');
+    syncTopbarOffset();
+    $layerHost.append(created.el);
+    galleryLayer = {
+      ...created,
+      site,
+      gid,
+      token,
+      hash: currentHash,
+      p,
+      openedFromBase: Boolean(opts.fromBase && baseRoute),
+      updateProgress: null,
+    };
+    syncOverlayBodyState();
+  } else {
+    galleryLayer.hash = currentHash;
+    galleryLayer.p = p;
+    galleryLayer.scrollEl.scrollTop = 0;
+  }
+
+  const version = ++galleryVersion;
+  const targetLayer = galleryLayer;
+  const contentEl = targetLayer.contentEl;
+  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/list?type=home';
+  const back = backIcon(backHash, '返回', (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (targetLayer.openedFromBase && baseRoute && targetLayer.p === 0 && history.length > 1) {
+      event.preventDefault();
+      history.back();
+    } else if (!baseRoute && galleryOrigin) {
+      returnScroll = galleryOrigin;
+    }
   });
-  $main.replaceChildren(back, loading());
-  let g, history;
+  contentEl.replaceChildren(back, loading());
+  let g, historyList;
   try {
-    [g, history] = await Promise.all([fetchDetailPage(gid, token, p),
-      getHistory({ site: currentSite(), gid, token }).catch(() => [])]);
+    [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
+      getHistory({ site, gid, token }).catch(() => [])]);
   } catch (e) {
-    if (version === routeVersion) $main.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params)));
+    if (version === galleryVersion && galleryLayer === targetLayer) {
+      contentEl.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params, opts)));
+    }
     return;
   }
-  if (version !== routeVersion) return;
-  const savedPage = history[0]?.page;
+  if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+  const savedPage = historyList[0]?.page;
   const progress = Math.min(g.pages, savedPage ?? (Number(localStorage.getItem(`progress:${gid}`)) || 0));
 
   const kv = h('dl', { class: 'kv' });
@@ -547,7 +773,16 @@ async function viewGallery(gid, token, params, version = routeVersion) {
       h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
       h('p', {}, c.text))));
 
-  $main.replaceChildren(back,
+  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' },
+    progress >= 1 ? `继续 ${progress}页` : '开始阅读');
+  const readLink = h('a', { href: `#/read/${gid}/${token}?page=${progress >= 1 ? progress : 1}` }, readBtn);
+  targetLayer.updateProgress = (page) => {
+    const clamped = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
+    readBtn.textContent = `继续 ${clamped}页`;
+    readLink.setAttribute('href', `#/read/${gid}/${token}?page=${clamped}`);
+  };
+
+  contentEl.replaceChildren(back,
     h('div', { class: 'gallery-head' },
       g.cover ? h('img', { class: 'cover', src: img(g.cover), alt: '封面' }) : null,
       h('div', { class: 'info' },
@@ -555,12 +790,12 @@ async function viewGallery(gid, token, params, version = routeVersion) {
         g.titleJpn ? h('h2', {}, g.titleJpn) : null,
         kv,
         h('div', { class: 'actions' },
-          h('a', { href: `#/read/${gid}/${token}?page=1` }, h('button', { class: 'primary', type: 'button', tabindex: '-1' }, '开始阅读')),
-          progress > 1 ? h('a', { href: `#/read/${gid}/${token}?page=${progress}` }, h('button', { type: 'button', tabindex: '-1' }, `继续 (第 ${progress} 页)`)) : null,
+          readLink,
           downloadButton(gid, token, g.title),
           favBtn,
           h('a', { href: isNh ? `https://nhentai.net/g/${gid}/` : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
     tags, thumbs, pager, comments);
+  targetLayer.scrollEl.focus({ preventScroll: true });
 }
 
 async function openFavDialog(gid, token, btn) {
@@ -709,28 +944,59 @@ function clearReader() {
   document.body.classList.remove('reading');
 }
 
-async function viewReader(gid, token, params, version = routeVersion) {
-  $main.replaceChildren(loading());
+async function viewReader(gid, token, params, opts = {}) {
+  closeReaderLayer(true);
+  setDrawer(false);
+  const version = ++readerVersion;
+  const site = currentSite();
+  const created = createViewLayer('reader');
+  const { el: layerEl, scrollEl } = created;
+  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
+  $layerHost.append(layerEl);
+  readerLayer = {
+    el: layerEl,
+    scrollEl,
+    site,
+    gid,
+    token,
+    openedFromGallery: Boolean(opts.fromGallery && matchingGallery),
+  };
+  syncOverlayBodyState();
+  scrollEl.replaceChildren(loading());
+
   let info, preferences;
   try {
     [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
   } catch (e) {
-    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewReader(gid, token, params)));
+    if (version === readerVersion && readerLayer?.el === layerEl) {
+      scrollEl.replaceChildren(errorBox(e, () => viewReader(gid, token, params, opts)));
+    }
     return;
   }
-  if (version !== routeVersion) return;
+  if (version !== readerVersion || readerLayer?.el !== layerEl) return;
   const total = info.pages;
   if (!Number.isSafeInteger(total) || total < 1) {
-    $main.replaceChildren(errorBox(new Error('没有可阅读的页面')));
+    scrollEl.replaceChildren(errorBox(new Error('没有可阅读的页面')));
     return;
   }
   const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
   const start = clampPage(params.get('page'));
-  const site = currentSite();
-  const saveProgress = (page) => saveHistory({ site, gid, token, title: info.title, page, total });
-  document.body.classList.add('reading');
+  const saveProgress = (page) => {
+    saveHistory({ site, gid, token, title: info.title, page, total });
+    if (galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token) {
+      galleryLayer.updateProgress?.(page);
+    }
+  };
   document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
 
+  const backHash = matchingGallery ? galleryLayer.hash : `#/g/${gid}/${token}`;
+  const backBtn = backIcon(backHash, '返回画廊', (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (readerLayer?.openedFromGallery && history.length > 1) {
+      event.preventDefault();
+      history.back();
+    }
+  });
   const counter = h('span', { 'aria-live': 'off' }, `${start} / ${total}`);
   const jump = h('input', { type: 'number', min: 1, max: total, value: start, 'aria-label': '跳转页码', style: { width: '80px' } });
   const width = h('select', { 'aria-label': '阅读宽度' }, [600, 900, 1200, 1600, 9999].map((w) =>
@@ -741,7 +1007,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
     document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
   });
   const bar = h('div', { class: 'reader-bar' },
-    backIcon(`#/g/${gid}/${token}`, '返回画廊'),
+    backBtn,
     h('span', { class: 'title', title: info.title }, info.title),
     h('div', { class: 'reader-desktop-controls' }, counter, jump, width, downloadButton(gid, token, info.title)));
 
@@ -785,14 +1051,15 @@ async function viewReader(gid, token, params, version = routeVersion) {
     pages.push(el);
     reader.append(el);
   }
-  $main.replaceChildren(bar, reader, bottomBar);
+  scrollEl.replaceChildren(reader);
+  layerEl.replaceChildren(bar, scrollEl, bottomBar);
 
   // Load images with limited concurrency
   const status = new Map(); // page -> 'loading' | 'done'
   const queue = [];
   let active = 0;
   const pump = () => {
-    while (version === routeVersion && active < 3 && queue.length) {
+    while (version === readerVersion && active < 3 && queue.length) {
       const n = queue.shift();
       active++;
       loadPage(n).finally(() => { active--; pump(); });
@@ -814,12 +1081,12 @@ async function viewReader(gid, token, params, version = routeVersion) {
     const el = pages[n - 1];
     try {
       const ptoken = await ptokenFor(gid, token, n);
-      if (version !== routeVersion) return;
+      if (version !== readerVersion) return;
       const pageQuery = new URLSearchParams();
       if (nl) pageQuery.set('nl', nl);
       if (preferences.resolution) pageQuery.set('width', preferences.resolution);
       const data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
-      if (version !== routeVersion) return;
+      if (version !== readerVersion) return;
       await new Promise((resolve, reject) => {
         const im = h('img', { src: img(data.src, preferences.resolution), alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
@@ -831,7 +1098,7 @@ async function viewReader(gid, token, params, version = routeVersion) {
         im.onerror = () => reject(Object.assign(new Error('图片加载失败'), { nl: data.nl }));
       });
     } catch (e) {
-      if (version !== routeVersion) return;
+      if (version !== readerVersion) return;
       // Like EhViewer: on image failure, reload the page with nl= to get another H@H node (once automatically)
       if (e.nl && !autoRetried) return loadPage(n, e.nl, true);
       const retry = h('button', { type: 'button', onclick: () => { el.replaceChildren(h('div', { class: 'spinner' })); active++; loadPage(n, e.nl).finally(() => { active--; pump(); }); } }, '重试');
@@ -873,10 +1140,15 @@ async function viewReader(gid, token, params, version = routeVersion) {
       enqueue(n, true);
       for (let k = n + 1; k <= n + preferences.preload; k++) enqueue(k);
     }
-  });
+  }, { root: scrollEl });
   pages.forEach((p) => io.observe(p));
 
-  const scrollTo = (n) => pages[n - 1]?.scrollIntoView({ block: 'start' });
+  const scrollTo = (n) => {
+    const target = pages[n - 1];
+    if (!target) return;
+    const top = Math.max(0, target.offsetTop - (bar.offsetHeight || 0));
+    scrollEl.scrollTo({ top });
+  };
 
   const seekFromSlider = (rawVal) => {
     const n = clampPage(rawVal);
@@ -912,7 +1184,8 @@ async function viewReader(gid, token, params, version = routeVersion) {
   // Track current page by viewport center
   const onScroll = () => {
     if (draggingSlider || performance.now() < seekingUntil) return;
-    const mid = window.innerHeight / 2;
+    const rect = scrollEl.getBoundingClientRect();
+    const mid = rect.top + scrollEl.clientHeight / 2;
     for (const p of pages) {
       const r = p.getBoundingClientRect();
       if (r.top <= mid && r.bottom >= mid) {
@@ -927,9 +1200,9 @@ async function viewReader(gid, token, params, version = routeVersion) {
     }
   };
   let scrollFrame = 0;
-  let lastY = window.scrollY;
+  let lastY = scrollEl.scrollTop;
   const scrollHandler = () => {
-    const y = window.scrollY;
+    const y = scrollEl.scrollTop;
     setBarsHidden(y > lastY && y > 100);
     lastY = y;
     if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; onScroll(); });
@@ -946,23 +1219,27 @@ async function viewReader(gid, token, params, version = routeVersion) {
     if (ev.target.matches('input, select, textarea')) return;
     if (ev.key === 'ArrowRight' || ev.key === 'd') scrollTo(Math.min(current + 1, total));
     else if (ev.key === 'ArrowLeft' || ev.key === 'a') scrollTo(Math.max(current - 1, 1));
-    else if (ev.key === 'Escape') go(`/g/${gid}/${token}`);
+    else if (ev.key === 'Escape') {
+      if (readerLayer?.openedFromGallery && history.length > 1) history.back();
+      else go(backHash.slice(1));
+    }
   };
   const clickHandler = (ev) => { if (ev.target.closest('.reader')) setBarsHidden(!bar.classList.contains('hidden')); };
-  window.addEventListener('scroll', scrollHandler, { passive: true });
+  scrollEl.addEventListener('scroll', scrollHandler, { passive: true });
   window.addEventListener('keydown', keyHandler);
   reader.addEventListener('click', clickHandler);
 
   enqueue(start);
   const startFrame = requestAnimationFrame(() => scrollTo(start));
   saveProgress(start);
+  scrollEl.focus({ preventScroll: true });
 
   readerCleanup = () => {
     io.disconnect();
     clearTimeout(seekTimer);
     cancelAnimationFrame(startFrame);
     cancelAnimationFrame(scrollFrame);
-    window.removeEventListener('scroll', scrollHandler);
+    scrollEl.removeEventListener('scroll', scrollHandler);
     window.removeEventListener('keydown', keyHandler);
   };
 }
@@ -1312,6 +1589,7 @@ async function openApp() {
   appearance.setPreference(settings.theme, true);
   appAuthed = true;
   document.getElementById('topbar').hidden = false;
+  syncTopbarOffset();
   updateSiteButtons(serverDefaultSite);
   void migrateHistory().catch(() => {});
   void api('/tags/dictionary', { withSite: false }).then(() => {
@@ -1326,31 +1604,82 @@ async function viewRandom(version = routeVersion) {
   try {
     const data = await api('/random');
     if (version !== routeVersion) return;
+    if (baseRoute?.hash === '#/random') baseRoute = null;
     location.replace(`#/g/${data.gid}/${data.token}`);
   } catch (e) {
     if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewRandom()));
   }
 }
 
-async function route() {
+function normalizeHash(raw) {
+  return raw && raw !== '#' && raw !== '#/' ? raw : '#/list?type=home';
+}
+
+function navKeyFor(parts, params) {
+  return parts[0] === 'random' ? 'watched'
+    : parts[0] === 'list' ? (params.get('type') || 'home') : parts[0] === 'tags' ? 'admin' : parts[0] || 'home';
+}
+
+function setActiveNav(navKey, animate = true) {
+  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === navKey));
+  syncNavIndicator(animate);
+}
+
+async function route(opts = {}) {
   if (!appAuthed) return;
-  ++routeVersion;
-  clearReader();
-  setSearchFiltersOpen(false);
-  filterToggle.removeAttribute('aria-controls');
-  filterToggle.removeAttribute('data-active');
   closeSearchSuggestions();
   closeActiveM3Menu(false);
   const { path, params } = parseHash();
   const parts = path.split('/').filter(Boolean);
-  const navKey = parts[0] === 'random' ? 'watched'
-    : parts[0] === 'list' ? (params.get('type') || 'home') : parts[0] === 'tags' ? 'admin' : parts[0] || 'home';
-  document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === navKey));
-  syncNavIndicator(true);
+  const site = currentSite();
+  const destHash = normalizeHash(location.hash);
+
+  if (parts[0] === 'read' && parts.length >= 3) {
+    setActiveNav(baseRoute?.navKey || '', false);
+    return viewReader(parts[1], parts[2], params, { fromGallery: /^#\/g\//.test(opts.previousHash || '') });
+  }
+
+  if (parts[0] === 'g' && parts.length >= 3) {
+    closeReaderLayer(false);
+    setActiveNav(baseRoute?.navKey || '', false);
+    const p = Math.max(0, Number(params.get('p')) || 0);
+    if (!opts.forceBase && galleryLayer && galleryLayer.site === site && galleryLayer.gid === parts[1] && galleryLayer.token === parts[2] && galleryLayer.p === p) {
+      syncTopbarOffset();
+      syncOverlayBodyState();
+      galleryLayer.scrollEl.focus({ preventScroll: true });
+      return;
+    }
+    return viewGallery(parts[1], parts[2], params, { fromBase: !galleryRoute.test(opts.previousHash || '') });
+  }
+
+  if (!opts.forceBase && baseRoute && baseRoute.site === site && baseRoute.hash === destHash) {
+    if (galleryLayer || readerLayer) {
+      closeReaderLayer(false);
+      closeGalleryLayer(false);
+      setActiveNav(baseRoute.navKey, true);
+      if (openFiltersOnList) {
+        const panel = document.getElementById('searchFilters');
+        if (panel) setSearchFiltersOpen(true);
+        openFiltersOnList = false;
+      }
+      if (!document.body.classList.contains('mobile-nav-open')) $main.focus({ preventScroll: true });
+    }
+    return;
+  }
+
+  clearListObserver();
+  clearOverlayStack(true);
+  ++routeVersion;
+  setSearchFiltersOpen(false);
+  filterToggle.removeAttribute('aria-controls');
+  filterToggle.removeAttribute('data-active');
+  const navKey = navKeyFor(parts, params);
+  setActiveNav(navKey, true);
+  baseRoute = { hash: destHash, site, navKey };
+  window.scrollTo(0, 0);
+
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
-  if (parts[0] === 'g' && parts.length >= 3) return viewGallery(parts[1], parts[2], params);
-  if (parts[0] === 'read' && parts.length >= 3) return viewReader(parts[1], parts[2], params);
   if (parts[0] === 'history') return viewHistory();
   if (parts[0] === 'downloads') return viewDownloads();
   if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags');
@@ -1367,11 +1696,20 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   const current = parseHash();
   const query = new URLSearchParams({ type: 'home' });
   if (q) query.set('search', q);
-  if (current.path === '/list') {
-    for (const key of FILTER_KEYS) if (current.params.has(key)) query.set(key, current.params.get(key));
+  let filterSource = current.path === '/list' ? current.params : null;
+  if (!filterSource && baseRoute?.hash.startsWith('#/list?')) {
+    filterSource = new URLSearchParams(baseRoute.hash.split('?')[1] || '');
+  }
+  if (filterSource) {
+    for (const key of FILTER_KEYS) if (filterSource.has(key)) query.set(key, filterSource.get(key));
   }
   const destination = '/list?' + query;
-  if (location.hash !== '#' + destination) searchNavigation = '#' + destination;
+  const destFull = '#' + destination;
+  if (location.hash === destFull) {
+    if (searchDirty || galleryLayer || readerLayer) route({ forceBase: true });
+    return;
+  }
+  searchNavigation = destFull;
   go(destination);
 });
 
@@ -1379,7 +1717,9 @@ const searchInput = document.getElementById('searchInput');
 const searchTokens = bindSearchTokens(searchInput, document.getElementById('searchTokens'));
 const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = attachTagSuggestions(searchInput,
   document.getElementById('searchSuggestions'), 'search', searchTokens.select);
+searchInput.addEventListener('input', () => { searchDirty = true; });
 window.clearEhSearch = () => {
+  searchDirty = true;
   searchTokens.set('');
   closeSearchSuggestions();
   window.syncEhSearchUi?.();
@@ -1424,6 +1764,11 @@ function setSearchFiltersOpen(open) {
 filterToggle.addEventListener('click', () => {
   closeSearchSuggestions();
   const panel = document.getElementById('searchFilters');
+  if ((galleryLayer || readerLayer) && baseRoute && panel) {
+    openFiltersOnList = true;
+    go(baseRoute.hash.slice(1));
+    return;
+  }
   if (panel) {
     setSearchFiltersOpen(panel.hidden);
     return;
@@ -1444,7 +1789,7 @@ function setDrawer(open, focus = false) {
   document.body.classList.toggle('mobile-nav-open', expanded);
   navArea.inert = mobileLayout.matches && !expanded;
   searchForm.inert = expanded;
-  $main.inert = expanded;
+  syncLayerInert();
   if (expanded) requestAnimationFrame(() => syncNavIndicator(false));
   if (expanded && focus) (navArea.querySelector('.active') || navArea.querySelector('a')).focus({ preventScroll: true });
 }
@@ -1473,47 +1818,105 @@ async function checkSession() {
 setInterval(checkSession, 15_000);
 document.addEventListener('visibilitychange', checkSession);
 
-document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', () => {
+document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', async () => {
   const prev = currentSite();
   const next = b.dataset.site;
   if (prev === next) return;
+  const seq = ++siteSwitchSeq;
   const group = b.closest('.site-switch');
   const existingFilters = document.getElementById('searchFilters');
   const wasFiltersOpen = Boolean(existingFilters && !existingFilters.hidden);
+  const { path, params } = parseHash();
+  const baseParsed = baseRoute ? (() => {
+    const [bp, bqs] = baseRoute.hash.slice(1).split('?');
+    return { path: bp, params: new URLSearchParams(bqs || '') };
+  })() : null;
+  const rawSearch = searchTokens.value().trim()
+    || params.get('search') || params.get('tag')
+    || baseParsed?.params.get('search') || baseParsed?.params.get('tag') || '';
+  const rawCountries = prev === 'nh'
+    ? (params.get('countries') || baseParsed?.params.get('countries') || '')
+    : '';
+
+  let mappedSearch = rawSearch;
+  let mapNotice = '';
+  if (rawSearch || rawCountries) {
+    try {
+      const qs = new URLSearchParams({ site: next, q: rawSearch });
+      if (rawCountries) qs.set('countries', rawCountries);
+      const res = await api('/tags/map?' + qs, { withSite: false });
+      mappedSearch = (res.query || '').trim();
+      if (res.dropped?.length) mapNotice = '已自动映射搜索标签，并忽略不兼容条件';
+      else if (res.mapped) mapNotice = '已自动映射搜索标签';
+    } catch { /* fall back to rawSearch */ }
+  }
+  if (seq !== siteSwitchSeq) return;
+
   const applySwitch = () => {
     state.site = next;
     localStorage.setItem('site', state.site);
     updateSiteButtons(serverDefaultSite);
     window.animateConnectedButtonGroup?.(group, b);
     gcache.clear();
-    const { path, params } = parseHash();
+    const cur = parseHash();
     const crossNh = (prev === 'nh') !== (next === 'nh');
-    if (crossNh && (path.startsWith('/g/') || path.startsWith('/read/') || path === '/random')) {
-      go('/list?type=home');
+    const syncListFilters = (keep) => {
+      const curFilters = document.getElementById('searchFilters');
+      if (curFilters) {
+        const fresh = searchFilters(keep);
+        fresh.hidden = !wasFiltersOpen;
+        curFilters.replaceWith(fresh);
+        filterToggle.setAttribute('aria-controls', fresh.id);
+        filterToggle.setAttribute('aria-expanded', String(wasFiltersOpen));
+        filterToggle.toggleAttribute('data-active', FILTER_KEYS.some((k) => keep.has(k)));
+      }
+    };
+    if (crossNh && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
+      clearOverlayStack(true);
+      baseRoute = null;
+      const origType = baseParsed?.path === '/list' ? (baseParsed.params.get('type') || 'home') : 'home';
+      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const keep = new URLSearchParams({ type: targetType });
+      if (mappedSearch) keep.set('search', mappedSearch);
+      if (mapNotice) toast(mapNotice);
+      const dest = '/list?' + keep;
+      if (location.hash !== '#' + dest) go(dest);
+      else route({ forceBase: true });
       return;
     }
-    if (crossNh && path === '/list') {
-      const type = params.get('type') || 'home';
-      const keep = new URLSearchParams({ type: next === 'nh' && type === 'watched' ? 'home' : type });
-      if (params.get('search')) keep.set('search', params.get('search'));
-      const dest = '/list?' + keep;
-      openFiltersOnList = wasFiltersOpen;
-      if (location.hash !== '#' + dest) {
-        const curFilters = document.getElementById('searchFilters');
-        if (curFilters) {
-          const fresh = searchFilters(keep);
-          fresh.hidden = !wasFiltersOpen;
-          curFilters.replaceWith(fresh);
-          filterToggle.setAttribute('aria-controls', fresh.id);
-          filterToggle.setAttribute('aria-expanded', String(wasFiltersOpen));
-          filterToggle.toggleAttribute('data-active', false);
-        }
-        go(dest);
-        return;
+    if (cur.path === '/list' || cur.path === '/') {
+      const origType = cur.params.get('type') || 'home';
+      const targetType = (next === 'nh' && origType === 'watched') || (mappedSearch && origType === 'popular') ? 'home' : origType;
+      const keep = new URLSearchParams({ type: targetType });
+      if (!crossNh) {
+        for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
       }
+      if (mappedSearch) keep.set('search', mappedSearch);
+      syncListFilters(keep);
+      openFiltersOnList = wasFiltersOpen;
+      if (mapNotice) toast(mapNotice);
+      const dest = '/list?' + keep;
+      if (location.hash !== '#' + dest) {
+        baseRoute = null;
+        go(dest);
+      } else {
+        route({ forceBase: true });
+      }
+      return;
     }
+    if (!crossNh && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/'))) {
+      const prevBaseHash = baseRoute?.hash;
+      baseRoute = null;
+      if (prevBaseHash) galleryOrigin = { hash: prevBaseHash, y: 0 };
+      if (mappedSearch) searchTokens.set(mappedSearch);
+      if (mapNotice) toast(mapNotice);
+      route({ forceBase: true });
+      return;
+    }
+    if (mappedSearch) searchTokens.set(mappedSearch);
+    if (mapNotice) toast(mapNotice);
     openFiltersOnList = wasFiltersOpen;
-    route();
+    route({ forceBase: true });
   };
   void appearance.transitionTheme(b, applySwitch);
 }));
@@ -1523,18 +1926,19 @@ window.addEventListener('hashchange', async (event) => {
   const previous = new URL(event.oldURL).hash;
   const destination = location.hash || '#/';
   if (galleryRoute.test(destination)) {
-    galleryOrigin = history.state?.ehGalleryOrigin || (galleryRoute.test(previous) ? galleryOrigin : { hash: previous || '#/', y: window.scrollY });
+    const prevOrigin = previous && previous !== '#/random' ? previous : '#/';
+    galleryOrigin = history.state?.ehGalleryOrigin || (galleryRoute.test(previous) ? galleryOrigin : { hash: prevOrigin, y: window.scrollY });
     if (galleryOrigin && !history.state?.ehGalleryOrigin) history.replaceState({ ...history.state, ehGalleryOrigin: galleryOrigin }, '');
   } else galleryOrigin = undefined;
   const scroll = returnScroll?.hash === destination ? returnScroll.y : 0;
   returnScroll = undefined;
   const continueSearch = searchNavigation === destination && document.activeElement === searchInput;
-  if (!location.hash.startsWith('#/read/')) window.scrollTo(0, 0);
-  const rendered = route();
+  const revealedBase = Boolean(baseRoute && baseRoute.site === currentSite() && baseRoute.hash === normalizeHash(destination) && (galleryLayer || readerLayer));
+  const rendered = route({ previousHash: previous });
   if (continueSearch) refreshSearchSuggestions();
-  else if (!document.body.classList.contains('mobile-nav-open')) $main.focus({ preventScroll: true });
+  else if (!revealedBase && !galleryLayer && !readerLayer && !document.body.classList.contains('mobile-nav-open')) $main.focus({ preventScroll: true });
   await rendered;
-  if (scroll && location.hash === destination) window.scrollTo(0, scroll);
+  if (!revealedBase && scroll && location.hash === destination) window.scrollTo(0, scroll);
 });
 
 (async function init() {
