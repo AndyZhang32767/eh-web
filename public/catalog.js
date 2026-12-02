@@ -10,15 +10,20 @@ function lastSearchTerm(value) {
   return value.slice(start);
 }
 
-function attachTagSuggestions(input, list, mode, onSelect) {
+function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   const keyboardSearch = mode === 'search';
   let timer;
   let request;
   let requestedTerm;
   let options = [];
+  let optionEntries = [];
   let active = -1;
   let motionGen = 0;
   let isOpen = false;
+  let dropdownMode = 'none';
+  let lastActiveCandidate = null;
+  let pendingDoubleSpace = null;
+  let inFlightHistory = false;
   if (keyboardSearch) {
     input.setAttribute('role', 'combobox');
     input.setAttribute('aria-autocomplete', 'list');
@@ -30,12 +35,16 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     list.inert = false;
     list.replaceChildren();
     options = [];
+    optionEntries = [];
     active = -1;
+    dropdownMode = 'none';
+    lastActiveCandidate = null;
   }
   function close(immediate = false) {
     clearTimeout(timer);
     request?.abort();
     requestedTerm = undefined;
+    inFlightHistory = false;
     if (keyboardSearch) {
       input.setAttribute('aria-expanded', 'false');
       input.removeAttribute('aria-activedescendant');
@@ -49,7 +58,10 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     }
     list.inert = true;
     options = [];
+    optionEntries = [];
     active = -1;
+    dropdownMode = 'none';
+    lastActiveCandidate = null;
     const animation = window.AppMotion.menu(list, false, false);
     const finish = () => {
       if (gen !== motionGen) return;
@@ -65,6 +77,17 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     option.setAttribute('aria-selected', 'true');
     input.setAttribute('aria-activedescendant', option.id);
     if (scroll) option.scrollIntoView({ block: 'nearest' });
+    if (keyboardSearch && dropdownMode === 'suggest' && optionEntries[active]) {
+      const { raw, last, operator } = query();
+      lastActiveCandidate = {
+        raw,
+        prefixBeforeTerm: raw.slice(0, -last.length),
+        operator,
+        entry: optionEntries[active],
+      };
+    } else {
+      lastActiveCandidate = null;
+    }
   }
   function query() {
     const raw = input.value;
@@ -77,9 +100,128 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     const { raw, last, operator } = query();
     return `${raw.slice(0, -last.length)}${operator}${entry.query} `;
   }
+  function applyCandidate(prefixBeforeTerm, operator, entry) {
+    const next = `${prefixBeforeTerm}${operator}${entry.query} `;
+    if (input.maxLength >= 0 && next.length > input.maxLength) return false;
+    input.value = next;
+    input.focus();
+    input.setSelectionRange(next.length, next.length);
+    pendingDoubleSpace = null;
+    lastActiveCandidate = null;
+    close();
+    onSelect?.(operator, entry);
+    return true;
+  }
+  function renderHistoryTerms(rawQuery, labels) {
+    const labelMap = new Map((labels || []).map(({ term, label }) => [term, label]));
+    const container = h('div', { class: 'suggestion-history-terms' });
+    const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+    for (const tok of tokens) {
+      const label = labelMap.get(tok);
+      if (label) container.append(h('span', { class: 'history-tag-chip', title: tok }, label));
+      else container.append(h('span', { class: 'history-text' }, tok));
+    }
+    return container;
+  }
+  function showHistory(force = false) {
+    if (!keyboardSearch || document.activeElement !== input || !extra.isEmpty?.()) return;
+    if (!force && requestedTerm === '__history__' && (inFlightHistory || (isOpen && !list.hidden))) return;
+    clearTimeout(timer);
+    request?.abort();
+    requestedTerm = '__history__';
+    inFlightHistory = true;
+    const controller = new AbortController();
+    request = controller;
+    const site = extra.getSite?.() || 'eh';
+    const siteLabel = site === 'nh' ? 'Nhentai' : 'EH / EX';
+    void (async () => {
+      try {
+        if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
+        if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
+        const entries = await api('/search-history', { signal: controller.signal });
+        if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
+        const opening = !isOpen || list.hidden;
+        ++motionGen;
+        isOpen = true;
+        dropdownMode = 'history';
+        lastActiveCandidate = null;
+        optionEntries = [];
+        active = -1;
+        list.inert = false;
+        if (!Array.isArray(entries) || !entries.length) {
+          options = [];
+          list.replaceChildren(
+            h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+            h('li', { class: 'suggestions-empty', role: 'presentation' }, '暂无搜索记录'),
+          );
+          list.hidden = false;
+          list.scrollTop = 0;
+          input.setAttribute('aria-expanded', 'true');
+          input.removeAttribute('aria-activedescendant');
+          if (opening) window.AppMotion?.menu(list, true, false);
+          return;
+        }
+        const rows = [];
+        options = [];
+        for (let index = 0; index < entries.length; index++) {
+          const entry = entries[index];
+          const mainBtn = h('button', {
+            type: 'button',
+            id: `${list.id}-h-${index}`,
+            class: 'suggestion-history-btn',
+            role: 'option',
+            tabindex: '-1',
+            'aria-selected': 'false',
+            onmousedown: (ev) => ev.preventDefault(),
+            onclick: () => {
+              close(true);
+              extra.onHistorySelect?.(entry.query);
+            },
+          }, renderHistoryTerms(entry.query, entry.labels));
+          const removeBtn = h('button', {
+            type: 'button',
+            class: 'suggestion-remove',
+            tabindex: '-1',
+            'aria-label': '删除此条搜索记录',
+            title: '删除',
+            onmousedown: (ev) => ev.preventDefault(),
+            onclick: async (ev) => {
+              ev.stopPropagation();
+              removeBtn.disabled = true;
+              try {
+                await api('/search-history/remove', { method: 'POST', body: { query: entry.query } });
+                if (document.activeElement === input && extra.isEmpty?.()) showHistory(true);
+              } catch {
+                removeBtn.disabled = false;
+              }
+            },
+          });
+          options.push(mainBtn);
+          rows.push(h('li', { class: 'suggestion-history-row', role: 'presentation' }, mainBtn, removeBtn));
+        }
+        list.replaceChildren(
+          h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+          ...rows,
+        );
+        list.hidden = false;
+        list.scrollTop = 0;
+        input.setAttribute('aria-expanded', 'true');
+        input.removeAttribute('aria-activedescendant');
+        if (opening) window.AppMotion?.menu(list, true, false);
+      } catch {
+        if (!controller.signal.aborted) requestedTerm = undefined;
+      } finally {
+        if (request === controller) inFlightHistory = false;
+      }
+    })();
+  }
   function refresh(event) {
+    if (keyboardSearch && document.activeElement === input && !event?.isComposing && extra.isEmpty?.()) {
+      showHistory(false);
+      return;
+    }
     const { term } = query();
-    if (!event?.isComposing && document.activeElement === input && event && term === requestedTerm) return;
+    if (!event?.isComposing && document.activeElement === input && event && term === requestedTerm && dropdownMode === 'suggest') return;
     clearTimeout(timer);
     request?.abort();
     if (event?.isComposing || document.activeElement !== input || !term || term.length > 200 || term.endsWith('$') || term.endsWith('$"')) {
@@ -93,20 +235,16 @@ function attachTagSuggestions(input, list, mode, onSelect) {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
         if (controller.signal.aborted || query().term !== term || !input.isConnected || document.activeElement !== input) return;
+        const matchedEntries = [];
         const nextOptions = results.flatMap((entry, index) => {
           if (input.maxLength >= 0 && replacement(entry).length > input.maxLength) return [];
+          matchedEntries.push(entry);
           return h('button', {
             type: 'button',
             ...(keyboardSearch ? { id: `${list.id}-${index}`, role: 'option', tabindex: '-1', 'aria-selected': 'false' } : {}),
             onmousedown: (event) => event.preventDefault(), onclick: () => {
-              const { operator } = query();
-              const next = replacement(entry);
-              if (input.maxLength >= 0 && next.length > input.maxLength) return;
-              input.value = next;
-              input.focus();
-              input.setSelectionRange(next.length, next.length);
-              close();
-              onSelect?.(operator, entry);
+              const { raw, last, operator } = query();
+              applyCandidate(raw.slice(0, -last.length), operator, entry);
             },
           }, h('span', {}, entry.translation), h('small', {}, entry.key));
         });
@@ -117,7 +255,9 @@ function attachTagSuggestions(input, list, mode, onSelect) {
         const opening = !isOpen || list.hidden;
         ++motionGen;
         isOpen = true;
+        dropdownMode = 'suggest';
         options = nextOptions;
+        optionEntries = matchedEntries;
         active = -1;
         list.inert = false;
         list.replaceChildren(...options.map(option => h('li', keyboardSearch ? { role: 'presentation' } : {}, option)));
@@ -133,18 +273,76 @@ function attachTagSuggestions(input, list, mode, onSelect) {
       }
     }, 45);
   }
-  input.addEventListener('input', refresh);
+  input.addEventListener('input', (event) => {
+    if (keyboardSearch && !event.isComposing) {
+      const val = input.value;
+      if (pendingDoubleSpace) {
+        const recent = Date.now() - pendingDoubleSpace.ts < 800;
+        const isSecondSpace = val === pendingDoubleSpace.rawWithOneSpace + ' '
+          || val === pendingDoubleSpace.rawWithOneSpace + '\u3000'
+          || (recent && val === pendingDoubleSpace.rawBefore + '. ');
+        if (isSecondSpace && input.selectionStart === val.length && input.selectionEnd === val.length) {
+          const cand = pendingDoubleSpace;
+          pendingDoubleSpace = null;
+          applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
+          return;
+        }
+        if (val !== pendingDoubleSpace.rawWithOneSpace) {
+          pendingDoubleSpace = null;
+        }
+      } else if (lastActiveCandidate && (val === lastActiveCandidate.raw + ' ' || val === lastActiveCandidate.raw + '\u3000')
+        && input.selectionStart === val.length && input.selectionEnd === val.length) {
+        pendingDoubleSpace = {
+          rawBefore: lastActiveCandidate.raw,
+          rawWithOneSpace: val,
+          prefixBeforeTerm: lastActiveCandidate.prefixBeforeTerm,
+          operator: lastActiveCandidate.operator,
+          entry: lastActiveCandidate.entry,
+          ts: Date.now(),
+        };
+      }
+    }
+    refresh(event);
+  });
   input.addEventListener('compositionend', refresh);
   input.addEventListener('focus', refresh);
+  if (keyboardSearch) input.addEventListener('click', refresh);
   input.addEventListener('keydown', (event) => {
-    if (event.isComposing || list.hidden) return;
-    if (event.key === 'Escape') close();
+    if (event.isComposing) return;
+    if (keyboardSearch && event.key === ' ') {
+      const atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
+      if (pendingDoubleSpace && input.value === pendingDoubleSpace.rawWithOneSpace && atEnd) {
+        event.preventDefault();
+        const cand = pendingDoubleSpace;
+        pendingDoubleSpace = null;
+        applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
+        return;
+      }
+      if (!list.hidden && dropdownMode === 'suggest' && active >= 0 && optionEntries[active] && atEnd) {
+        const { raw, last, operator } = query();
+        pendingDoubleSpace = {
+          rawBefore: raw,
+          rawWithOneSpace: raw + ' ',
+          prefixBeforeTerm: raw.slice(0, -last.length),
+          operator,
+          entry: optionEntries[active],
+          ts: Date.now(),
+        };
+      }
+    }
+    if (list.hidden) return;
+    if (event.key === 'Escape') {
+      pendingDoubleSpace = null;
+      close();
+    }
     if (keyboardSearch) {
       if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        if (!options.length) return;
         event.preventDefault();
         highlight(active + (event.key === 'ArrowDown' ? 1 : -1), true);
       }
-      if (event.key === 'Tab' && !event.shiftKey && active >= 0) {
+      if ((event.key === 'Tab' && !event.shiftKey && active >= 0)
+        || (dropdownMode === 'history' && event.key === 'Enter' && active >= 0)) {
         event.preventDefault();
         options[active].click();
       }
@@ -165,7 +363,10 @@ function attachTagSuggestions(input, list, mode, onSelect) {
     if (event.key === 'Escape') { close(); input.focus(); }
   });
   const onBlur = (event) => {
-    if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) close();
+    if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) {
+      pendingDoubleSpace = null;
+      close();
+    }
   };
   input.addEventListener('focusout', onBlur);
   list.addEventListener('focusout', onBlur);
@@ -314,7 +515,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.0.2'),
+    h('p', { class: 'muted' }, '版本 v1.0.4'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',

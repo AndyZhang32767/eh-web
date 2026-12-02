@@ -94,7 +94,7 @@
   function menu(surface, opening, upwards) {
     // Measure visible rows before writes; reveal/shrink via clip-path without scaling text.
     const bounds = surface.getBoundingClientRect();
-    const items = [...surface.querySelectorAll('.m3-list-item:not([hidden]), :scope > li > button:not([hidden])')].filter((item) => {
+    const items = [...surface.querySelectorAll('.m3-list-item:not([hidden]), :scope > li > button:not([hidden]):not(.suggestion-remove)')].filter((item) => {
       const rect = item.getBoundingClientRect();
       return rect.bottom > bounds.top && rect.top < bounds.bottom;
     });
@@ -723,7 +723,11 @@ function initSearchClearButton() {
   window.syncEhSearchUi = () => sync();
 
   box.addEventListener('click', (ev) => {
-    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) input.focus();
+    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) {
+      const wasFocused = document.activeElement === input;
+      input.focus();
+      if (wasFocused) window.refreshEhSearchSuggestions?.();
+    }
   });
   box.addEventListener('focusin', () => sync(true));
   box.addEventListener('focusout', (ev) => sync(Boolean(ev.relatedTarget && box.contains(ev.relatedTarget))));
