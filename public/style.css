@@ -250,9 +250,14 @@ input:disabled, select:disabled, textarea:disabled {
   font-size: 17px;
   letter-spacing: -0.01em;
   text-decoration: none;
-  color: var(--accent-ink);
-  transition: background-color var(--dur-short-4) var(--motion-standard), transform var(--dur-short-4) var(--motion-expressive-fast);
+  color: var(--secondary-text);
+  transition:
+    background-color var(--dur-short-4) var(--motion-standard),
+    color var(--dur-short-4) var(--motion-standard),
+    transform var(--dur-short-4) var(--motion-expressive-fast);
 }
+
+.brand.is-home { color: var(--accent-ink); }
 
 .brand img {
   display: block;
@@ -275,7 +280,8 @@ input:disabled, select:disabled, textarea:disabled {
   padding: 3px 6px;
 }
 
-.brand:hover { background: var(--hover); }
+.brand:hover { background: var(--hover); color: var(--fg); }
+.brand.is-home:hover { color: var(--accent-ink); }
 .brand:active { transform: scale(0.97); }
 
 .nav-area { display: contents; }
@@ -627,6 +633,11 @@ main:focus { outline: none; }
 /* View entrance animation */
 main > * {
   animation: view-enter var(--dur-medium-2) var(--motion-emphasized-decelerate) both;
+}
+
+main.no-enter-anim > *,
+.view-layer.no-enter-anim {
+  animation: none !important;
 }
 
 /* Layered Overlay Stack (Browse -> Detail -> Reader) */
@@ -2218,7 +2229,7 @@ dialog.m3-dialog {
 :root[data-theme-transition] *::before,
 :root[data-theme-transition] *::after {
   transition: none !important;
-  animation: none !important;
+  animation-play-state: paused !important;
 }
 :root[data-theme-transition] .site-switch button {
   transition:

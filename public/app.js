@@ -18,6 +18,7 @@ let galleryLayer = null;
 let readerLayer = null;
 let listCleanup = null;
 let searchDirty = false;
+let suppressNextEnterAnim = false;
 let siteSwitchSeq = 0;
 let siteStatus = null;
 let nhSiteStatus = null;
@@ -65,9 +66,9 @@ function syncOverlayBodyState() {
   syncLayerInert();
 }
 
-function createViewLayer(kind) {
+function createViewLayer(kind, noEnterAnim = false) {
   const scrollEl = h('div', { class: 'view-layer-scroll', tabindex: '-1' });
-  const el = h('div', { class: `view-layer layer-${kind}` }, scrollEl);
+  const el = h('div', { class: `view-layer layer-${kind}${noEnterAnim ? ' no-enter-anim' : ''}` }, scrollEl);
   if (kind === 'gallery') {
     const contentEl = h('div', { class: 'view-layer-content' });
     scrollEl.append(contentEl);
@@ -673,7 +674,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   const reusing = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
   if (!reusing) {
     closeGalleryLayer(true);
-    const created = createViewLayer('gallery');
+    const created = createViewLayer('gallery', Boolean(opts.noEnterAnim));
     syncTopbarOffset();
     $layerHost.append(created.el);
     galleryLayer = {
@@ -949,7 +950,7 @@ async function viewReader(gid, token, params, opts = {}) {
   setDrawer(false);
   const version = ++readerVersion;
   const site = currentSite();
-  const created = createViewLayer('reader');
+  const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
   const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid && galleryLayer.token === token);
   $layerHost.append(layerEl);
@@ -1622,6 +1623,7 @@ function navKeyFor(parts, params) {
 
 function setActiveNav(navKey, animate = true) {
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === navKey));
+  document.querySelector('.topbar .brand')?.classList.toggle('is-home', navKey === 'home' || navKey === 'tag');
   syncNavIndicator(animate);
 }
 
@@ -1629,6 +1631,8 @@ async function route(opts = {}) {
   if (!appAuthed) return;
   closeSearchSuggestions();
   closeActiveM3Menu(false);
+  const noEnter = Boolean(opts.noEnterAnim || suppressNextEnterAnim);
+  suppressNextEnterAnim = false;
   const { path, params } = parseHash();
   const parts = path.split('/').filter(Boolean);
   const site = currentSite();
@@ -1636,7 +1640,10 @@ async function route(opts = {}) {
 
   if (parts[0] === 'read' && parts.length >= 3) {
     setActiveNav(baseRoute?.navKey || '', false);
-    return viewReader(parts[1], parts[2], params, { fromGallery: /^#\/g\//.test(opts.previousHash || '') });
+    return viewReader(parts[1], parts[2], params, {
+      fromGallery: /^#\/g\//.test(opts.previousHash || ''),
+      noEnterAnim: noEnter,
+    });
   }
 
   if (parts[0] === 'g' && parts.length >= 3) {
@@ -1649,7 +1656,10 @@ async function route(opts = {}) {
       galleryLayer.scrollEl.focus({ preventScroll: true });
       return;
     }
-    return viewGallery(parts[1], parts[2], params, { fromBase: !galleryRoute.test(opts.previousHash || '') });
+    return viewGallery(parts[1], parts[2], params, {
+      fromBase: !galleryRoute.test(opts.previousHash || ''),
+      noEnterAnim: noEnter,
+    });
   }
 
   if (!opts.forceBase && baseRoute && baseRoute.site === site && baseRoute.hash === destHash) {
@@ -1670,6 +1680,7 @@ async function route(opts = {}) {
   clearListObserver();
   clearOverlayStack(true);
   ++routeVersion;
+  $main.classList.toggle('no-enter-anim', noEnter);
   setSearchFiltersOpen(false);
   filterToggle.removeAttribute('aria-controls');
   filterToggle.removeAttribute('data-active');
@@ -1880,8 +1891,9 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       if (mappedSearch) keep.set('search', mappedSearch);
       if (mapNotice) toast(mapNotice);
       const dest = '/list?' + keep;
+      suppressNextEnterAnim = true;
       if (location.hash !== '#' + dest) go(dest);
-      else route({ forceBase: true });
+      else route({ forceBase: true, noEnterAnim: true });
       return;
     }
     if (cur.path === '/list' || cur.path === '/') {
@@ -1896,11 +1908,12 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       openFiltersOnList = wasFiltersOpen;
       if (mapNotice) toast(mapNotice);
       const dest = '/list?' + keep;
+      suppressNextEnterAnim = true;
       if (location.hash !== '#' + dest) {
         baseRoute = null;
         go(dest);
       } else {
-        route({ forceBase: true });
+        route({ forceBase: true, noEnterAnim: true });
       }
       return;
     }
@@ -1910,13 +1923,15 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       if (prevBaseHash) galleryOrigin = { hash: prevBaseHash, y: 0 };
       if (mappedSearch) searchTokens.set(mappedSearch);
       if (mapNotice) toast(mapNotice);
-      route({ forceBase: true });
+      suppressNextEnterAnim = true;
+      route({ forceBase: true, noEnterAnim: true });
       return;
     }
     if (mappedSearch) searchTokens.set(mappedSearch);
     if (mapNotice) toast(mapNotice);
     openFiltersOnList = wasFiltersOpen;
-    route({ forceBase: true });
+    suppressNextEnterAnim = true;
+    route({ forceBase: true, noEnterAnim: true });
   };
   void appearance.transitionTheme(b, applySwitch);
 }));
