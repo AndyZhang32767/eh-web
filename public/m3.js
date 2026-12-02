@@ -94,7 +94,7 @@
   function menu(surface, opening, upwards) {
     // Measure visible rows before writes; reveal/shrink via clip-path without scaling text.
     const bounds = surface.getBoundingClientRect();
-    const items = [...surface.querySelectorAll('.m3-list-item:not([hidden]), :scope > li > button:not([hidden])')].filter((item) => {
+    const items = [...surface.querySelectorAll('.m3-list-item:not([hidden]), :scope > li > button:not([hidden]):not(.suggestion-remove)')].filter((item) => {
       const rect = item.getBoundingClientRect();
       return rect.bottom > bounds.top && rect.top < bounds.bottom;
     });

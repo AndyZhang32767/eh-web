@@ -96,7 +96,7 @@ button:not(:disabled):active {
   background: var(--selected);
 }
 
-:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.m3-filter-chip):not(.nav-toggle):not(:disabled):active {
+:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(:disabled):active {
   border-radius: 8px;
 }
 
@@ -1314,17 +1314,18 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 }
 
 .suggestions li.suggestion-history-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  position: relative;
 }
 
 .suggestions button.suggestion-history-btn {
-  flex: 1;
-  min-width: 0;
-  width: auto;
+  width: 100%;
+  min-height: 44px;
   justify-content: flex-start;
-  padding: 7px 8px 7px 16px;
+  padding: 8px 46px 8px 16px;
+}
+
+.suggestions li.suggestion-history-row:hover > button.suggestion-history-btn:not([aria-selected="true"]) {
+  background: var(--hover);
 }
 
 .suggestion-history-terms {
@@ -1353,20 +1354,30 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 }
 
 .suggestions button.suggestion-remove {
-  flex: 0 0 28px;
+  position: absolute;
+  right: 10px;
+  top: 0;
+  bottom: 0;
+  margin-block: auto;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
   width: 28px;
   height: 28px;
   min-height: 28px;
-  margin-right: 10px;
   padding: 0;
+  border: 0;
   border-radius: var(--shape-full);
+  background: transparent;
   color: var(--muted);
-  display: grid;
-  place-items: center;
 }
 
 .suggestions button.suggestion-remove::before {
   content: "";
+  display: block;
+  flex: 0 0 auto;
   width: 15px;
   height: 15px;
   background: currentColor;
@@ -1374,7 +1385,7 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 }
 
 .suggestions button.suggestion-remove:hover {
-  background: var(--hover);
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
   color: var(--fg);
 }
 
@@ -2534,6 +2545,7 @@ dialog.m3-dialog {
   button, .m3-select-trigger { min-height: 44px; }
   button.m3-filter-chip { height: 36px; min-height: 36px; }
   .password-visibility { width: 36px; height: 36px; min-height: 36px; }
+  .suggestions button.suggestion-remove { width: 32px; height: 32px; min-height: 32px; }
   .m3-otf { --otf-height: 52px; min-height: 52px; }
   .m3-otf > input, .m3-otf > textarea { min-height: 52px; }
 
