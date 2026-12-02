@@ -3,6 +3,7 @@ mod downloads;
 mod eh;
 mod history;
 mod images;
+mod jm;
 mod nh;
 mod parser;
 mod tags;
@@ -183,9 +184,22 @@ fn settings(app: &App) -> Value {
     };
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
+    let jm_avs = string(&c["jm"]["avs"]);
     json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"username":c["username"],"cookies":{
         "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
-        "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)}})
+        "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
+        "jm":{
+            "loggedIn":!jm_avs.is_empty(),
+            "username":c["jm"]["username"],
+            "uid":c["jm"]["uid"],
+            "apiDomain":jm::api_domain(app),
+            "imgCdn":jm::img_cdn_setting(app),
+            "autoKeepAlive":c["jm"]["autoKeepAlive"].as_bool().unwrap_or(false),
+            "hasSavedPassword":!string(&c["jm"]["password"]).is_empty(),
+            "keepAlive":jm::keep_alive_info(),
+            "apiLines":jm::preset_api_lines(),
+            "imgCdns":jm::preset_img_cdns(),
+        }})
 }
 
 fn valid_theme(theme: &str) -> bool {
@@ -196,6 +210,7 @@ fn valid_theme(theme: &str) -> bool {
             | "eh-classic"
             | "ex-classic"
             | "nh-classic"
+            | "jm-classic"
             | "modern-light"
             | "modern-dark"
             | "oled-black"
@@ -413,6 +428,7 @@ async fn handle(
                         let site = match string(&config["defaultSite"]) {
                             "ex" => "ex",
                             "nh" => "nh",
+                            "jm" => "jm",
                             _ => "eh",
                         };
                         Body::from(html.replacen(
@@ -500,6 +516,7 @@ async fn handle(
         "ex" => "ex",
         "eh" => "eh",
         "nh" => "nh",
+        "jm" => "jm",
         _ => string(&cfg["defaultSite"]),
     };
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
@@ -524,6 +541,7 @@ async fn handle(
                 patch["defaultSite"] = json!(match string(&body["defaultSite"]) {
                     "ex" => "ex",
                     "nh" => "nh",
+                    "jm" => "jm",
                     _ => "eh",
                 });
             }
@@ -559,7 +577,16 @@ async fn handle(
         }
         (&Method::POST, ["admin", "downloads"]) => downloads::settings(app, local, &body)?,
         (&Method::GET, ["reader-settings"]) => cfg["reader"].clone(),
-        (&Method::GET, ["history"]) => history::entries(app, &query),
+        (&Method::GET, ["history"]) => {
+            if query.get("site").is_some_and(|s| s == "jm")
+                && !query.contains_key("gid")
+                && !query.contains_key("token")
+            {
+                history::entries_with_jm(app, &query, jm::watch_list(app).await)
+            } else {
+                history::entries(app, &query)
+            }
+        }
         (&Method::POST, ["history"]) => history::store(app, &body)?,
         (&Method::POST, ["history", "remove"]) => history::remove(app, &body)?,
         (&Method::GET, ["search-history"]) => history::search_entries(app, site),
@@ -621,9 +648,32 @@ async fn handle(
             nh::logout(app)?;
             json!({"ok":true,"settings":settings(app)})
         }
+        (&Method::GET, ["admin", "jm", "status"]) => jm::status(app).await,
+        (&Method::GET, ["admin", "jm", "lines"]) => {
+            jm::lines(app, q(&query, "refresh") == "1").await
+        }
+        (&Method::POST, ["admin", "jm", "login"]) => {
+            jm::login(app, string(&body["username"]), string(&body["password"])).await?;
+            json!({"ok":true,"settings":settings(app)})
+        }
+        (&Method::POST, ["admin", "jm", "logout"]) => {
+            jm::logout(app)?;
+            json!({"ok":true,"settings":settings(app)})
+        }
+        (&Method::POST, ["admin", "jm", "settings"]) => {
+            jm::save_settings(app, &body)?;
+            json!({"ok":true,"settings":settings(app)})
+        }
+        (&Method::POST, ["admin", "jm", "tcping"]) => {
+            let mut result = jm::run_tcping_now(app).await;
+            result["settings"] = settings(app);
+            result
+        }
         (&Method::GET, ["list"]) => {
             if site == "nh" {
                 nh::list(app, query).await?
+            } else if site == "jm" {
+                jm::list(app, query).await?
             } else {
                 eh::list(app, site, query).await?
             }
@@ -638,6 +688,8 @@ async fn handle(
         (&Method::GET, ["gallery", gid, token]) => {
             if site == "nh" {
                 nh::gallery(app, gid, token).await?
+            } else if site == "jm" {
+                jm::gallery(app, gid, token).await?
             } else {
                 let mut data =
                     eh::gallery(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
@@ -660,6 +712,8 @@ async fn handle(
         (&Method::GET, ["page", gid, token, page]) => {
             if site == "nh" {
                 nh::page(app, gid, token, page).await?
+            } else if site == "jm" {
+                jm::page(app, gid, token, page).await?
             } else {
                 eh::page(
                     app,
@@ -676,6 +730,8 @@ async fn handle(
         (&Method::GET, ["favorite", gid, token]) => {
             if site == "nh" {
                 nh::favorite(app, gid, token, None).await?
+            } else if site == "jm" {
+                jm::favorite(app, gid, token, None).await?
             } else {
                 eh::favorite(app, site, gid, token, None).await?
             }
@@ -683,6 +739,8 @@ async fn handle(
         (&Method::POST, ["favorite", gid, token]) => {
             if site == "nh" {
                 nh::favorite(app, gid, token, Some(&body)).await?
+            } else if site == "jm" {
+                jm::favorite(app, gid, token, Some(&body)).await?
             } else {
                 eh::favorite(app, site, gid, token, Some(&body)).await?
             }
@@ -710,10 +768,11 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"sessions":{},"cookies":cookies(),"username":"",
-        "nh":{"apiKey":"","username":"","userId":null}});
+        "nh":{"apiKey":"","username":"","userId":null},
+        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     let mut defaults = cfg.clone();
     merge(&mut cfg, saved.clone());
-    for field in ["cookies", "nh", "remoteAccess", "downloads", "reader"] {
+    for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader"] {
         merge(&mut defaults[field], saved[field].clone());
         cfg[field] = defaults[field].take();
     }
@@ -756,6 +815,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         app.remote.lock().await.failure = Some(e.1);
     }
     let worker = tokio::spawn(downloads::worker(app.clone()));
+    let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
     let result = axum::serve(
         listener,
         router(&app, false, false).into_make_service_with_connect_info::<SocketAddr>(),
@@ -763,6 +823,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     .with_graceful_shutdown(shutdown)
     .await;
     worker.abort();
+    jm_keeper.abort();
     *app.remote.lock().await = Remote::default();
     Ok(result?)
 }

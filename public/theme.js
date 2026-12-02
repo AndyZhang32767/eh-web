@@ -5,6 +5,7 @@ const appearance = (() => {
     ['eh-classic', 'E-Hentai Classic', '经典浅色'],
     ['ex-classic', 'ExHentai Classic', '经典深色'],
     ['nh-classic', 'nhentai Classic', 'NH 经典'],
+    ['jm-classic', '18comic Classic', 'JM 经典'],
     ['modern-light', 'Modern Light', '现代浅色'],
     ['modern-dark', 'Modern Dark', '现代深色'],
     ['oled-black', 'OLED Black', '纯黑'],
@@ -35,12 +36,17 @@ const appearance = (() => {
   let saved = preference;
 
   function normalizeSite(site) {
-    return site === 'ex' || site === 'nh' ? site : 'eh';
+    return site === 'ex' || site === 'nh' || site === 'jm' ? site : 'eh';
   }
 
   function resolve(mode, site) {
     if (mode === 'system') return systemDark.matches ? 'modern-dark' : 'modern-light';
-    if (mode === 'site') return site === 'nh' ? 'nh-classic' : site === 'ex' ? 'ex-classic' : 'eh-classic';
+    if (mode === 'site') {
+      if (site === 'jm') return 'jm-classic';
+      if (site === 'nh') return 'nh-classic';
+      if (site === 'ex') return 'ex-classic';
+      return 'eh-classic';
+    }
     return mode;
   }
 
@@ -67,80 +73,215 @@ const appearance = (() => {
     apply(current);
   }
 
-  /* Same-document View Transition API circular reveal from trigger element center.
-   * Reference: gdutnic-duty-scheduling/web/theme.js & docs/motion.md.
+  /* Dual-layer snapshot overlay circular reveal (renders old & new UI simultaneously;
+   * releases old snapshot DOM and optional cache callback only after reveal completes).
    */
   let activeTransition = null;
-  let activeReveal = null;
+  let snapshotSeq = 0;
 
-  function stopTransition() {
-    activeTransition?.skipTransition();
-    activeReveal?.cancel();
+  function stopTransition(runComplete = true) {
+    if (!activeTransition) return;
+    const current = activeTransition;
+    activeTransition = null;
+    current.cleanup(runComplete);
   }
 
-  async function transitionTheme(originEl, updateFn) {
-    if (root.dataset.motion !== 'full' || !document.startViewTransition || document.hidden) {
-      updateFn();
-      return;
+  function sanitizeClone(origRoot, cloneRoot, seq) {
+    const origInputs = origRoot.querySelectorAll('input, textarea, select');
+    const cloneInputs = cloneRoot.querySelectorAll('input, textarea, select');
+    for (let i = 0; i < cloneInputs.length; i++) {
+      const orig = origInputs[i];
+      const clone = cloneInputs[i];
+      if (!orig || !clone) continue;
+      if (clone instanceof HTMLInputElement) {
+        if (clone.type === 'radio' || clone.type === 'checkbox') {
+          if (clone.type === 'radio' && clone.name) {
+            clone.name = `snap-${seq}-${clone.name}`;
+          }
+          clone.checked = orig.checked;
+          if (orig.checked) clone.setAttribute('checked', '');
+          else clone.removeAttribute('checked');
+        } else {
+          clone.value = orig.value;
+        }
+      } else if (clone instanceof HTMLTextAreaElement) {
+        clone.value = orig.value;
+      } else if (clone instanceof HTMLSelectElement && orig instanceof HTMLSelectElement) {
+        clone.selectedIndex = orig.selectedIndex;
+        clone.value = orig.value;
+      }
     }
-    stopTransition();
+    cloneRoot.removeAttribute('id');
+    cloneRoot.inert = false;
+    cloneRoot.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+    cloneRoot.querySelectorAll('[inert]').forEach((el) => { el.inert = false; });
+    cloneRoot.querySelectorAll('.m3-ripple-surface').forEach((el) => el.remove());
+  }
+
+  function buildTransitionSnapshot(oldTheme, oldSite) {
+    const vw = document.documentElement.clientWidth || innerWidth;
+    const vh = innerHeight;
+    const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+    const seq = ++snapshotSeq;
+
+    const overlay = document.createElement('div');
+    overlay.className = 'ui-transition-snapshot';
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.dataset.theme = oldTheme;
+    overlay.dataset.site = oldSite;
+    overlay.style.width = `${vw}px`;
+    overlay.style.height = `${vh}px`;
+
+    const topbar = document.getElementById('topbar');
+    const topbarVisible = Boolean(topbar && !topbar.hidden && !document.body.classList.contains('reading'));
+    const topbarHeight = topbarVisible ? Math.ceil(topbar.getBoundingClientRect().bottom) : 0;
+
+    const mainEl = document.getElementById('main');
+    if (mainEl) {
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'ui-transition-snapshot-body';
+      bodyWrap.style.setProperty('--snapshot-top', `${topbarHeight}px`);
+      bodyWrap.style.setProperty('--snapshot-scroll-y', `${-scrollY}px`);
+      const mainClone = mainEl.cloneNode(true);
+      sanitizeClone(mainEl, mainClone, seq);
+      bodyWrap.append(mainClone);
+      overlay.append(bodyWrap);
+    }
+
+    const layerScrollPairs = [];
+    const layerHost = document.getElementById('layerHost');
+    if (layerHost && layerHost.childElementCount > 0) {
+      const layerClone = layerHost.cloneNode(true);
+      sanitizeClone(layerHost, layerClone, seq);
+      const origScrollers = layerHost.querySelectorAll('.view-layer-scroll');
+      const cloneScrollers = layerClone.querySelectorAll('.view-layer-scroll');
+      for (let i = 0; i < cloneScrollers.length; i++) {
+        if (origScrollers[i]) {
+          layerScrollPairs.push([cloneScrollers[i], origScrollers[i].scrollTop, origScrollers[i].scrollLeft]);
+        }
+      }
+      overlay.append(layerClone);
+    }
+
+    if (topbarVisible) {
+      const topbarClone = topbar.cloneNode(true);
+      sanitizeClone(topbar, topbarClone, seq);
+      topbarClone.classList.add('ui-transition-snapshot-topbar');
+      overlay.append(topbarClone);
+    }
+
+    return { overlay, vw, vh, layerScrollPairs };
+  }
+
+  function transitionTheme(originEl, updateFn, onComplete) {
+    const finishImmediate = () => {
+      stopTransition(true);
+      updateFn();
+      onComplete?.();
+    };
+    if (root.dataset.motion !== 'full' || document.hidden) {
+      finishImmediate();
+      return Promise.resolve();
+    }
+
+    stopTransition(true);
+
+    const oldTheme = root.dataset.theme || 'modern-dark';
+    const oldSite = root.dataset.site || 'eh';
+    const { overlay, vw, vh, layerScrollPairs } = buildTransitionSnapshot(oldTheme, oldSite);
+
     const rect = originEl?.getBoundingClientRect?.();
     const x = rect
-      ? Math.max(0, Math.min(innerWidth, rect.left + rect.width / 2))
-      : innerWidth / 2;
+      ? Math.max(0, Math.min(vw, rect.left + rect.width / 2))
+      : vw / 2;
     const y = rect
-      ? Math.max(0, Math.min(innerHeight, rect.top + rect.height / 2))
-      : innerHeight / 2;
-    const radius = Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))) + 2;
+      ? Math.max(0, Math.min(vh, rect.top + rect.height / 2))
+      : vh / 2;
+    const radius = Math.ceil(Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y))) + 4;
 
-    root.style.setProperty('--theme-reveal-x', `${x}px`);
-    root.style.setProperty('--theme-reveal-y', `${y}px`);
-    root.setAttribute('data-theme-transition', '');
-    try {
-      const transition = document.startViewTransition(() => {
-        updateFn();
-      });
-      activeTransition = transition;
-      const finished = transition.finished.catch(() => {});
-      transition.updateCallbackDone.catch(() => {});
-      try {
-        await transition.ready;
-        if (root.dataset.motion !== 'full' || document.hidden) {
-          transition.skipTransition();
-        } else {
-          const profile = window.AppMotion?.profiles?.['effects-slow'];
-          activeReveal = root.animate([
-            { clipPath: `circle(0px at ${x}px ${y}px)` },
-            { clipPath: `circle(${radius}px at ${x}px ${y}px)` },
-          ], {
-            duration: Math.max(450, profile?.duration || 500),
-            easing: profile?.easing || 'cubic-bezier(.2,0,0,1)',
-            pseudoElement: '::view-transition-new(root)',
-            fill: 'forwards',
-          });
-          activeReveal.finished.catch(() => {});
-        }
-      } catch {
-        transition.skipTransition();
-      }
-      await finished;
-    } catch {
-      updateFn();
-    } finally {
-      activeReveal?.cancel();
-      activeReveal = null;
-      activeTransition = null;
-      root.removeAttribute('data-theme-transition');
-      root.style.removeProperty('--theme-reveal-x');
-      root.style.removeProperty('--theme-reveal-y');
+    overlay.style.setProperty('--reveal-x', `${x}px`);
+    overlay.style.setProperty('--reveal-y', `${y}px`);
+    overlay.style.setProperty('--reveal-r', '0px');
+    document.body.append(overlay);
+    for (const [el, top, left] of layerScrollPairs) {
+      el.scrollTop = top;
+      el.scrollLeft = left;
     }
+
+    // Apply live state update immediately so both old overlay and new UI render simultaneously
+    try {
+      updateFn();
+    } catch (err) {
+      overlay.remove();
+      onComplete?.();
+      throw err;
+    }
+
+    const profile = window.AppMotion?.profiles?.['effects-slow'];
+    const duration = Math.max(460, profile?.duration || 500);
+    const easing = profile?.easing || 'cubic-bezier(0.2, 0, 0, 1)';
+    const supportsCssProperty = typeof CSS?.registerProperty === 'function' && typeof overlay.animate === 'function';
+
+    return new Promise((resolve) => {
+      let cleaned = false;
+      let anim = null;
+      let rafStart = 0;
+      let rafStep = 0;
+
+      const cleanup = (runComplete = true) => {
+        if (cleaned) return;
+        cleaned = true;
+        if (rafStart) cancelAnimationFrame(rafStart);
+        if (rafStep) cancelAnimationFrame(rafStep);
+        try { anim?.cancel(); } catch { /* ignore */ }
+        overlay.remove();
+        if (activeTransition?.cleanup === cleanup) activeTransition = null;
+        if (runComplete) onComplete?.();
+        resolve();
+      };
+
+      activeTransition = { cleanup };
+
+      rafStart = requestAnimationFrame(() => {
+        rafStart = 0;
+        if (cleaned || root.dataset.motion !== 'full' || document.hidden) {
+          cleanup(true);
+          return;
+        }
+        if (supportsCssProperty) {
+          anim = overlay.animate(
+            [
+              { '--reveal-r': '0px' },
+              { '--reveal-r': `${radius}px` },
+            ],
+            { duration, easing, fill: 'forwards' },
+          );
+          anim.onfinish = () => cleanup(true);
+          anim.oncancel = () => cleanup(true);
+        } else {
+          const t0 = performance.now();
+          const tick = (nowTs) => {
+            if (cleaned) return;
+            const raw = Math.min(1, (nowTs - t0) / duration);
+            const eased = 1 - Math.pow(1 - raw, 3);
+            overlay.style.setProperty('--reveal-r', `${(eased * radius).toFixed(1)}px`);
+            if (raw < 1) {
+              rafStep = requestAnimationFrame(tick);
+            } else {
+              cleanup(true);
+            }
+          };
+          rafStep = requestAnimationFrame(tick);
+        }
+      });
+    });
   }
 
   new MutationObserver(() => {
-    if (root.dataset.motion !== 'full') stopTransition();
+    if (root.dataset.motion !== 'full') stopTransition(true);
   }).observe(root, { attributes: true, attributeFilter: ['data-motion'] });
-  window.addEventListener('resize', stopTransition);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTransition(); });
+  window.addEventListener('resize', () => stopTransition(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTransition(true); });
 
   // Run in the head before CSS paints. A signed-in response supplies the saved setting
   // and the local copy preserves the theme on the login screen.

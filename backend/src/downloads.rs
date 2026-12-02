@@ -143,10 +143,10 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(409, "请先在电脑端的「管理 → 下载设置」选择下载位置"));
     }
     let (gid, token) = (string(&body["gid"]), string(&body["token"]));
-    let valid = if site == "nh" {
-        nh::valid_gallery(gid, token)
-    } else {
-        matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token)
+    let valid = match site {
+        "nh" => nh::valid_gallery(gid, token),
+        "jm" => jm::valid_gallery(gid, token),
+        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token),
     };
     if !valid {
         return Err(error(400, "画廊编号无效"));
@@ -364,6 +364,8 @@ async fn fetch_page(
         let result = async {
             let info = if site == "nh" {
                 nh::page(app, gid, token, &page.to_string()).await?
+            } else if site == "jm" {
+                jm::page(app, gid, token, &page.to_string()).await?
             } else {
                 eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
             };
@@ -377,7 +379,11 @@ async fn fetch_page(
                 String::new()
             };
             phase = "图片节点";
-            let src = string(&info["src"]);
+            let src = if site == "jm" {
+                string(&info["rawUrl"])
+            } else {
+                string(&info["src"])
+            };
             if matches(r"(?i)(?:^|[/-])509\.(?:gif|png|jpe?g)(?:\?|$)", src) {
                 return Err(error(509, "站点图片配额不足"));
             }
@@ -388,7 +394,17 @@ async fn fetch_page(
                 .and_then(|v| v.to_str())
                 .unwrap_or_default();
             let folder = owned(root, name, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
-            images::stage(app, reply, width, &folder).await.map(Some)
+            let descramble = if site == "jm" {
+                let aid = info["jm"]["aid"].as_u64().unwrap_or(0);
+                let img = string(&info["jm"]["img"]);
+                let sid = info["jm"]["sid"].as_u64().unwrap_or(0);
+                jm::scramble_num(aid, img, sid)
+            } else {
+                0
+            };
+            images::stage_with_descramble(app, reply, width, descramble, &folder)
+                .await
+                .map(Some)
         }
         .await;
         match result {
@@ -447,6 +463,8 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     }
     let gallery = if site == "nh" {
         nh::gallery(app, gid, token).await?
+    } else if site == "jm" {
+        jm::gallery(app, gid, token).await?
     } else {
         eh::gallery(app, site, gid, token, 0).await?
     };

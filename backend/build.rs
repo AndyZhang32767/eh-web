@@ -17,4 +17,9 @@ fn watch(dir: &Path) {
 
 fn main() {
     watch(Path::new("../public"));
+    let jm_lib_dir = fs::canonicalize(Path::new("../libs/jm"))
+        .unwrap_or_else(|_| Path::new("../libs/jm").to_path_buf());
+    println!("cargo:rerun-if-changed={}", jm_lib_dir.join("jcon.lib").display());
+    println!("cargo:rustc-link-search=native={}", jm_lib_dir.display());
+    println!("cargo:rustc-link-lib=static=jcon");
 }

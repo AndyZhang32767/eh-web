@@ -4,7 +4,36 @@ use tokio::io::AsyncWriteExt;
 
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 
-fn convert(source: impl BufRead + Seek, width: u32, destination: impl Write) -> Result<()> {
+pub(super) fn descramble_image(picture: image::DynamicImage, num: u32) -> image::DynamicImage {
+    if num <= 1 || picture.height() < num {
+        return picture;
+    }
+    let src = picture.to_rgba8();
+    let (w, h) = (src.width(), src.height());
+    let mut dst = image::RgbaImage::new(w, h);
+    let over = h % num;
+    let move_h = h / num;
+    for i in 0..num {
+        let mut strip_h = move_h;
+        let y_src = h - move_h * (i + 1) - over;
+        let mut y_dst = move_h * i;
+        if i == 0 {
+            strip_h += over;
+        } else {
+            y_dst += over;
+        }
+        let strip = image::imageops::crop_imm(&src, 0, y_src, w, strip_h).to_image();
+        image::imageops::replace(&mut dst, &strip, 0, i64::from(y_dst));
+    }
+    image::DynamicImage::ImageRgba8(dst)
+}
+
+fn convert_with(
+    source: impl BufRead + Seek,
+    width: u32,
+    descramble: u32,
+    destination: impl Write,
+) -> Result<()> {
     use image::{GenericImageView, ImageDecoder};
     let image_error = |e: image::ImageError| error(502, e.to_string());
     let mut reader = image::ImageReader::new(source).with_guessed_format()?;
@@ -19,6 +48,7 @@ fn convert(source: impl BufRead + Seek, width: u32, destination: impl Write) -> 
     let orientation = decoder.orientation().map_err(image_error)?;
     let mut picture = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
     picture.apply_orientation(orientation);
+    picture = descramble_image(picture, descramble);
     let (w, h) = picture.dimensions();
     if width > 0 && w > width {
         let height =
@@ -37,6 +67,11 @@ fn convert(source: impl BufRead + Seek, width: u32, destination: impl Write) -> 
         .map_err(image_error)
 }
 
+#[cfg(test)]
+fn convert(source: impl BufRead + Seek, width: u32, destination: impl Write) -> Result<()> {
+    convert_with(source, width, 0, destination)
+}
+
 fn check(reply: &reqwest::Response) -> Result<()> {
     let status = reply.status();
     if !status.is_success() {
@@ -51,7 +86,12 @@ fn check(reply: &reqwest::Response) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn jpeg(app: &App, reply: reqwest::Response, width: u32) -> Result<Vec<u8>> {
+pub(super) async fn jpeg_with_descramble(
+    app: &App,
+    reply: reqwest::Response,
+    width: u32,
+    descramble: u32,
+) -> Result<Vec<u8>> {
     check(&reply)?;
     let permit = app
         .image_decoders
@@ -63,17 +103,18 @@ pub(super) async fn jpeg(app: &App, reply: reqwest::Response, width: u32) -> Res
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut output = Vec::new();
-        convert(Cursor::new(bytes), width, &mut output)?;
+        convert_with(Cursor::new(bytes), width, descramble, &mut output)?;
         Ok(output)
     })
     .await
     .map_err(|e| error(500, e.to_string()))?
 }
 
-pub(super) async fn stage(
+pub(super) async fn stage_with_descramble(
     app: &App,
     mut reply: reqwest::Response,
     width: u32,
+    descramble: u32,
     folder: &Path,
 ) -> Result<tempfile::NamedTempFile> {
     check(&reply)?;
@@ -102,7 +143,7 @@ pub(super) async fn stage(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         raw.rewind()?;
-        convert(BufReader::new(raw), width, out.as_file())?;
+        convert_with(BufReader::new(raw), width, descramble, out.as_file())?;
         out.as_file().sync_all()?;
         Ok(out)
     })
@@ -130,5 +171,29 @@ mod tests {
             assert_eq!(image.dimensions(), expected);
             assert_eq!(image.get_pixel(0, 0).0, [255; 3]);
         }
+    }
+
+    #[test]
+    fn descramble_restores_non_divisible_sliced_image() {
+        let (w, h, num) = (12u32, 103u32, 10u32);
+        let clean = RgbaImage::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, (y / 10) as u8, 255]));
+        // Scramble in reverse of descramble_image: dst slice i comes from clean's y_src.
+        let mut scrambled = RgbaImage::new(w, h);
+        let over = h % num;
+        let move_h = h / num;
+        for i in 0..num {
+            let mut strip_h = move_h;
+            let y_dst_when_scrambled = h - move_h * (i + 1) - over;
+            let mut y_clean = move_h * i;
+            if i == 0 {
+                strip_h += over;
+            } else {
+                y_clean += over;
+            }
+            let strip = image::imageops::crop_imm(&clean, 0, y_clean, w, strip_h).to_image();
+            image::imageops::replace(&mut scrambled, &strip, 0, i64::from(y_dst_when_scrambled));
+        }
+        let restored = descramble_image(image::DynamicImage::ImageRgba8(scrambled), num).into_rgba8();
+        assert_eq!(restored, clean);
     }
 }

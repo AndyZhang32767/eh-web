@@ -15,7 +15,7 @@ function appearanceSettingsPanel() {
   const status = h('p', { class: 'appearance-status muted', role: 'status' });
   const alternate = [
     ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
-    ['site', '跟随站点', 'EH / EX / NH 经典', ['eh-classic', 'ex-classic', 'nh-classic']],
+    ['site', '跟随站点', 'EH / EX / NH / JM 经典', ['eh-classic', 'ex-classic', 'nh-classic', 'jm-classic']],
   ];
   const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
   const choices = {};
@@ -31,7 +31,9 @@ function appearanceSettingsPanel() {
     radio.addEventListener('change', () => {
       if (!radio.checked) return;
       const revision = ++appearanceRevision;
-      void appearance.transitionTheme(radio.closest('label'), () => appearance.setPreference(id));
+      void appearance.transitionTheme(radio.closest('label'), () => appearance.setPreference(id), () => {
+        /* Release previous theme snapshot overlay after circular reveal finishes. */
+      });
       status.classList.remove('error');
       status.textContent = '正在保存主题…';
       appearanceWrite = appearanceWrite.then(async () => {
