@@ -903,6 +903,7 @@ pub(super) fn annotate_list(app: &App, data: &mut Value) {
 
 pub(super) async fn verify(
     app: &App,
+    job_id: &str,
     site: &str,
     gid: &str,
     token: &str,
@@ -911,24 +912,28 @@ pub(super) async fn verify(
     let norm_title = normalize_title(title);
     let matched = {
         let jobs = app.jobs.lock().unwrap();
-        jobs.iter()
-            .rev()
-            .find(|j| {
-                j["status"] == "completed"
-                    && j["site"] == site
-                    && j["gid"] == gid
-                    && (site == "jm" || token.is_empty() || j["token"] == token)
-            })
-            .or_else(|| {
-                if norm_title.is_empty() {
-                    return None;
-                }
-                jobs.iter().rev().find(|j| {
+        if !job_id.is_empty() {
+            jobs.iter().find(|j| j["id"] == job_id).cloned()
+        } else {
+            jobs.iter()
+                .rev()
+                .find(|j| {
                     j["status"] == "completed"
-                        && normalize_title(string(&j["title"])) == norm_title
+                        && j["site"] == site
+                        && j["gid"] == gid
+                        && (site == "jm" || token.is_empty() || j["token"] == token)
                 })
-            })
-            .cloned()
+                .or_else(|| {
+                    if norm_title.is_empty() {
+                        return None;
+                    }
+                    jobs.iter().rev().find(|j| {
+                        j["status"] == "completed"
+                            && normalize_title(string(&j["title"])) == norm_title
+                    })
+                })
+                .cloned()
+        }
     };
     let Some(job) = matched else {
         return Ok(json!({"status": "none"}));
@@ -998,6 +1003,100 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+fn list_local_chapters(album: &Path, job_id: &str) -> Vec<(String, String, u64, PathBuf)> {
+    let prefix = format!("{job_id}:");
+    let mut chapters = Vec::new();
+    let Ok(entries) = fs::read_dir(album) else {
+        return chapters;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(owner) = fs::read_to_string(path.join(OWNER)) else {
+            continue;
+        };
+        let Some(chapter_id) = owner.trim().strip_prefix(&prefix) else {
+            continue;
+        };
+        let count = fs::read_dir(&path)
+            .ok()
+            .map(|iter| {
+                iter.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_file())
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        chapters.push((chapter_id.to_owned(), name, count, path));
+    }
+    chapters.sort_by(|a, b| a.1.cmp(&b.1));
+    chapters
+}
+
+pub(super) async fn local_detail(app: &App, id: &str) -> Result<Value> {
+    let job = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == id)
+        .cloned()
+        .ok_or_else(|| error(404, "找不到下载任务"))?;
+    let root = string(&job["root"]).to_owned();
+    let folder = string(&job["folder"]).to_owned();
+    let job_id = id.to_owned();
+    let (available, flat_pages, chapters) = tokio::task::spawn_blocking(move || {
+        if root.is_empty() || folder.is_empty() {
+            return (false, 0u64, Vec::new());
+        }
+        let Ok(Some(album)) = owned(Path::new(&root), &folder, &job_id) else {
+            return (false, 0u64, Vec::new());
+        };
+        let chs = list_local_chapters(&album, &job_id);
+        if !chs.is_empty() {
+            let list: Vec<Value> = chs
+                .into_iter()
+                .map(|(cid, name, pages, _)| json!({"id": cid, "name": name, "pages": pages}))
+                .collect();
+            return (true, 0u64, list);
+        }
+        let count = fs::read_dir(&album)
+            .ok()
+            .map(|iter| {
+                iter.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_file())
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        (count > 0, count, Vec::new())
+    })
+    .await
+    .map_err(|_| error(500, "读取本地下载详情失败"))?;
+    let pages = if !chapters.is_empty() {
+        chapters[0]["pages"].as_u64().unwrap_or(0)
+    } else if flat_pages > 0 {
+        flat_pages
+    } else {
+        job["total"].as_u64().unwrap_or(0)
+    };
+    Ok(json!({
+        "id": job["id"],
+        "site": job["site"],
+        "gid": job["gid"],
+        "token": job["token"],
+        "title": job["title"],
+        "status": job["status"],
+        "available": available,
+        "pages": pages,
+        "chapters": chapters,
+    }))
+}
+
 pub(super) async fn local_page(
     app: &App,
     id: &str,
@@ -1035,6 +1134,15 @@ pub(super) async fn local_page(
                         target_dir = path;
                         break;
                     }
+                }
+            }
+        } else {
+            let primary_flat = album.join(format!("{page:08}.jpeg"));
+            let fallback_flat = album.join(format!("{page}.jpeg"));
+            if !primary_flat.is_file() && !fallback_flat.is_file() {
+                let chs = list_local_chapters(&album, &job_id);
+                if let Some((_, _, _, first_dir)) = chs.into_iter().next() {
+                    target_dir = first_dir;
                 }
             }
         }

@@ -141,6 +141,7 @@ struct StateData {
     tried_dictionary: std::sync::atomic::AtomicBool,
     updating_tags: tokio::sync::Mutex<()>,
     remote: tokio::sync::Mutex<Remote>,
+    version_warning: Mutex<Option<String>>,
     local_port: u16,
     desktop: bool,
 }
@@ -669,12 +670,16 @@ async fn handle(
         (&Method::GET, ["downloads", "verify"]) => {
             downloads::verify(
                 app,
+                q(&query, "id"),
                 site,
                 q(&query, "gid"),
                 q(&query, "token"),
                 q(&query, "title"),
             )
             .await?
+        }
+        (&Method::GET, ["downloads", "local", id, "detail"]) => {
+            downloads::local_detail(app, id).await?
         }
         (&Method::GET, ["downloads", "local", id, page]) => {
             return downloads::local_page(
@@ -853,6 +858,26 @@ async fn handle(
     Ok(res)
 }
 
+fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        let core = s.trim().trim_start_matches(['v', 'V']);
+        let core = core.split(['-', '+']).next().unwrap_or("");
+        core.split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let va = parse(a);
+    let vb = parse(b);
+    let len = va.len().max(vb.len());
+    for i in 0..len {
+        let ord = va.get(i).copied().unwrap_or(0).cmp(&vb.get(i).copied().unwrap_or(0));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
     host: &str,
@@ -905,16 +930,10 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         tried_dictionary: Default::default(),
         updating_tags: tokio::sync::Mutex::new(()),
         remote: tokio::sync::Mutex::new(Remote::default()),
+        version_warning: Mutex::new(None),
         local_port: address.port(),
         desktop,
     });
-    let remote_cfg = app.config()["remoteAccess"].clone();
-    ready(address);
-    if remote_cfg["enabled"] == true
-        && let Err(e) = apply_remote(&app, remote_cfg, false).await
-    {
-        app.remote.lock().await.failure = Some(e.1);
-    }
     let latest_path = app.dir.join("latest.json");
     let app_version = env!("CARGO_PKG_VERSION");
     let sha_scanner = if !latest_path.is_file() {
@@ -925,11 +944,21 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         )))
     } else {
         let prev = read(&latest_path, json!({})).unwrap_or_else(|_| json!({}));
-        if string(&prev["version"]) != app_version {
+        let prev_ver = string(&prev["version"]).trim().to_owned();
+        if prev_ver.is_empty() || compare_semver(&prev_ver, app_version) == std::cmp::Ordering::Less {
             let _ = save(&latest_path, &json!({"version": app_version, "updatedAt": now()}));
+        } else if compare_semver(&prev_ver, app_version) == std::cmp::Ordering::Greater {
+            *app.version_warning.lock().unwrap() = Some(prev_ver);
         }
         None
     };
+    let remote_cfg = app.config()["remoteAccess"].clone();
+    ready(address);
+    if remote_cfg["enabled"] == true
+        && let Err(e) = apply_remote(&app, remote_cfg, false).await
+    {
+        app.remote.lock().await.failure = Some(e.1);
+    }
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
     let result = axum::serve(
@@ -951,4 +980,19 @@ pub fn default_data() -> PathBuf {
     env::var_os("EH_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../data"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_semver;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn compares_semver_versions_numerically() {
+        assert_eq!(compare_semver("1.3.0", "1.3.0"), Ordering::Equal);
+        assert_eq!(compare_semver("1.2.1", "1.3.0"), Ordering::Less);
+        assert_eq!(compare_semver("1.10.0", "1.3.0"), Ordering::Greater);
+        assert_eq!(compare_semver("v2.0.0", "1.9.9"), Ordering::Greater);
+        assert_eq!(compare_semver("1.3.0-beta.1", "1.3.0"), Ordering::Equal);
+    }
 }

@@ -121,7 +121,9 @@ function viewDownloads() {
       clear.disabled = clearing || !jobs.some(canRemove);
       const next = JSON.stringify([jobs, settings.enabled]);
       if (next !== snapshot) {
-        contents.replaceChildren(jobs.length ? h('ul', { class: 'download-list' }, jobs.map((job) => renderJob(job, settings.enabled)))
+        contents.replaceChildren(jobs.length
+          ? h('div', { id: 'galleryResults', class: `grid download-grid${state.galleryLayout === 'list' ? ' as-list' : ''}` },
+            jobs.map((job) => renderJob(job, settings.enabled)))
           : h('p', { class: 'muted' }, '暂无下载任务。'));
         snapshot = next;
       }
@@ -157,23 +159,29 @@ function viewDownloads() {
   }
 
   function renderJob(job, enabled) {
-    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && ['resume', 'restart'].includes(name), onclick: (event) => change(job, name, event.currentTarget) }, label);
+    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && ['resume', 'restart'].includes(name), onclick: (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void change(job, name, event.currentTarget);
+    } }, label);
     const actions = ['queued', 'downloading'].includes(job.status) ? [action('pause', '暂停')]
       : ['paused', 'error'].includes(job.status) ? [action('resume', '继续下载'), action('restart', '重新下载')] : [];
     if (canRemove(job)) actions.push(action('remove', '删除记录'));
-    const source = SITE_SOURCE[job.site] || SITE_SOURCE.eh;
-    return h('li', { class: 'download-job' },
-      h('div', { class: 'history-info' },
-        h('a', { href: `#/g/${job.gid}/${job.token}`, onclick() {
-          state.site = job.site;
-          localStorage.setItem('site', state.site);
-          updateSiteButtons(serverDefaultSite);
-        } }, job.title),
-        h('span', { class: 'muted download-status' },
-          h('img', { class: 'site-source-icon', src: source.icon, width: 16, height: 16, alt: source.label, title: source.label }),
-          `${DOWNLOAD_STATUS[job.status]}${job.total ? ` · ${job.completed} / ${job.total} 页` : ''}`),
-        job.total ? h('progress', { max: job.total, value: job.completed, 'aria-label': '下载进度' }) : null,
-        job.error ? h('span', { class: 'error' }, job.error) : null), h('div', { class: 'tag-actions' }, actions));
+    const hasPreview = job.completed > 0 || job.status === 'completed';
+    const previewImg = hasPreview
+      ? h('img', { src: `/api/downloads/local/${encodeURIComponent(job.id)}/1`, alt: '', loading: 'lazy' })
+      : null;
+    const activeProgress = job.status !== 'completed' && job.total
+      ? h('progress', { class: 'download-card-progress', max: job.total, value: job.completed, 'aria-label': '下载进度' })
+      : null;
+    return h('article', { class: 'card download-card' },
+      h('a', { class: 'download-card-main', href: `#/local/${encodeURIComponent(job.id)}` },
+        h('div', { class: 'thumb' }, previewImg),
+        h('div', { class: 'body' },
+          h('div', { class: 'title', title: job.title }, job.title),
+          activeProgress,
+          job.error ? h('span', { class: 'error download-card-error' }, job.error) : null)),
+      actions.length ? h('div', { class: 'download-card-actions' }, actions) : null);
   }
 
   void refresh();

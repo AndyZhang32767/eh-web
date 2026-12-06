@@ -25,6 +25,7 @@ enum AppEvent {
     PickDownloadDirectory,
     OpenWebLogin(String),
     CancelWebLogin,
+    Exit,
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
@@ -101,6 +102,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let event = match request.body().as_str() {
                 "pick-download-directory" => AppEvent::PickDownloadDirectory,
                 "cancel-web-login" => AppEvent::CancelWebLogin,
+                "exit-app" => AppEvent::Exit,
                 message => {
                     let Some(proxy) = message.strip_prefix("open-web-login:") else { return };
                     AppEvent::OpenWebLogin(proxy.to_owned())
@@ -149,6 +151,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             _ => false,
         };
         let close_requested = main_close
+            || matches!(&event, Event::UserEvent(AppEvent::Exit))
             || matches!(&event, Event::UserEvent(AppEvent::Menu(event)) if event.id.0 == "exit");
         if failed || close_requested {
             drop(login.take());
@@ -221,6 +224,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     drop(login.take());
                     return;
                 }
+                AppEvent::Exit => return,
             };
             let action = match event.id.0.as_str() {
                 "home" => "location.hash = '#/list?type=home'",

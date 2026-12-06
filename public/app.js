@@ -930,7 +930,7 @@ function renderJmImage(image, segments) {
 
 // ---------- gallery view ----------
 
-const galleryRoute = /^#\/(?:g|read)\//;
+const galleryRoute = /^#\/(?:g|read|local|local-read)\//;
 let galleryOrigin = history.state?.ehGalleryOrigin;
 let returnScroll;
 
@@ -1188,6 +1188,143 @@ async function viewGallery(gid, token, params, opts = {}) {
   }
 }
 
+async function viewLocalGallery(jobId, opts = {}) {
+  setDrawer(false);
+  const currentHash = location.hash || `#/local/${encodeURIComponent(jobId)}`;
+  closeGalleryLayer(true);
+  const created = createViewLayer('gallery', Boolean(opts.noEnterAnim));
+  $layerHost.append(created.el);
+  galleryLayer = {
+    ...created,
+    site: 'local',
+    gid: jobId,
+    token: 'local',
+    hash: currentHash,
+    p: 0,
+    openedFromBase: Boolean(opts.fromBase && baseRoute),
+    updateProgress: null,
+  };
+  syncOverlayBodyState();
+
+  const version = ++galleryVersion;
+  const targetLayer = galleryLayer;
+  const contentEl = targetLayer.contentEl;
+  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/downloads';
+  const back = backIcon(backHash, '返回', (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (targetLayer.openedFromBase && baseRoute && history.length > 1) {
+      event.preventDefault();
+      history.back();
+    } else if (!baseRoute && galleryOrigin) {
+      returnScroll = galleryOrigin;
+    }
+  });
+  contentEl.replaceChildren(back, loading());
+
+  let detail;
+  try {
+    detail = await api(`/downloads/local/${encodeURIComponent(jobId)}/detail`, { withSite: false });
+  } catch (e) {
+    if (version === galleryVersion && galleryLayer === targetLayer) {
+      contentEl.replaceChildren(back, errorBox(e, () => viewLocalGallery(jobId, opts)));
+    }
+    return;
+  }
+  if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+
+  const chapters = Array.isArray(detail.chapters) ? detail.chapters : [];
+  const listChapters = chapters.length > 1;
+  const totalPages = Number(detail.pages) || 0;
+  const localReadHref = (page, chapter = '') =>
+    `#/local-read/${encodeURIComponent(jobId)}?page=${page}${chapter ? `&chapter=${encodeURIComponent(chapter)}` : ''}`;
+
+  let coverEl = null;
+  if (detail.available) {
+    coverEl = h('img', { class: 'cover', src: `/api/downloads/local/${encodeURIComponent(jobId)}/1`, alt: '首页预览' });
+    const syncCoverRatio = () => {
+      if (coverEl.naturalWidth > 0 && coverEl.naturalHeight > 0) {
+        coverEl.style.setProperty('--cover-ratio', String(coverEl.naturalWidth / coverEl.naturalHeight));
+      }
+    };
+    coverEl.addEventListener('load', syncCoverRatio);
+    if (coverEl.complete) syncCoverRatio();
+  }
+
+  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1', disabled: !detail.available }, '开始阅读');
+  const readLink = detail.available
+    ? h('a', { href: localReadHref(1, chapters[0]?.id || '') }, readBtn)
+    : readBtn;
+
+  const dlBtn = detail.gid && detail.token
+    ? downloadButton(detail.gid, detail.token, detail.title || '')
+    : null;
+  if (dlBtn && detail.site && detail.site !== currentSite()) {
+    const targetSite = detail.site;
+    const origClick = dlBtn.onclick;
+    dlBtn.addEventListener('click', () => {
+      if (currentSite() !== targetSite) {
+        state.site = targetSite;
+        localStorage.setItem('site', targetSite);
+        updateSiteButtons(serverDefaultSite);
+      }
+    }, true);
+    void origClick;
+  }
+
+  const chapterReadBtns = new Map();
+  let chaptersBar = null;
+  if (listChapters) {
+    chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' },
+      chapters.map((ch) => {
+        const chBtn = h('button', { type: 'button', class: 'primary', onclick: () => go(localReadHref(1, ch.id).slice(1)) }, '阅读');
+        chapterReadBtns.set(ch.id, chBtn);
+        return h('details', { name: 'jm-chapters', class: 'jm-chapter' },
+          h('summary', {}, `${ch.name} (${ch.pages} 页)`),
+          h('div', { class: 'jm-chapter-actions' }, chBtn));
+      }));
+  }
+
+  let thumbs = null;
+  if (!listChapters && detail.available && totalPages > 0) {
+    const chParam = chapters[0]?.id || '';
+    const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
+    thumbs = h('div', { class: 'thumbs' }, Array.from({ length: totalPages }, (_, idx) => {
+      const pageNum = idx + 1;
+      return h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
+        h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
+        h('span', {}, pageNum));
+    }));
+  }
+
+  contentEl.replaceChildren(back,
+    h('div', { class: 'gallery-head' },
+      coverEl,
+      h('div', { class: 'info' },
+        h('h1', {}, detail.title || '本地下载'),
+        h('div', { class: 'actions' },
+          listChapters ? null : readLink,
+          dlBtn))),
+    chaptersBar, thumbs);
+  targetLayer.scrollEl.focus({ preventScroll: true });
+
+  void api('/downloads/verify?' + new URLSearchParams({ id: jobId }), { withSite: false }).then((res) => {
+    if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+    if (res?.status === 'valid') {
+      if (!listChapters) {
+        readBtn.classList.add('has-btn-icon', 'is-local-ready');
+        readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '开始阅读');
+      } else {
+        for (const [, chBtn] of chapterReadBtns) {
+          chBtn.classList.add('has-btn-icon', 'is-local-ready');
+          chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
+        }
+      }
+    } else if (res?.status === 'invalid') {
+      dlBtn?.markInvalid?.(jobId);
+    }
+  }).catch(() => {});
+}
+
 async function openFavDialog(gid, token, btn) {
   let info;
   try { info = await api(`/favorite/${gid}/${token}`); } catch (e) { toast('获取收藏信息失败：' + e.message); return; }
@@ -1343,20 +1480,24 @@ async function viewReader(gid, token, params, opts = {}) {
   const site = currentSite();
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
-  const matchingGallery = Boolean(galleryLayer && galleryLayer.site === site && galleryLayer.gid === gid
-    && (galleryLayer.token === token || (site === 'jm' && opts.fromGallery)));
+  const isLocalRoute = Boolean(opts.isLocalRoute);
+  const localJobId = isLocalRoute ? gid : (params.get('local') || '');
+  const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
+  const matchingGallery = Boolean(galleryLayer && (isLocalRoute
+    ? galleryLayer.site === 'local' && galleryLayer.gid === gid
+    : galleryLayer.site === site && galleryLayer.gid === gid && (galleryLayer.token === token || (site === 'jm' && opts.fromGallery))));
   $layerHost.append(layerEl);
   readerLayer = {
     el: layerEl,
     scrollEl,
-    site,
+    site: isLocalRoute ? 'local' : site,
     gid,
     token,
     openedFromGallery: Boolean(opts.fromGallery && matchingGallery),
   };
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
-  const backHash = matchingGallery ? galleryLayer.hash : `#/g/${gid}/${token}`;
+  const backHash = matchingGallery ? galleryLayer.hash : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}`);
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (readerLayer?.openedFromGallery && history.length > 1) {
@@ -1367,7 +1508,22 @@ async function viewReader(gid, token, params, opts = {}) {
 
   let info, preferences;
   try {
-    [info, preferences] = await Promise.all([fetchDetailPage(gid, token, 0), api('/reader-settings', { withSite: false })]);
+    if (isLocalRoute) {
+      [info, preferences] = await Promise.all([
+        api(`/downloads/local/${encodeURIComponent(localJobId)}/detail`, { withSite: false }),
+        api('/reader-settings', { withSite: false }),
+      ]);
+      if (localChapterParam && Array.isArray(info.chapters)) {
+        const matchedCh = info.chapters.find((c) => String(c.id) === String(localChapterParam));
+        if (matchedCh) info.pages = matchedCh.pages;
+      }
+    } else {
+      const detailPromise = fetchDetailPage(gid, token, 0).catch((err) => {
+        if (localJobId) return api(`/downloads/local/${encodeURIComponent(localJobId)}/detail`, { withSite: false });
+        throw err;
+      });
+      [info, preferences] = await Promise.all([detailPromise, api('/reader-settings', { withSite: false })]);
+    }
   } catch (e) {
     if (version === readerVersion && readerLayer?.el === layerEl) {
       scrollEl.replaceChildren(backBtn, errorBox(e, () => viewReader(gid, token, params, opts)));
@@ -1375,7 +1531,9 @@ async function viewReader(gid, token, params, opts = {}) {
     return;
   }
   if (version !== readerVersion || readerLayer?.el !== layerEl) return;
-  const chapterToken = site === 'jm' ? info.activeChapter || token : token;
+  const chapterToken = isLocalRoute
+    ? (localChapterParam || info.chapters?.[0]?.id || info.token || '')
+    : (site === 'jm' ? info.activeChapter || token : token);
   const total = info.pages;
   if (!Number.isSafeInteger(total) || total < 1) {
     const error = new Error(site === 'jm' ? 'JM 暂未返回该章节的图片' : '没有可阅读的页面');
@@ -1385,9 +1543,11 @@ async function viewReader(gid, token, params, opts = {}) {
   const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
   const start = clampPage(params.get('page'));
   const saveProgress = (page) => {
-    saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
-    if (matchingGallery) {
-      galleryLayer?.updateProgress?.(chapterToken, page);
+    if (!isLocalRoute) {
+      saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+      if (matchingGallery) {
+        galleryLayer?.updateProgress?.(chapterToken, page);
+      }
     }
   };
   document.documentElement.style.setProperty('--reader-width', state.readerWidth + 'px');
@@ -1472,15 +1632,16 @@ async function viewReader(gid, token, params, opts = {}) {
     pump();
   };
 
-  const localJobId = params.get('local') || '';
   async function loadPage(n, nl, autoRetried = false) {
     const el = pages[n - 1];
     try {
-      const fromLocal = Boolean(localJobId && nl !== 'cloud');
+      const fromLocal = Boolean(localJobId && (isLocalRoute || nl !== 'cloud'));
       let data = null;
       let srcUrl = '';
       if (fromLocal) {
-        const localQs = site === 'jm' ? '?' + new URLSearchParams({ chapter: chapterToken }) : '';
+        const localQs = chapterToken && (isLocalRoute ? Boolean(info.chapters?.length) : site === 'jm')
+          ? '?' + new URLSearchParams({ chapter: chapterToken })
+          : '';
         srcUrl = `/api/downloads/local/${encodeURIComponent(localJobId)}/${n}${localQs}`;
       } else {
         const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
@@ -2290,6 +2451,32 @@ async function route(opts = {}) {
     return go('/list?type=home');
   }
 
+  if (parts[0] === 'local-read' && parts.length >= 2) {
+    if (!appAdmin) return go('/list?type=home');
+    setActiveNav(baseRoute?.navKey || 'downloads', false);
+    return viewReader(parts[1], params.get('chapter') || 'local', params, {
+      fromGallery: /^#\/local\//.test(opts.previousHash || ''),
+      noEnterAnim: noEnter,
+      isLocalRoute: true,
+    });
+  }
+
+  if (parts[0] === 'local' && parts.length >= 2) {
+    if (!appAdmin) return go('/list?type=home');
+    closeReaderLayer(false);
+    setActiveNav(baseRoute?.navKey || 'downloads', false);
+    if (document.activeElement === searchInput) searchInput.blur();
+    if (!opts.forceBase && galleryLayer && galleryLayer.site === 'local' && galleryLayer.gid === parts[1]) {
+      syncOverlayBodyState();
+      galleryLayer.scrollEl.focus({ preventScroll: true });
+      return;
+    }
+    return viewLocalGallery(parts[1], {
+      fromBase: !galleryRoute.test(opts.previousHash || ''),
+      noEnterAnim: noEnter,
+    });
+  }
+
   if (parts[0] === 'read' && parts.length >= 3) {
     setActiveNav(baseRoute?.navKey || '', false);
     return viewReader(parts[1], parts[2], params, {
@@ -2665,9 +2852,50 @@ window.addEventListener('hashchange', async (event) => {
   if (!revealedBase && scroll && location.hash === destination) window.scrollTo(0, scroll);
 });
 
+function showVersionWarning(lastVersion) {
+  return new Promise((resolve) => {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'panel m3-dialog version-warning-dialog';
+    dlg.setAttribute('aria-modal', 'true');
+
+    const title = h('h2', { class: 'm3-dialog-title' }, '版本兼容性警告');
+    const body = h('p', { class: 'm3-dialog-body' },
+      `该数据库曾通过 ${lastVersion} 版本的 Eh web 打开，强制继续可能会导致功能缺失或数据库错误，建议您下载最新版本`);
+    const exitBtn = h('button', { type: 'button', class: 'primary version-exit-btn' }, '退出软件');
+    const continueBtn = h('button', { type: 'button', class: 'version-continue-btn' }, '无视风险，继续访问');
+    const actions = h('div', { class: 'version-warning-actions' }, exitBtn, continueBtn);
+    dlg.append(title, body, actions);
+
+    dlg.addEventListener('cancel', (ev) => ev.preventDefault());
+    exitBtn.addEventListener('click', () => {
+      if (typeof window.ipc?.postMessage === 'function') {
+        window.ipc.postMessage('exit-app');
+      } else {
+        window.close();
+        body.textContent = '请关闭当前浏览器标签页或停止本地服务以退出软件。';
+        exitBtn.disabled = true;
+      }
+    });
+    continueBtn.addEventListener('click', async () => {
+      continueBtn.disabled = true;
+      try { await api('/session/version-ack', { method: 'POST', body: {}, withSite: false }); } catch { /* ignore */ }
+      if (dlg.open) dlg.close();
+      dlg.remove();
+      resolve();
+    });
+
+    document.body.append(dlg);
+    dlg.showModal();
+    exitBtn.focus();
+  });
+}
+
 (async function init() {
   try {
     const session = await api('/session', { withSite: false });
+    if (session.versionWarning) {
+      await showVersionWarning(session.versionWarning);
+    }
     if (!session.authed) return showGate();
     await openApp(session);
     route();
