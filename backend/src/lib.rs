@@ -121,6 +121,20 @@ fn merge(value: &mut Value, patch: Value) {
 fn cookies() -> Value {
     json!({"ipb_member_id":"","ipb_pass_hash":"","igneous":"","sk":""})
 }
+fn valid_language(s: &str) -> bool {
+    matches!(s, "zh-CN" | "zh-TW" | "en")
+}
+fn saved_language(cfg: &Value) -> &str {
+    let lang = string(&cfg["language"]);
+    if valid_language(lang) { lang } else { "zh-CN" }
+}
+fn valid_tag_source(s: &str) -> bool {
+    matches!(s, "ehpanda" | "ehtag")
+}
+fn saved_tag_source(cfg: &Value) -> &str {
+    let source = string(&cfg["tagSource"]);
+    if valid_tag_source(source) { source } else { "ehpanda" }
+}
 fn width(w: Option<u64>) -> Option<u32> {
     w.filter(|w| [0, 780, 1280, 1600, 2400].contains(w))
         .map(|w| w as u32)
@@ -141,6 +155,7 @@ struct StateData {
     tried_dictionary: std::sync::atomic::AtomicBool,
     updating_tags: tokio::sync::Mutex<()>,
     remote: tokio::sync::Mutex<Remote>,
+    version_warning: Mutex<Option<String>>,
     local_port: u16,
     desktop: bool,
 }
@@ -201,7 +216,7 @@ fn settings(app: &App) -> Value {
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"username":c["username"],"cookies":{
+    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"language":saved_language(&c),"tagSource":saved_tag_source(&c),"username":c["username"],"cookies":{
     "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
     "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
     "jm":{
@@ -454,6 +469,7 @@ async fn handle(
                     Some(_) => {
                         let config = app.config();
                         let theme = saved_theme(&config);
+                        let lang = saved_language(&config);
                         let site = match string(&config["defaultSite"]) {
                             "ex" => "ex",
                             "nh" => "nh",
@@ -462,7 +478,7 @@ async fn handle(
                         };
                         Body::from(html.replacen(
                             "<html lang=\"zh-CN\">",
-                            &format!("<html lang=\"zh-CN\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\">"),
+                            &format!("<html lang=\"{lang}\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\" data-saved-lang=\"{lang}\">"),
                             1,
                         ))
                     }
@@ -572,7 +588,7 @@ async fn handle(
     }
     let data = match (method, segments.as_slice()) {
         (&Method::GET, ["preferences"]) => {
-            json!({"theme":cfg["theme"],"defaultSite":cfg["defaultSite"]})
+            json!({"theme":saved_theme(&cfg),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)})
         }
         (&Method::GET, ["admin", "users"]) => users::list(&cfg),
         (&Method::POST, ["admin", "users"]) => users::create(app, &body).await?,
@@ -587,6 +603,18 @@ async fn handle(
                     return Err(error(400, "主题设置无效"));
                 }
                 patch["theme"] = theme.clone();
+            }
+            if let Some(language) = body.get("language") {
+                if !valid_language(string(language)) {
+                    return Err(error(400, "语言设置无效"));
+                }
+                patch["language"] = language.clone();
+            }
+            if let Some(tag_source) = body.get("tagSource") {
+                if !valid_tag_source(string(tag_source)) {
+                    return Err(error(400, "词库来源设置无效"));
+                }
+                patch["tagSource"] = tag_source.clone();
             }
             if let Some(proxy) = body.get("proxy") {
                 let proxy = string(proxy).trim();
@@ -666,6 +694,29 @@ async fn handle(
             value
         }
         (&Method::GET, ["downloads"]) => downloads::list(app),
+        (&Method::GET, ["downloads", "verify"]) => {
+            downloads::verify(
+                app,
+                q(&query, "id"),
+                site,
+                q(&query, "gid"),
+                q(&query, "token"),
+                q(&query, "title"),
+            )
+            .await?
+        }
+        (&Method::GET, ["downloads", "local", id, "detail"]) => {
+            downloads::local_detail(app, id).await?
+        }
+        (&Method::GET, ["downloads", "local", id, page]) => {
+            return downloads::local_page(
+                app,
+                id,
+                page.parse().unwrap_or(0),
+                q(&query, "chapter"),
+            )
+            .await;
+        }
         (&Method::POST, ["downloads"]) => {
             return Ok((
                 StatusCode::ACCEPTED,
@@ -731,7 +782,7 @@ async fn handle(
             result
         }
         (&Method::GET, ["list"]) => {
-            if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
+            let mut data = if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
                 users::favorites(app, id, site)?
             } else if user.is_some()
                 && matches!(site, "eh" | "ex")
@@ -744,7 +795,11 @@ async fn handle(
                 jm::list(app, query).await?
             } else {
                 eh::list(app, site, query).await?
+            };
+            if user.is_none() {
+                downloads::annotate_list(app, &mut data);
             }
+            data
         }
         (&Method::GET, ["random"]) => {
             if site == "nh" {
@@ -830,6 +885,26 @@ async fn handle(
     Ok(res)
 }
 
+fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        let core = s.trim().trim_start_matches(['v', 'V']);
+        let core = core.split(['-', '+']).next().unwrap_or("");
+        core.split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let va = parse(a);
+    let vb = parse(b);
+    let len = va.len().max(vb.len());
+    for i in 0..len {
+        let ord = va.get(i).copied().unwrap_or(0).cmp(&vb.get(i).copied().unwrap_or(0));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
     host: &str,
@@ -840,7 +915,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
 ) -> Result<()> {
     fs::create_dir_all(&data_dir)?;
     let saved = read(&data_dir.join("config.json"), json!({}))?;
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark",
+    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"sessions":{},"users":{},"cookies":cookies(),"username":"",
@@ -882,9 +957,28 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         tried_dictionary: Default::default(),
         updating_tags: tokio::sync::Mutex::new(()),
         remote: tokio::sync::Mutex::new(Remote::default()),
+        version_warning: Mutex::new(None),
         local_port: address.port(),
         desktop,
     });
+    let latest_path = app.dir.join("latest.json");
+    let app_version = env!("CARGO_PKG_VERSION");
+    let sha_scanner = if !latest_path.is_file() {
+        Some(tokio::spawn(downloads::scan_all_on_upgrade(
+            app.clone(),
+            latest_path,
+            app_version,
+        )))
+    } else {
+        let prev = read(&latest_path, json!({})).unwrap_or_else(|_| json!({}));
+        let prev_ver = string(&prev["version"]).trim().to_owned();
+        if prev_ver.is_empty() || compare_semver(&prev_ver, app_version) == std::cmp::Ordering::Less {
+            let _ = save(&latest_path, &json!({"version": app_version, "updatedAt": now()}));
+        } else if compare_semver(&prev_ver, app_version) == std::cmp::Ordering::Greater {
+            *app.version_warning.lock().unwrap() = Some(prev_ver);
+        }
+        None
+    };
     let remote_cfg = app.config()["remoteAccess"].clone();
     ready(address);
     if remote_cfg["enabled"] == true
@@ -902,6 +996,9 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     .await;
     worker.abort();
     jm_keeper.abort();
+    if let Some(task) = sha_scanner {
+        task.abort();
+    }
     *app.remote.lock().await = Remote::default();
     Ok(result?)
 }
@@ -910,4 +1007,19 @@ pub fn default_data() -> PathBuf {
     env::var_os("EH_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../data"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_semver;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn compares_semver_versions_numerically() {
+        assert_eq!(compare_semver("1.3.0", "1.3.0"), Ordering::Equal);
+        assert_eq!(compare_semver("1.2.1", "1.3.0"), Ordering::Less);
+        assert_eq!(compare_semver("1.10.0", "1.3.0"), Ordering::Greater);
+        assert_eq!(compare_semver("v2.0.0", "1.9.9"), Ordering::Greater);
+        assert_eq!(compare_semver("1.3.0-beta.1", "1.3.0"), Ordering::Equal);
+    }
 }

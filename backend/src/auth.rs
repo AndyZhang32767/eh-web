@@ -275,18 +275,26 @@ pub(super) async fn route(
 ) -> Result<Option<Response>> {
     let path = parts.uri.path().trim_end_matches('/');
     if parts.method == Method::GET && path == "/api/session" {
-        let mut res = response(json!({
+        let mut payload = json!({
             "setup": password_hash(&app.config(), None).is_empty(),
             "authed": current.is_some(),
             "desktopOnly": desktop_only,
             "admin": current.is_some_and(|s| s.user.is_none()),
-        }));
+        });
+        if let Some(warning) = app.version_warning.lock().unwrap().clone() {
+            payload["versionWarning"] = json!(warning);
+        }
+        let mut res = response(payload);
         res.headers_mut()
             .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         return Ok(Some(res));
     }
     if parts.method != Method::POST {
         return Ok(None);
+    }
+    if path == "/api/session/version-ack" {
+        *app.version_warning.lock().unwrap() = None;
+        return Ok(Some(response(json!({"ok":true}))));
     }
     if path == "/api/session/logout" {
         if let Some(session) = current {

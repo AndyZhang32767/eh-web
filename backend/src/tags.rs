@@ -70,7 +70,7 @@ pub(super) fn exact(key: &str) -> String {
 fn build(raw: &Value) -> Result<Dictionary> {
     let rows = raw["data"]
         .as_array()
-        .ok_or_else(|| error(400, "请导入 EhTagTranslation 的 db.text.json 文件"))?;
+        .ok_or_else(|| error(400, "请导入 EhPanda-Team 或 EhTagTranslation 的词库 JSON 文件"))?;
     let mut entries = Vec::new();
     let mut index = HashMap::new();
     let mut labels = HashMap::new();
@@ -90,8 +90,7 @@ fn build(raw: &Value) -> Result<Dictionary> {
         };
         for (name, value) in data {
             let translation = string(&value["name"]).trim();
-            if translation.is_empty()
-                || translation.encode_utf16().count() > 250
+            if translation.encode_utf16().count() > 250
                 || name.is_empty()
                 || name.encode_utf16().count() > 200
                 || name.contains([':', '"', '$', '\r', '\n'])
@@ -99,17 +98,20 @@ fn build(raw: &Value) -> Result<Dictionary> {
                 continue;
             }
             let key = format!("{ns}:{name}");
-            let aliases: &[&str] = match key.as_str() {
-                "language:chinese" => &["中文", "漢語", "华语", "華語"],
-                "language:japanese" => &["日文", "日語"],
-                "language:english" => &["英文", "英語"],
-                _ => &[],
-            };
-            let mut names = vec![normalize(translation)];
-            for alias in aliases {
-                let alias = normalize(alias);
-                if !names.contains(&alias) {
-                    names.push(alias)
+            let mut names = Vec::new();
+            if !translation.is_empty() {
+                let aliases: &[&str] = match key.as_str() {
+                    "language:chinese" => &["中文", "漢語", "华语", "華語"],
+                    "language:japanese" => &["日文", "日語"],
+                    "language:english" => &["英文", "英語"],
+                    _ => &[],
+                };
+                names.push(normalize(translation));
+                for alias in aliases {
+                    let alias = normalize(alias);
+                    if !names.contains(&alias) {
+                        names.push(alias)
+                    }
                 }
             }
             let entry = Entry {
@@ -147,8 +149,33 @@ pub(super) fn load(dir: &Path) -> Option<Arc<Dictionary>> {
         .and_then(|v| build(&v).ok())
         .map(Arc::new)
 }
-fn summary(db: Option<Arc<Dictionary>>) -> Value {
-    json!({"count":db.as_ref().map_or(0,|db|db.entries.len()),"revision":db.as_ref().and_then(|db|db.revision.as_deref())})
+fn summary(app: &App, db: Option<Arc<Dictionary>>) -> Value {
+    let cfg = app.config();
+    json!({
+        "count": db.as_ref().map_or(0, |db| db.entries.len()),
+        "revision": db.as_ref().and_then(|db| db.revision.as_deref()),
+        "source": saved_tag_source(&cfg),
+        "language": saved_language(&cfg),
+    })
+}
+fn download_urls(source: &str, language: &str) -> &'static [&'static str] {
+    match source {
+        "ehtag" => &[
+            "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json",
+            "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+        ],
+        _ => match language {
+            "zh-TW" => &[
+                "https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/zh-Hant.json",
+            ],
+            "en" => &[
+                "https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/en.json",
+            ],
+            _ => &[
+                "https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/zh-Hans.json",
+            ],
+        },
+    }
 }
 async fn write(app: &App, raw: Value) -> Result<Value> {
     let app = app.clone();
@@ -156,7 +183,7 @@ async fn write(app: &App, raw: Value) -> Result<Value> {
         let db = Arc::new(build(&raw)?);
         save(&app.dir.join("tags.json"), &raw)?;
         *app.dictionary.lock().unwrap() = Some(db.clone());
-        Ok(summary(Some(db)))
+        Ok(summary(&app, Some(db)))
     })
     .await
     .map_err(|e| error(500, e.to_string()))?
@@ -178,19 +205,18 @@ pub(super) async fn download(app: &App) -> Result<Value> {
 async fn download_locked(app: &App) -> Result<Value> {
     let config = app.config();
     let proxy = string(&config["proxy"]);
+    let source = saved_tag_source(&config);
+    let language = saved_language(&config);
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(8));
+        .timeout(std::time::Duration::from_secs(25));
     if !proxy.is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let client = builder.build()?;
-    for source in [
-        "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json",
-        "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
-    ] {
+    for url in download_urls(source, language) {
         let Ok(reply) = client
-            .get(source)
+            .get(*url)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -206,7 +232,7 @@ async fn download_locked(app: &App) -> Result<Value> {
     }
     Err(error(
         502,
-        "无法从 GitHub 下载词库，可手动导入 db.text.json",
+        "无法从 GitHub 下载词库，可手动导入词库 JSON",
     ))
 }
 pub(super) async fn available(app: &App) -> Option<Arc<Dictionary>> {
@@ -220,7 +246,7 @@ pub(super) async fn available(app: &App) -> Option<Arc<Dictionary>> {
     current(app)
 }
 pub(super) async fn status(app: &App) -> Value {
-    summary(available(app).await)
+    summary(app, available(app).await)
 }
 fn unique<'a>(db: &'a Dictionary, s: &str) -> Option<&'a str> {
     let normalized = normalize(s);
@@ -338,7 +364,45 @@ pub(super) fn resolve_local(app: &App, s: &str) -> String {
 }
 fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> {
     let key = format!("{}:{}", namespace(ns).unwrap_or(ns), normalize(name));
-    Some(&db.entries[*db.index.get(&key)?].translation)
+    let t = db.entries[*db.index.get(&key)?].translation.as_str();
+    (!t.is_empty()).then_some(t)
+}
+fn namespace_label(ns: &str, language: &str) -> Option<&'static str> {
+    match language {
+        "en" => None,
+        "zh-TW" => match ns {
+            "language" => Some("語言"),
+            "parody" => Some("原作"),
+            "character" => Some("角色"),
+            "group" => Some("社團"),
+            "artist" => Some("作者"),
+            "cosplayer" => Some("Coser"),
+            "female" => Some("女性"),
+            "male" => Some("男性"),
+            "mixed" => Some("混合"),
+            "other" => Some("其他"),
+            "reclass" => Some("重新分類"),
+            "location" => Some("地點"),
+            "tag" => Some("標籤"),
+            _ => None,
+        },
+        _ => match ns {
+            "language" => Some("语言"),
+            "parody" => Some("原作"),
+            "character" => Some("角色"),
+            "group" => Some("社团"),
+            "artist" => Some("作者"),
+            "cosplayer" => Some("Coser"),
+            "female" => Some("女性"),
+            "male" => Some("男性"),
+            "mixed" => Some("混合"),
+            "other" => Some("其他"),
+            "reclass" => Some("重新分类"),
+            "location" => Some("地点"),
+            "tag" => Some("标签"),
+            _ => None,
+        },
+    }
 }
 
 pub(super) fn search_labels(app: &App, query: &str) -> Value {
@@ -453,9 +517,16 @@ pub(super) fn history_labels(app: &App, query: &str) -> Value {
 }
 pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
     let Some(db) = current(app) else { return };
+    let cfg = app.config();
+    let lang = saved_language(&cfg);
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {
         let ns = string(&group["namespace"]).to_owned();
-        if let Some(label) = db.labels.get(&ns) {
+        if let Some(label) = db
+            .labels
+            .get(&ns)
+            .map(String::as_str)
+            .or_else(|| namespace_label(&ns, lang))
+        {
             group["translation"] = json!(label);
         }
         for tag in group["tags"].as_array_mut().into_iter().flatten() {
@@ -467,21 +538,14 @@ pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
 }
 pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
     let db = current(app);
+    let cfg = app.config();
+    let lang = saved_language(&cfg);
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {
         let ns = string(&group["namespace"]).to_owned();
-        let fallback = match ns.as_str() {
-            "language" => Some("语言"),
-            "parody" => Some("原作"),
-            "character" => Some("角色"),
-            "group" => Some("社团"),
-            "artist" => Some("作者"),
-            "tag" => Some("标签"),
-            _ => None,
-        };
         if let Some(label) = db
             .as_deref()
             .and_then(|db| db.labels.get(&ns).map(String::as_str))
-            .or(fallback)
+            .or_else(|| namespace_label(&ns, lang))
         {
             group["translation"] = json!(label);
         }
@@ -1002,5 +1066,37 @@ mod tests {
         );
         assert_eq!(from_jm_to_nh["query"], "女学生 纯爱");
         assert_eq!(from_jm_to_nh["dropped"], json!(["-人妻"]));
+    }
+
+    #[test]
+    fn selects_tag_source_urls_and_handles_english_index() {
+        assert_eq!(
+            download_urls("ehpanda", "zh-CN"),
+            &["https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/zh-Hans.json"]
+        );
+        assert_eq!(
+            download_urls("ehpanda", "zh-TW"),
+            &["https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/zh-Hant.json"]
+        );
+        assert_eq!(
+            download_urls("ehpanda", "en"),
+            &["https://github.com/EhPanda-Team/ehpanda-tag-database/releases/latest/download/en.json"]
+        );
+        assert_eq!(
+            download_urls("ehtag", "zh-TW"),
+            &[
+                "https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json",
+                "https://github.com/EhTagTranslation/Database/releases/latest/download/db.text.json",
+            ]
+        );
+
+        let en_db = build(&json!({
+            "data": [
+                {"namespace": "female", "data": {"schoolgirl": {"name": ""}}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(en_db.entries.len(), 1);
+        assert_eq!(translation(&en_db, "female", "schoolgirl"), None);
     }
 }

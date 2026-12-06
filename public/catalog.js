@@ -563,11 +563,12 @@ function viewAbout() {
   const links = [
     ['EH Web 项目仓库', 'https://github.com/AndyZhang32767/eh-web'],
     ['EhViewer_CN_SXJ', 'https://github.com/xiaojieonly/Ehviewer_CN_SXJ'],
+    ['EhPanda-Team', 'https://github.com/EhPanda-Team/ehpanda-tag-database'],
     ['EhTagTranslation', 'https://github.com/EhTagTranslation/Database'],
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.2.1'),
+    h('p', { class: 'muted' }, '版本 v1.3.0'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',
@@ -577,20 +578,41 @@ function viewAbout() {
 function dictionaryPanel(onChange) {
   const status = h('p', { class: 'muted', role: 'status' }, '正在检查词库…');
   const error = h('p', { class: 'error', role: 'alert' });
-  const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': '导入 db.text.json', hidden: true });
+  const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': '导入词库 JSON', hidden: true });
+  const sourceSelect = h('select', { id: 'tagSourceSelect', 'aria-label': '词库来源' },
+    h('option', { value: 'ehpanda' }, 'EhPanda-Team（自动匹配语言）'),
+    h('option', { value: 'ehtag' }, 'EhTagTranslation/Database'));
+  const sourceLink = h('a', { href: 'https://github.com/EhPanda-Team/ehpanda-tag-database', target: '_blank', rel: 'noopener noreferrer' }, 'EhPanda-Team 数据来源');
   const download = h('button', { type: 'button' }, '下载／更新词库');
   const upload = h('button', { type: 'button', onclick: () => file.click() }, '导入 JSON');
-  const display = ({ count, revision }) => {
-    status.textContent = count ? `已加载 ${count.toLocaleString('zh-CN')} 个标签${revision ? ` · ${revision.slice(0, 8)}` : ''}` : '尚未加载词库，可下载或导入 db.text.json。';
+  const syncSourceLink = (source) => {
+    const isEhTag = source === 'ehtag';
+    sourceSelect.value = isEhTag ? 'ehtag' : 'ehpanda';
+    sourceLink.href = isEhTag
+      ? 'https://github.com/EhTagTranslation/Database'
+      : 'https://github.com/EhPanda-Team/ehpanda-tag-database';
+    sourceLink.textContent = isEhTag ? 'EhTagTranslation 数据来源' : 'EhPanda-Team 数据来源';
+  };
+  const display = ({ count, revision, source }) => {
+    if (source) syncSourceLink(source);
+    status.textContent = count ? `已加载 ${count.toLocaleString('zh-CN')} 个标签${revision ? ` · ${revision.slice(0, 8)}` : ''}` : '尚未加载词库，可下载或导入词库 JSON。';
   };
   const update = async (request) => {
-    download.disabled = upload.disabled = true;
+    download.disabled = upload.disabled = sourceSelect.disabled = true;
     error.textContent = '';
     status.textContent = '正在更新词库…';
     try { display(await request()); onChange(); }
     catch (e) { status.textContent = ''; error.textContent = `词库更新失败：${e.message}`; }
-    finally { download.disabled = upload.disabled = false; file.value = ''; }
+    finally { download.disabled = upload.disabled = sourceSelect.disabled = false; file.value = ''; }
   };
+  sourceSelect.addEventListener('change', () => {
+    const next = sourceSelect.value;
+    syncSourceLink(next);
+    update(async () => {
+      await api('/admin/settings', { method: 'POST', body: { tagSource: next }, withSite: false });
+      return api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false });
+    });
+  });
   download.addEventListener('click', () => update(() => api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false })));
   file.addEventListener('change', () => {
     const selected = file.files[0];
@@ -600,10 +622,23 @@ function dictionaryPanel(onChange) {
       return api('/tags/dictionary/import', { method: 'POST', body: JSON.parse(await selected.text()), withSite: false });
     });
   });
+  const onSynced = (event) => {
+    if (!panel.isConnected) {
+      window.removeEventListener('eh:tag-dictionary-updated', onSynced);
+      return;
+    }
+    if (event.detail) {
+      error.textContent = '';
+      display(event.detail);
+      onChange();
+    }
+  };
+  window.addEventListener('eh:tag-dictionary-updated', onSynced);
   api('/tags/dictionary', { withSite: false }).then(display, (e) => { status.textContent = e.message; });
-  return h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '中文标签词库'), status, error,
-    h('div', { class: 'row tag-actions' }, download, upload, file,
-      h('a', { href: 'https://github.com/EhTagTranslation/Database', target: '_blank', rel: 'noopener noreferrer' }, 'EhTagTranslation 数据来源')));
+  const panel = h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '标签词库'), status, error,
+    h('div', { class: 'form' }, h('label', { for: 'tagSourceSelect' }, '词库来源', sourceSelect)),
+    h('div', { class: 'row tag-actions' }, download, upload, file, sourceLink));
+  return panel;
 }
 
 function myTagsPanel(hasAccount) {

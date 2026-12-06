@@ -13,15 +13,34 @@ const SITE_SOURCE = {
 function downloadButton(gid, token, title) {
   if (!appAdmin) return null;
   const site = currentSite();
-  return h('button', { type: 'button', onclick: async (event) => {
-    const button = event.currentTarget;
+  let invalidJobId = '';
+  const button = h('button', { type: 'button', onclick: async () => {
     button.disabled = true;
     try {
-      const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
-      toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
+      if (invalidJobId) {
+        let job;
+        try {
+          job = await api(`/downloads/${encodeURIComponent(invalidJobId)}`, { method: 'POST', body: { action: 'restart' }, withSite: false });
+        } catch {
+          job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title, overwrite: true }, withSite: false });
+        }
+        invalidJobId = '';
+        button.classList.remove('btn-download-invalid', 'has-btn-icon');
+        button.textContent = '下载';
+        toast(`已重新开始下载（覆盖原文件）：${DOWNLOAD_STATUS[job.status]}`);
+      } else {
+        const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+        toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
+      }
     } catch (e) { toast(e.message, 4500); }
     finally { button.disabled = false; }
   } }, '下载');
+  button.markInvalid = (jobId) => {
+    invalidJobId = jobId || '';
+    button.classList.add('btn-download-invalid', 'has-btn-icon');
+    button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+  };
+  return button;
 }
 
 function downloadSettingsPanel(onSave) {
@@ -73,19 +92,13 @@ function viewDownloads() {
   const version = routeVersion;
   const contents = h('div', {}, loading());
   const availability = h('p', { class: 'warning', hidden: true }, '下载功能已停用。');
-  const options = h('details', { class: 'download-options', hidden: true }, h('summary', {}, '下载设置'));
-  const message = h('p', { class: 'error', role: 'alert' });
-  const clear = h('button', { type: 'button', disabled: true, onclick: clearRecords }, '清除下载记录');
+  const message = h('p', { class: 'error', role: 'alert', hidden: true });
   const canRemove = (job) => ['completed', 'paused', 'error'].includes(job.status);
   const busy = new Set();
-  let clearing = false;
   let snapshot;
   let request = 0;
   let timer;
-  const panel = h('section', { class: 'panel feature-panel' },
-    h('div', { class: 'tag-actions' }, h('h1', {}, '下载'), clear),
-    options, availability, message, contents);
-  $main.replaceChildren(panel);
+  $main.replaceChildren(h('h1', { class: 'sr-only' }, '下载'), availability, message, contents);
 
   async function refresh() {
     if (version !== routeVersion) return;
@@ -94,35 +107,20 @@ function viewDownloads() {
     try {
       const [jobs, settings] = await Promise.all([api('/downloads', { withSite: false }), api('/admin/downloads', { withSite: false })]);
       if (version !== routeVersion || request !== serial) return;
-      if (settings.canManage && options.hidden) {
-        options.append(downloadSettingsPanel(refresh));
-        options.hidden = false;
-      }
       availability.hidden = settings.enabled;
-      clear.disabled = clearing || !jobs.some(canRemove);
       const next = JSON.stringify([jobs, settings.enabled]);
       if (next !== snapshot) {
-        contents.replaceChildren(jobs.length ? h('ul', { class: 'download-list' }, jobs.map((job) => renderJob(job, settings.enabled)))
+        contents.replaceChildren(jobs.length
+          ? h('div', { id: 'galleryResults', class: `grid download-grid${state.galleryLayout === 'list' ? ' as-list' : ''}` },
+            jobs.map((job) => renderJob(job, settings.enabled)))
           : h('p', { class: 'muted' }, '暂无下载任务。'));
         snapshot = next;
       }
     } catch (e) {
-      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); clear.disabled = true; snapshot = undefined; }
+      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); snapshot = undefined; }
     } finally {
       if (version === routeVersion && request === serial) timer = setTimeout(refresh, 1500);
     }
-  }
-
-  async function clearRecords() {
-    if (clearing || !await m3Confirm('清除已完成、已暂停和失败的下载记录？已下载的图片会保留。', { title: '清除下载记录', confirmText: '清除', danger: true })) return;
-    clearing = true;
-    clear.disabled = true;
-    message.textContent = '';
-    try {
-      const { removed } = await api('/downloads/clear', { method: 'POST', body: {}, withSite: false });
-      toast(`已清除 ${removed} 条下载记录`);
-    } catch (e) { message.textContent = e.message; }
-    finally { clearing = false; void refresh(); }
   }
 
   async function change(job, action, button) {
@@ -132,29 +130,36 @@ function viewDownloads() {
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';
+    message.hidden = true;
     try { await api(`/downloads/${job.id}`, { method: 'POST', body: { action }, withSite: false }); }
-    catch (e) { message.textContent = e.message; }
+    catch (e) { message.textContent = e.message; message.hidden = false; }
     finally { busy.delete(job.id); button.disabled = false; void refresh(); }
   }
 
   function renderJob(job, enabled) {
-    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && ['resume', 'restart'].includes(name), onclick: (event) => change(job, name, event.currentTarget) }, label);
+    const action = (name, label) => h('button', { type: 'button', disabled: !enabled && ['resume', 'restart'].includes(name), onclick: (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void change(job, name, event.currentTarget);
+    } }, label);
     const actions = ['queued', 'downloading'].includes(job.status) ? [action('pause', '暂停')]
       : ['paused', 'error'].includes(job.status) ? [action('resume', '继续下载'), action('restart', '重新下载')] : [];
     if (canRemove(job)) actions.push(action('remove', '删除记录'));
-    const source = SITE_SOURCE[job.site] || SITE_SOURCE.eh;
-    return h('li', { class: 'download-job' },
-      h('div', { class: 'history-info' },
-        h('a', { href: `#/g/${job.gid}/${job.token}`, onclick() {
-          state.site = job.site;
-          localStorage.setItem('site', state.site);
-          updateSiteButtons(serverDefaultSite);
-        } }, job.title),
-        h('span', { class: 'muted download-status' },
-          h('img', { class: 'site-source-icon', src: source.icon, width: 16, height: 16, alt: source.label, title: source.label }),
-          `${DOWNLOAD_STATUS[job.status]}${job.total ? ` · ${job.completed} / ${job.total} 页` : ''}`),
-        job.total ? h('progress', { max: job.total, value: job.completed, 'aria-label': '下载进度' }) : null,
-        job.error ? h('span', { class: 'error' }, job.error) : null), h('div', { class: 'tag-actions' }, actions));
+    const hasPreview = job.completed > 0 || job.status === 'completed';
+    const previewImg = hasPreview
+      ? h('img', { src: `/api/downloads/local/${encodeURIComponent(job.id)}/1`, alt: '', loading: 'lazy' })
+      : null;
+    const activeProgress = job.status !== 'completed' && job.total
+      ? h('progress', { class: 'download-card-progress', max: job.total, value: job.completed, 'aria-label': '下载进度' })
+      : null;
+    return h('article', { class: 'card download-card' },
+      h('a', { class: 'download-card-main', href: `#/local/${encodeURIComponent(job.id)}` },
+        h('div', { class: 'thumb' }, previewImg),
+        h('div', { class: 'body' },
+          h('div', { class: 'title', title: job.title }, job.title),
+          activeProgress,
+          job.error ? h('span', { class: 'error download-card-error' }, job.error) : null)),
+      actions.length ? h('div', { class: 'download-card-actions' }, actions) : null);
   }
 
   void refresh();
