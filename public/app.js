@@ -2557,6 +2557,8 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   const q = searchTokens.value().trim();
   if (q) saveSearchHistory(q);
   closeSearchSuggestions();
+  if (searchForm.contains(document.activeElement)) document.activeElement.blur();
+  window.syncEhSearchUi?.();
   const current = parseHash();
   const query = new URLSearchParams({ type: 'home' });
   if (q) query.set('search', q);
