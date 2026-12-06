@@ -1186,6 +1186,25 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
   margin-top: auto;
 }
 
+.card .meta .meta-lead,
+.card .meta .meta-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.meta-downloaded {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  display: inline-block;
+  background-color: currentColor;
+  -webkit-mask: url("icons/download.svg") center / contain no-repeat;
+  mask: url("icons/download.svg") center / contain no-repeat;
+  opacity: 0.9;
+}
+
 .badge {
   padding: 1px 6px;
   border-radius: 6px;
@@ -1289,11 +1308,16 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
   display: contents;
 }
 
-.as-list .card .meta .badge {
+.as-list .card .meta .badge,
+.as-list .card .meta .meta-lead {
   grid-column: 1;
   grid-row: 3;
   justify-self: start;
   margin-top: 2px;
+}
+
+.as-list .card .meta .meta-lead .badge {
+  margin-top: 0;
 }
 
 .as-list .card .meta .meta-summary {
@@ -1360,6 +1384,47 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
 .actions a { text-decoration: none; }
+
+button.has-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+button.primary.is-local-ready {
+  padding-inline: 22px;
+}
+
+button.btn-download-invalid {
+  background: #c62828;
+  border-color: #c62828;
+  color: #ffffff;
+}
+
+button.btn-download-invalid:not(:disabled):hover {
+  background: #b71c1c;
+  border-color: #b71c1c;
+  color: #ffffff;
+}
+
+.btn-icon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  display: inline-block;
+  background-color: currentColor;
+}
+
+.btn-icon.icon-download-done {
+  -webkit-mask: url("icons/download_done.svg") center / contain no-repeat;
+  mask: url("icons/download_done.svg") center / contain no-repeat;
+}
+
+.btn-icon.icon-error {
+  -webkit-mask: url("icons/error.svg") center / contain no-repeat;
+  mask: url("icons/error.svg") center / contain no-repeat;
+}
 
 /* Compact Gallery Tags (M3 Assist Chips) */
 .tags { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 14px 0; font-size: 12px; }

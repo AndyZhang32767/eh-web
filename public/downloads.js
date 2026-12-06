@@ -13,15 +13,34 @@ const SITE_SOURCE = {
 function downloadButton(gid, token, title) {
   if (!appAdmin) return null;
   const site = currentSite();
-  return h('button', { type: 'button', onclick: async (event) => {
-    const button = event.currentTarget;
+  let invalidJobId = '';
+  const button = h('button', { type: 'button', onclick: async () => {
     button.disabled = true;
     try {
-      const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
-      toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
+      if (invalidJobId) {
+        let job;
+        try {
+          job = await api(`/downloads/${encodeURIComponent(invalidJobId)}`, { method: 'POST', body: { action: 'restart' }, withSite: false });
+        } catch {
+          job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title, overwrite: true }, withSite: false });
+        }
+        invalidJobId = '';
+        button.classList.remove('btn-download-invalid', 'has-btn-icon');
+        button.textContent = '下载';
+        toast(`已重新开始下载（覆盖原文件）：${DOWNLOAD_STATUS[job.status]}`);
+      } else {
+        const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+        toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
+      }
     } catch (e) { toast(e.message, 4500); }
     finally { button.disabled = false; }
   } }, '下载');
+  button.markInvalid = (jobId) => {
+    invalidJobId = jobId || '';
+    button.classList.add('btn-download-invalid', 'has-btn-icon');
+    button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+  };
+  return button;
 }
 
 function downloadSettingsPanel(onSave) {

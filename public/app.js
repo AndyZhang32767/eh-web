@@ -544,14 +544,22 @@ function galleryCard(g) {
     : language
       ? h('span', { class: `badge lang-badge l-${language}` }, COUNTRY_LABELS[language] || language.toUpperCase())
       : null;
+  const dlIcon = g.downloaded
+    ? h('span', { class: 'meta-downloaded', title: '已下载', 'aria-label': '已下载' })
+    : null;
+  const isJm = currentSite() === 'jm';
+  const metaLead = isJm && dlIcon
+    ? h('span', { class: 'meta-lead' }, badge, dlIcon)
+    : badge;
+  const metaSummary = (!isJm && dlIcon) || summary
+    ? h('span', { class: 'meta-summary' }, !isJm ? dlIcon : null, summary || null)
+    : null;
   return h('a', { class: 'card', href: `#/g/${g.gid}/${g.token}` },
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
       title ? h('div', { class: 'title', title }, title) : null,
       uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null,
-      badge || summary ? h('div', { class: 'meta' },
-        badge,
-        summary ? h('span', { class: 'meta-summary' }, summary) : null) : null));
+      metaLead || metaSummary ? h('div', { class: 'meta' }, metaLead, metaSummary) : null));
 }
 
 let searchNavigation;
@@ -1059,13 +1067,22 @@ async function viewGallery(gid, token, params, opts = {}) {
   const chapters = isJm ? g.chapters || [] : [];
   const listChapters = chapters.length > 1;
   const chapterPages = new Map(historyList.map((entry) => [entry.token, entry.page]));
-  const readPath = (chapter, page) => `/read/${gid}/${chapter}?page=${page}`;
+  let localJobId = '';
+  let localChapters = null;
+  const readPath = (chapter, page) => {
+    const useLocal = localJobId && (!listChapters || !localChapters || localChapters[chapter]);
+    return `/read/${gid}/${chapter}?page=${page}${useLocal ? `&local=${encodeURIComponent(localJobId)}` : ''}`;
+  };
   let chaptersBar = null;
+  const chapterReadBtns = new Map();
   if (listChapters) {
-    const chapterRows = chapters.map((ch) => h('details', { name: 'jm-chapters', class: 'jm-chapter' },
-      h('summary', {}, ch.name),
-      h('div', { class: 'jm-chapter-actions' },
-        h('button', { type: 'button', class: 'primary', onclick: () => go(readPath(ch.id, chapterPages.get(ch.id) || 1)) }, '阅读'))));
+    const chapterRows = chapters.map((ch) => {
+      const chBtn = h('button', { type: 'button', class: 'primary', onclick: () => go(readPath(ch.id, chapterPages.get(ch.id) || 1)) }, '阅读');
+      chapterReadBtns.set(ch.id, chBtn);
+      return h('details', { name: 'jm-chapters', class: 'jm-chapter' },
+        h('summary', {}, ch.name),
+        h('div', { class: 'jm-chapter-actions' }, chBtn));
+    });
     chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
   }
 
@@ -1086,15 +1103,26 @@ async function viewGallery(gid, token, params, opts = {}) {
       h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
       h('p', {}, c.text))));
 
-  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' },
-    progress >= 1 ? `继续 ${progress}页` : '开始阅读');
-  const readLink = h('a', { href: `#/read/${gid}/${activeToken}?page=${progress >= 1 ? progress : 1}` }, readBtn);
+  let currentProgress = progress;
+  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' });
+  const renderReadBtn = (pageVal) => {
+    const label = pageVal >= 1 ? `继续 ${pageVal}页` : '开始阅读';
+    if (localJobId) {
+      readBtn.classList.add('has-btn-icon', 'is-local-ready');
+      readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), label);
+    } else {
+      readBtn.classList.remove('has-btn-icon', 'is-local-ready');
+      readBtn.textContent = label;
+    }
+  };
+  renderReadBtn(currentProgress);
+  const readLink = h('a', { href: '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1) }, readBtn);
   targetLayer.updateProgress = (chapter, page) => {
     chapterPages.set(chapter, page);
     if (chapter !== activeToken || listChapters) return;
-    const clamped = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
-    readBtn.textContent = `继续 ${clamped}页`;
-    readLink.setAttribute('href', `#/read/${gid}/${activeToken}?page=${clamped}`);
+    currentProgress = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
+    renderReadBtn(currentProgress);
+    readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress));
   };
 
   let coverEl = null;
@@ -1115,6 +1143,7 @@ async function viewGallery(gid, token, params, opts = {}) {
       ? `https://nhentai.net/g/${gid}/`
       : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
 
+  const dlBtn = downloadButton(gid, activeToken, g.title);
   contentEl.replaceChildren(back,
     h('div', { class: 'gallery-head' },
       coverEl,
@@ -1124,11 +1153,39 @@ async function viewGallery(gid, token, params, opts = {}) {
         kv,
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
-          downloadButton(gid, activeToken, g.title),
+          dlBtn,
           favBtn,
           h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
     chaptersBar, tags, thumbs, pager, comments);
   targetLayer.scrollEl.focus({ preventScroll: true });
+
+  if (appAdmin) {
+    const verifyQs = new URLSearchParams({ site, gid, token: activeToken, title: g.title || '' });
+    void api('/downloads/verify?' + verifyQs, { withSite: false }).then((res) => {
+      if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+      if (res?.status === 'valid' && res.jobId) {
+        localJobId = res.jobId;
+        localChapters = res.chapters || null;
+        if (!listChapters) {
+          renderReadBtn(currentProgress);
+          readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1));
+          thumbs?.querySelectorAll('a[href^="#/read/"]').forEach((a) => {
+            const href = a.getAttribute('href') || '';
+            if (!href.includes('local=')) a.setAttribute('href', `${href}&local=${encodeURIComponent(localJobId)}`);
+          });
+        } else {
+          for (const [chId, chBtn] of chapterReadBtns) {
+            if (!localChapters || localChapters[chId]) {
+              chBtn.classList.add('has-btn-icon', 'is-local-ready');
+              chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
+            }
+          }
+        }
+      } else if (res?.status === 'invalid' && res.jobId) {
+        dlBtn?.markInvalid?.(res.jobId);
+      }
+    }).catch(() => {});
+  }
 }
 
 async function openFavDialog(gid, token, btn) {
@@ -1415,27 +1472,40 @@ async function viewReader(gid, token, params, opts = {}) {
     pump();
   };
 
+  const localJobId = params.get('local') || '';
   async function loadPage(n, nl, autoRetried = false) {
     const el = pages[n - 1];
     try {
-      const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
-      if (version !== readerVersion) return;
-      const pageQuery = new URLSearchParams();
-      if (nl) pageQuery.set('nl', nl);
-      if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
-      const data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
-      if (version !== readerVersion) return;
+      const fromLocal = Boolean(localJobId && nl !== 'cloud');
+      let data = null;
+      let srcUrl = '';
+      if (fromLocal) {
+        const localQs = site === 'jm' ? '?' + new URLSearchParams({ chapter: chapterToken }) : '';
+        srcUrl = `/api/downloads/local/${encodeURIComponent(localJobId)}/${n}${localQs}`;
+      } else {
+        const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
+        if (version !== readerVersion) return;
+        const pageQuery = new URLSearchParams();
+        if (nl && nl !== 'cloud') pageQuery.set('nl', nl);
+        if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
+        data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
+        if (version !== readerVersion) return;
+        srcUrl = data.nativeSrc || img(data.src, preferences.resolution);
+      }
       await new Promise((resolve, reject) => {
         const im = h('img', { alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
-          const rendered = data.nativeSrc ? renderJmImage(im, data.segments) : im;
+          const rendered = data?.nativeSrc ? renderJmImage(im, data.segments) : im;
           el.replaceChildren(rendered, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
           status.set(n, 'done');
           resolve();
         };
-        im.onerror = () => reject(Object.assign(new Error('图片加载失败'), { nl: data.nl }));
-        im.src = data.nativeSrc || img(data.src, preferences.resolution);
+        im.onerror = () => reject(Object.assign(
+          new Error(fromLocal ? '本地缓存读取失败' : '图片加载失败'),
+          { nl: fromLocal ? 'cloud' : data?.nl },
+        ));
+        im.src = srcUrl;
       });
     } catch (e) {
       if (version !== readerVersion) return;

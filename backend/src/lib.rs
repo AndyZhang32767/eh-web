@@ -666,6 +666,25 @@ async fn handle(
             value
         }
         (&Method::GET, ["downloads"]) => downloads::list(app),
+        (&Method::GET, ["downloads", "verify"]) => {
+            downloads::verify(
+                app,
+                site,
+                q(&query, "gid"),
+                q(&query, "token"),
+                q(&query, "title"),
+            )
+            .await?
+        }
+        (&Method::GET, ["downloads", "local", id, page]) => {
+            return downloads::local_page(
+                app,
+                id,
+                page.parse().unwrap_or(0),
+                q(&query, "chapter"),
+            )
+            .await;
+        }
         (&Method::POST, ["downloads"]) => {
             return Ok((
                 StatusCode::ACCEPTED,
@@ -731,7 +750,7 @@ async fn handle(
             result
         }
         (&Method::GET, ["list"]) => {
-            if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
+            let mut data = if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
                 users::favorites(app, id, site)?
             } else if user.is_some()
                 && matches!(site, "eh" | "ex")
@@ -744,7 +763,11 @@ async fn handle(
                 jm::list(app, query).await?
             } else {
                 eh::list(app, site, query).await?
+            };
+            if user.is_none() {
+                downloads::annotate_list(app, &mut data);
             }
+            data
         }
         (&Method::GET, ["random"]) => {
             if site == "nh" {
@@ -892,6 +915,21 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     {
         app.remote.lock().await.failure = Some(e.1);
     }
+    let latest_path = app.dir.join("latest.json");
+    let app_version = env!("CARGO_PKG_VERSION");
+    let sha_scanner = if !latest_path.is_file() {
+        Some(tokio::spawn(downloads::scan_all_on_upgrade(
+            app.clone(),
+            latest_path,
+            app_version,
+        )))
+    } else {
+        let prev = read(&latest_path, json!({})).unwrap_or_else(|_| json!({}));
+        if string(&prev["version"]) != app_version {
+            let _ = save(&latest_path, &json!({"version": app_version, "updatedAt": now()}));
+        }
+        None
+    };
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
     let result = axum::serve(
@@ -902,6 +940,9 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     .await;
     worker.abort();
     jm_keeper.abort();
+    if let Some(task) = sha_scanner {
+        task.abort();
+    }
     *app.remote.lock().await = Remote::default();
     Ok(result?)
 }

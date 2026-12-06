@@ -1,6 +1,10 @@
 use super::*;
 use futures_util::{StreamExt, stream};
-use std::{io::Write, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    time::Duration,
+};
 use uuid::Uuid;
 
 const OWNER: &str = ".eh-web-download";
@@ -152,8 +156,9 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(400, "画廊编号无效"));
     }
     let jm_album = site == "jm";
+    let overwrite = body["overwrite"] == true;
     let row = edit(app, |jobs| {
-        if let Some(row) = jobs.iter().find(|j| {
+        if let Some(row) = jobs.iter_mut().find(|j| {
             j["site"] == site
                 && j["gid"] == gid
                 && if jm_album {
@@ -162,6 +167,16 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
                     j["token"] == token
                 }
         }) {
+            if overwrite && matches!(string(&row["status"]), "completed" | "paused" | "error") {
+                row["status"] = json!("queued");
+                row["error"] = Value::Null;
+                row["reset"] = json!(true);
+                row["sha256"] = Value::Null;
+                row["completed"] = json!(0);
+                if let Some(t) = body["title"].as_str().filter(|t| !t.is_empty()) {
+                    row["title"] = json!(t.chars().take(500).collect::<String>());
+                }
+            }
             return Ok(public(row));
         }
         let title = body["title"]
@@ -170,7 +185,7 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
             .unwrap_or_else(|| format!("画廊 {gid}"));
         let token = if jm_album { gid } else { token };
         let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"jmAlbum":jm_album,
-            "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false});
+            "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false,"sha256":null});
         let row = public(&job);
         jobs.push(job);
         Ok(row)
@@ -193,13 +208,18 @@ pub(super) fn change(app: &App, id: &str, action: &str) -> Result<Value> {
         match (action, string(&job["status"])) {
             ("pause", "queued") => job["status"] = json!("paused"),
             ("pause", "downloading") => job["status"] = json!("pausing"),
-            ("resume" | "restart", "paused" | "error") => {
+            ("resume", "paused" | "error") | ("restart", "paused" | "error" | "completed") => {
                 if !enabled {
                     return Err(error(409, "下载功能已停用"));
                 }
                 job["status"] = json!("queued");
                 job["error"] = Value::Null;
-                job["reset"] = json!(action == "restart" || job["reset"] == true);
+                let reset = action == "restart" || job["reset"] == true;
+                job["reset"] = json!(reset);
+                if reset {
+                    job["sha256"] = Value::Null;
+                    job["completed"] = json!(0);
+                }
             }
             _ => return Err(error(409, "当前任务状态无法执行此操作")),
         }
@@ -332,28 +352,45 @@ fn prepare(app: &App, job: &Value, root: &Path, title: &str, multi: bool) -> Res
         return Err(error(409, "同名下载文件夹过多"));
     }
     let folder = root.join(name);
-    let original = owned(root, name, id)?;
     if job["reset"] == true {
         if Uuid::parse_str(id).is_err() {
             return Err(error(409, "下载任务编号无效"));
         }
         let trash_name = format!(".eh-web-restart-{id}");
         let backup = owned(root, &trash_name, id)?;
-        if let Some(original) = &original
-            && backup.is_none()
-        {
-            fs::rename(original, root.join(&trash_name))?;
+        match owned(root, name, id) {
+            Ok(Some(original)) => {
+                if backup.is_none() {
+                    fs::rename(&original, root.join(&trash_name))?;
+                }
+                create_folder(&folder, id)?;
+            }
+            Ok(None) => {
+                create_folder(&folder, id)?;
+            }
+            Err(_) => {
+                if let Some(meta) = exists(&folder)? {
+                    if meta.is_dir() && canonical(&folder).ok().as_deref() == Some(folder.as_path()) {
+                        fs::remove_dir_all(&folder)?;
+                    } else if meta.is_file() {
+                        fs::remove_file(&folder)?;
+                    } else {
+                        return Err(error(409, "下载文件夹异常，无法覆盖"));
+                    }
+                }
+                create_folder(&folder, id)?;
+            }
         }
-        if original.is_none() || backup.is_none() {
-            create_folder(&folder, id)?;
-        }
-        patch(app, id, json!({"completed":0,"reset":false}))?;
+        patch(app, id, json!({"completed":0,"reset":false,"sha256":null}))?;
         if let Some(trash) = owned(root, &trash_name, id)? {
             fs::remove_dir_all(trash)?;
         }
-    } else if original.is_none() {
-        create_folder(&folder, id)?;
-        patch(app, id, json!({"completed":0}))?;
+    } else {
+        let original = owned(root, name, id)?;
+        if original.is_none() {
+            create_folder(&folder, id)?;
+            patch(app, id, json!({"completed":0,"sha256":null}))?;
+        }
     }
     Ok(folder)
 }
@@ -606,6 +643,13 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     } else {
         download_pages(app, job, folder, None, total, &gallery, false).await?;
     }
+    if active(app, id) {
+        let dir_for_hash = directory.clone();
+        let (digest, _) = tokio::task::spawn_blocking(move || compute_folder_sha256(&dir_for_hash))
+            .await
+            .map_err(|_| error(500, "计算下载校验值失败"))??;
+        patch(app, id, json!({"sha256": digest}))?;
+    }
     Ok(())
 }
 
@@ -741,6 +785,456 @@ async fn download_pages(
     }
     Ok(())
 }
+fn normalize_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn collect_downloaded_files(dir: &Path, prefix: &str, depth: u8, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let entries = fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_file() {
+            out.push((rel, path));
+        } else if meta.is_dir() && depth < 1 {
+            collect_downloaded_files(&path, &rel, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn compute_folder_sha256(folder: &Path) -> Result<(String, usize)> {
+    let mut files = Vec::new();
+    collect_downloaded_files(folder, "", 0, &mut files)?;
+    if files.is_empty() {
+        return Err(error(404, "下载目录中未找到已下载图片"));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    for (rel, path) in &files {
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(len.to_le_bytes());
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    Ok((hex::encode(hasher.finalize()), files.len()))
+}
+
+fn chapter_page_counts(folder: &Path, job_id: &str) -> HashMap<String, u64> {
+    let mut result = HashMap::new();
+    let prefix = format!("{job_id}:");
+    let Ok(entries) = fs::read_dir(folder) else {
+        return result;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(owner) = fs::read_to_string(path.join(OWNER)) else {
+            continue;
+        };
+        let Some(chapter_id) = owner.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            let count = sub_entries
+                .flatten()
+                .filter(|e| {
+                    !e.file_name().to_string_lossy().starts_with('.')
+                        && e.path().is_file()
+                })
+                .count() as u64;
+            if count > 0 {
+                result.insert(chapter_id.to_owned(), count);
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn annotate_list(app: &App, data: &mut Value) {
+    let titles: std::collections::HashSet<String> = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|j| j["status"] == "completed")
+        .map(|j| normalize_title(string(&j["title"])))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if titles.is_empty() {
+        return;
+    }
+    if let Some(galleries) = data["galleries"].as_array_mut() {
+        for g in galleries {
+            let hit = [string(&g["title"]), string(&g["titleJpn"])]
+                .into_iter()
+                .map(normalize_title)
+                .any(|t| !t.is_empty() && titles.contains(&t));
+            if hit {
+                g["downloaded"] = json!(true);
+            }
+        }
+    }
+}
+
+pub(super) async fn verify(
+    app: &App,
+    site: &str,
+    gid: &str,
+    token: &str,
+    title: &str,
+) -> Result<Value> {
+    let norm_title = normalize_title(title);
+    let matched = {
+        let jobs = app.jobs.lock().unwrap();
+        jobs.iter()
+            .rev()
+            .find(|j| {
+                j["status"] == "completed"
+                    && j["site"] == site
+                    && j["gid"] == gid
+                    && (site == "jm" || token.is_empty() || j["token"] == token)
+            })
+            .or_else(|| {
+                if norm_title.is_empty() {
+                    return None;
+                }
+                jobs.iter().rev().find(|j| {
+                    j["status"] == "completed"
+                        && normalize_title(string(&j["title"])) == norm_title
+                })
+            })
+            .cloned()
+    };
+    let Some(job) = matched else {
+        return Ok(json!({"status": "none"}));
+    };
+    let id = string(&job["id"]).to_owned();
+    let root = string(&job["root"]).to_owned();
+    let folder = string(&job["folder"]).to_owned();
+    let saved_sha = string(&job["sha256"]).to_owned();
+    let expected_total = job["total"].as_u64().unwrap_or(0);
+    let id_clone = id.clone();
+    let root_clone = root.clone();
+    let folder_clone = folder.clone();
+    let saved_clone = saved_sha.clone();
+    let check = tokio::task::spawn_blocking(move || -> (bool, Option<String>, HashMap<String, u64>) {
+        if root_clone.is_empty() || folder_clone.is_empty() {
+            return (false, None, HashMap::new());
+        }
+        let Ok(Some(dir)) = owned(Path::new(&root_clone), &folder_clone, &id_clone) else {
+            return (false, None, HashMap::new());
+        };
+        let Ok((actual_sha, file_count)) = compute_folder_sha256(&dir) else {
+            return (false, None, HashMap::new());
+        };
+        if saved_clone.is_empty() {
+            if expected_total == 0 || (file_count as u64) >= expected_total {
+                let chapters = chapter_page_counts(&dir, &id_clone);
+                (true, Some(actual_sha), chapters)
+            } else {
+                (false, None, HashMap::new())
+            }
+        } else if actual_sha == saved_clone {
+            let chapters = chapter_page_counts(&dir, &id_clone);
+            (true, None, chapters)
+        } else {
+            (false, None, HashMap::new())
+        }
+    })
+    .await
+    .map_err(|_| error(500, "校验下载文件失败"))?;
+    let (valid, backfill_sha, chapters) = check;
+    if let Some(sha) = backfill_sha {
+        let _ = patch(app, &id, json!({"sha256": sha}));
+    }
+    if valid {
+        Ok(json!({
+            "status": "valid",
+            "jobId": id,
+            "chapters": if chapters.is_empty() { Value::Null } else { json!(chapters) },
+        }))
+    } else {
+        Ok(json!({
+            "status": "invalid",
+            "jobId": id,
+        }))
+    }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+pub(super) async fn local_page(
+    app: &App,
+    id: &str,
+    page: u64,
+    chapter: &str,
+) -> Result<Response> {
+    if page == 0 {
+        return Err(error(400, "页码无效"));
+    }
+    let job = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == id)
+        .cloned()
+        .ok_or_else(|| error(404, "找不到下载任务"))?;
+    let root = string(&job["root"]).to_owned();
+    let folder = string(&job["folder"]).to_owned();
+    let job_id = id.to_owned();
+    let chapter = chapter.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let album = owned(Path::new(&root), &folder, &job_id)?
+            .ok_or_else(|| error(404, "本地下载目录不存在"))?;
+        let mut target_dir = album.clone();
+        if !chapter.is_empty() {
+            let expected_owner = format!("{job_id}:{chapter}");
+            if let Ok(entries) = fs::read_dir(&album) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && fs::read_to_string(path.join(OWNER)).ok().as_deref()
+                            == Some(expected_owner.as_str())
+                    {
+                        target_dir = path;
+                        break;
+                    }
+                }
+            }
+        }
+        let primary = target_dir.join(format!("{page:08}.jpeg"));
+        let file_path = if primary.is_file() {
+            primary
+        } else {
+            let fallback = target_dir.join(format!("{page}.jpeg"));
+            if fallback.is_file() {
+                fallback
+            } else {
+                return Err(error(404, format!("本地缺少第 {page} 页")));
+            }
+        };
+        Ok(fs::read(file_path)?)
+    })
+    .await
+    .map_err(|_| error(500, "读取本地缓存失败"))??;
+    let mime = sniff_image_mime(&bytes);
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+fn count_folder_pages(folder: &Path) -> usize {
+    let mut files = Vec::new();
+    if collect_downloaded_files(folder, "", 0, &mut files).is_ok() {
+        files.len()
+    } else {
+        0
+    }
+}
+
+fn scan_and_backfill_sha256(
+    jobs: &mut Vec<Value>,
+    download_dir: &str,
+) -> bool {
+    let mut changed = false;
+    let mut known_folders = std::collections::HashSet::new();
+
+    for job in jobs.iter_mut() {
+        if job["status"] != "completed" {
+            continue;
+        }
+        let id = string(&job["id"]).to_owned();
+        let root_str = string(&job["root"]).to_owned();
+        let folder_name = string(&job["folder"]).to_owned();
+        if root_str.is_empty() || folder_name.is_empty() {
+            continue;
+        }
+        let root = Path::new(&root_str);
+        if let Ok(Some(dir)) = owned(root, &folder_name, &id) {
+            known_folders.insert(dir.clone());
+            if let Ok((digest, count)) = compute_folder_sha256(&dir) {
+                if string(&job["sha256"]) != digest {
+                    job["sha256"] = json!(digest);
+                    changed = true;
+                }
+                if job["total"].as_u64().unwrap_or(0) == 0 && count > 0 {
+                    job["total"] = json!(count as u64);
+                    job["completed"] = json!(count as u64);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !download_dir.is_empty() {
+        let root = Path::new(download_dir);
+        if let Ok(canonical_root) = canonical(root)
+            && canonical_root.is_dir()
+            && let Ok(entries) = fs::read_dir(&canonical_root)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                let Ok(canon_dir) = canonical(&path) else {
+                    continue;
+                };
+                if known_folders.contains(&canon_dir) {
+                    continue;
+                }
+                let marker = canon_dir.join(OWNER);
+                if let Ok(owner_id) = fs::read_to_string(&marker) {
+                    let owner_id = owner_id.trim();
+                    if let Some(job) = jobs.iter_mut().find(|j| string(&j["id"]) == owner_id) {
+                        if let Ok((digest, count)) = compute_folder_sha256(&canon_dir) {
+                            if string(&job["sha256"]) != digest {
+                                job["sha256"] = json!(digest);
+                                changed = true;
+                            }
+                            if string(&job["root"]).is_empty() {
+                                job["root"] = json!(canonical_root.to_string_lossy().into_owned());
+                                changed = true;
+                            }
+                            if string(&job["folder"]).is_empty() {
+                                job["folder"] = json!(name);
+                                changed = true;
+                            }
+                            if job["status"] == "completed" && job["total"].as_u64().unwrap_or(0) == 0 && count > 0 {
+                                job["total"] = json!(count as u64);
+                                job["completed"] = json!(count as u64);
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Ok((digest, count)) = compute_folder_sha256(&canon_dir)
+                    && count > 0
+                {
+                    let new_id = Uuid::new_v4().to_string();
+                    if fs::write(&marker, new_id.as_bytes()).is_ok() {
+                        let page_count = count_folder_pages(&canon_dir) as u64;
+                        jobs.push(json!({
+                            "id": new_id,
+                            "site": "eh",
+                            "gid": "",
+                            "token": "",
+                            "root": canonical_root.to_string_lossy().into_owned(),
+                            "title": name,
+                            "jmAlbum": false,
+                            "folder": name,
+                            "total": page_count,
+                            "completed": page_count,
+                            "status": "completed",
+                            "error": null,
+                            "reset": false,
+                            "sha256": digest,
+                        }));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+pub(super) async fn scan_all_on_upgrade(app: App, latest_path: PathBuf, version: &'static str) {
+    let download_dir = string(&app.config()["downloadDirectory"]).to_owned();
+    let snapshot = app.jobs.lock().unwrap().clone();
+    let scanned = tokio::task::spawn_blocking(move || {
+        let mut jobs = snapshot;
+        let changed = scan_and_backfill_sha256(&mut jobs, &download_dir);
+        (jobs, changed)
+    })
+    .await;
+    if let Ok((updated_jobs, changed)) = scanned {
+        if changed {
+            let mut by_id: HashMap<String, Value> = HashMap::new();
+            let mut newly_discovered = Vec::new();
+            for j in updated_jobs {
+                let id = string(&j["id"]).to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                by_id.insert(id, j);
+            }
+            let _ = edit(&app, |jobs| {
+                for job in jobs.iter_mut() {
+                    let id = string(&job["id"]).to_owned();
+                    if let Some(updated) = by_id.remove(&id) {
+                        if job["status"] == "completed" && !string(&updated["sha256"]).is_empty() {
+                            job["sha256"] = updated["sha256"].clone();
+                        }
+                        if job["total"].as_u64().unwrap_or(0) == 0 && updated["total"].as_u64().unwrap_or(0) > 0 {
+                            job["total"] = updated["total"].clone();
+                            job["completed"] = updated["completed"].clone();
+                        }
+                    }
+                }
+                for (_, extra) in by_id {
+                    if extra["status"] == "completed" && !string(&extra["sha256"]).is_empty() {
+                        newly_discovered.push(extra);
+                    }
+                }
+                jobs.extend(newly_discovered);
+                Ok(())
+            });
+        }
+        let _ = save(&latest_path, &json!({"version": version, "updatedAt": now()}));
+    }
+}
+
 pub(super) async fn worker(app: App) {
     loop {
         let enabled = app.config()["downloads"]["enabled"] == true;
@@ -826,5 +1320,58 @@ mod tests {
         ] {
             assert_eq!(chapter_folder_name(album, &chapter, &mut used), expected);
         }
+    }
+
+    #[test]
+    fn computes_deterministic_sha256_and_detects_tampering() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(OWNER), "job-1").unwrap();
+        fs::write(temp.path().join("00000001.jpeg"), b"page-one-bytes").unwrap();
+        fs::write(temp.path().join("00000002.jpeg"), b"page-two-bytes").unwrap();
+        let (hash1, count1) = compute_folder_sha256(temp.path()).unwrap();
+        assert_eq!(count1, 2);
+        assert_eq!(hash1.len(), 64);
+        let (hash2, _) = compute_folder_sha256(temp.path()).unwrap();
+        assert_eq!(hash1, hash2);
+
+        fs::write(temp.path().join("00000002.jpeg"), b"tampered-bytes").unwrap();
+        let (hash3, _) = compute_folder_sha256(temp.path()).unwrap();
+        assert_ne!(hash1, hash3);
+    }
+
+    #[test]
+    fn scans_download_root_and_updates_all_sha256_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let existing_dir = root.path().join("Existing Book");
+        fs::create_dir(&existing_dir).unwrap();
+        fs::write(existing_dir.join(OWNER), "job-existing").unwrap();
+        fs::write(existing_dir.join("00000001.jpeg"), b"img-a").unwrap();
+
+        let orphan_dir = root.path().join("Orphan Book");
+        fs::create_dir(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("00000001.jpeg"), b"img-b").unwrap();
+
+        let canon_root = canonical(root.path()).unwrap();
+        let mut jobs = vec![json!({
+            "id": "job-existing",
+            "site": "eh",
+            "gid": "1",
+            "token": "0123456789",
+            "root": canon_root.to_string_lossy().into_owned(),
+            "title": "Existing Book",
+            "folder": "Existing Book",
+            "total": 1,
+            "completed": 1,
+            "status": "completed",
+            "error": null,
+            "reset": false
+        })];
+
+        let changed = scan_and_backfill_sha256(&mut jobs, &canon_root.to_string_lossy());
+        assert!(changed);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(string(&jobs[0]["sha256"]).len(), 64);
+        assert_eq!(string(&jobs[1]["title"]), "Orphan Book");
+        assert_eq!(string(&jobs[1]["sha256"]).len(), 64);
     }
 }
