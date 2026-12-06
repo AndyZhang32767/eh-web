@@ -92,19 +92,13 @@ function viewDownloads() {
   const version = routeVersion;
   const contents = h('div', {}, loading());
   const availability = h('p', { class: 'warning', hidden: true }, '下载功能已停用。');
-  const options = h('details', { class: 'download-options', hidden: true }, h('summary', {}, '下载设置'));
-  const message = h('p', { class: 'error', role: 'alert' });
-  const clear = h('button', { type: 'button', disabled: true, onclick: clearRecords }, '清除下载记录');
+  const message = h('p', { class: 'error', role: 'alert', hidden: true });
   const canRemove = (job) => ['completed', 'paused', 'error'].includes(job.status);
   const busy = new Set();
-  let clearing = false;
   let snapshot;
   let request = 0;
   let timer;
-  const panel = h('section', { class: 'panel feature-panel' },
-    h('div', { class: 'tag-actions' }, h('h1', {}, '下载'), clear),
-    options, availability, message, contents);
-  $main.replaceChildren(panel);
+  $main.replaceChildren(h('h1', { class: 'sr-only' }, '下载'), availability, message, contents);
 
   async function refresh() {
     if (version !== routeVersion) return;
@@ -113,12 +107,7 @@ function viewDownloads() {
     try {
       const [jobs, settings] = await Promise.all([api('/downloads', { withSite: false }), api('/admin/downloads', { withSite: false })]);
       if (version !== routeVersion || request !== serial) return;
-      if (settings.canManage && options.hidden) {
-        options.append(downloadSettingsPanel(refresh));
-        options.hidden = false;
-      }
       availability.hidden = settings.enabled;
-      clear.disabled = clearing || !jobs.some(canRemove);
       const next = JSON.stringify([jobs, settings.enabled]);
       if (next !== snapshot) {
         contents.replaceChildren(jobs.length
@@ -128,22 +117,10 @@ function viewDownloads() {
         snapshot = next;
       }
     } catch (e) {
-      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); clear.disabled = true; snapshot = undefined; }
+      if (version === routeVersion && request === serial) { contents.replaceChildren(errorBox(e)); snapshot = undefined; }
     } finally {
       if (version === routeVersion && request === serial) timer = setTimeout(refresh, 1500);
     }
-  }
-
-  async function clearRecords() {
-    if (clearing || !await m3Confirm('清除已完成、已暂停和失败的下载记录？已下载的图片会保留。', { title: '清除下载记录', confirmText: '清除', danger: true })) return;
-    clearing = true;
-    clear.disabled = true;
-    message.textContent = '';
-    try {
-      const { removed } = await api('/downloads/clear', { method: 'POST', body: {}, withSite: false });
-      toast(`已清除 ${removed} 条下载记录`);
-    } catch (e) { message.textContent = e.message; }
-    finally { clearing = false; void refresh(); }
   }
 
   async function change(job, action, button) {
@@ -153,8 +130,9 @@ function viewDownloads() {
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';
+    message.hidden = true;
     try { await api(`/downloads/${job.id}`, { method: 'POST', body: { action }, withSite: false }); }
-    catch (e) { message.textContent = e.message; }
+    catch (e) { message.textContent = e.message; message.hidden = false; }
     finally { busy.delete(job.id); button.disabled = false; void refresh(); }
   }
 

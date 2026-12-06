@@ -1144,7 +1144,8 @@ async function viewGallery(gid, token, params, opts = {}) {
       : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
 
   const dlBtn = downloadButton(gid, activeToken, g.title);
-  contentEl.replaceChildren(back,
+  contentEl.replaceChildren(...[
+    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
@@ -1156,7 +1157,12 @@ async function viewGallery(gid, token, params, opts = {}) {
           dlBtn,
           favBtn,
           h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
-    chaptersBar, tags, thumbs, pager, comments);
+    chaptersBar,
+    tags,
+    thumbs,
+    pager,
+    comments,
+  ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
   if (appAdmin) {
@@ -1296,7 +1302,8 @@ async function viewLocalGallery(jobId, opts = {}) {
     }));
   }
 
-  contentEl.replaceChildren(back,
+  contentEl.replaceChildren(...[
+    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
@@ -1304,7 +1311,9 @@ async function viewLocalGallery(jobId, opts = {}) {
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
           dlBtn))),
-    chaptersBar, thumbs);
+    chaptersBar,
+    thumbs,
+  ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
   void api('/downloads/verify?' + new URLSearchParams({ id: jobId }), { withSite: false }).then((res) => {
