@@ -5,15 +5,16 @@
 <h1 align="center">EH Web</h1>
 
 <p align="center">
-  <a href="README.md"><img alt="简体中文" src="https://img.shields.io/badge/ZH--CN-555555?style=for-the-badge"></a>
-  <a href="README.zh-TW.md"><img alt="繁體中文" src="https://img.shields.io/badge/ZH--TW-555555?style=for-the-badge"></a>
-  <img alt="English (US) · Current version" src="https://img.shields.io/badge/EN--US-9c387c?style=for-the-badge">
+  <a href="README.md"><img alt="简体中文" src="https://img.shields.io/badge/ZH--CN-555555.svg"></a>
+  <a href="README.zh-TW.md"><img alt="繁體中文" src="https://img.shields.io/badge/ZH--TW-555555.svg"></a>
+  <img alt="English (US) · Current version" src="https://img.shields.io/badge/EN--US-9c387c.svg">
 </p>
 
 <p align="center">Run it on Windows. Browse galleries from any device on the same local network.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases">Download for Windows x64</a></strong>
+  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">Download for Windows x64</a></strong><br>
+  <a href="https://github.com/AndyZhang32767/eh-web/releases/latest"><img alt="Total downloads" src="https://img.shields.io/github/downloads/AndyZhang32767/eh-web/total.svg"></a>
 </p>
 
 EH Web bundles a Windows desktop app and a web server into a single executable. The Windows host connects to the source sites and serves the web interface to other devices. It supports E-Hentai, ExHentai, nHentai, and JMComic.
