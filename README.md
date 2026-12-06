@@ -7,9 +7,7 @@
 <p align="center">在 Windows 上运行，用同一局域网里的手机、平板或电脑浏览画廊。</p>
 
 <p align="center">
-  <a href="https://github.com/AndyZhang32767/eh-web/releases">下载 Windows x64 版</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#从源码构建">从源码构建</a>
+  >>><a href="https://github.com/AndyZhang32767/eh-web/releases">下载 Windows x64 版</a> <<<·
 </p>
 
 EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
