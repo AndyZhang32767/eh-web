@@ -121,6 +121,20 @@ fn merge(value: &mut Value, patch: Value) {
 fn cookies() -> Value {
     json!({"ipb_member_id":"","ipb_pass_hash":"","igneous":"","sk":""})
 }
+fn valid_language(s: &str) -> bool {
+    matches!(s, "zh-CN" | "zh-TW" | "en")
+}
+fn saved_language(cfg: &Value) -> &str {
+    let lang = string(&cfg["language"]);
+    if valid_language(lang) { lang } else { "zh-CN" }
+}
+fn valid_tag_source(s: &str) -> bool {
+    matches!(s, "ehpanda" | "ehtag")
+}
+fn saved_tag_source(cfg: &Value) -> &str {
+    let source = string(&cfg["tagSource"]);
+    if valid_tag_source(source) { source } else { "ehpanda" }
+}
 fn width(w: Option<u64>) -> Option<u32> {
     w.filter(|w| [0, 780, 1280, 1600, 2400].contains(w))
         .map(|w| w as u32)
@@ -202,7 +216,7 @@ fn settings(app: &App) -> Value {
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"username":c["username"],"cookies":{
+    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"language":saved_language(&c),"tagSource":saved_tag_source(&c),"username":c["username"],"cookies":{
     "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
     "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
     "jm":{
@@ -455,6 +469,7 @@ async fn handle(
                     Some(_) => {
                         let config = app.config();
                         let theme = saved_theme(&config);
+                        let lang = saved_language(&config);
                         let site = match string(&config["defaultSite"]) {
                             "ex" => "ex",
                             "nh" => "nh",
@@ -463,7 +478,7 @@ async fn handle(
                         };
                         Body::from(html.replacen(
                             "<html lang=\"zh-CN\">",
-                            &format!("<html lang=\"zh-CN\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\">"),
+                            &format!("<html lang=\"{lang}\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\" data-saved-lang=\"{lang}\">"),
                             1,
                         ))
                     }
@@ -573,7 +588,7 @@ async fn handle(
     }
     let data = match (method, segments.as_slice()) {
         (&Method::GET, ["preferences"]) => {
-            json!({"theme":cfg["theme"],"defaultSite":cfg["defaultSite"]})
+            json!({"theme":saved_theme(&cfg),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)})
         }
         (&Method::GET, ["admin", "users"]) => users::list(&cfg),
         (&Method::POST, ["admin", "users"]) => users::create(app, &body).await?,
@@ -588,6 +603,18 @@ async fn handle(
                     return Err(error(400, "主题设置无效"));
                 }
                 patch["theme"] = theme.clone();
+            }
+            if let Some(language) = body.get("language") {
+                if !valid_language(string(language)) {
+                    return Err(error(400, "语言设置无效"));
+                }
+                patch["language"] = language.clone();
+            }
+            if let Some(tag_source) = body.get("tagSource") {
+                if !valid_tag_source(string(tag_source)) {
+                    return Err(error(400, "词库来源设置无效"));
+                }
+                patch["tagSource"] = tag_source.clone();
             }
             if let Some(proxy) = body.get("proxy") {
                 let proxy = string(proxy).trim();
@@ -888,7 +915,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
 ) -> Result<()> {
     fs::create_dir_all(&data_dir)?;
     let saved = read(&data_dir.join("config.json"), json!({}))?;
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark",
+    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"sessions":{},"users":{},"cookies":cookies(),"username":"",

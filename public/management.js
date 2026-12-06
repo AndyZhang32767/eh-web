@@ -55,6 +55,63 @@ function appearanceSettingsPanel() {
   return h('section', { class: 'panel', id: 'appearanceSettings' }, h('h2', {}, '外观'), field, status);
 }
 
+let languageWrite = Promise.resolve();
+let languageRevision = 0;
+
+function languageSettingsPanel() {
+  const status = h('p', { class: 'appearance-status muted', role: 'status' });
+  const choices = {};
+  const field = h('fieldset', { class: 'lang-options' }, h('legend', { class: 'sr-only' }, '选择语言'));
+  for (const [code, label, sub] of i18n.languages) {
+    const radio = h('input', { type: 'radio', name: 'interface-language', value: code, checked: i18n.current === code });
+    choices[code] = radio;
+    field.append(h('label', { class: 'theme-option lang-option', 'data-no-i18n': 'true' },
+      radio,
+      h('span', { class: 'theme-option-label' }, h('strong', {}, label), h('small', {}, sub))));
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      const revision = ++languageRevision;
+      i18n.setLanguage(code);
+      if (!appAdmin) {
+        status.classList.remove('error');
+        status.textContent = i18n.t('语言已保存。');
+        return;
+      }
+      status.classList.remove('error');
+      status.textContent = i18n.t('正在保存语言…');
+      languageWrite = languageWrite.then(async () => {
+        if (revision !== languageRevision) return;
+        try {
+          const settings = await api('/admin/settings', { method: 'POST', body: { language: code }, withSite: false });
+          i18n.confirm(settings.language);
+          if (revision !== languageRevision) return;
+          if (settings.tagSource === 'ehpanda') {
+            status.textContent = i18n.t('语言已保存，正在同步标签词库…');
+            try {
+              const summary = await api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false });
+              if (revision === languageRevision) {
+                window.dispatchEvent(new CustomEvent('eh:tag-dictionary-updated', { detail: summary }));
+                status.textContent = i18n.t('语言已保存，标签词库已同步。');
+              }
+            } catch {
+              if (revision === languageRevision) status.textContent = i18n.t('语言已保存，词库同步失败，可稍后手动更新。');
+            }
+          } else {
+            status.textContent = i18n.t('语言已保存。');
+          }
+        } catch (error) {
+          if (revision !== languageRevision) return;
+          i18n.setLanguage(i18n.saved);
+          choices[i18n.saved].checked = true;
+          status.classList.add('error');
+          status.textContent = i18n.t('出错了：' + error.message);
+        }
+      });
+    });
+  }
+  return h('section', { class: 'panel', id: 'languageSettings' }, h('h2', {}, '界面语言'), field, status);
+}
+
 function readerSettingsPanel() {
   const preload = h('input', { type: 'number', min: 0, max: 100, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();

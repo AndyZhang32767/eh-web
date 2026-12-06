@@ -2217,7 +2217,9 @@ dialog.m3-dialog {
 }
 
 /* Theme Selector Cards */
-.theme-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(156px, 100%), 1fr)); gap: 10px; padding: 0; margin: 0; border: 0; min-width: 0; }
+.theme-options, .lang-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(156px, 100%), 1fr)); gap: 10px; padding: 0; margin: 0; border: 0; min-width: 0; }
+.lang-option { grid-template-rows: auto; align-items: center; }
+.lang-option input { grid-row: 1; align-self: center; }
 .theme-option {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

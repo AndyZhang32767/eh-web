@@ -2376,6 +2376,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     remoteAccessPanel(),
     downloadSettingsPanel(),
     appearanceSettingsPanel(),
+    languageSettingsPanel(),
     readerSettingsPanel(),
     historySettingsPanel(),
     dictionary,
@@ -2399,6 +2400,7 @@ async function openApp(session) {
   appAdmin = session.admin === true;
   serverDefaultSite = settings.defaultSite;
   appearance.setPreference(settings.theme, true);
+  if (settings.language) i18n.setLanguage(settings.language, true);
   appAuthed = true;
   document.querySelector('[data-nav="downloads"]').hidden = !appAdmin;
   document.querySelector('[data-nav="admin"]').textContent = appAdmin ? '管理' : '账号';
