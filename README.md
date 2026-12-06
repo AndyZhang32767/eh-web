@@ -1,69 +1,85 @@
-# EH Web
+<p align="center">
+  <img src="public/app.png" width="112" alt="EH Web 图标">
+</p>
 
- ### E-Hentai / ExHentai 的 Windows 端应用，兼容 Nhentai 和 Jmcomic
- ### 可以通过 web 向局域网提供Eh/Ex的接入服务
+<h1 align="center">EH Web</h1>
 
-<a href="https://github.com/AndyZhang32767/eh-web"><img src="public/app.png" width="400" height="400" alt="EH Web 图标"></a>
+<p align="center">
+  <img alt="简体中文 · 当前版本" src="https://img.shields.io/badge/ZH--CN-9c387c.svg">
+  <a href="README.zh-TW.md"><img alt="繁體中文" src="https://img.shields.io/badge/ZH--TW-555555.svg"></a>
+  <a href="README.en-US.md"><img alt="English (US)" src="https://img.shields.io/badge/EN--US-555555.svg"></a>
+</p>
 
-iOS 版不想ipa签名的福音，本应用可以通过局域网开放 web 访问服务，并设置远程访问密码以防止意外发生。
+<p align="center">在 Windows 上运行，用同一局域网里的手机、平板或电脑浏览画廊。</p>
 
-本项目支持 eh ex nh jm 三个站点的互搜
-其中已完成eh/ex/nh的标签自动转换，对于jm可单向转换
+<p align="center">
+  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下载 Windows x64 版</a></strong><br>
+</p>
 
-## 下载与运行
+EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
 
+## 快速开始
 
-- 从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases)，双击运行。
+1. 在 [GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases) 下载 `EH-Web-Windows-x64.exe`，双击运行。
+2. 首次打开时设置 6 位数字访问密码。在「管理」里按需绑定 EH 账号、填写 nHentai API 信息或设置代理。代理留空时直连。
+3. 要用手机或平板访问，请让设备连接到与 Windows 主机相同的局域网。在电脑端打开「管理 → 远程访问」，启用访问端口，然后在设备浏览器中打开界面显示的局域网地址并输入访问密码。保持主机程序运行。
 
-- 首次打开时设置 6 位数字访问密码。在「管理」中绑定站点账号或设置代理，代理留空时直连。
+> [!IMPORTANT]
+> 请将服务限制在可信局域网内。避免通过路由器端口转发或公网隧道直接暴露服务。
 
-- 登入您的 eh 账号
+## 功能
 
-- 如有需要也可以输入您的 nh api
+| 功能 | 说明 |
+| --- | --- |
+| 跨站搜索 | EH、EX、NH 支持标签自动转换。JM 的标签转换目前为单向。 |
+| 中文标签和筛选 | 支持中文标签联想与精确标签识别，可按分类、评分、页数筛选。 |
+| 浏览器阅读 | 搜索结果支持卡片和列表视图。可设置 0–100 页预加载，填 0 关闭。 |
+| 阅读历史 | 服务端历史存于数据目录中的 `history.json`，可在「管理 → 阅读历史设置」调整保留条数。 |
+| 下载到主机 | 在「管理 → 下载设置」选择保存目录。每页转换为 JPEG，可设置 1–50 张并发、图片宽度和升序写盘，也可以关闭下载。 |
+| 访客和会话 | 可为访客创建独立密码，查看并移除单台设备的应用会话。 |
 
-- 在电脑端「管理 → 远程访问」开启端口，以启用公网访问，再用手机浏览器打开展示的网址
+### 添加访客
 
-- 搜索框支持中文标签联想，并以圆角标签显示已识别的精确标签。「分类与筛选」可设置分类、评分和页数。阅读历史保存在服务端数据目录的 `history.json`，可在「管理 → 阅读历史设置」调整保留条数。
-
-- 在服务所在电脑的「管理 → 下载设置」选好目录后，可从画廊发起下载。每页转换成 JPEG。
-
-- 下载设置可独立停用下载，支持输入 1–50 张并发，以及设置图片宽度和升序写盘。阅读设置可输入 0–100 页预加载，填 0 时关闭。「登录会话」可查看或踢除单个设备的应用会话。
-
-- 本项目安全防御性能较弱，不应对公网开放
-
-## 共享给舍友
-
-- 如果您是一位大善人，希望共享给舍友使用您的额度
-
-- 打开管理界面，滑到最底下，检视"用户管理"
- 
-- 给您的好友添加一个备注和密码
-
-- 您的朋友打开时，只需要输入密码即可进入其界面
-
-- NOTICE 您朋友的收藏和历史记录均独立（保存在本地），只有您（管理员）才能读取您登录账号的历史和收藏
-
+在「管理 → 用户管理」为访客创建备注和访问密码，再把局域网地址发给对方。访客的收藏和历史保存在各自的浏览器中，管理员绑定的站点账号的收藏和历史由管理员访问。在「登录会话」中可移除单台设备的应用会话。
 
 ## 从源码构建
 
-桌面版需要 Rust MSVC 工具链和 Visual Studio C++ Build Tools。后端与网页资源直接编译到 EXE 中。在项目根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1`，输出 `dist/EH-Web-Windows-x64.exe`。
+先克隆仓库，然后在项目根目录执行对应命令。
 
-只运行网页服务时，在项目根目录执行 `cargo run --locked --manifest-path backend/Cargo.toml`，然后打开 `http://127.0.0.1:3000`。可用 `HOST`、`PORT` 和 `EH_DATA_DIR` 指定监听地址、端口和数据目录。Rust 版读取已有的配置、词库和下载记录。
+```sh
+git clone https://github.com/AndyZhang32767/eh-web.git
+cd eh-web
+```
 
-## 更新记录
+### Windows 桌面版
 
-### 2026-12-01
+安装 `x86_64-pc-windows-msvc` Rust 工具链和 Visual Studio C++ Build Tools，在 PowerShell 中运行：
 
-- Windows 版支持单文件 EXE，内置网页服务。
-- 手机版支持左侧导航，搜索结果可切换卡片与列表。
-- 项目以 GPL v3 协议开源。
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
+```
+
+生成文件为 `dist/EH-Web-Windows-x64.exe`。
+
+### 单独运行网页服务
+
+```sh
+cargo run --locked --manifest-path backend/Cargo.toml
+```
+
+打开 `http://127.0.0.1:3000`。可用 `HOST`、`PORT` 和 `EH_DATA_DIR` 分别设置监听地址、端口和数据目录。Rust 后端可以读取已有的配置、词库和下载记录。
+
+## 反馈与更新
+
+- [GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases) 提供下载和版本更新。
+- [GitHub Issues](https://github.com/AndyZhang32767/eh-web/issues) 用于报告问题或提出功能建议。
 
 ## 致谢
 
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能与搜索逻辑参考。
 - [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文标签词库。
-- [Google Material Symbols](https://github.com/google/material-design-icons) 提供布局图标。
+- [Google Material Symbols](https://github.com/google/material-design-icons) 提供界面图标。
 
-## 开源协议
+## 许可证
 
-本项目以 [GNU GPL v3](LICENSE) 协议发布，许可证全文见 [LICENSE](LICENSE)。
+项目采用 [GNU GPL v3](LICENSE)。
