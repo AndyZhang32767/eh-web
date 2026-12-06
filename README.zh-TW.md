@@ -5,15 +5,16 @@
 <h1 align="center">EH Web</h1>
 
 <p align="center">
-  <a href="README.md"><img alt="简体中文" src="https://img.shields.io/badge/ZH--CN-555555?style=for-the-badge"></a>
-  <img alt="繁體中文 · 目前版本" src="https://img.shields.io/badge/ZH--TW-9c387c?style=for-the-badge">
-  <a href="README.en-US.md"><img alt="English (US)" src="https://img.shields.io/badge/EN--US-555555?style=for-the-badge"></a>
+  <a href="README.md"><img alt="简体中文" src="https://img.shields.io/badge/ZH--CN-555555.svg"></a>
+  <img alt="繁體中文 · 目前版本" src="https://img.shields.io/badge/ZH--TW-9c387c.svg">
+  <a href="README.en-US.md"><img alt="English (US)" src="https://img.shields.io/badge/EN--US-555555.svg"></a>
 </p>
 
 <p align="center">在 Windows 上執行，用同一區域網路中的手機、平板或電腦瀏覽圖庫。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases">下載 Windows x64 版</a></strong>
+  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下載 Windows x64 版</a></strong><br>
+  <a href="https://github.com/AndyZhang32767/eh-web/releases/latest"><img alt="總下載量" src="https://img.shields.io/github/downloads/AndyZhang32767/eh-web/total.svg"></a>
 </p>
 
 EH Web 將桌面程式和網頁服務打包成單一 EXE。Windows 主機負責連線至來源網站並提供網頁介面，其他裝置可透過瀏覽器存取。支援 E-Hentai、ExHentai、nHentai 和 JMComic。
