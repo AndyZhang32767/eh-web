@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="下载 EH Web，设置 Windows 主机，并在同一局域网的设备上阅读。">
+<title>EH Web 项目指南</title>
+<link rel="icon" href="public/app.png">
+<style>
+:root{color-scheme:light;--ink:#231c26;--muted:#5d5062;--plum:#662a5a;--pink:#f8e5ee;--line:#dfcbd8}*{box-sizing:border-box}body{margin:0;background:#fffafd;color:var(--ink);font:1rem/1.65 system-ui,"Microsoft YaHei",sans-serif}a{color:var(--plum);text-underline-offset:.2em}a:focus-visible{outline:3px solid #a32e76;outline-offset:4px}.wrap{width:min(1120px,calc(100% - 40px));margin:auto}header{border-bottom:1px solid var(--line)}header .wrap,footer .wrap{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem 0}nav{display:flex;gap:1.25rem;flex-wrap:wrap}.brand{font-weight:800;text-decoration:none}.hero{background:var(--pink);border-bottom:1px solid var(--line)}.hero .wrap{display:grid;grid-template-columns:1.65fr 1fr;align-items:center;gap:3rem;padding:clamp(3rem,8vw,7rem) 0}.hero img{width:min(100%,280px);height:auto;justify-self:center;filter:drop-shadow(0 16px 24px #6b275331)}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(4rem,11vw,8rem);line-height:.95;letter-spacing:-.08em;margin-bottom:1.5rem}h2{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.2;margin-bottom:1.4rem}h3{font-size:1.2rem;margin-bottom:.45rem}.lead{font-size:clamp(1.15rem,2.5vw,1.55rem);font-weight:650;max-width:28em}.muted{color:var(--muted)}.actions{display:flex;gap:.8rem;flex-wrap:wrap;margin-top:1.6rem}.button{display:inline-block;padding:.6rem 1rem;border:1px solid var(--plum);border-radius:.7rem;text-decoration:none;font-weight:650}.primary{background:var(--plum);color:white}main>.wrap>section{padding:3rem 0;border-bottom:1px solid var(--line)}ol{padding-left:1.6rem}li{padding:.4rem 0 .4rem .3rem}aside{background:#f8e5ee;border-left:4px solid var(--plum);padding:1rem 1.25rem;margin-top:1.5rem}.features{display:grid;grid-template-columns:repeat(3,1fr);gap:1.5rem}.features article{border-top:2px solid var(--line);padding-top:1rem}.features p{margin-bottom:0}footer .wrap{padding:1.5rem 0}@media(max-width:650px){.hero .wrap{grid-template-columns:1fr;gap:2rem}.hero img{width:130px;grid-row:1;justify-self:start}.features{grid-template-columns:1fr}}
+</style>
+<header><div class="wrap"><a class="brand" href="./">EH Web</a><nav aria-label="项目导航"><a href="#start">快速开始</a><a href="#features">功能</a><a href="https://github.com/AndyZhang32767/eh-web">GitHub</a></nav></div></header>
+<main>
+<section class="hero"><div class="wrap"><div><h1>EH Web</h1><p class="lead">在 Windows 上运行，用局域网里的浏览器阅读。</p><p class="muted">单文件桌面应用，内置网页服务。支持 E-Hentai、ExHentai、nHentai 和 JMComic。</p><div class="actions"><a class="button primary" href="https://github.com/AndyZhang32767/eh-web/releases/latest">下载 Windows x64 版</a><a class="button" href="#start">查看配置步骤</a></div></div><img src="public/app.png" alt="EH Web 图标" width="280" height="280"></div></section>
+<div class="wrap">
+<section id="start"><h2>从 Windows 连到手机</h2><ol><li><strong>运行程序。</strong> 从 Releases 下载 <code>EH-Web-Windows-x64.exe</code>，双击运行并设置 6 位访问密码。</li><li><strong>配置来源。</strong> 在「管理」内按需绑定 EH 账号、填写 nHentai API 信息或设置代理。</li><li><strong>打开局域网地址。</strong> 在电脑端打开「管理 → 远程访问」，启用访问端口。让手机与电脑接入同一局域网，在手机浏览器打开显示的局域网地址并输入密码。</li></ol><aside>请在可信局域网内使用，避免通过端口转发或公网隧道直接暴露服务。</aside></section>
+<section id="features"><h2>搜索、阅读与共享</h2><div class="features"><article><h3>跨站搜索</h3><p>用中文标签联想查找画廊，按分类、评分或页数筛选。EH、EX、NH 支持标签自动转换，JM 支持单向转换。</p></article><article><h3>阅读与下载</h3><p>在卡片和列表间切换，按需预加载页面。下载可将每页保存为 JPEG，统一写入 Windows 主机上的指定目录。</p></article><article><h3>访客与会话</h3><p>给访客设置独立密码。访客的收藏和历史保存在各自的浏览器中，管理员可查看并移除设备会话。</p></article></div></section>
+<section><h2>从源码构建</h2><p>仓库提供 Windows 桌面版打包脚本，也可使用 Cargo 单独运行网页服务。</p><a href="https://github.com/AndyZhang32767/eh-web/blob/main/README.md#从源码构建">查看构建命令</a></section>
+</div></main>
+<footer><div class="wrap"><span>EH Web · GNU GPL v3</span><a href="https://github.com/AndyZhang32767/eh-web/issues">反馈问题</a></div></footer>
+</html>
