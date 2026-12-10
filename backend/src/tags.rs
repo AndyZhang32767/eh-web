@@ -621,6 +621,54 @@ fn quote_jm(prefix: &str, val: &str) -> String {
     }
 }
 
+fn match_language_code(ns: Option<&str>, raw_val: &str, db: Option<&Dictionary>) -> Option<&'static str> {
+    if let Some(ns) = ns
+        && !matches!(ns, "language" | "tag" | "tags")
+    {
+        return None;
+    }
+    let val = normalize(raw_val.replace('"', "").trim().trim_end_matches('$'));
+    if val.is_empty() {
+        return None;
+    }
+    match val.as_str() {
+        "chinese" | "中文" | "汉语" | "漢語" | "华语" | "華語" | "国语" | "國語" | "简体中文"
+        | "簡體中文" | "繁体中文" | "繁體中文" | "简中" | "簡中" | "繁中" | "汉化" | "漢化"
+        | "中国语" | "中國語" => return Some("cn"),
+        "japanese" | "日语" | "日語" | "日文" | "日本语" | "日本語" => return Some("jp"),
+        "english" | "英语" | "英語" | "英文" => return Some("us"),
+        _ => {}
+    }
+    if let Some(db) = db {
+        for (lang, code) in [("chinese", "cn"), ("japanese", "jp"), ("english", "us")] {
+            if let Some(t) = translation(db, "language", lang)
+                && normalize(t) == val
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn push_nh_country(list: &mut Vec<&'static str>, code: &'static str) {
+    if !list.contains(&code) {
+        list.push(code);
+    }
+}
+
+fn format_nh_countries(list: &[&'static str]) -> String {
+    let ordered: Vec<&str> = ["cn", "jp", "us"]
+        .into_iter()
+        .filter(|code| list.contains(code))
+        .collect();
+    if ordered.is_empty() || ordered.len() == 3 {
+        String::new()
+    } else {
+        ordered.join(",")
+    }
+}
+
 pub(super) fn map_query_with_db(
     db: Option<&Dictionary>,
     from_site: &str,
@@ -632,10 +680,13 @@ pub(super) fn map_query_with_db(
     if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
         || (from_site == "jm" && target_site == "jm")
     {
-        return json!({"query": raw.trim(), "mapped": false, "dropped": []});
+        return json!({"query": raw.trim(), "countries": "", "mapped": false, "dropped": []});
     }
 
     let token_re = token_regex();
+    let to_nh = target_site == "nh";
+    let to_jm = target_site == "jm";
+    let mut nh_countries: Vec<&'static str> = Vec::new();
 
     if from_site == "jm" {
         let mut out = Vec::new();
@@ -652,19 +703,29 @@ pub(super) fn map_query_with_db(
             if stripped != term {
                 mapped = true;
             }
+            if to_nh
+                && let Some(code) = match_language_code(None, stripped, db)
+            {
+                push_nh_country(&mut nh_countries, code);
+                mapped = true;
+                continue;
+            }
             if !stripped.is_empty() {
                 out.push(stripped.to_owned());
             }
         }
-        return json!({"query": out.join(" "), "mapped": mapped, "dropped": dropped});
+        return json!({
+            "query": out.join(" "),
+            "countries": format_nh_countries(&nh_countries),
+            "mapped": mapped,
+            "dropped": dropped
+        });
     }
 
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     let mut mapped = resolved.trim() != raw.trim();
     let mut has_language = false;
-    let to_nh = target_site == "nh";
-    let to_jm = target_site == "jm";
 
     for found in token_re.find_iter(resolved) {
         let term = found.as_str();
@@ -705,12 +766,18 @@ pub(super) fn map_query_with_db(
                     if val.is_empty() {
                         dropped.push(term.to_owned());
                         mapped = true;
+                    } else if match_language_code(Some("tag"), &val, db) == Some("cn") {
+                        mapped = true;
                     } else {
                         let zh = db
                             .and_then(|d| find_nh_tag_namespace(d, &val).and_then(|ns| translation(d, ns, &val)))
                             .unwrap_or(&val);
-                        out.push(quote_jm(jm_prefix, zh));
-                        mapped = true;
+                        if match_language_code(None, zh, db) == Some("cn") {
+                            mapped = true;
+                        } else {
+                            out.push(quote_jm(jm_prefix, zh));
+                            mapped = true;
+                        }
                     }
                 }
                 Some((p, rest)) if namespace(&p).is_some() => {
@@ -722,15 +789,23 @@ pub(super) fn map_query_with_db(
                     if val.is_empty() {
                         dropped.push(term.to_owned());
                         mapped = true;
+                    } else if match_language_code(Some(ns), &val, db) == Some("cn") {
+                        mapped = true;
                     } else {
                         let zh = lookup_translation(db, ns, &val).unwrap_or(&val);
-                        out.push(quote_jm(jm_prefix, zh));
-                        mapped = true;
+                        if ns == "language" && match_language_code(Some("language"), zh, db) == Some("cn") {
+                            mapped = true;
+                        } else {
+                            out.push(quote_jm(jm_prefix, zh));
+                            mapped = true;
+                        }
                     }
                 }
                 _ => {
                     let clean = bare.replace('"', "").trim().to_owned();
-                    if !clean.is_empty() {
+                    if match_language_code(None, &clean, db) == Some("cn") {
+                        mapped = true;
+                    } else if !clean.is_empty() {
                         out.push(quote_jm(jm_prefix, &clean));
                     }
                 }
@@ -754,6 +829,11 @@ pub(super) fn map_query_with_db(
                     if val.is_empty() {
                         dropped.push(term.to_owned());
                         mapped = true;
+                    } else if negate.is_empty()
+                        && let Some(code) = match_language_code(Some("tag"), &val, db)
+                    {
+                        push_nh_country(&mut nh_countries, code);
+                        mapped = true;
                     } else if let Some(ns) = db.and_then(|db| find_nh_tag_namespace(db, &val)) {
                         let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
                         if emitted != term {
@@ -774,6 +854,12 @@ pub(super) fn map_query_with_db(
                     if val.is_empty() {
                         dropped.push(term.to_owned());
                         mapped = true;
+                    } else if negate.is_empty()
+                        && ns == "language"
+                        && let Some(code) = match_language_code(Some("language"), &val, db)
+                    {
+                        push_nh_country(&mut nh_countries, code);
+                        mapped = true;
                     } else {
                         let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
                         if emitted != term {
@@ -785,11 +871,24 @@ pub(super) fn map_query_with_db(
                 _ => {
                     let clean = bare.replace('"', "");
                     let trimmed = clean.trim().trim_end_matches('$');
-                    if chinese(trimmed)
+                    if negate.is_empty()
+                        && let Some(code) = match_language_code(None, trimmed, db)
+                    {
+                        push_nh_country(&mut nh_countries, code);
+                        mapped = true;
+                    } else if chinese(trimmed)
                         && let Some(key) = resolve_unique(db, trimmed)
                     {
-                        out.push(format!("{negate}{}", exact(key)));
-                        mapped = true;
+                        if negate.is_empty()
+                            && let Some(lang) = key.strip_prefix("language:")
+                            && let Some(code) = match_language_code(Some("language"), lang, db)
+                        {
+                            push_nh_country(&mut nh_countries, code);
+                            mapped = true;
+                        } else {
+                            out.push(format!("{negate}{}", exact(key)));
+                            mapped = true;
+                        }
                     } else {
                         out.push(format!("{negate}{bare}"));
                     }
@@ -876,6 +975,10 @@ pub(super) fn map_query_with_db(
         }
         if to_jm {
             for lang in selected {
+                if lang == "chinese" {
+                    mapped = true;
+                    continue;
+                }
                 let zh = lookup_translation(db, "language", lang).unwrap_or(lang);
                 out.push(quote_jm("+", zh));
                 mapped = true;
@@ -890,7 +993,12 @@ pub(super) fn map_query_with_db(
         }
     }
 
-    json!({"query": out.join(" "), "mapped": mapped, "dropped": dropped})
+    json!({
+        "query": out.join(" "),
+        "countries": format_nh_countries(&nh_countries),
+        "mapped": mapped,
+        "dropped": dropped
+    })
 }
 
 pub(super) async fn map_query(
@@ -900,10 +1008,12 @@ pub(super) async fn map_query(
     raw: &str,
     countries: &str,
 ) -> Value {
-    if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
-        || from_site == "jm"
-    {
+    if matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex") {
         return map_query_with_db(None, from_site, target_site, raw, raw, countries);
+    }
+    if from_site == "jm" {
+        let db = current(app);
+        return map_query_with_db(db.as_deref(), from_site, target_site, raw, raw, countries);
     }
     let resolved = resolve(app, raw).await;
     let db = if target_site == "jm" || resolved.contains("tag:") || resolved.contains("tags:") {
@@ -1037,12 +1147,45 @@ mod tests {
             Some(&db),
             "eh",
             "jm",
-            r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
-            r#"female:schoolgirl$ -language:chinese$ ~female:"big breasts$" uploader:alice"#,
+            r#"female:schoolgirl$ language:chinese$ tag:chinese 漢語 ~female:"big breasts$" uploader:alice"#,
+            r#"female:schoolgirl$ language:chinese$ tag:chinese 漢語 ~female:"big breasts$" uploader:alice"#,
             "",
         );
-        assert_eq!(to_jm["query"], "+女学生 -中文 +巨乳");
+        assert_eq!(to_jm["query"], "+女学生 +巨乳");
         assert_eq!(to_jm["dropped"], json!(["uploader:alice"]));
+
+        let nh_cn_to_jm = map_query_with_db(
+            Some(&db),
+            "nh",
+            "jm",
+            "tag:schoolgirl",
+            "tag:schoolgirl",
+            "cn",
+        );
+        assert_eq!(nh_cn_to_jm["query"], "+女学生");
+
+        let eh_lang_to_nh = map_query_with_db(
+            Some(&db),
+            "eh",
+            "nh",
+            r#"female:schoolgirl$ language:chinese$ ~language:japanese$"#,
+            r#"female:schoolgirl$ language:chinese$ ~language:japanese$"#,
+            "",
+        );
+        assert_eq!(eh_lang_to_nh["query"], "female:schoolgirl$");
+        assert_eq!(eh_lang_to_nh["countries"], "cn,jp");
+
+        let jm_lang_to_nh = map_query_with_db(
+            Some(&db),
+            "jm",
+            "nh",
+            "+女学生 +英语 -人妻",
+            "+女学生 +英语 -人妻",
+            "",
+        );
+        assert_eq!(jm_lang_to_nh["query"], "女学生");
+        assert_eq!(jm_lang_to_nh["countries"], "us");
+        assert_eq!(jm_lang_to_nh["dropped"], json!(["-人妻"]));
 
         let from_jm = map_query_with_db(
             Some(&db),

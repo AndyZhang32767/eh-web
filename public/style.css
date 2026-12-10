@@ -113,7 +113,7 @@ button:not(:disabled):active {
   background: var(--selected);
 }
 
-:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(:disabled):active {
+:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(:disabled):active {
   border-radius: 8px;
 }
 
@@ -292,17 +292,14 @@ input:disabled, select:disabled, textarea:disabled {
   object-fit: cover;
 }
 
-.nav-toggle img,
 .drawer-header img {
   object-fit: contain;
   border-radius: 6px;
 }
 
 :root[data-site="nh"] .brand img,
-:root[data-site="nh"] .nav-toggle img,
 :root[data-site="nh"] .drawer-header img,
 .ui-transition-snapshot[data-site="nh"] .brand img,
-.ui-transition-snapshot[data-site="nh"] .nav-toggle img,
 .ui-transition-snapshot[data-site="nh"] .drawer-header img {
   background: #1f1f1f;
   padding: 3px 6px;
@@ -316,10 +313,8 @@ input:disabled, select:disabled, textarea:disabled {
 }
 
 :root[data-site="jm"] .brand img,
-:root[data-site="jm"] .nav-toggle img,
 :root[data-site="jm"] .drawer-header img,
 .ui-transition-snapshot[data-site="jm"] .brand img,
-.ui-transition-snapshot[data-site="jm"] .nav-toggle img,
 .ui-transition-snapshot[data-site="jm"] .drawer-header img {
   background: transparent;
   padding: 0;
@@ -574,31 +569,92 @@ input:disabled, select:disabled, textarea:disabled {
 }
 
 .search-tokens {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding-inline: 4px;
-  max-width: 66%;
+  padding-inline: 2px;
   min-width: 0;
   overflow-x: auto;
-  scrollbar-width: thin;
-  white-space: pre;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.search-tokens::-webkit-scrollbar { display: none; }
+
+.search-tokens input {
+  flex: 1 0 44px;
+  min-width: 44px;
+}
+
+.search-tokens input.is-inline-caret {
+  flex: 0 0 auto;
+  width: calc(var(--input-ch, 0) * 1ch + 10px);
+  min-width: 10px;
+  padding-inline: 2px;
+}
+
+.search-tokens-tail {
+  flex: 1 0 12px;
+  min-height: 28px;
+  cursor: text;
+}
+
+.search-token-text {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--fg);
+  padding-inline: 2px;
+  cursor: text;
 }
 
 .search-token {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 24px;
-  max-width: 20ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  max-width: 24ch;
   border: 1px solid color-mix(in srgb, var(--primary) 28%, transparent);
   border-radius: var(--shape-full);
-  padding: 1px 10px;
+  padding: 1px 4px 1px 10px;
   font-size: 12px;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
+  cursor: text;
   --enter-scale: 0.85;
   animation: m3-enter var(--dur-short-4) var(--motion-expressive-fast) both;
+}
+
+.search-token-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.search-token-remove {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--shape-full);
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.72;
+  cursor: pointer;
+  transition: opacity var(--motion-effects-fast-duration) var(--motion-effects-fast),
+    background-color var(--motion-effects-fast-duration) var(--motion-effects-fast);
+}
+
+button.search-token-remove:not(:disabled):hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
 }
 
 .search-token.jm-cond-and,
@@ -953,6 +1009,7 @@ body.has-overlay {
   border-color: color-mix(in srgb, var(--primary) 42%, transparent);
 }
 .search-submit { --icon: url('icons/arrow_forward.svg'); }
+.nav-toggle { --icon: url('icons/menu.svg'); display: none; }
 
 /* Search Filters Panel & M3 Filter Chips */
 .panel.search-filters { max-width: none; padding: 0; }
@@ -2780,39 +2837,18 @@ dialog.m3-dialog {
   .nav-toggle {
     display: grid;
     place-items: center;
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-    aspect-ratio: 1 / 1;
-    flex: 0 0 44px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    flex: 0 0 40px;
     padding: 0;
     border: 0;
     background: transparent;
-    border-radius: var(--shape-md);
-    overflow: hidden;
+    color: var(--fg);
+    border-radius: var(--shape-full);
   }
-  .nav-toggle img {
-    width: 36px;
-    height: 36px;
-    aspect-ratio: 1 / 1;
-    border-radius: 8px;
-    object-fit: cover;
-    display: block;
-    box-sizing: border-box;
-  }
-  :root[data-site="nh"] .nav-toggle img,
-  .ui-transition-snapshot[data-site="nh"] .nav-toggle img {
-    width: 36px;
-    height: 36px;
-    aspect-ratio: 1 / 1;
-    border-radius: 8px;
-    object-fit: contain;
-    padding: 6px;
-    box-sizing: border-box;
-    background: #1f1f1f;
-  }
-  .nav-toggle[aria-expanded="true"] { background: var(--secondary-container); border-color: transparent; }
+  .nav-toggle[aria-expanded="true"] { background: var(--secondary-container); color: var(--on-secondary-container); border-color: transparent; }
 
   /* Full-viewport Scrim & Modal Navigation Drawer (https://m3.material.io/components/navigation-drawer/specs) */
   .nav-backdrop {
@@ -2920,6 +2956,7 @@ dialog.m3-dialog {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea { font-size: 16px; min-width: 0; }
   button, .m3-select-trigger { min-height: 44px; }
   button.m3-filter-chip { height: 36px; min-height: 36px; }
+  button.search-token-remove { width: 20px; height: 20px; min-width: 20px; min-height: 20px; }
   .password-visibility { width: 36px; height: 36px; min-height: 36px; }
   .suggestions button.suggestion-remove { width: 32px; height: 32px; min-height: 32px; }
   .m3-otf { --otf-height: 52px; min-height: 52px; }

@@ -376,6 +376,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     if (event.key === 'Escape') { close(); input.focus(); }
   });
   const onBlur = (event) => {
+    if (input.closest('.search-tokens')?.dataset.reordering === '1') return;
     if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) {
       pendingDoubleSpace = null;
       close();
@@ -389,11 +390,27 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
 function bindSearchTokens(input, display, getSite) {
   let request;
   let timer;
-  let prefix = [];
+  let tokens = [];
+  let cursorIndex = 0;
   const placeholder = input.placeholder;
   const isJm = () => getSite?.() === 'jm';
-  const committedText = () => prefix.map(part => part.raw).join('');
-  const value = () => committedText() + input.value;
+
+  function joinParts(parts) {
+    let out = '';
+    for (const raw of parts) {
+      if (!raw) continue;
+      if (out && !/\s$/.test(out) && !/^\s/.test(raw)) out += ' ';
+      out += raw;
+    }
+    return out;
+  }
+
+  const committedText = () => joinParts(tokens.map((part) => part.raw));
+  const value = () => joinParts([
+    ...tokens.slice(0, cursorIndex).map((part) => part.raw),
+    input.value,
+    ...tokens.slice(cursorIndex).map((part) => part.raw),
+  ]);
 
   function jmTokenMeta(term) {
     const condClass = term.startsWith('+') ? 'jm-cond-and' : term.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or';
@@ -403,20 +420,16 @@ function bindSearchTokens(input, display, getSite) {
     return { label: `${prefixOp}${stripped}`, condClass };
   }
 
-  function render() {
-    display.replaceChildren(...prefix.map(part => part.label
-      ? h('button', {
-        type: 'button',
-        class: `search-token${part.condClass ? ` ${part.condClass}` : ''}`,
-        title: part.raw.trim(),
-        onclick: editAll,
-      }, part.label)
-      : h('span', { class: 'search-token-text' }, part.raw)));
-    display.hidden = prefix.length === 0;
-    input.placeholder = prefix.length ? '' : placeholder;
-    input.maxLength = Math.max(0, 500 - committedText().length);
-    display.scrollLeft = display.scrollWidth;
-    window.syncEhSearchUi?.();
+  function syncInputSizing() {
+    const inline = cursorIndex < tokens.length;
+    input.classList.toggle('is-inline-caret', inline);
+    if (inline) {
+      let widthCh = 0;
+      for (const ch of input.value) widthCh += ch.charCodeAt(0) > 0x7f ? 2 : 1;
+      input.style.setProperty('--input-ch', String(widthCh));
+    } else {
+      input.style.removeProperty('--input-ch');
+    }
   }
 
   function cancel() {
@@ -424,14 +437,126 @@ function bindSearchTokens(input, display, getSite) {
     request?.abort();
   }
 
-  function editAll() {
+  function removeTokenAt(idx) {
+    if (idx < 0 || idx >= tokens.length) return;
     cancel();
-    input.value = value();
-    prefix = [];
-    render();
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+    tokens.splice(idx, 1);
+    if (idx < cursorIndex) cursorIndex -= 1;
+    cursorIndex = Math.max(0, Math.min(cursorIndex, tokens.length));
+    render(true);
     input.dispatchEvent(new Event('input'));
+  }
+
+  function stashInputAtCursor() {
+    const trimmed = input.value.trim();
+    if (!trimmed) {
+      input.value = '';
+      return false;
+    }
+    tokens.splice(cursorIndex, 0, { raw: `${trimmed} ` });
+    input.value = '';
+    return true;
+  }
+
+  function absorbPlainToken(idx, caretAtEnd) {
+    if (idx < 0 || idx >= tokens.length || tokens[idx].label) return false;
+    const text = tokens.splice(idx, 1)[0].raw.trim();
+    cursorIndex = idx;
+    input.value = text;
+    const pos = caretAtEnd ? text.length : 0;
+    render(true, pos);
+    return true;
+  }
+
+  function moveCursorTo(targetIdx) {
+    cancel();
+    const clamped = Math.max(0, Math.min(targetIdx, tokens.length));
+    if (clamped === cursorIndex) {
+      input.focus({ preventScroll: true });
+      return;
+    }
+    let nextIdx = clamped;
+    if (stashInputAtCursor() && clamped > cursorIndex) {
+      nextIdx += 1;
+    }
+    cursorIndex = Math.max(0, Math.min(nextIdx, tokens.length));
+    render(true, 0);
+  }
+
+  function renderPart(part, idx) {
+    if (!part.label) {
+      return h('span', {
+        class: 'search-token-text',
+        onmousedown: (ev) => ev.preventDefault(),
+        onclick: () => {
+          cancel();
+          const stashed = stashInputAtCursor();
+          const targetIdx = stashed && idx >= cursorIndex ? idx + 1 : idx;
+          absorbPlainToken(targetIdx, true);
+        },
+      }, part.raw.trim());
+    }
+    const chip = h('span', {
+      class: `search-token${part.condClass ? ` ${part.condClass}` : ''}`,
+      title: part.raw.trim(),
+      onmousedown: (ev) => {
+        if (!ev.target.closest('.search-token-remove')) ev.preventDefault();
+      },
+      onclick: (ev) => {
+        if (ev.target.closest('.search-token-remove')) return;
+        const rect = chip.getBoundingClientRect();
+        const target = ev.clientX < rect.left + rect.width / 2 ? idx : idx + 1;
+        moveCursorTo(target);
+      },
+    },
+      h('span', { class: 'search-token-label' }, part.label),
+      h('button', {
+        type: 'button',
+        class: 'search-token-remove',
+        'aria-label': `删除 ${part.label}`,
+        title: '删除',
+        tabindex: '-1',
+        onmousedown: (ev) => ev.preventDefault(),
+        onclick: (ev) => {
+          ev.stopPropagation();
+          removeTokenAt(idx);
+        },
+      }, '×'));
+    return chip;
+  }
+
+  function render(forceFocus = false, caretPos = null) {
+    const wasFocused = forceFocus || document.activeElement === input;
+    const savedStart = caretPos !== null ? caretPos : (input.selectionStart ?? input.value.length);
+    const savedEnd = caretPos !== null ? caretPos : (input.selectionEnd ?? input.value.length);
+    const before = tokens.slice(0, cursorIndex).map((part, i) => renderPart(part, i));
+    const after = tokens.slice(cursorIndex).map((part, i) => renderPart(part, cursorIndex + i));
+    const nodes = [...before, input, ...after];
+    if (cursorIndex < tokens.length) {
+      nodes.push(h('span', {
+        class: 'search-tokens-tail',
+        'aria-hidden': 'true',
+        onmousedown: (ev) => ev.preventDefault(),
+        onclick: () => moveCursorTo(tokens.length),
+      }));
+    }
+    display.dataset.reordering = '1';
+    try {
+      display.replaceChildren(...nodes);
+      display.classList.toggle('has-tokens', tokens.length > 0);
+      input.placeholder = tokens.length ? '' : placeholder;
+      input.maxLength = Math.max(0, 500 - committedText().length);
+      syncInputSizing();
+      if (wasFocused) {
+        input.focus({ preventScroll: true });
+        const maxLen = input.value.length;
+        input.setSelectionRange(Math.min(savedStart, maxLen), Math.min(savedEnd, maxLen));
+      }
+    } finally {
+      delete display.dataset.reordering;
+    }
+    input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    window.syncEhSearchUi?.();
   }
 
   function commit(raw, labels, condClasses = null) {
@@ -444,24 +569,28 @@ function bindSearchTokens(input, display, getSite) {
       const start = found.index;
       if (!label) continue;
       const termEnd = start + term.length;
-      // Move the original separator with the chip, so the outgoing search stays unchanged.
       const next = termEnd + (raw.slice(termEnd).match(/^\s*/)?.[0].length || 0);
-      if (end < start) additions.push({ raw: raw.slice(end, start) });
+      if (end < start) {
+        const plain = raw.slice(end, start).trim();
+        if (plain) additions.push({ raw: `${plain} ` });
+      }
       additions.push({ raw: raw.slice(start, next), label, condClass: condClasses?.get(term) || '' });
       end = next;
     }
     if (!end) return;
     const focused = document.activeElement === input;
-    const start = input.selectionStart;
-    const finish = input.selectionEnd;
+    const start = input.selectionStart ?? input.value.length;
+    const finish = input.selectionEnd ?? input.value.length;
     if (focused && start < end) return;
-    prefix.push(...additions);
-    if (!/\s$/.test(prefix.at(-1).raw)) prefix.at(-1).raw += ' ';
+    if (!/\s$/.test(additions.at(-1).raw)) additions.at(-1).raw += ' ';
+    tokens.splice(cursorIndex, 0, ...additions);
+    cursorIndex += additions.length;
     input.value = input.value.slice(end);
-    if (focused) input.setSelectionRange(start - end, finish - end);
-    render();
-    // Committing a chip changes the editable text without a native input event.
-    if (focused) input.dispatchEvent(new Event('input'));
+    render(focused, focused ? Math.max(0, start - end) : null);
+    if (focused) {
+      input.setSelectionRange(Math.max(0, start - end), Math.max(0, finish - end));
+      input.dispatchEvent(new Event('input'));
+    }
   }
 
   function commitJm(raw = input.value) {
@@ -495,6 +624,7 @@ function bindSearchTokens(input, display, getSite) {
 
   input.addEventListener('input', event => {
     cancel();
+    syncInputSizing();
     if (event.isComposing) return;
     const raw = input.value;
     const complete = raw.slice(0, raw.length - lastSearchTerm(raw).length);
@@ -504,26 +634,72 @@ function bindSearchTokens(input, display, getSite) {
     }
     if (complete.includes('$')) timer = setTimeout(() => refresh(complete), 90);
   });
-  input.addEventListener('blur', () => void refresh());
+  input.addEventListener('blur', () => {
+    if (display.dataset.reordering === '1') return;
+    void refresh();
+  });
   input.addEventListener('keydown', event => {
-    if (event.key !== 'Backspace' || event.isComposing || !prefix.length
-        || input.selectionStart !== 0 || input.selectionEnd !== 0) return;
-    event.preventDefault();
-    cancel();
-    prefix.pop();
-    if (prefix.length && !prefix.at(-1).label) {
-      const text = prefix.pop().raw;
-      input.value = text + input.value;
-      input.setSelectionRange(text.length, text.length);
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const start = input.selectionStart ?? 0;
+    const end = input.selectionEnd ?? 0;
+    if (event.key === 'ArrowLeft' && start === 0 && end === 0 && cursorIndex > 0) {
+      event.preventDefault();
+      cancel();
+      stashInputAtCursor();
+      cursorIndex -= 1;
+      if (!absorbPlainToken(cursorIndex, true)) render(true, 0);
+      return;
     }
-    render();
-    input.dispatchEvent(new Event('input'));
+    if (event.key === 'ArrowRight' && start === input.value.length && end === input.value.length && cursorIndex < tokens.length) {
+      event.preventDefault();
+      cancel();
+      if (stashInputAtCursor()) cursorIndex += 1;
+      if (cursorIndex < tokens.length && !tokens[cursorIndex].label) {
+        absorbPlainToken(cursorIndex, false);
+      } else {
+        cursorIndex = Math.min(cursorIndex + 1, tokens.length);
+        render(true, 0);
+      }
+      return;
+    }
+    if (event.key === 'Backspace' && start === 0 && end === 0 && cursorIndex > 0) {
+      event.preventDefault();
+      cancel();
+      tokens.splice(cursorIndex - 1, 1);
+      cursorIndex -= 1;
+      if (cursorIndex > 0 && !tokens[cursorIndex - 1].label) {
+        const text = tokens.splice(cursorIndex - 1, 1)[0].raw.trim();
+        cursorIndex -= 1;
+        input.value = text + (input.value ? ` ${input.value}` : '');
+        render(true, text.length);
+      } else {
+        render(true, 0);
+      }
+      input.dispatchEvent(new Event('input'));
+      return;
+    }
+    if (event.key === 'Delete' && start === input.value.length && end === input.value.length && cursorIndex < tokens.length) {
+      event.preventDefault();
+      cancel();
+      tokens.splice(cursorIndex, 1);
+      render(true, input.value.length);
+      input.dispatchEvent(new Event('input'));
+    }
+  });
+  display.addEventListener('mousedown', (ev) => {
+    if (ev.target === display) {
+      ev.preventDefault();
+      const inputRect = input.getBoundingClientRect();
+      if (ev.clientX >= inputRect.right) moveCursorTo(tokens.length);
+      else input.focus({ preventScroll: true });
+    }
   });
   return {
     value,
     set(raw) {
       cancel();
-      prefix = [];
+      tokens = [];
+      cursorIndex = 0;
       input.value = raw;
       render();
       void refresh();
@@ -568,7 +744,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.3.0'),
+    h('p', { class: 'muted' }, '版本 v1.3.1'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',

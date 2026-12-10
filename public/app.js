@@ -218,7 +218,7 @@ function updateSiteButtons(defaultSite) {
   const isNh = cur === 'nh';
   const isJm = cur === 'jm';
   const icon = isJm ? 'jm-icon.jpg' : isNh ? 'nh.svg' : 'app.ico';
-  for (const id of ['brandIcon', 'navToggleIcon', 'drawerIcon']) {
+  for (const id of ['brandIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
   }
@@ -988,6 +988,7 @@ async function viewGallery(gid, token, params, opts = {}) {
     };
     syncOverlayBodyState();
   } else {
+    if (galleryLayer.p !== p) galleryLayer.openedFromBase = false;
     galleryLayer.hash = currentHash;
     galleryLayer.p = p;
     galleryLayer.scrollEl.scrollTop = 0;
@@ -1494,7 +1495,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
   const matchingGallery = Boolean(galleryLayer && (isLocalRoute
     ? galleryLayer.site === 'local' && galleryLayer.gid === gid
-    : galleryLayer.site === site && galleryLayer.gid === gid && (galleryLayer.token === token || (site === 'jm' && opts.fromGallery))));
+    : galleryLayer.site === site && galleryLayer.gid === gid && (galleryLayer.token === token || site === 'jm')));
   $layerHost.append(layerEl);
   readerLayer = {
     el: layerEl,
@@ -2414,16 +2415,43 @@ async function openApp(session) {
   }).catch(() => {});
 }
 
-async function viewRandom(version = routeVersion) {
-  if (currentSite() !== 'nh') return viewList(new URLSearchParams({ type: 'home' }), version);
-  $main.replaceChildren(loading());
+async function viewRandom(opts = {}) {
+  if (currentSite() !== 'nh') return viewList(new URLSearchParams({ type: 'home' }));
+  setDrawer(false);
+  closeReaderLayer(false);
+  closeGalleryLayer(true);
+  const created = createViewLayer('gallery', Boolean(opts.noEnterAnim));
+  $layerHost.append(created.el);
+  galleryLayer = {
+    ...created,
+    site: 'nh',
+    gid: '',
+    token: '',
+    hash: '#/random',
+    p: 0,
+    openedFromBase: Boolean(baseRoute),
+    updateProgress: null,
+  };
+  syncOverlayBodyState();
+  const version = ++galleryVersion;
+  const targetLayer = galleryLayer;
+  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/list?type=home';
+  const back = backIcon(backHash, '返回', (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (targetLayer.openedFromBase && baseRoute && history.length > 1) {
+      event.preventDefault();
+      history.back();
+    }
+  });
+  targetLayer.contentEl.replaceChildren(back, loading());
   try {
     const data = await api('/random');
-    if (version !== routeVersion) return;
-    if (baseRoute?.hash === '#/random') baseRoute = null;
+    if (version !== galleryVersion || galleryLayer !== targetLayer) return;
     location.replace(`#/g/${data.gid}/${data.token}`);
   } catch (e) {
-    if (version === routeVersion) $main.replaceChildren(errorBox(e, () => viewRandom()));
+    if (version === galleryVersion && galleryLayer === targetLayer) {
+      targetLayer.contentEl.replaceChildren(back, errorBox(e, () => viewRandom({ noEnterAnim: true })));
+    }
   }
 }
 
@@ -2432,7 +2460,9 @@ function normalizeHash(raw) {
   const body = raw.startsWith('#') ? raw.slice(1) : raw;
   const [path, qs] = body.split('?');
   if (!qs) return '#' + path;
-  const canonical = new URLSearchParams(qs).toString();
+  const sp = new URLSearchParams(qs);
+  sp.sort();
+  const canonical = sp.toString();
   return canonical ? `#${path}?${canonical}` : '#' + path;
 }
 
@@ -2496,6 +2526,12 @@ async function route(opts = {}) {
     });
   }
 
+  if (parts[0] === 'random' && site === 'nh') {
+    setActiveNav('watched', false);
+    if (document.activeElement === searchInput) searchInput.blur();
+    return viewRandom({ noEnterAnim: noEnter });
+  }
+
   if (parts[0] === 'g' && parts.length >= 3) {
     closeReaderLayer(false);
     setActiveNav(baseRoute?.navKey || '', false);
@@ -2506,9 +2542,11 @@ async function route(opts = {}) {
       galleryLayer.scrollEl.focus({ preventScroll: true });
       return;
     }
+    const fromBase = !galleryRoute.test(opts.previousHash || '')
+      || Boolean(opts.previousHash === '#/random' && baseRoute);
     return viewGallery(parts[1], parts[2], params, {
-      fromBase: !galleryRoute.test(opts.previousHash || ''),
-      noEnterAnim: noEnter,
+      fromBase,
+      noEnterAnim: noEnter || opts.previousHash === '#/random',
     });
   }
 
@@ -2738,11 +2776,21 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     || params.get('search') || params.get('tag')
     || baseParsed?.params.get('search') || baseParsed?.params.get('tag') || '';
   const rawCountries = prev === 'nh'
-    ? (params.get('countries') || baseParsed?.params.get('countries') || '')
+    ? (() => {
+      const fromUrl = params.get('countries') || baseParsed?.params.get('countries') || '';
+      if (fromUrl) return fromUrl;
+      if (existingFilters) {
+        const pressed = COUNTRIES.map(([k]) => k)
+          .filter((k) => existingFilters.querySelector(`.country-chip.l-${k}[aria-pressed="true"]`));
+        if (pressed.length && pressed.length < COUNTRIES.length) return pressed.join(',');
+      }
+      return '';
+    })()
     : '';
   const sameEhFamily = (prev === 'eh' || prev === 'ex') && (next === 'eh' || next === 'ex');
 
   let mappedSearch = rawSearch;
+  let mappedCountries = '';
   let mapNotice = '';
   if (!sameEhFamily && (rawSearch || rawCountries)) {
     try {
@@ -2750,6 +2798,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       if (rawCountries) qs.set('countries', rawCountries);
       const res = await api('/tags/map?' + qs, { withSite: false });
       mappedSearch = (res.query || '').trim();
+      mappedCountries = (res.countries || '').trim();
       if (res.dropped?.length) mapNotice = '已自动映射搜索标签，并忽略不兼容条件';
       else if (res.mapped) mapNotice = '已自动映射搜索标签';
     } catch { /* fall back to rawSearch */ }
@@ -2776,7 +2825,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     };
     const resolveListType = (origType) => (
       (next === 'nh' && origType === 'watched')
-      || (mappedSearch && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
+      || ((mappedSearch || mappedCountries) && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
     ) ? 'home' : origType;
     if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
       clearOverlayStack(true);
@@ -2785,6 +2834,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
       if (mappedSearch) keep.set('search', mappedSearch);
+      if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
       if (mapNotice) toast(mapNotice);
       const dest = '/list?' + keep;
       suppressNextEnterAnim = true;
@@ -2800,6 +2850,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
         for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
       }
       if (mappedSearch) keep.set('search', mappedSearch);
+      if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
       syncListFilters(keep);
       openFiltersOnList = wasFiltersOpen;
       if (mapNotice) toast(mapNotice);
@@ -2850,7 +2901,7 @@ window.addEventListener('hashchange', async (event) => {
   const previous = event.oldURL ? new URL(event.oldURL).hash : '';
   const destination = location.hash || '#/';
   if (galleryRoute.test(destination)) {
-    const prevOrigin = previous && previous !== '#/random' ? previous : '#/';
+    const prevOrigin = previous && previous !== '#/random' ? previous : (baseRoute?.hash || '#/');
     galleryOrigin = history.state?.ehGalleryOrigin || (galleryRoute.test(previous) ? galleryOrigin : { hash: prevOrigin, y: window.scrollY });
     if (galleryOrigin && !history.state?.ehGalleryOrigin) history.replaceState({ ...history.state, ehGalleryOrigin: galleryOrigin }, '');
   } else galleryOrigin = undefined;

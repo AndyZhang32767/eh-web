@@ -18,8 +18,8 @@
       <img id="brandIcon" src="app.ico" width="28" height="28" alt="">
       <span id="brandLabel">EH Web</span>
     </a>
-    <button type="button" id="navToggle" class="nav-toggle" aria-controls="primaryNavigation" aria-expanded="false" aria-label="展开导航">
-      <img id="navToggleIcon" src="app.ico" width="36" height="36" alt="">
+    <button type="button" id="navToggle" class="icon-button nav-toggle" aria-controls="primaryNavigation" aria-expanded="false" aria-label="展开导航">
+      <span aria-hidden="true"></span>
     </button>
     <div id="navBackdrop" class="nav-backdrop" aria-hidden="true"></div>
     <div id="primaryNavigation" class="nav-area">
@@ -51,8 +51,9 @@
       <label class="sr-only" for="searchInput">搜索</label>
       <div class="search-query">
         <span class="search-leading-icon" aria-hidden="true"></span>
-        <div id="searchTokens" class="search-tokens" aria-label="已确认标签" hidden></div>
-        <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-controls="searchSuggestions">
+        <div id="searchTokens" class="search-tokens" aria-label="已确认标签">
+          <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-controls="searchSuggestions">
+        </div>
         <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
       </div>
       <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="分类与筛选" title="分类与筛选"><span aria-hidden="true"></span></button>

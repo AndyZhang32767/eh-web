@@ -702,7 +702,8 @@ function initSearchClearButton() {
   }
 
   const sync = (focusedOverride) => {
-    const hasContent = Boolean(input.value.length > 0 || (tokens && !tokens.hidden && tokens.childElementCount > 0));
+    const hasTokens = Boolean(tokens && tokens.querySelector('.search-token, .search-token-text'));
+    const hasContent = Boolean(input.value.length > 0 || hasTokens);
     const isFocused = typeof focusedOverride === 'boolean' ? focusedOverride : box.contains(document.activeElement);
     const showClear = hasContent && isFocused;
 
@@ -723,14 +724,17 @@ function initSearchClearButton() {
   window.syncEhSearchUi = () => sync();
 
   box.addEventListener('click', (ev) => {
-    if (ev.target === box || ev.target.classList.contains('search-leading-icon')) {
+    if (ev.target === box || ev.target === tokens || ev.target.classList.contains('search-leading-icon')) {
       const wasFocused = document.activeElement === input;
       input.focus();
       if (wasFocused) window.refreshEhSearchSuggestions?.();
     }
   });
   box.addEventListener('focusin', () => sync(true));
-  box.addEventListener('focusout', (ev) => sync(Boolean(ev.relatedTarget && box.contains(ev.relatedTarget))));
+  box.addEventListener('focusout', (ev) => {
+    if (tokens?.dataset.reordering === '1') return;
+    sync(Boolean(ev.relatedTarget && box.contains(ev.relatedTarget)));
+  });
   if (submitBtn) submitBtn.addEventListener('mousedown', (ev) => ev.preventDefault());
 
   button.addEventListener('mousedown', (ev) => ev.preventDefault());
