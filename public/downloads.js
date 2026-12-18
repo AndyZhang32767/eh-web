@@ -14,7 +14,25 @@ function downloadButton(gid, token, title, onStarted) {
   if (!appAdmin) return null;
   const site = currentSite();
   let invalidJobId = '';
-  const button = h('button', { type: 'button', onclick: async () => {
+  const button = h('button', { type: 'button', class: 'has-btn-icon' });
+  const renderState = (state) => {
+    button.classList.remove('btn-download-done', 'btn-download-active', 'btn-download-invalid');
+    button.classList.add('has-btn-icon');
+    if (state === 'invalid') {
+      button.classList.add('btn-download-invalid');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+    } else if (state === 'done') {
+      button.classList.add('btn-download-done');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '已下载');
+    } else if (state === 'downloading') {
+      button.classList.add('btn-download-active');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download', 'aria-hidden': 'true' }), '下载中');
+    } else {
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download', 'aria-hidden': 'true' }), '下载');
+    }
+  };
+  renderState('idle');
+  button.onclick = async () => {
     button.disabled = true;
     try {
       if (invalidJobId) {
@@ -25,22 +43,34 @@ function downloadButton(gid, token, title, onStarted) {
           job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title, overwrite: true }, withSite: false });
         }
         invalidJobId = '';
-        button.classList.remove('btn-download-invalid', 'has-btn-icon');
-        button.textContent = '下载';
+        renderState(['queued', 'downloading', 'pausing'].includes(job?.status) ? 'downloading' : 'idle');
         onStarted?.(job);
         toast(`已重新开始下载（覆盖原文件）：${DOWNLOAD_STATUS[job.status]}`);
       } else {
         const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+        if (['queued', 'downloading', 'pausing'].includes(job?.status)) renderState('downloading');
+        else if (job?.status === 'completed') renderState('done');
         onStarted?.(job);
         toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
       }
     } catch (e) { toast(e.message, 4500); }
     finally { button.disabled = false; }
-  } }, '下载');
+  };
+  button.markIdle = () => {
+    invalidJobId = '';
+    renderState('idle');
+  };
+  button.markDownloading = () => {
+    invalidJobId = '';
+    renderState('downloading');
+  };
+  button.markDone = () => {
+    invalidJobId = '';
+    renderState('done');
+  };
   button.markInvalid = (jobId) => {
     invalidJobId = jobId || '';
-    button.classList.add('btn-download-invalid', 'has-btn-icon');
-    button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+    renderState('invalid');
   };
   return button;
 }

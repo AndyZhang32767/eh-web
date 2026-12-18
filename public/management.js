@@ -180,7 +180,7 @@ function readerSettingsPanel() {
     } catch (e) { status.textContent = e.message; }
     finally { save.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '阅读设置'), form);
+  return h('section', { class: 'panel', id: 'readerSettings' }, h('h2', {}, '阅读设置'), form);
 }
 
 function formatCacheBytes(bytes) {
@@ -327,7 +327,7 @@ function historySettingsPanel() {
     } catch (error) { status.textContent = '保存失败：' + error.message; }
     finally { save.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '历史设置'), form);
+  return h('section', { class: 'panel', id: 'historySettings' }, h('h2', {}, '历史设置'), form);
 }
 
 function sessionsPanel() {
@@ -357,7 +357,7 @@ function sessionsPanel() {
     finally { button.disabled = false; }
   }
   void load();
-  return h('section', { class: 'panel' }, h('h2', {}, '登录会话'), refresh, status, body);
+  return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), refresh, status, body);
 }
 
 function userManagementPanel() {
@@ -439,8 +439,9 @@ function userManagementPanel() {
   }
 
   void load();
-  return h('section', { class: 'panel' },
-    h('div', { class: 'user-management-heading' }, h('h2', {}, '用户管理'), add), list, status);
+  return h('section', { class: 'panel', id: 'userManagementSettings' },
+    h('h2', {}, '用户管理'),
+    h('div', { class: 'row user-management-bar' }, add), list, status);
 }
 
 function accountPasswordPanel(admin) {
@@ -470,7 +471,147 @@ function accountPasswordPanel(admin) {
     } catch (error) { toast(error.message); }
     finally { submit.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '修改密码'), form);
+  return h('section', { class: 'panel', id: admin ? 'passwordSettings' : undefined }, h('h2', {}, '修改密码'), form);
+}
+
+const ADMIN_COLLAPSED_KEY = 'ehAdminCollapsed';
+
+function loadCollapsedAdminCards() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ADMIN_COLLAPSED_KEY) || '[]');
+    return new Set(Array.isArray(raw) ? raw.filter((v) => typeof v === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedAdminCards(set) {
+  try {
+    localStorage.setItem(ADMIN_COLLAPSED_KEY, JSON.stringify([...set]));
+  } catch { /* ignore storage errors */ }
+}
+
+function createChevronSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '20');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M6 9l6 6 6-6');
+  svg.append(path);
+  return svg;
+}
+
+function enhanceAdminCollapsibleCards(container) {
+  const panels = [...container.querySelectorAll(':scope > section.panel')];
+  if (!panels.length) return { expandById() {} };
+
+  const collapsedSet = loadCollapsedAdminCards();
+  const controllers = [];
+
+  const toggleAllBtn = h('button', { type: 'button', class: 'm3-text-btn admin-collapse-all' }, '全部折叠');
+  const toolbar = h('div', { class: 'admin-toolbar' }, toggleAllBtn);
+  const firstPanel = panels[0];
+  container.insertBefore(toolbar, firstPanel);
+
+  function syncToggleAllLabel() {
+    const allCollapsed = controllers.every((c) => c.isCollapsed());
+    toggleAllBtn.textContent = allCollapsed ? '全部展开' : '全部折叠';
+  }
+
+  panels.forEach((panel, index) => {
+    const heading = panel.querySelector(':scope > h2');
+    if (!heading) return;
+    const key = panel.id || `admin-card-${index}`;
+    const bodyId = `admin-card-body-${key}`;
+    const siblings = [...panel.childNodes].filter((node) => node !== heading);
+
+    const toggle = h('button', {
+      type: 'button',
+      class: 'admin-card-toggle',
+      'aria-expanded': 'true',
+      'aria-controls': bodyId,
+    }, heading, h('span', { class: 'admin-card-chevron', 'aria-hidden': 'true' }, createChevronSvg()));
+
+    const inner = h('div', { class: 'admin-card-inner' }, ...siblings);
+    const body = h('div', { class: 'admin-card-body', id: bodyId }, inner);
+
+    panel.classList.add('admin-card');
+    panel.replaceChildren(toggle, body);
+
+    let animTimer = null;
+    const clearAnimating = () => {
+      if (animTimer) {
+        clearTimeout(animTimer);
+        animTimer = null;
+      }
+      panel.classList.remove('is-animating');
+    };
+
+    body.addEventListener('transitionend', (event) => {
+      if (event.target === body && event.propertyName === 'grid-template-rows') {
+        clearAnimating();
+      }
+    });
+
+    const setCollapsed = (collapsed, { animate = true, persist = true } = {}) => {
+      const currentlyCollapsed = panel.classList.contains('is-collapsed');
+      if (collapsed === currentlyCollapsed && animate) return;
+      if (animate && window.AppMotion?.full?.() !== false && document.documentElement.dataset.motion !== 'reduced') {
+        if (animTimer) clearTimeout(animTimer);
+        panel.classList.add('is-animating');
+        animTimer = setTimeout(clearAnimating, 420);
+      } else {
+        clearAnimating();
+      }
+      panel.classList.toggle('is-collapsed', collapsed);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      body.inert = collapsed;
+      if (collapsed) collapsedSet.add(key);
+      else collapsedSet.delete(key);
+      if (persist) saveCollapsedAdminCards(collapsedSet);
+      syncToggleAllLabel();
+    };
+
+    if (collapsedSet.has(key)) {
+      setCollapsed(true, { animate: false, persist: false });
+    }
+
+    toggle.addEventListener('click', () => {
+      setCollapsed(!panel.classList.contains('is-collapsed'), { animate: true, persist: true });
+    });
+
+    controllers.push({
+      id: panel.id,
+      isCollapsed: () => panel.classList.contains('is-collapsed'),
+      setCollapsed,
+    });
+  });
+
+  toggleAllBtn.addEventListener('click', () => {
+    const nextCollapsed = !controllers.every((c) => c.isCollapsed());
+    controllers.forEach((c) => c.setCollapsed(nextCollapsed, { animate: true, persist: false }));
+    saveCollapsedAdminCards(collapsedSet);
+    syncToggleAllLabel();
+  });
+
+  syncToggleAllLabel();
+
+  return {
+    expandById(id) {
+      const target = controllers.find((c) => c.id === id);
+      if (target && target.isCollapsed()) {
+        target.setCollapsed(false, { animate: false, persist: true });
+      }
+    },
+  };
 }
 
 function viewUserAccount() {

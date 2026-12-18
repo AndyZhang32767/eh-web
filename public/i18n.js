@@ -219,6 +219,8 @@ const i18n = (() => {
       '隐藏到系统托盘并自动锁定程序': '隱藏至系統匣並自動鎖定程式',
       '正在保存设置…': '正在儲存設定…',
       '设置已保存。': '設定已儲存。',
+      '全部折叠': '全部摺疊',
+      '全部展开': '全部展開',
     },
     en: {
       '跳到主要内容': 'Skip to main content',
@@ -429,6 +431,8 @@ const i18n = (() => {
       '隐藏到系统托盘并自动锁定程序': 'Hide to system tray and automatically lock the app',
       '正在保存设置…': 'Saving settings…',
       '设置已保存。': 'Settings saved.',
+      '全部折叠': 'Collapse All',
+      '全部展开': 'Expand All',
     },
   };
 

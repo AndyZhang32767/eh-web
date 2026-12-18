@@ -1128,14 +1128,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   let currentProgress = progress;
   const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' });
   const renderReadBtn = (pageVal) => {
-    const label = pageVal >= 1 ? `继续 ${pageVal}页` : '开始阅读';
-    if (localJobId) {
-      readBtn.classList.add('has-btn-icon', 'is-local-ready');
-      readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), label);
-    } else {
-      readBtn.classList.remove('has-btn-icon', 'is-local-ready');
-      readBtn.textContent = label;
-    }
+    readBtn.textContent = pageVal >= 1 ? `继续 ${pageVal}页` : '开始阅读';
   };
   renderReadBtn(currentProgress);
   const readLink = h('a', { href: '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1) }, readBtn);
@@ -1177,13 +1170,6 @@ async function viewGallery(gid, token, params, opts = {}) {
         else if (downloadingJobId) a.setAttribute('href', `${baseHref}&dl=${encodeURIComponent(downloadingJobId)}`);
         else a.setAttribute('href', baseHref);
       });
-    } else if (localJobId) {
-      for (const [chId, chBtn] of chapterReadBtns) {
-        if (!localChapters || localChapters[chId]) {
-          chBtn.classList.add('has-btn-icon', 'is-local-ready');
-          chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
-        }
-      }
     }
   };
   const applyLocalReady = (jobId, chaptersMap) => {
@@ -1191,6 +1177,7 @@ async function viewGallery(gid, token, params, opts = {}) {
     downloadingJobId = '';
     localJobId = jobId;
     localChapters = chaptersMap || null;
+    dlBtn?.markDone?.();
     syncReadLinks();
   };
   const verifyQs = new URLSearchParams({ site, gid, token: activeToken, title: g.title || '' });
@@ -1202,6 +1189,7 @@ async function viewGallery(gid, token, params, opts = {}) {
         applyLocalReady(res.jobId, res.chapters);
       } else if (res?.status === 'downloading' && res.jobId) {
         downloadingJobId = res.jobId;
+        dlBtn?.markDownloading?.();
         syncReadLinks();
         clearTimeout(pollTimer);
         pollTimer = setTimeout(checkDownloadStatus, 2000);
@@ -1217,11 +1205,14 @@ async function viewGallery(gid, token, params, opts = {}) {
   };
 
   const dlBtn = downloadButton(gid, activeToken, g.title, (job) => {
-    if (job?.id && ['queued', 'downloading'].includes(job.status)) {
+    if (job?.id && ['queued', 'downloading', 'pausing'].includes(job.status)) {
       downloadingJobId = job.id;
+      dlBtn?.markDownloading?.();
       syncReadLinks();
       clearTimeout(pollTimer);
       pollTimer = setTimeout(checkDownloadStatus, 2000);
+    } else if (job?.status === 'completed') {
+      checkDownloadStatus();
     }
   });
   contentEl.replaceChildren(...[
@@ -1376,15 +1367,9 @@ async function viewLocalGallery(jobId, opts = {}) {
     void api('/downloads/verify?' + new URLSearchParams({ id: jobId }), { withSite: false }).then((res) => {
       if (version !== galleryVersion || galleryLayer !== targetLayer) return;
       if (res?.status === 'valid') {
-        if (!listChapters) {
-          readBtn.classList.add('has-btn-icon', 'is-local-ready');
-          readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '开始阅读');
-        } else {
-          for (const [, chBtn] of chapterReadBtns) {
-            chBtn.classList.add('has-btn-icon', 'is-local-ready');
-            chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
-          }
-        }
+        dlBtn?.markDone?.();
+      } else if (res?.status === 'downloading') {
+        dlBtn?.markDownloading?.();
       } else if (res?.status === 'invalid') {
         dlBtn?.markInvalid?.(jobId);
       }
@@ -1394,6 +1379,7 @@ async function viewLocalGallery(jobId, opts = {}) {
   if (detail.status === 'completed') {
     runLocalVerify();
   } else if (isDownloading) {
+    dlBtn?.markDownloading?.();
     let renderedCount = totalPages;
     const pollLocalProgress = () => {
       if (version !== galleryVersion || galleryLayer !== targetLayer) return;
@@ -2584,9 +2570,9 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   tabSiteNh.addEventListener('click', () => selectSiteTab('nh'));
   tabSiteJm.addEventListener('click', () => selectSiteTab('jm'));
 
-  const accountPanel = h('section', { class: 'panel' },
-    h('div', { class: 'account-card-head' },
-      h('h2', {}, '站点账号'),
+  const accountPanel = h('section', { class: 'panel', id: 'accountSettings' },
+    h('h2', {}, '站点账号'),
+    h('div', { class: 'account-card-tabs' },
       h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh, tabSiteJm)),
     ehPane, nhPane, jmPane);
 
@@ -2613,10 +2599,10 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   });
 
 
-  $main.replaceChildren(h('div', { class: 'admin-content' },
+  const adminContent = h('div', { class: 'admin-content' },
     h('h1', { class: 'sr-only' }, '管理'),
     accountPanel,
-    h('section', { class: 'panel' }, h('h2', {}, '网络与站点'), setForm),
+    h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络与站点'), setForm),
     remoteAccessPanel(),
     downloadSettingsPanel(),
     appearanceSettingsPanel(),
@@ -2629,9 +2615,16 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     myTags.element,
     sessionsPanel(),
     userManagementPanel(),
-    accountPasswordPanel(true)));
-  if (section === 'downloads') document.getElementById('downloadSettings')?.scrollIntoView();
-  else if (section === 'tags') document.getElementById('myTagsSettings')?.scrollIntoView();
+    accountPasswordPanel(true));
+  const collapsible = enhanceAdminCollapsibleCards(adminContent);
+  $main.replaceChildren(adminContent);
+  if (section === 'downloads') {
+    collapsible.expandById('downloadSettings');
+    document.getElementById('downloadSettings')?.scrollIntoView();
+  } else if (section === 'tags') {
+    collapsible.expandById('myTagsSettings');
+    document.getElementById('myTagsSettings')?.scrollIntoView();
+  }
   renderStatus();
   renderNhStatus();
   renderJmStatus();

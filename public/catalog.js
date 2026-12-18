@@ -947,5 +947,5 @@ function remoteAccessPanel() {
     finally { save.disabled = false; }
   });
   api('/admin/remote-access', { withSite: false }).then(render, (e) => { status.textContent = e.message; });
-  return h('section', { class: 'panel' }, h('h2', {}, '远程访问'), status, form, error, urls);
+  return h('section', { class: 'panel', id: 'remoteAccessSettings' }, h('h2', {}, '远程访问'), status, form, error, urls);
 }
