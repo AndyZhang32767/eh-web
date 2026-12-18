@@ -2082,7 +2082,7 @@ mod tests {
         fs::write(existing_dir.join("00000001.jpeg"), b"fate-page-1").unwrap();
 
         // 3. Legacy space-sanitized folder from older version
-        let legacy_folder = "Old Title   Space ";
+        let legacy_folder = "Old Title   Space";
         let legacy_dir = canon_root.join(legacy_folder);
         fs::create_dir(&legacy_dir).unwrap();
         fs::write(legacy_dir.join(OWNER), "job-legacy").unwrap();

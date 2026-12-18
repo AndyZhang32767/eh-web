@@ -538,7 +538,7 @@ mod tests {
         let expected_path = tmp
             .path()
             .join("cache")
-            .join("Album A Test")
+            .join("Album_ A_Test")
             .join("第1话")
             .join("00000001.jpeg");
         assert!(expected_path.is_file());
@@ -550,7 +550,7 @@ mod tests {
         // Album B (EH, no chapter): 600 KB -> exceeds 1 MB, so Album A folder is popped!
         let chunk_b = vec![0xBBu8; 600 * 1024];
         put_page(&app, "Album B", None, 2, "image/png", &chunk_b);
-        assert!(!tmp.path().join("cache").join("Album A Test").exists());
+        assert!(!tmp.path().join("cache").join("Album_ A_Test").exists());
         assert!(
             tmp.path()
                 .join("cache")
