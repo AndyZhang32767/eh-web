@@ -408,12 +408,31 @@ async fn fetch_page(
     token: &str,
     width: u32,
     folder: &str,
+    cache_title: &str,
+    cache_chapter: Option<&str>,
 ) -> Result<Option<tempfile::NamedTempFile>> {
     let (id, site, gid) = (
         string(&job["id"]),
         string(&job["site"]),
         string(&job["gid"]),
     );
+    if !cache_title.is_empty() && active(app, id) {
+        let app_c = app.clone();
+        let t_c = cache_title.to_owned();
+        let ch_c = cache_chapter.map(str::to_owned);
+        if let Ok(Some((bytes, _))) = tokio::task::spawn_blocking(move || {
+            cache::read_page(&app_c, &t_c, ch_c.as_deref(), page)
+        })
+        .await
+        {
+            let root = Path::new(string(&job["root"]));
+            let folder_path =
+                owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
+            if let Ok(staged) = images::stage_from_bytes(app, bytes, width, &folder_path).await {
+                return Ok(Some(staged));
+            }
+        }
+    }
     let mut skip = String::new();
     let mut tried = std::collections::HashSet::new();
     let mut last = error(502, "图片下载失败");
@@ -622,6 +641,19 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             if owned(&album, &name, &owner)?.is_none() {
                 create_folder(&album.join(&name), &owner)?;
             }
+            let cache_ch = {
+                let n = string(&chapter["name"]).trim();
+                if !n.is_empty() {
+                    n.to_owned()
+                } else {
+                    let s = string(&chapter["sort"]).trim();
+                    if !s.is_empty() {
+                        format!("第{s}话")
+                    } else {
+                        token.to_owned()
+                    }
+                }
+            };
             let legacy = job["jmAlbum"] != true && token == active_chapter;
             download_pages(
                 app,
@@ -631,6 +663,8 @@ async fn run(app: &App, job: &Value) -> Result<()> {
                 pages,
                 &gallery,
                 legacy,
+                title,
+                Some(cache_ch.as_str()),
             )
             .await
             .map_err(|e| {
@@ -641,7 +675,36 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             })?;
         }
     } else {
-        download_pages(app, job, folder, None, total, &gallery, false).await?;
+        let single_cache_ch = if site == "jm" {
+            let first = gallery["chapters"].as_array().and_then(|arr| arr.first());
+            let name = first.map(|c| string(&c["name"]).trim()).unwrap_or("");
+            if !name.is_empty() {
+                Some(name.to_owned())
+            } else {
+                let sort = first.map(|c| string(&c["sort"]).trim()).unwrap_or("");
+                if !sort.is_empty() {
+                    Some(format!("第{sort}话"))
+                } else if !active_chapter.is_empty() {
+                    Some(active_chapter.to_owned())
+                } else {
+                    Some(gid.to_owned())
+                }
+            }
+        } else {
+            None
+        };
+        download_pages(
+            app,
+            job,
+            folder,
+            None,
+            total,
+            &gallery,
+            false,
+            title,
+            single_cache_ch.as_deref(),
+        )
+        .await?;
     }
     if active(app, id) {
         let dir_for_hash = directory.clone();
@@ -661,6 +724,8 @@ async fn download_pages(
     total: u64,
     gallery: &Value,
     migrate_flat_pages: bool,
+    cache_title: &str,
+    cache_chapter: Option<&str>,
 ) -> Result<()> {
     let (id, site, gid, token) = (
         string(&job["id"]),
@@ -747,7 +812,17 @@ async fn download_pages(
             async move {
                 (
                     path,
-                    fetch_page(app, job, *page, token, width, folder).await,
+                    fetch_page(
+                        app,
+                        job,
+                        *page,
+                        token,
+                        width,
+                        folder,
+                        cache_title,
+                        cache_chapter,
+                    )
+                    .await,
                 )
             }
         }));
@@ -915,21 +990,26 @@ pub(super) async fn verify(
         if !job_id.is_empty() {
             jobs.iter().find(|j| j["id"] == job_id).cloned()
         } else {
+            let match_identity = |j: &Value| {
+                j["site"] == site
+                    && j["gid"] == gid
+                    && (site == "jm" || token.is_empty() || j["token"] == token)
+            };
+            let match_title = |j: &Value| {
+                !norm_title.is_empty() && normalize_title(string(&j["title"])) == norm_title
+            };
             jobs.iter()
                 .rev()
-                .find(|j| {
-                    j["status"] == "completed"
-                        && j["site"] == site
-                        && j["gid"] == gid
-                        && (site == "jm" || token.is_empty() || j["token"] == token)
+                .find(|j| j["status"] == "completed" && match_identity(j))
+                .or_else(|| {
+                    jobs.iter()
+                        .rev()
+                        .find(|j| j["status"] == "completed" && match_title(j))
                 })
                 .or_else(|| {
-                    if norm_title.is_empty() {
-                        return None;
-                    }
                     jobs.iter().rev().find(|j| {
-                        j["status"] == "completed"
-                            && normalize_title(string(&j["title"])) == norm_title
+                        matches!(string(&j["status"]), "queued" | "downloading" | "pausing")
+                            && (match_identity(j) || match_title(j))
                     })
                 })
                 .cloned()
@@ -939,6 +1019,25 @@ pub(super) async fn verify(
         return Ok(json!({"status": "none"}));
     };
     let id = string(&job["id"]).to_owned();
+    let job_status = string(&job["status"]);
+    if matches!(job_status, "queued" | "downloading" | "pausing") {
+        return Ok(json!({
+            "status": "downloading",
+            "jobStatus": job_status,
+            "jobId": id,
+            "completed": job["completed"],
+            "total": job["total"],
+        }));
+    }
+    if job_status != "completed" {
+        return Ok(json!({
+            "status": job_status,
+            "jobStatus": job_status,
+            "jobId": id,
+            "completed": job["completed"],
+            "total": job["total"],
+        }));
+    }
     let root = string(&job["root"]).to_owned();
     let folder = string(&job["folder"]).to_owned();
     let saved_sha = string(&job["sha256"]).to_owned();
@@ -1077,12 +1176,13 @@ pub(super) async fn local_detail(app: &App, id: &str) -> Result<Value> {
     })
     .await
     .map_err(|_| error(500, "读取本地下载详情失败"))?;
+    let job_total = job["total"].as_u64().unwrap_or(0);
     let pages = if !chapters.is_empty() {
         chapters[0]["pages"].as_u64().unwrap_or(0)
     } else if flat_pages > 0 {
-        flat_pages
+        flat_pages.max(job_total)
     } else {
-        job["total"].as_u64().unwrap_or(0)
+        job_total
     };
     Ok(json!({
         "id": job["id"],
@@ -1091,7 +1191,90 @@ pub(super) async fn local_detail(app: &App, id: &str) -> Result<Value> {
         "token": job["token"],
         "title": job["title"],
         "status": job["status"],
+        "completed": job["completed"],
+        "total": job_total,
         "available": available,
+        "pages": pages,
+        "chapters": chapters,
+    }))
+}
+
+fn scan_page_numbers(dir: &Path) -> Vec<u64> {
+    let mut pages = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return pages;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if let Some((stem, _ext)) = name.rsplit_once('.')
+            && let Ok(num) = stem.parse::<u64>()
+            && num > 0
+        {
+            pages.push(num);
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+pub(super) async fn local_progress(app: &App, id: &str, chapter: &str) -> Result<Value> {
+    let job = app
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == id)
+        .cloned()
+        .ok_or_else(|| error(404, "找不到下载任务"))?;
+    let root = string(&job["root"]).to_owned();
+    let folder = string(&job["folder"]).to_owned();
+    let job_id = id.to_owned();
+    let chapter = chapter.to_owned();
+    let (pages, chapters) = tokio::task::spawn_blocking(move || {
+        if root.is_empty() || folder.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Ok(Some(album)) = owned(Path::new(&root), &folder, &job_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let chs = list_local_chapters(&album, &job_id);
+        let chapter_list: Vec<Value> = chs
+            .iter()
+            .map(|(cid, name, count, _)| json!({"id": cid, "name": name, "pages": count}))
+            .collect();
+        let target_dir = if !chapter.is_empty() {
+            chs.iter()
+                .find(|(cid, _, _, _)| cid == &chapter)
+                .map(|(_, _, _, p)| p.clone())
+                .unwrap_or_else(|| album.clone())
+        } else if !chs.is_empty() {
+            let flat = scan_page_numbers(&album);
+            if !flat.is_empty() {
+                return (flat, chapter_list);
+            }
+            chs[0].3.clone()
+        } else {
+            album.clone()
+        };
+        (scan_page_numbers(&target_dir), chapter_list)
+    })
+    .await
+    .map_err(|_| error(500, "读取下载进度失败"))?;
+    Ok(json!({
+        "jobId": job["id"],
+        "status": job["status"],
+        "completed": job["completed"],
+        "total": job["total"],
         "pages": pages,
         "chapters": chapters,
     }))
@@ -1481,5 +1664,67 @@ mod tests {
         assert_eq!(string(&jobs[0]["sha256"]).len(), 64);
         assert_eq!(string(&jobs[1]["title"]), "Orphan Book");
         assert_eq!(string(&jobs[1]["sha256"]).len(), 64);
+    }
+
+    #[test]
+    fn scan_page_numbers_skips_partial_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(OWNER), "job-1").unwrap();
+        fs::write(dir.path().join(".partial-abc.jpeg"), b"in-progress").unwrap();
+        fs::write(dir.path().join("00000003.jpeg"), b"p3").unwrap();
+        fs::write(dir.path().join("00000001.jpeg"), b"p1").unwrap();
+        fs::write(dir.path().join("00000002.jpeg"), b"").unwrap();
+        assert_eq!(scan_page_numbers(dir.path()), vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn verify_skips_sha256_for_downloading_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({});
+        let image_cache = cache::load(dir.path(), cache::DEFAULT_MAX_MB);
+        let app: App = Arc::new(StateData {
+            dir: dir.path().to_path_buf(),
+            config: Mutex::new(cfg),
+            attempts: Mutex::default(),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
+            client: Mutex::default(),
+            jobs: Mutex::new(vec![json!({
+                "id": "job-dl",
+                "site": "eh",
+                "gid": "100",
+                "token": "0123456789",
+                "root": dir.path().to_string_lossy().into_owned(),
+                "title": "Active Book",
+                "folder": "Active Book",
+                "total": 20,
+                "completed": 3,
+                "status": "downloading",
+                "error": null,
+                "reset": false,
+                "sha256": null
+            })]),
+            history: Mutex::new(json!([])),
+            search_history: Mutex::new(json!({})),
+            user_records: Mutex::default(),
+            queue: tokio::sync::Notify::new(),
+            image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
+            dictionary: Mutex::new(None),
+            tried_dictionary: Default::default(),
+            updating_tags: tokio::sync::Mutex::new(()),
+            remote: tokio::sync::Mutex::new(Remote::default()),
+            cache: Mutex::new(image_cache),
+            version_warning: Mutex::new(None),
+            local_port: 0,
+            desktop: false,
+        });
+        let by_id = verify(&app, "job-dl", "", "", "", "").await.unwrap();
+        assert_eq!(by_id["status"], "downloading");
+        assert_eq!(by_id["jobId"], "job-dl");
+
+        let by_meta = verify(&app, "", "eh", "100", "0123456789", "Active Book")
+            .await
+            .unwrap();
+        assert_eq!(by_meta["status"], "downloading");
+        assert_eq!(by_meta["jobId"], "job-dl");
     }
 }

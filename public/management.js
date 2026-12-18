@@ -136,6 +136,104 @@ function readerSettingsPanel() {
   return h('section', { class: 'panel' }, h('h2', {}, '阅读设置'), form);
 }
 
+function formatCacheBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function cacheSettingsPanel() {
+  const maxMb = h('input', { type: 'number', min: 0, max: 65536, step: 1, inputmode: 'numeric', required: true });
+  const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存缓存设置');
+  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清除缓存');
+  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 128 MB');
+  const meterFill = h('div', { class: 'cache-meter-fill' });
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, meterFill);
+  const usageRow = h('div', { class: 'cache-usage-head' },
+    h('span', { class: 'muted' }, '当前缓存占用'),
+    usageText);
+  const status = h('p', { role: 'status', class: 'muted' });
+  const form = h('form', { class: 'form' },
+    h('div', { class: 'cache-usage-box' }, usageRow, meter),
+    h('label', {}, '缓存大小上限（MB，默认 128，0 为关闭）', maxMb),
+    status,
+    h('div', { class: 'row' }, save, clearBtn));
+
+  let inputDirty = false;
+  maxMb.addEventListener('input', () => { inputDirty = true; });
+
+  const renderStatus = (data, syncInput = false) => {
+    const used = Number(data?.usedBytes) || 0;
+    const total = Number(data?.maxBytes) || 0;
+    const mb = Number(data?.maxMb);
+    const totalLabel = Number.isFinite(mb)
+      ? (mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`)
+      : formatCacheBytes(total);
+    usageText.textContent = `${formatCacheBytes(used)} / ${totalLabel}`;
+    const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+    meterFill.style.width = `${pct.toFixed(1)}%`;
+    if (syncInput && Number.isFinite(mb)) {
+      maxMb.value = mb;
+      inputDirty = false;
+    }
+    save.disabled = false;
+    clearBtn.disabled = false;
+  };
+
+  const refresh = async (syncInput = false) => {
+    try {
+      const data = await api('/admin/cache', { withSite: false });
+      renderStatus(data, syncInput || !inputDirty);
+    } catch (e) {
+      if (syncInput) status.textContent = e.message;
+    }
+  };
+
+  void refresh(true);
+
+  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '图片缓存'), form);
+  const timer = setInterval(() => {
+    if (!panel.isConnected) {
+      clearInterval(timer);
+      return;
+    }
+    if (!document.hidden) void refresh(false);
+  }, 3000);
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = clearBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache', { method: 'POST', body: { maxMb: Number(maxMb.value) }, withSite: false });
+      renderStatus(data, true);
+      status.textContent = '缓存设置已保存。';
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = false;
+    }
+  });
+
+  clearBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('确定清除全部本地图片缓存？', { title: '清除缓存', confirmText: '清除', danger: true })) return;
+    save.disabled = clearBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache/clear', { method: 'POST', body: {}, withSite: false });
+      renderStatus(data, false);
+      status.textContent = '已清除全部图片缓存。';
+      toast('已清除全部图片缓存');
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = false;
+    }
+  });
+
+  return panel;
+}
+
 function historySettingsPanel() {
   const limit = h('input', { type: 'number', min: 0, max: 2000, step: 1, inputmode: 'numeric', required: true });
   const searchLimit = h('input', { type: 'number', min: 1, max: 10, step: 1, inputmode: 'numeric', required: true });

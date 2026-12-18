@@ -1,4 +1,5 @@
 mod auth;
+mod cache;
 mod downloads;
 mod eh;
 mod history;
@@ -155,6 +156,7 @@ struct StateData {
     tried_dictionary: std::sync::atomic::AtomicBool,
     updating_tags: tokio::sync::Mutex<()>,
     remote: tokio::sync::Mutex<Remote>,
+    cache: Mutex<cache::ImageCache>,
     version_warning: Mutex<Option<String>>,
     local_port: u16,
     desktop: bool,
@@ -693,6 +695,19 @@ async fn handle(
             app.patch(json!({"reader":value}))?;
             value
         }
+        (&Method::GET, ["admin", "cache"]) => cache::status(app),
+        (&Method::POST, ["admin", "cache"]) => {
+            let max_mb = body["maxMb"]
+                .as_u64()
+                .ok_or_else(|| error(400, "缓存大小无效"))?;
+            cache::set_max_mb(app, max_mb)?
+        }
+        (&Method::POST, ["admin", "cache", "clear"]) => cache::clear(app)?,
+        (&Method::GET, ["cache", "pages"]) => {
+            let ch = q(&query, "chapter").trim();
+            cache::list_pages(app, q(&query, "title"), (!ch.is_empty()).then_some(ch))
+        }
+        (&Method::GET, ["cache", "page"]) => return cache::page_response(app, &query).await,
         (&Method::GET, ["downloads"]) => downloads::list(app),
         (&Method::GET, ["downloads", "verify"]) => {
             downloads::verify(
@@ -707,6 +722,9 @@ async fn handle(
         }
         (&Method::GET, ["downloads", "local", id, "detail"]) => {
             downloads::local_detail(app, id).await?
+        }
+        (&Method::GET, ["downloads", "local", id, "progress"]) => {
+            downloads::local_progress(app, id, q(&query, "chapter")).await?
         }
         (&Method::GET, ["downloads", "local", id, page]) => {
             return downloads::local_page(
@@ -918,12 +936,12 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"sessions":{},"users":{},"cookies":cookies(),"username":"",
+        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     let mut defaults = cfg.clone();
     merge(&mut cfg, saved.clone());
-    for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader"] {
+    for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader", "cache"] {
         merge(&mut defaults[field], saved[field].clone());
         cfg[field] = defaults[field].take();
     }
@@ -941,6 +959,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     let address = listener.local_addr()?;
     let history = history::load(&data_dir)?;
     let search_history = history::load_search(&data_dir)?;
+    let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(cfg),
@@ -957,6 +976,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         tried_dictionary: Default::default(),
         updating_tags: tokio::sync::Mutex::new(()),
         remote: tokio::sync::Mutex::new(Remote::default()),
+        cache: Mutex::new(image_cache),
         version_warning: Mutex::new(None),
         local_port: address.port(),
         desktop,

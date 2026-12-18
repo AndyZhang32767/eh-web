@@ -56,6 +56,44 @@
 .user-management-heading h2 { margin: 0; }
 .user-list .history-item { align-items: center; }
 .user-remark { overflow-wrap: anywhere; }
+
+.cache-usage-box {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--shape-md);
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+
+.cache-usage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cache-usage-value {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.cache-meter {
+  height: 6px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container-highest);
+  overflow: hidden;
+}
+
+.cache-meter-fill {
+  height: 100%;
+  width: 0;
+  border-radius: var(--shape-full);
+  background: var(--primary);
+  transition: width var(--motion-spatial-fast-duration) var(--motion-spatial-fast);
+}
 :root[data-motion="full"] .user-list > li {
   --enter-y: -6px;
   --enter-scale: 0.99;

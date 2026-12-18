@@ -67,6 +67,210 @@ pub(super) fn exact(key: &str) -> String {
     }
     format!("{key}$")
 }
+fn find_bracket_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() && bytes[i].is_ascii() {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+fn find_paren_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    let mut in_angle = false;
+    let mut quote: Option<u8> = None;
+    let mut seen_non_ws = false;
+    let mut prev_ws = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() && bytes[i].is_ascii() {
+                i += 1;
+            }
+            seen_non_ws = true;
+            prev_ws = false;
+            continue;
+        }
+        if in_angle {
+            if b == b'>' {
+                in_angle = false;
+            }
+            i += 1;
+            prev_ws = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            prev_ws = false;
+            continue;
+        }
+        match b {
+            b'<' if !seen_non_ws => {
+                in_angle = true;
+                seen_non_ws = true;
+                prev_ws = false;
+            }
+            b'"' | b'\'' if prev_ws && depth == 1 => {
+                quote = Some(b);
+                seen_non_ws = true;
+                prev_ws = false;
+            }
+            b'(' => {
+                depth += 1;
+                seen_non_ws = true;
+                prev_ws = false;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                prev_ws = false;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                prev_ws = true;
+            }
+            _ => {
+                seen_non_ws = true;
+                prev_ws = false;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+fn looks_like_link_dest(dest: &str) -> bool {
+    let d = dest.trim();
+    if d.is_empty() {
+        return false;
+    }
+    let d = d.strip_prefix('<').unwrap_or(d);
+    let lower = d.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.starts_with("mailto:")
+        || d.starts_with('#')
+        || d.starts_with('/')
+}
+fn find_img_tag_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < open + 5 || !bytes[open..open + 4].eq_ignore_ascii_case(b"<img") {
+        return None;
+    }
+    if !matches!(bytes[open + 4], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+        return None;
+    }
+    let mut i = open + 4;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+fn strip_markdown_inline(s: &str, depth: usize) -> String {
+    if depth >= 8 {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some(rb) = find_bracket_end(s, i + 1)
+            && bytes.get(rb + 1) == Some(&b'(')
+            && let Some(rp) = find_paren_end(s, rb + 1)
+        {
+            i = rp + 1;
+            if out.ends_with(char::is_whitespace) {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(rb) = find_bracket_end(s, i)
+            && bytes.get(rb + 1) == Some(&b'(')
+            && let Some(rp) = find_paren_end(s, rb + 1)
+            && looks_like_link_dest(&s[rb + 2..rp])
+        {
+            let label = strip_markdown_inline(&s[i + 1..rb], depth + 1);
+            out.push_str(&label);
+            i = rp + 1;
+            if label.is_empty() && out.ends_with(char::is_whitespace) {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'<'
+            && let Some(end) = find_img_tag_end(s, i)
+        {
+            i = end + 1;
+            if out.ends_with(char::is_whitespace) {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+fn clean_translation(raw: &str) -> String {
+    if !raw.contains("![")
+        && !raw.contains("](")
+        && !raw
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"<img"))
+    {
+        return raw.trim().to_owned();
+    }
+    strip_markdown_inline(raw, 0).trim().to_owned()
+}
 fn build(raw: &Value) -> Result<Dictionary> {
     let rows = raw["data"]
         .as_array()
@@ -79,17 +283,17 @@ fn build(raw: &Value) -> Result<Dictionary> {
             continue;
         };
         if row["namespace"] == "rows" {
-            labels.extend(
-                data.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v["name"].as_str()?.trim().to_owned()))),
-            );
+            labels.extend(data.iter().filter_map(|(k, v)| {
+                let label = clean_translation(v["name"].as_str()?);
+                (!label.is_empty()).then(|| (k.clone(), label))
+            }));
             continue;
         }
         let Some(ns) = namespace(string(&row["namespace"])) else {
             continue;
         };
         for (name, value) in data {
-            let translation = string(&value["name"]).trim();
+            let translation = clean_translation(string(&value["name"]));
             if translation.encode_utf16().count() > 250
                 || name.is_empty()
                 || name.encode_utf16().count() > 200
@@ -106,7 +310,7 @@ fn build(raw: &Value) -> Result<Dictionary> {
                     "language:english" => &["英文", "英語"],
                     _ => &[],
                 };
-                names.push(normalize(translation));
+                names.push(normalize(&translation));
                 for alias in aliases {
                     let alias = normalize(alias);
                     if !names.contains(&alias) {
@@ -118,7 +322,7 @@ fn build(raw: &Value) -> Result<Dictionary> {
                 namespace: ns,
                 name: name.clone(),
                 key: key.clone(),
-                translation: translation.into(),
+                translation,
                 names,
             };
             if let Some(i) = index.get(&key).copied() {
@@ -1241,5 +1445,52 @@ mod tests {
         .unwrap();
         assert_eq!(en_db.entries.len(), 1);
         assert_eq!(translation(&en_db, "female", "schoolgirl"), None);
+    }
+
+    #[test]
+    fn strips_raw_markdown_icons_and_links_from_translations() {
+        let long_url = format!("https://p.sda1.dev/{}/1.jpg", "a".repeat(260));
+        let db = build(&json!({
+            "data": [
+                {"namespace": "rows", "data": {
+                    "parody": {"name": "![icon](https://example.com/p.png)原作"},
+                    "empty": {"name": ""}
+                }},
+                {"namespace": "parody", "data": {
+                    "genshin impact": {"name": "![icon](https://p.sda1.dev/5/d3c970768e4b7e4d63ead4e46f28aa03/1.jpg)原神"},
+                    "girls frontline": {"name": "![icon](https://example.com/Girls'_Frontline_(CN).png) 少女前线"},
+                    "hidden icon": {"name": "![icon](# \"https://example.com/a)b.jpg\")隐藏图标"},
+                    "long icon": {"name": format!("![icon]({long_url})长链接作品")},
+                    "linked": {"name": "[![icon](https://example.com/1.png)星穹铁道](https://example.com/hsr)"},
+                    "html img": {"name": "<img src=\"https://example.com/a.png\"> 碧蓝档案"},
+                    "middle icon": {"name": "前缀 ![icon](https://example.com/1.png) ![icon](https://example.com/2.png) 后缀"},
+                    "icon only": {"name": "![icon](https://example.com/only.png)"},
+                    "literal brackets": {"name": "[社团](别名)"},
+                    "unclosed": {"name": "A![alt](unclosed"}
+                }}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(db.labels.get("parody").map(String::as_str), Some("原作"));
+        assert!(!db.labels.contains_key("empty"));
+        assert_eq!(translation(&db, "parody", "genshin impact"), Some("原神"));
+        assert_eq!(translation(&db, "parody", "girls frontline"), Some("少女前线"));
+        assert_eq!(translation(&db, "parody", "hidden icon"), Some("隐藏图标"));
+        assert_eq!(translation(&db, "parody", "long icon"), Some("长链接作品"));
+        assert_eq!(translation(&db, "parody", "linked"), Some("星穹铁道"));
+        assert_eq!(translation(&db, "parody", "html img"), Some("碧蓝档案"));
+        assert_eq!(translation(&db, "parody", "middle icon"), Some("前缀 后缀"));
+        assert_eq!(translation(&db, "parody", "icon only"), None);
+        assert_eq!(translation(&db, "parody", "literal brackets"), Some("[社团](别名)"));
+        assert_eq!(translation(&db, "parody", "unclosed"), Some("A![alt](unclosed"));
+        assert_eq!(
+            resolve_with_db(Some(&db), "原神"),
+            r#"parody:"genshin impact$""#
+        );
+        assert_eq!(
+            history_labels_with_db(Some(&db), r#"parody:"genshin impact$""#),
+            json!([{"term": r#"parody:"genshin impact$""#, "label": "原神"}])
+        );
     }
 }

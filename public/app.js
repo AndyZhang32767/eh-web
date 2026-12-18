@@ -1069,10 +1069,13 @@ async function viewGallery(gid, token, params, opts = {}) {
   const listChapters = chapters.length > 1;
   const chapterPages = new Map(historyList.map((entry) => [entry.token, entry.page]));
   let localJobId = '';
+  let downloadingJobId = '';
   let localChapters = null;
   const readPath = (chapter, page) => {
     const useLocal = localJobId && (!listChapters || !localChapters || localChapters[chapter]);
-    return `/read/${gid}/${chapter}?page=${page}${useLocal ? `&local=${encodeURIComponent(localJobId)}` : ''}`;
+    if (useLocal) return `/read/${gid}/${chapter}?page=${page}&local=${encodeURIComponent(localJobId)}`;
+    if (downloadingJobId) return `/read/${gid}/${chapter}?page=${page}&dl=${encodeURIComponent(downloadingJobId)}`;
+    return `/read/${gid}/${chapter}?page=${page}`;
   };
   let chaptersBar = null;
   const chapterReadBtns = new Map();
@@ -1144,7 +1147,65 @@ async function viewGallery(gid, token, params, opts = {}) {
       ? `https://nhentai.net/g/${gid}/`
       : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
 
-  const dlBtn = downloadButton(gid, activeToken, g.title);
+  let pollTimer = 0;
+  const syncReadLinks = () => {
+    if (!listChapters) {
+      renderReadBtn(currentProgress);
+      readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1));
+      thumbs?.querySelectorAll('a[href^="#/read/"]').forEach((a) => {
+        const rawHref = a.getAttribute('href') || '';
+        const baseHref = rawHref.replace(/&(?:local|dl)=[^&]*/g, '');
+        if (localJobId) a.setAttribute('href', `${baseHref}&local=${encodeURIComponent(localJobId)}`);
+        else if (downloadingJobId) a.setAttribute('href', `${baseHref}&dl=${encodeURIComponent(downloadingJobId)}`);
+        else a.setAttribute('href', baseHref);
+      });
+    } else if (localJobId) {
+      for (const [chId, chBtn] of chapterReadBtns) {
+        if (!localChapters || localChapters[chId]) {
+          chBtn.classList.add('has-btn-icon', 'is-local-ready');
+          chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
+        }
+      }
+    }
+  };
+  const applyLocalReady = (jobId, chaptersMap) => {
+    clearTimeout(pollTimer);
+    downloadingJobId = '';
+    localJobId = jobId;
+    localChapters = chaptersMap || null;
+    syncReadLinks();
+  };
+  const verifyQs = new URLSearchParams({ site, gid, token: activeToken, title: g.title || '' });
+  const checkDownloadStatus = () => {
+    if (!appAdmin || version !== galleryVersion || galleryLayer !== targetLayer) return;
+    void api('/downloads/verify?' + verifyQs, { withSite: false }).then((res) => {
+      if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+      if (res?.status === 'valid' && res.jobId) {
+        applyLocalReady(res.jobId, res.chapters);
+      } else if (res?.status === 'downloading' && res.jobId) {
+        downloadingJobId = res.jobId;
+        syncReadLinks();
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(checkDownloadStatus, 2000);
+      } else if (res?.status === 'invalid' && res.jobId) {
+        downloadingJobId = '';
+        dlBtn?.markInvalid?.(res.jobId);
+      }
+    }).catch(() => {});
+  };
+  targetLayer.onDownloadCompleted = (jobId, chaptersMap) => {
+    if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+    applyLocalReady(jobId, chaptersMap);
+  };
+
+  const dlBtn = downloadButton(gid, activeToken, g.title, (job) => {
+    if (job?.id && ['queued', 'downloading'].includes(job.status)) {
+      downloadingJobId = job.id;
+      syncReadLinks();
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(checkDownloadStatus, 2000);
+    }
+  });
   contentEl.replaceChildren(...[
     back,
     h('div', { class: 'gallery-head' },
@@ -1166,33 +1227,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
-  if (appAdmin) {
-    const verifyQs = new URLSearchParams({ site, gid, token: activeToken, title: g.title || '' });
-    void api('/downloads/verify?' + verifyQs, { withSite: false }).then((res) => {
-      if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-      if (res?.status === 'valid' && res.jobId) {
-        localJobId = res.jobId;
-        localChapters = res.chapters || null;
-        if (!listChapters) {
-          renderReadBtn(currentProgress);
-          readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1));
-          thumbs?.querySelectorAll('a[href^="#/read/"]').forEach((a) => {
-            const href = a.getAttribute('href') || '';
-            if (!href.includes('local=')) a.setAttribute('href', `${href}&local=${encodeURIComponent(localJobId)}`);
-          });
-        } else {
-          for (const [chId, chBtn] of chapterReadBtns) {
-            if (!localChapters || localChapters[chId]) {
-              chBtn.classList.add('has-btn-icon', 'is-local-ready');
-              chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
-            }
-          }
-        }
-      } else if (res?.status === 'invalid' && res.jobId) {
-        dlBtn?.markInvalid?.(res.jobId);
-      }
-    }).catch(() => {});
-  }
+  if (appAdmin) checkDownloadStatus();
 }
 
 async function viewLocalGallery(jobId, opts = {}) {
@@ -1257,8 +1292,10 @@ async function viewLocalGallery(jobId, opts = {}) {
     if (coverEl.complete) syncCoverRatio();
   }
 
-  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1', disabled: !detail.available }, '开始阅读');
-  const readLink = detail.available
+  const isDownloading = ['queued', 'downloading', 'pausing'].includes(detail.status);
+  const canOpenReader = Boolean(detail.available || isDownloading);
+  const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1', disabled: !canOpenReader }, '开始阅读');
+  const readLink = canOpenReader
     ? h('a', { href: localReadHref(1, chapters[0]?.id || '') }, readBtn)
     : readBtn;
 
@@ -1317,22 +1354,60 @@ async function viewLocalGallery(jobId, opts = {}) {
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
-  void api('/downloads/verify?' + new URLSearchParams({ id: jobId }), { withSite: false }).then((res) => {
-    if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-    if (res?.status === 'valid') {
-      if (!listChapters) {
-        readBtn.classList.add('has-btn-icon', 'is-local-ready');
-        readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '开始阅读');
-      } else {
-        for (const [, chBtn] of chapterReadBtns) {
-          chBtn.classList.add('has-btn-icon', 'is-local-ready');
-          chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
+  const runLocalVerify = () => {
+    void api('/downloads/verify?' + new URLSearchParams({ id: jobId }), { withSite: false }).then((res) => {
+      if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+      if (res?.status === 'valid') {
+        if (!listChapters) {
+          readBtn.classList.add('has-btn-icon', 'is-local-ready');
+          readBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '开始阅读');
+        } else {
+          for (const [, chBtn] of chapterReadBtns) {
+            chBtn.classList.add('has-btn-icon', 'is-local-ready');
+            chBtn.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '阅读');
+          }
         }
+      } else if (res?.status === 'invalid') {
+        dlBtn?.markInvalid?.(jobId);
       }
-    } else if (res?.status === 'invalid') {
-      dlBtn?.markInvalid?.(jobId);
-    }
-  }).catch(() => {});
+    }).catch(() => {});
+  };
+
+  if (detail.status === 'completed') {
+    runLocalVerify();
+  } else if (isDownloading) {
+    let renderedCount = totalPages;
+    const pollLocalProgress = () => {
+      if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+      const chParam = chapters[0]?.id || '';
+      void api(`/downloads/local/${encodeURIComponent(jobId)}/progress?` + new URLSearchParams({ chapter: chParam }), { withSite: false }).then((prog) => {
+        if (version !== galleryVersion || galleryLayer !== targetLayer) return;
+        const availPages = Array.isArray(prog?.pages) ? prog.pages : [];
+        if (!listChapters && availPages.length > renderedCount) {
+          if (!thumbs) {
+            thumbs = h('div', { class: 'thumbs' });
+            contentEl.append(thumbs);
+          }
+          const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
+          for (const pageNum of availPages) {
+            if (pageNum <= renderedCount) continue;
+            thumbs.append(h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
+              h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
+              h('span', {}, pageNum)));
+          }
+          renderedCount = Math.max(renderedCount, ...availPages);
+        }
+        if (prog?.status === 'completed') {
+          runLocalVerify();
+        } else if (['queued', 'downloading', 'pausing'].includes(prog?.status)) {
+          setTimeout(pollLocalProgress, 1500);
+        }
+      }).catch(() => {
+        if (version === galleryVersion && galleryLayer === targetLayer) setTimeout(pollLocalProgress, 2500);
+      });
+    };
+    setTimeout(pollLocalProgress, 1500);
+  }
 }
 
 async function openFavDialog(gid, token, btn) {
@@ -1491,7 +1566,8 @@ async function viewReader(gid, token, params, opts = {}) {
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
   const isLocalRoute = Boolean(opts.isLocalRoute);
-  const localJobId = isLocalRoute ? gid : (params.get('local') || '');
+  let localJobId = isLocalRoute ? gid : (params.get('local') || '');
+  let activeDownloadJobId = !isLocalRoute ? (params.get('dl') || '') : '';
   const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
   const matchingGallery = Boolean(galleryLayer && (isLocalRoute
     ? galleryLayer.site === 'local' && galleryLayer.gid === gid
@@ -1544,7 +1620,58 @@ async function viewReader(gid, token, params, opts = {}) {
   const chapterToken = isLocalRoute
     ? (localChapterParam || info.chapters?.[0]?.id || info.token || '')
     : (site === 'jm' ? info.activeChapter || token : token);
-  const total = info.pages;
+  const cacheTitle = !isLocalRoute ? String(info.title || '').trim() : '';
+  const cacheChapter = (!isLocalRoute && site === 'jm')
+    ? (() => {
+      const list = Array.isArray(info.chapters) ? info.chapters : [];
+      const matched = list.find((c) => String(c.id) === String(chapterToken)) || list[0];
+      const chName = String(matched?.name || '').trim();
+      if (chName) return chName;
+      const chSort = String(matched?.sort || '').trim();
+      if (chSort) return `第${chSort}话`;
+      return String(chapterToken || gid);
+    })()
+    : '';
+  let cacheEnabled = false;
+  const cachedPages = new Set();
+  const downloadedPages = new Set();
+  if (isLocalRoute && ['queued', 'downloading', 'pausing'].includes(info.status)) {
+    activeDownloadJobId = localJobId;
+  } else if (!isLocalRoute && appAdmin && !localJobId && !activeDownloadJobId) {
+    try {
+      const vRes = await api('/downloads/verify?' + new URLSearchParams({
+        site, gid, token: chapterToken, title: info.title || '',
+      }), { withSite: false });
+      if (version !== readerVersion || readerLayer?.el !== layerEl) return;
+      if (vRes?.status === 'valid' && vRes.jobId) {
+        localJobId = vRes.jobId;
+      } else if (vRes?.status === 'downloading' && vRes.jobId) {
+        activeDownloadJobId = vRes.jobId;
+      }
+    } catch { /* ignore */ }
+  }
+  if (activeDownloadJobId) {
+    try {
+      const prog = await api(`/downloads/local/${encodeURIComponent(activeDownloadJobId)}/progress?` + new URLSearchParams({ chapter: chapterToken }), { withSite: false });
+      if (version !== readerVersion || readerLayer?.el !== layerEl) return;
+      for (const p of prog?.pages || []) downloadedPages.add(Number(p));
+      if (isLocalRoute && !info.chapters?.length && Number(prog?.total) > Number(info.pages || 0)) {
+        info.pages = Number(prog.total);
+      }
+    } catch { /* ignore */ }
+  }
+  if (cacheTitle) {
+    try {
+      const cacheInfo = await api('/cache/pages?' + new URLSearchParams({ title: cacheTitle, chapter: cacheChapter }), { withSite: false });
+      if (version !== readerVersion || readerLayer?.el !== layerEl) return;
+      cacheEnabled = Boolean(cacheInfo?.enabled);
+      for (const p of cacheInfo?.pages || []) cachedPages.add(Number(p));
+    } catch { /* fallback to cloud */ }
+  }
+  let total = Math.max(Number(info.pages) || 0, isLocalRoute ? Number(info.total) || 0 : 0);
+  if ((!Number.isSafeInteger(total) || total < 1) && isLocalRoute && activeDownloadJobId) {
+    total = Math.max(1, downloadedPages.size);
+  }
   if (!Number.isSafeInteger(total) || total < 1) {
     const error = new Error(site === 'jm' ? 'JM 暂未返回该章节的图片' : '没有可阅读的页面');
     scrollEl.replaceChildren(backBtn, errorBox(error, site === 'jm' ? () => viewReader(gid, token, params, opts) : undefined));
@@ -1644,15 +1771,32 @@ async function viewReader(gid, token, params, opts = {}) {
 
   async function loadPage(n, nl, autoRetried = false) {
     const el = pages[n - 1];
+    if (!el) return;
     try {
-      const fromLocal = Boolean(localJobId && (isLocalRoute || nl !== 'cloud'));
+      const fromLiveDownload = Boolean(activeDownloadJobId && nl !== 'cloud' && downloadedPages.has(n));
+      const fromCompletedLocal = Boolean(localJobId && !activeDownloadJobId && (isLocalRoute || nl !== 'cloud'));
+      if (isLocalRoute && activeDownloadJobId && !downloadedPages.has(n)) {
+        el.replaceChildren(h('div', { class: 'ph' }, h('span', {}, `第 ${n} 页 · 下载中，完成后自动加载…`)));
+        status.set(n, 'waiting');
+        return;
+      }
+      const fromLocal = fromLiveDownload || fromCompletedLocal;
+      const fromCache = !fromLocal && Boolean(cacheTitle && nl !== 'cloud' && cachedPages.has(n));
       let data = null;
       let srcUrl = '';
+      let needsJsDescramble = false;
       if (fromLocal) {
+        const jobRef = fromLiveDownload ? activeDownloadJobId : localJobId;
         const localQs = chapterToken && (isLocalRoute ? Boolean(info.chapters?.length) : site === 'jm')
           ? '?' + new URLSearchParams({ chapter: chapterToken })
           : '';
-        srcUrl = `/api/downloads/local/${encodeURIComponent(localJobId)}/${n}${localQs}`;
+        srcUrl = `/api/downloads/local/${encodeURIComponent(jobRef)}/${n}${localQs}`;
+      } else if (fromCache) {
+        srcUrl = '/api/cache/page?' + new URLSearchParams({
+          title: cacheTitle,
+          chapter: cacheChapter,
+          page: String(n),
+        });
       } else {
         const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
         if (version !== readerVersion) return;
@@ -1661,21 +1805,44 @@ async function viewReader(gid, token, params, opts = {}) {
         if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
         data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
         if (version !== readerVersion) return;
-        srcUrl = data.nativeSrc || img(data.src, preferences.resolution);
+        if (cacheEnabled && cacheTitle) {
+          const baseImg = site === 'jm' ? img(data.src, 0) : img(data.src, preferences.resolution);
+          const cacheQs = new URLSearchParams({
+            cache_title: cacheTitle,
+            cache_page: String(n),
+          });
+          if (cacheChapter) cacheQs.set('cache_chapter', cacheChapter);
+          srcUrl = `${baseImg}&${cacheQs}`;
+          needsJsDescramble = false;
+        } else {
+          srcUrl = data.nativeSrc || img(data.src, preferences.resolution);
+          needsJsDescramble = Boolean(data?.nativeSrc);
+        }
       }
       await new Promise((resolve, reject) => {
         const im = h('img', { alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
-          const rendered = data?.nativeSrc ? renderJmImage(im, data.segments) : im;
+          const rendered = needsJsDescramble ? renderJmImage(im, data.segments) : im;
           el.replaceChildren(rendered, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
           status.set(n, 'done');
+          if (cacheEnabled && cacheTitle) cachedPages.add(n);
           resolve();
         };
-        im.onerror = () => reject(Object.assign(
-          new Error(fromLocal ? '本地缓存读取失败' : '图片加载失败'),
-          { nl: fromLocal ? 'cloud' : data?.nl },
-        ));
+        im.onerror = () => {
+          if (fromCache) cachedPages.delete(n);
+          if (fromLiveDownload) downloadedPages.delete(n);
+          if (isLocalRoute && activeDownloadJobId) {
+            el.replaceChildren(h('div', { class: 'ph' }, h('span', {}, `第 ${n} 页 · 下载中，完成后自动加载…`)));
+            status.set(n, 'waiting');
+            resolve();
+            return;
+          }
+          reject(Object.assign(
+            new Error(fromLocal || fromCache ? '本地缓存读取失败' : '图片加载失败'),
+            { nl: fromLocal || fromCache ? 'cloud' : data?.nl },
+          ));
+        };
         im.src = srcUrl;
       });
     } catch (e) {
@@ -1815,9 +1982,67 @@ async function viewReader(gid, token, params, opts = {}) {
   saveProgress(start);
   scrollEl.focus({ preventScroll: true });
 
+  let dlWatchTimer = 0;
+  const pollActiveDownload = () => {
+    if (version !== readerVersion || !activeDownloadJobId) return;
+    const watchingId = activeDownloadJobId;
+    void api(`/downloads/local/${encodeURIComponent(watchingId)}/progress?` + new URLSearchParams({ chapter: chapterToken }), { withSite: false }).then(async (prog) => {
+      if (version !== readerVersion || activeDownloadJobId !== watchingId) return;
+      const incomingPages = Array.isArray(prog?.pages) ? prog.pages : [];
+      if (isLocalRoute && !info.chapters?.length && Number(prog?.total) > total) {
+        const nextTotal = Number(prog.total);
+        for (let p = total + 1; p <= nextTotal; p++) {
+          const node = h('div', { class: 'page', 'data-page': p }, h('div', { class: 'spinner' }));
+          pages.push(node);
+          reader.append(node);
+          io.observe(node);
+        }
+        total = nextTotal;
+        jump.max = total;
+        sliderInput.max = total;
+        syncPageUi(current);
+      }
+      for (const p of incomingPages) {
+        const num = Number(p);
+        const isNew = !downloadedPages.has(num);
+        downloadedPages.add(num);
+        if (isNew && (status.get(num) === 'waiting' || (isLocalRoute && status.get(num) === 'error'))) {
+          status.delete(num);
+          enqueue(num, Math.abs(num - current) <= 2);
+        }
+      }
+      if (prog?.status === 'completed') {
+        const vRes = await api('/downloads/verify?' + new URLSearchParams({ id: watchingId }), { withSite: false }).catch(() => null);
+        if (version !== readerVersion) return;
+        activeDownloadJobId = '';
+        if (vRes?.status === 'valid' || isLocalRoute) {
+          localJobId = watchingId;
+          for (let p = 1; p <= total; p++) {
+            if (status.get(p) === 'waiting') {
+              status.delete(p);
+              enqueue(p, Math.abs(p - current) <= 2);
+            }
+          }
+          if (matchingGallery) galleryLayer?.onDownloadCompleted?.(localJobId, vRes?.chapters || null);
+          toast('下载已完成，已切换至本地缓存模式');
+        }
+      } else if (['queued', 'downloading', 'pausing'].includes(prog?.status)) {
+        dlWatchTimer = setTimeout(pollActiveDownload, 1200);
+      } else {
+        activeDownloadJobId = '';
+      }
+    }).catch(() => {
+      if (version === readerVersion && activeDownloadJobId === watchingId) {
+        dlWatchTimer = setTimeout(pollActiveDownload, 2500);
+      }
+    });
+  };
+  if (activeDownloadJobId) dlWatchTimer = setTimeout(pollActiveDownload, 1200);
+
   readerCleanup = () => {
     io.disconnect();
     clearTimeout(seekTimer);
+    clearTimeout(dlWatchTimer);
     cancelAnimationFrame(startFrame);
     cancelAnimationFrame(scrollFrame);
     scrollEl.removeEventListener('scroll', scrollHandler);
@@ -2379,6 +2604,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     appearanceSettingsPanel(),
     languageSettingsPanel(),
     readerSettingsPanel(),
+    cacheSettingsPanel(),
     historySettingsPanel(),
     dictionary,
     myTags.element,

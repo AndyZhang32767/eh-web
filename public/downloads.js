@@ -10,7 +10,7 @@ const SITE_SOURCE = {
   eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
 };
 
-function downloadButton(gid, token, title) {
+function downloadButton(gid, token, title, onStarted) {
   if (!appAdmin) return null;
   const site = currentSite();
   let invalidJobId = '';
@@ -27,9 +27,11 @@ function downloadButton(gid, token, title) {
         invalidJobId = '';
         button.classList.remove('btn-download-invalid', 'has-btn-icon');
         button.textContent = '下载';
+        onStarted?.(job);
         toast(`已重新开始下载（覆盖原文件）：${DOWNLOAD_STATUS[job.status]}`);
       } else {
         const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+        onStarted?.(job);
         toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
       }
     } catch (e) { toast(e.message, 4500); }
