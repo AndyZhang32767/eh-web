@@ -136,6 +136,13 @@ fn saved_tag_source(cfg: &Value) -> &str {
     let source = string(&cfg["tagSource"]);
     if valid_tag_source(source) { source } else { "ehpanda" }
 }
+fn valid_close_action(s: &str) -> bool {
+    matches!(s, "exit" | "tray")
+}
+fn saved_close_action(cfg: &Value) -> &str {
+    let action = string(&cfg["closeAction"]);
+    if valid_close_action(action) { action } else { "exit" }
+}
 fn width(w: Option<u64>) -> Option<u32> {
     w.filter(|w| [0, 780, 1280, 1600, 2400].contains(w))
         .map(|w| w as u32)
@@ -218,7 +225,7 @@ fn settings(app: &App) -> Value {
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"language":saved_language(&c),"tagSource":saved_tag_source(&c),"username":c["username"],"cookies":{
+    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"username":c["username"],"cookies":{
     "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
     "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
     "jm":{
@@ -618,6 +625,12 @@ async fn handle(
                 }
                 patch["tagSource"] = tag_source.clone();
             }
+            if let Some(close_action) = body.get("closeAction") {
+                if !valid_close_action(string(close_action)) {
+                    return Err(error(400, "关闭窗口动作设置无效"));
+                }
+                patch["closeAction"] = close_action.clone();
+            }
             if let Some(proxy) = body.get("proxy") {
                 let proxy = string(proxy).trim();
                 if !proxy.is_empty() && !matches(r"^https?://[\w.-]+(:\d+)?/?$", proxy) {
@@ -923,6 +936,27 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+#[derive(Clone)]
+pub struct DesktopControl {
+    app: App,
+}
+
+impl DesktopControl {
+    pub fn minimize_to_tray(&self) -> bool {
+        let cfg = self.app.config();
+        saved_close_action(&cfg) == "tray"
+    }
+
+    pub fn language(&self) -> String {
+        let cfg = self.app.config();
+        saved_language(&cfg).to_owned()
+    }
+
+    pub fn lock_desktop(&self) -> bool {
+        auth::revoke_desktop_sessions(&self.app).unwrap_or(false)
+    }
+}
+
 pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
     host: &str,
@@ -931,9 +965,30 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     ready: impl FnOnce(SocketAddr),
     shutdown: F,
 ) -> Result<()> {
+    serve_inner(data_dir, host, port, desktop, |addr, _| ready(addr), shutdown).await
+}
+
+pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>(
+    data_dir: PathBuf,
+    host: &str,
+    port: u16,
+    ready: impl FnOnce(SocketAddr, DesktopControl),
+    shutdown: F,
+) -> Result<()> {
+    serve_inner(data_dir, host, port, true, ready, shutdown).await
+}
+
+async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
+    data_dir: PathBuf,
+    host: &str,
+    port: u16,
+    desktop: bool,
+    ready: impl FnOnce(SocketAddr, DesktopControl),
+    shutdown: F,
+) -> Result<()> {
     fs::create_dir_all(&data_dir)?;
     let saved = read(&data_dir.join("config.json"), json!({}))?;
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda",
+    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
@@ -1000,7 +1055,7 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
         None
     };
     let remote_cfg = app.config()["remoteAccess"].clone();
-    ready(address);
+    ready(address, DesktopControl { app: app.clone() });
     if remote_cfg["enabled"] == true
         && let Err(e) = apply_remote(&app, remote_cfg, false).await
     {
@@ -1031,7 +1086,7 @@ pub fn default_data() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_semver;
+    use super::*;
     use std::cmp::Ordering;
 
     #[test]
@@ -1041,5 +1096,57 @@ mod tests {
         assert_eq!(compare_semver("1.10.0", "1.3.0"), Ordering::Greater);
         assert_eq!(compare_semver("v2.0.0", "1.9.9"), Ordering::Greater);
         assert_eq!(compare_semver("1.3.0-beta.1", "1.3.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn validates_close_action_and_revokes_only_desktop_sessions() {
+        assert_eq!(saved_close_action(&json!({})), "exit");
+        assert_eq!(saved_close_action(&json!({"closeAction": "tray"})), "tray");
+        assert_eq!(saved_close_action(&json!({"closeAction": "exit"})), "exit");
+        assert_eq!(saved_close_action(&json!({"closeAction": "invalid"})), "exit");
+
+        let dir = tempfile::tempdir().unwrap();
+        let future = now() + 3_600_000;
+        let cfg = json!({
+            "closeAction": "tray",
+            "sessions": {
+                "desktop-1": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null, "desktop": true},
+                "preupgrade-local": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null},
+                "lan-admin": {"expires": future, "lastSeen": now(), "ip": "192.168.1.20", "agent": "mobile", "user": null, "desktop": false},
+                "lan-user": {"expires": future, "lastSeen": now(), "ip": "192.168.1.21", "agent": "mobile", "user": "u1", "desktop": false}
+            }
+        });
+        let app = Arc::new(StateData {
+            dir: dir.path().to_path_buf(),
+            config: Mutex::new(cfg),
+            attempts: Mutex::default(),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(1)),
+            client: Mutex::default(),
+            jobs: Mutex::new(Vec::new()),
+            history: Mutex::new(json!({})),
+            search_history: Mutex::new(json!({})),
+            user_records: Mutex::default(),
+            queue: tokio::sync::Notify::new(),
+            image_decoders: Arc::new(tokio::sync::Semaphore::new(1)),
+            dictionary: Mutex::new(None),
+            tried_dictionary: Default::default(),
+            updating_tags: tokio::sync::Mutex::new(()),
+            remote: tokio::sync::Mutex::new(Remote::default()),
+            cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
+            version_warning: Mutex::new(None),
+            local_port: 0,
+            desktop: true,
+        });
+        let control = DesktopControl { app: app.clone() };
+        assert!(control.minimize_to_tray());
+        assert!(control.lock_desktop());
+        assert!(!control.lock_desktop());
+
+        let after = app.config();
+        let sessions = after["sessions"].as_object().unwrap();
+        assert!(!sessions.contains_key("desktop-1"));
+        assert!(!sessions.contains_key("preupgrade-local"));
+        assert!(sessions.contains_key("lan-admin"));
+        assert!(sessions.contains_key("lan-user"));
     }
 }

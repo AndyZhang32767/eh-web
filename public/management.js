@@ -112,6 +112,53 @@ function languageSettingsPanel() {
   return h('section', { class: 'panel', id: 'languageSettings' }, h('h2', {}, '界面语言'), field, status);
 }
 
+let closeActionWrite = Promise.resolve();
+let closeActionRevision = 0;
+
+function desktopWindowPanel(settings) {
+  if (!settings?.desktop) return null;
+  let savedAction = settings.closeAction === 'tray' ? 'tray' : 'exit';
+  const status = h('p', { class: 'appearance-status muted', role: 'status' });
+  const choices = {};
+  const options = [
+    ['exit', '退出程序', '关闭窗口时直接停止服务并退出'],
+    ['tray', '最小化到托盘', '隐藏到系统托盘并自动锁定程序'],
+  ];
+  const field = h('fieldset', { class: 'lang-options' }, h('legend', { class: 'sr-only' }, '关闭窗口动作'));
+  for (const [id, label, detail] of options) {
+    const radio = h('input', { type: 'radio', name: 'desktop-close-action', value: id, checked: savedAction === id });
+    choices[id] = radio;
+    field.append(h('label', { class: 'theme-option lang-option' },
+      radio,
+      h('span', { class: 'theme-option-label' }, h('strong', {}, label), h('small', {}, detail))));
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      const revision = ++closeActionRevision;
+      status.classList.remove('error');
+      status.textContent = '正在保存设置…';
+      closeActionWrite = closeActionWrite.then(async () => {
+        if (revision !== closeActionRevision) return;
+        try {
+          const updated = await api('/admin/settings', { method: 'POST', body: { closeAction: id }, withSite: false });
+          savedAction = updated.closeAction === 'tray' ? 'tray' : 'exit';
+          settings.closeAction = savedAction;
+          if (revision === closeActionRevision) status.textContent = '设置已保存。';
+        } catch (error) {
+          if (revision !== closeActionRevision) return;
+          choices[savedAction].checked = true;
+          status.classList.add('error');
+          status.textContent = '保存失败：' + error.message;
+        }
+      });
+    });
+  }
+  return h('section', { class: 'panel', id: 'desktopWindowSettings' },
+    h('h2', {}, '窗口与托盘'),
+    h('p', { class: 'muted' }, '选择关闭窗口时的动作。最小化到托盘后将自动锁定程序，重新打开需输入密码。'),
+    field,
+    status);
+}
+
 function readerSettingsPanel() {
   const preload = h('input', { type: 'number', min: 0, max: 100, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();

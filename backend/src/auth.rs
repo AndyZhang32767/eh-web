@@ -86,7 +86,7 @@ fn signature(cfg: &Value, value: &str, user: Option<&str>) -> String {
     mac.update(format!("{value}.{}", password_hash(cfg, user)).as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
-fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64, user: Option<&str>) -> Value {
+fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64, user: Option<&str>, desktop: bool) -> Value {
     let agent: String = headers
         .get(header::USER_AGENT)
         .and_then(|h| h.to_str().ok())
@@ -94,7 +94,7 @@ fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64, user: Option<&str>) ->
         .chars()
         .take(240)
         .collect();
-    json!({"expires":expiry,"lastSeen":now(),"ip":peer.to_string(),"agent":agent,"user":user})
+    json!({"expires":expiry,"lastSeen":now(),"ip":peer.to_string(),"agent":agent,"user":user,"desktop":desktop})
 }
 fn store(cfg: &mut Value, id: &str, value: Value) {
     if !cfg["sessions"].is_object() {
@@ -130,6 +130,41 @@ pub(super) fn revoke_user_sessions(cfg: &mut Value, user: Option<&str>) {
     if let Some(sessions) = cfg["sessions"].as_object_mut() {
         sessions.retain(|_, session| session["user"].as_str() != user);
     }
+}
+fn is_desktop_session(row: &Value) -> bool {
+    if row["revoked"] == true || row["expires"].as_u64().unwrap_or(0) <= now() {
+        return false;
+    }
+    row["desktop"] == true
+        || (row["desktop"].is_null()
+            && row["user"].is_null()
+            && matches!(string(&row["ip"]), "127.0.0.1" | "::1"))
+}
+pub(super) fn revoke_desktop_sessions(app: &App) -> Result<bool> {
+    let has_desktop = app
+        .config()
+        .get("sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|sessions| sessions.values().any(is_desktop_session));
+    if !has_desktop {
+        return Ok(false);
+    }
+    app.update(|cfg| {
+        let Some(sessions) = cfg["sessions"].as_object_mut() else {
+            return Ok(false);
+        };
+        let ids: Vec<String> = sessions
+            .iter()
+            .filter_map(|(id, row)| is_desktop_session(row).then(|| id.clone()))
+            .collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        for id in ids {
+            let _ = revoke_in(cfg, &id);
+        }
+        Ok(true)
+    })
 }
 
 pub(super) fn current(
@@ -197,7 +232,11 @@ pub(super) fn current(
             {
                 return Ok(None);
             }
-            store(cfg, &key, record(headers, ip, expires, user.as_deref()));
+            store(
+                cfg,
+                &key,
+                record(headers, ip, expires, user.as_deref(), desktop_only),
+            );
             Ok(Some(Session { id: key, user }))
         });
     }
@@ -427,7 +466,7 @@ pub(super) async fn route(
         store(
             cfg,
             &id,
-            record(&parts.headers, ip, expires, user.as_deref()),
+            record(&parts.headers, ip, expires, user.as_deref(), desktop_only),
         );
         Ok(signature(cfg, &value, user.as_deref()))
     })?;

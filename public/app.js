@@ -307,6 +307,24 @@ async function showGate() {
   pw.focus();
 }
 
+window.lockEhWeb = function lockEhWeb() {
+  document.querySelectorAll('dialog[open]').forEach((dlg) => {
+    if (!dlg.classList.contains('version-warning-dialog')) dlg.close();
+  });
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  void fetch('/api/session/logout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  }).catch(() => {});
+  const gatePw = document.getElementById('gatePw');
+  if (!appAuthed && gatePw) {
+    gatePw.value = '';
+    return;
+  }
+  void showGate();
+};
+
 // ---------- list view ----------
 
 const CATS = [
@@ -2603,6 +2621,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     downloadSettingsPanel(),
     appearanceSettingsPanel(),
     languageSettingsPanel(),
+    desktopWindowPanel(settings),
     readerSettingsPanel(),
     cacheSettingsPanel(),
     historySettingsPanel(),

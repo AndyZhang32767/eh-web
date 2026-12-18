@@ -1,12 +1,14 @@
 use crate::{
     login::LoginWindow,
     server::{APP_URL, Server},
+    tray::{TrayAction, TrayIcon},
 };
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use std::error::Error;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalSize};
 use tao::event::{Event, WindowEvent};
@@ -16,7 +18,7 @@ use tao::window::{Icon, WindowBuilder};
 use url::Url;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL,
+    MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL, SetForegroundWindow,
 };
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
@@ -25,6 +27,8 @@ enum AppEvent {
     PickDownloadDirectory,
     OpenWebLogin(String),
     CancelWebLogin,
+    TrayShow,
+    TrayHideAndLock,
     Exit,
 }
 
@@ -65,6 +69,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let about = MenuItem::with_id("about", "关于", true, None);
     let back = MenuItem::with_id("back", "后退", true, None);
     let reload = MenuItem::with_id("reload", "重新加载", true, None);
+    let hide_to_tray = MenuItem::with_id("tray", "最小化到托盘并锁定", true, None);
     let exit = MenuItem::with_id("exit", "退出", true, None);
     let menu = Menu::with_items(&[&Submenu::with_items(
         "应用",
@@ -80,6 +85,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &PredefinedMenuItem::separator(),
             &back,
             &reload,
+            &PredefinedMenuItem::separator(),
+            &hide_to_tray,
             &exit,
         ],
     )?])?;
@@ -87,6 +94,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     unsafe { menu.init_for_hwnd(window.hwnd() as _) }?;
 
     let mut context = WebContext::new(Some(data.join("WebView2")));
+    let ipc_proxy = event_proxy.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(APP_URL)
         .with_background_color((31, 32, 38, 255))
@@ -108,7 +116,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     AppEvent::OpenWebLogin(proxy.to_owned())
                 }
             };
-            let _ = event_proxy.send_event(event);
+            let _ = ipc_proxy.send_event(event);
         })
         .with_new_window_req_handler(|url, _| {
             open_gallery_link(&url);
@@ -120,6 +128,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })?;
 
     window.set_visible(true);
+    let window_visible = Arc::new(AtomicBool::new(true));
+    let tray_proxy = event_proxy.clone();
+    let mut tray = server.as_ref().and_then(|srv| {
+        TrayIcon::new(window_visible.clone(), srv.control(), move |action| {
+            let ev = match action {
+                TrayAction::Show => AppEvent::TrayShow,
+                TrayAction::HideAndLock => AppEvent::TrayHideAndLock,
+                TrayAction::Exit => AppEvent::Exit,
+            };
+            let _ = tray_proxy.send_event(ev);
+        })
+        .ok()
+    });
     let mut resources = Some((view, context, menu, window));
     let interval = Duration::from_secs(1);
     let mut next_check = Instant::now() + interval;
@@ -150,10 +171,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             _ => false,
         };
-        let close_requested = main_close
-            || matches!(&event, Event::UserEvent(AppEvent::Exit))
+        let explicit_exit = matches!(&event, Event::UserEvent(AppEvent::Exit))
             || matches!(&event, Event::UserEvent(AppEvent::Menu(event)) if event.id.0 == "exit");
-        if failed || close_requested {
+        let minimize_on_close =
+            main_close && tray.is_some() && server.as_ref().is_some_and(Server::minimize_to_tray);
+        let hide_and_lock = tray.is_some()
+            && (minimize_on_close
+                || matches!(&event, Event::UserEvent(AppEvent::TrayHideAndLock))
+                || matches!(&event, Event::UserEvent(AppEvent::Menu(event)) if event.id.0 == "tray"));
+        if failed || explicit_exit || (main_close && !minimize_on_close) {
+            drop(tray.take());
             drop(login.take());
             drop(resources.take());
             drop(server.take());
@@ -164,6 +191,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return;
         }
         *flow = ControlFlow::WaitUntil(next_check);
+        if hide_and_lock {
+            drop(login.take());
+            if let Some(srv) = &server {
+                srv.lock_desktop();
+            }
+            if let Some((view, _, _, window)) = &resources {
+                window.set_visible(false);
+                window_visible.store(false, Ordering::Relaxed);
+                let _ = view.evaluate_script("window.lockEhWeb?.()");
+            }
+            return;
+        }
         if let Some(popup) = &login {
             if now >= next_login_check {
                 next_login_check = now + Duration::from_millis(600);
@@ -224,7 +263,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     drop(login.take());
                     return;
                 }
-                AppEvent::Exit => return,
+                AppEvent::TrayShow => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    unsafe { SetForegroundWindow(window.hwnd() as _) };
+                    window_visible.store(true, Ordering::Relaxed);
+                    let _ = view.evaluate_script("document.getElementById('gatePw')?.focus()");
+                    return;
+                }
+                AppEvent::TrayHideAndLock | AppEvent::Exit => return,
             };
             let action = match event.id.0.as_str() {
                 "home" => "location.hash = '#/list?type=home'",
