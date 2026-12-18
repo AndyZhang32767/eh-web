@@ -127,8 +127,9 @@ function viewDownloads() {
 
   async function change(job, action, button) {
     if (busy.has(job.id)) return;
-    if (action === 'restart' && !await m3Confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`, { title: '重新下载', confirmText: '重新下载', danger: true })) return;
-    if (action === 'remove' && !await m3Confirm(`删除「${job.title}」的下载记录？已下载的图片会保留。`, { title: '删除记录', confirmText: '删除', danger: true })) return;
+    const label = job.displayTitle || job.title;
+    if (action === 'restart' && !await m3Confirm(`重新下载「${label}」？此操作会清空此任务的文件夹。`, { title: '重新下载', confirmText: '重新下载', danger: true })) return;
+    if (action === 'remove' && !await m3Confirm(`删除「${label}」的下载记录？已下载的图片会保留。`, { title: '删除记录', confirmText: '删除', danger: true })) return;
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';
@@ -158,7 +159,7 @@ function viewDownloads() {
       h('a', { class: 'download-card-main', href: `#/local/${encodeURIComponent(job.id)}` },
         h('div', { class: 'thumb' }, previewImg),
         h('div', { class: 'body' },
-          h('div', { class: 'title', title: job.title }, job.title),
+          h('div', { class: 'title', title: job.displayTitle || job.title }, job.displayTitle || job.title),
           activeProgress,
           job.error ? h('span', { class: 'error download-card-error' }, job.error) : null)),
       actions.length ? h('div', { class: 'download-card-actions' }, actions) : null);

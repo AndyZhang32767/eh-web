@@ -30,11 +30,17 @@ fn max_bytes_for(mb: u64) -> u64 {
 }
 
 fn sanitize_segment(raw: &str, fallback: &str, max_chars: usize) -> String {
+    let has_valid = raw.chars().any(|c| {
+        !c.is_control() && !"<>:\"/\\|?*".contains(c) && !c.is_whitespace() && c != '.'
+    });
+    if !has_valid {
+        return fallback.to_owned();
+    }
     let cleaned: String = raw
         .chars()
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                ' '
+                '_'
             } else {
                 c
             }
@@ -46,36 +52,21 @@ fn sanitize_segment(raw: &str, fallback: &str, max_chars: usize) -> String {
     if name.is_empty() || name == "." || name == ".." {
         return fallback.to_owned();
     }
-    let stem = name.split('.').next().unwrap_or(&name);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
+    if matches(
+        r"(?i)^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)",
+        &name,
     ) {
-        name.push('_');
+        name.insert(0, '_');
+        while name.chars().count() > max_chars {
+            name.pop();
+        }
+        name = name.trim_end_matches([' ', '.']).to_owned();
     }
-    name
+    if name.is_empty() {
+        fallback.to_owned()
+    } else {
+        name
+    }
 }
 
 fn dir_size(path: &Path) -> u64 {

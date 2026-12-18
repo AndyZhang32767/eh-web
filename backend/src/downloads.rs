@@ -23,6 +23,9 @@ pub(super) fn load(dir: &Path) -> Result<Vec<Value>> {
             job["status"] = json!("paused");
             changed = true;
         }
+        if sync_job_names(job) {
+            changed = true;
+        }
     }
     if changed {
         save(&job_db(dir), &json!(jobs))?;
@@ -40,8 +43,9 @@ fn edit<T>(app: &App, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T>
     Ok(result)
 }
 fn public(job: &Value) -> Value {
-    json!({"id":job["id"],"site":job["site"],"gid":job["gid"],"token":job["token"],"title":job["title"],
-        "folder":job["folder"],"total":job["total"],"completed":job["completed"],"status":job["status"],"error":job["error"]})
+    let display = display_title(job);
+    json!({"id":job["id"],"site":job["site"],"gid":job["gid"],"token":job["token"],"title":display,"displayTitle":display,
+        "matchName":job_match_name(job),"folder":job["folder"],"total":job["total"],"completed":job["completed"],"status":job["status"],"error":job["error"]})
 }
 pub(super) fn list(app: &App) -> Value {
     json!(
@@ -174,17 +178,21 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
                 row["sha256"] = Value::Null;
                 row["completed"] = json!(0);
                 if let Some(t) = body["title"].as_str().filter(|t| !t.is_empty()) {
-                    row["title"] = json!(t.chars().take(500).collect::<String>());
+                    let display: String = t.chars().take(500).collect();
+                    row["title"] = json!(display);
+                    row["displayTitle"] = json!(display);
+                    row["matchName"] = json!(sanitize_windows_name(&display));
                 }
             }
             return Ok(public(row));
         }
-        let title = body["title"]
+        let title: String = body["title"]
             .as_str()
             .map(|t| t.chars().take(500).collect())
             .unwrap_or_else(|| format!("画廊 {gid}"));
+        let match_name = sanitize_windows_name(&title);
         let token = if jm_album { gid } else { token };
-        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"jmAlbum":jm_album,
+        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"displayTitle":title,"matchName":match_name,"jmAlbum":jm_album,
             "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false,"sha256":null});
         let row = public(&job);
         jobs.push(job);
@@ -241,16 +249,117 @@ fn active(app: &App, id: &str) -> bool {
         .iter()
         .any(|job| job["id"] == id && job["status"] == "downloading")
 }
+fn is_windows_illegal(c: char) -> bool {
+    c.is_control() || "<>:\"/\\|?*".contains(c)
+}
+
+fn is_windows_reserved_name(value: &str) -> bool {
+    matches(
+        r"(?i)^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)",
+        value,
+    )
+}
+
+fn has_valid_filename_char(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| !is_windows_illegal(c) && !c.is_whitespace() && c != '.')
+}
+
+fn sanitize_windows_name(raw: &str) -> String {
+    if !has_valid_filename_char(raw) {
+        return String::new();
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if is_windows_illegal(c) { '_' } else { c })
+        .collect();
+    let mut value = cleaned.trim().trim_end_matches([' ', '.']).to_owned();
+    if is_windows_reserved_name(&value) {
+        value.insert(0, '_');
+        value.truncate(value.trim_end_matches([' ', '.']).len());
+    }
+    value
+}
+
+fn strip_duplicate_suffix(name: &str) -> &str {
+    let Some(rest) = name.strip_suffix(')') else {
+        return name;
+    };
+    let Some((prefix, num)) = rest.rsplit_once(" (") else {
+        return name;
+    };
+    if !prefix.is_empty()
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<u32>().is_ok_and(|n| (2..=1000).contains(&n))
+    {
+        prefix
+    } else {
+        name
+    }
+}
+
+fn display_title(job: &Value) -> &str {
+    let display = string(&job["displayTitle"]);
+    if !display.is_empty() {
+        return display;
+    }
+    let title = string(&job["title"]);
+    if !title.is_empty() {
+        return title;
+    }
+    string(&job["folder"])
+}
+
+fn job_match_name(job: &Value) -> String {
+    let stored = string(&job["matchName"]);
+    if !stored.is_empty() {
+        return stored.to_owned();
+    }
+    let from_display = sanitize_windows_name(display_title(job));
+    if !from_display.is_empty() {
+        return from_display;
+    }
+    sanitize_windows_name(string(&job["folder"]))
+}
+
+fn sync_job_names(job: &mut Value) -> bool {
+    let mut changed = false;
+    let display = display_title(job).to_owned();
+    if !display.is_empty() {
+        if string(&job["displayTitle"]) != display {
+            job["displayTitle"] = json!(display);
+            changed = true;
+        }
+        if string(&job["title"]) != display {
+            job["title"] = json!(display);
+            changed = true;
+        }
+    }
+    if string(&job["matchName"]).is_empty() {
+        let computed = {
+            let from_display = sanitize_windows_name(&display);
+            if !from_display.is_empty() {
+                from_display
+            } else {
+                sanitize_windows_name(string(&job["folder"]))
+            }
+        };
+        if !computed.is_empty() {
+            job["matchName"] = json!(computed);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn folder_name(root: &Path, title: &str, fallback: &str, reserve: usize) -> String {
+    if !has_valid_filename_char(title) {
+        return fallback.to_owned();
+    }
     let cleaned: String = title
         .chars()
-        .map(|c| {
-            if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_windows_illegal(c) { '_' } else { c })
         .collect();
     // Reserve space within Windows MAX_PATH (259 UTF-16 code units excluding NUL)
     // for '\', duplicate suffix " (1000)", and child filenames like "\.eh-web-download" / "\00000001.jpeg".
@@ -267,10 +376,7 @@ fn folder_name(root: &Path, title: &str, fallback: &str, reserve: usize) -> Stri
         utf16 = next_utf16;
     }
     value.truncate(value.trim_end_matches([' ', '.']).len());
-    if matches(
-        r"(?i)^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)",
-        &value,
-    ) {
+    if is_windows_reserved_name(&value) {
         value.insert(0, '_');
         while value.encode_utf16().count() > max_utf16 || value.len() > 230 {
             value.pop();
@@ -627,7 +733,17 @@ async fn run(app: &App, job: &Value) -> Result<()> {
         .file_name()
         .and_then(|v| v.to_str())
         .ok_or_else(|| error(409, "下载文件夹无效"))?;
-    patch(app, id, json!({"title":title,"total":total,"completed":0}))?;
+    patch(
+        app,
+        id,
+        json!({
+            "title": title,
+            "displayTitle": title,
+            "matchName": sanitize_windows_name(title),
+            "total": total,
+            "completed": 0
+        }),
+    )?;
     if let Some(chapters) = jm_chapters {
         let mut used = std::collections::HashSet::new();
         for (chapter, pages) in chapters.iter().zip(chapter_pages) {
@@ -867,6 +983,117 @@ fn normalize_title(raw: &str) -> String {
         .to_lowercase()
 }
 
+fn match_key(raw: &str) -> String {
+    let sanitized = sanitize_windows_name(raw);
+    if sanitized.is_empty() {
+        String::new()
+    } else {
+        normalize_title(&sanitized)
+    }
+}
+
+fn legacy_space_match_key(raw: &str) -> String {
+    if !has_valid_filename_char(raw) {
+        return String::new();
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if is_windows_illegal(c) { ' ' } else { c })
+        .collect();
+    normalize_title(cleaned.trim().trim_end_matches([' ', '.']))
+}
+
+fn job_matches_title(job: &Value, raw_title: &str) -> bool {
+    if raw_title.trim().is_empty() {
+        return false;
+    }
+    let target_key = match_key(raw_title);
+    let target_norm = normalize_title(raw_title);
+    let display = display_title(job);
+    let stored_match = job_match_name(job);
+    let folder = string(&job["folder"]);
+    let folder_base = strip_duplicate_suffix(folder);
+
+    if !target_norm.is_empty() && normalize_title(display) == target_norm {
+        return true;
+    }
+    if !target_key.is_empty()
+        && [
+            match_key(&stored_match),
+            match_key(display),
+            match_key(folder),
+            match_key(folder_base),
+        ]
+        .into_iter()
+        .any(|k| !k.is_empty() && k == target_key)
+    {
+        return true;
+    }
+    let root = string(&job["root"]);
+    if !root.is_empty() && !folder.is_empty() {
+        let root_path = Path::new(root);
+        let folder_lower = folder.to_lowercase();
+        let folder_base_lower = folder_base.to_lowercase();
+        for reserve in [36usize, 76usize] {
+            let expected = folder_name(root_path, raw_title, "", reserve).to_lowercase();
+            if !expected.is_empty()
+                && (expected == folder_lower || expected == folder_base_lower)
+            {
+                return true;
+            }
+        }
+    }
+    if !folder.is_empty() {
+        let target_legacy = legacy_space_match_key(raw_title);
+        if !target_legacy.is_empty()
+            && (legacy_space_match_key(folder) == target_legacy
+                || legacy_space_match_key(folder_base) == target_legacy)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn folder_matches_job(disk_folder: &str, root: &Path, job: &Value) -> bool {
+    let existing_folder = string(&job["folder"]);
+    if !existing_folder.is_empty() && existing_folder.eq_ignore_ascii_case(disk_folder) {
+        return true;
+    }
+    let disk_base = strip_duplicate_suffix(disk_folder);
+    let disk_key = match_key(disk_folder);
+    let disk_base_key = match_key(disk_base);
+    let stored_key = match_key(&job_match_name(job));
+    let display = display_title(job);
+    let display_key = match_key(display);
+    if !disk_key.is_empty()
+        && ((!stored_key.is_empty() && (stored_key == disk_key || stored_key == disk_base_key))
+            || (!display_key.is_empty()
+                && (display_key == disk_key || display_key == disk_base_key)))
+    {
+        return true;
+    }
+    if !display.is_empty() {
+        for reserve in [36usize, 76usize] {
+            let expected = folder_name(root, display, "", reserve);
+            if !expected.is_empty()
+                && (expected.eq_ignore_ascii_case(disk_folder)
+                    || expected.eq_ignore_ascii_case(disk_base))
+            {
+                return true;
+            }
+        }
+        let legacy_display = legacy_space_match_key(display);
+        if !legacy_display.is_empty()
+            && (legacy_space_match_key(disk_folder) == legacy_display
+                || legacy_space_match_key(disk_base) == legacy_display)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_downloaded_files(dir: &Path, prefix: &str, depth: u8, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let entries = fs::read_dir(dir)?;
     for entry in entries {
@@ -951,24 +1178,81 @@ fn chapter_page_counts(folder: &Path, job_id: &str) -> HashMap<String, u64> {
 }
 
 pub(super) fn annotate_list(app: &App, data: &mut Value) {
-    let titles: std::collections::HashSet<String> = app
+    let completed_jobs: Vec<Value> = app
         .jobs
         .lock()
         .unwrap()
         .iter()
         .filter(|j| j["status"] == "completed")
-        .map(|j| normalize_title(string(&j["title"])))
-        .filter(|t| !t.is_empty())
+        .cloned()
         .collect();
-    if titles.is_empty() {
+    if completed_jobs.is_empty() {
+        return;
+    }
+    let mut keys = std::collections::HashSet::new();
+    let mut legacy_keys = std::collections::HashSet::new();
+    let mut root_folders: Vec<(String, String, String)> = Vec::new();
+    for j in &completed_jobs {
+        let display = display_title(j);
+        let stored_match = job_match_name(j);
+        let folder = string(&j["folder"]);
+        let folder_base = strip_duplicate_suffix(folder);
+        for candidate in [
+            normalize_title(display),
+            match_key(&stored_match),
+            match_key(display),
+            match_key(folder),
+            match_key(folder_base),
+        ] {
+            if !candidate.is_empty() {
+                keys.insert(candidate);
+            }
+        }
+        if !folder.is_empty() {
+            for legacy in [legacy_space_match_key(folder), legacy_space_match_key(folder_base)] {
+                if !legacy.is_empty() {
+                    legacy_keys.insert(legacy);
+                }
+            }
+            let root = string(&j["root"]);
+            if !root.is_empty() {
+                root_folders.push((
+                    root.to_owned(),
+                    folder.to_lowercase(),
+                    folder_base.to_lowercase(),
+                ));
+            }
+        }
+    }
+    if keys.is_empty() && legacy_keys.is_empty() && root_folders.is_empty() {
         return;
     }
     if let Some(galleries) = data["galleries"].as_array_mut() {
         for g in galleries {
             let hit = [string(&g["title"]), string(&g["titleJpn"])]
                 .into_iter()
-                .map(normalize_title)
-                .any(|t| !t.is_empty() && titles.contains(&t));
+                .filter(|t| !t.trim().is_empty())
+                .any(|raw| {
+                    let norm = normalize_title(raw);
+                    let mk = match_key(raw);
+                    if (!norm.is_empty() && keys.contains(&norm))
+                        || (!mk.is_empty() && keys.contains(&mk))
+                    {
+                        return true;
+                    }
+                    let lk = legacy_space_match_key(raw);
+                    if !lk.is_empty() && legacy_keys.contains(&lk) {
+                        return true;
+                    }
+                    root_folders.iter().any(|(root, folder_l, base_l)| {
+                        let root_path = Path::new(root);
+                        [36usize, 76usize].into_iter().any(|reserve| {
+                            let expected = folder_name(root_path, raw, "", reserve).to_lowercase();
+                            !expected.is_empty()
+                                && (&expected == folder_l || &expected == base_l)
+                        })
+                    })
+                });
             if hit {
                 g["downloaded"] = json!(true);
             }
@@ -984,7 +1268,6 @@ pub(super) async fn verify(
     token: &str,
     title: &str,
 ) -> Result<Value> {
-    let norm_title = normalize_title(title);
     let matched = {
         let jobs = app.jobs.lock().unwrap();
         if !job_id.is_empty() {
@@ -995,9 +1278,7 @@ pub(super) async fn verify(
                     && j["gid"] == gid
                     && (site == "jm" || token.is_empty() || j["token"] == token)
             };
-            let match_title = |j: &Value| {
-                !norm_title.is_empty() && normalize_title(string(&j["title"])) == norm_title
-            };
+            let match_title = |j: &Value| job_matches_title(j, title);
             jobs.iter()
                 .rev()
                 .find(|j| j["status"] == "completed" && match_identity(j))
@@ -1184,12 +1465,16 @@ pub(super) async fn local_detail(app: &App, id: &str) -> Result<Value> {
     } else {
         job_total
     };
+    let display = display_title(&job);
     Ok(json!({
         "id": job["id"],
         "site": job["site"],
         "gid": job["gid"],
         "token": job["token"],
-        "title": job["title"],
+        "title": display,
+        "displayTitle": display,
+        "matchName": job_match_name(&job),
+        "folder": job["folder"],
         "status": job["status"],
         "completed": job["completed"],
         "total": job_total,
@@ -1370,8 +1655,12 @@ fn scan_and_backfill_sha256(
 ) -> bool {
     let mut changed = false;
     let mut known_folders = std::collections::HashSet::new();
+    let mut matched_job_ids = std::collections::HashSet::new();
 
     for job in jobs.iter_mut() {
+        if sync_job_names(job) {
+            changed = true;
+        }
         if job["status"] != "completed" {
             continue;
         }
@@ -1384,6 +1673,7 @@ fn scan_and_backfill_sha256(
         let root = Path::new(&root_str);
         if let Ok(Some(dir)) = owned(root, &folder_name, &id) {
             known_folders.insert(dir.clone());
+            matched_job_ids.insert(id);
             if let Ok((digest, count)) = compute_folder_sha256(&dir) {
                 if string(&job["sha256"]) != digest {
                     job["sha256"] = json!(digest);
@@ -1426,6 +1716,7 @@ fn scan_and_backfill_sha256(
                 if let Ok(owner_id) = fs::read_to_string(&marker) {
                     let owner_id = owner_id.trim();
                     if let Some(job) = jobs.iter_mut().find(|j| string(&j["id"]) == owner_id) {
+                        matched_job_ids.insert(owner_id.to_owned());
                         if let Ok((digest, count)) = compute_folder_sha256(&canon_dir) {
                             if string(&job["sha256"]) != digest {
                                 job["sha256"] = json!(digest);
@@ -1435,7 +1726,7 @@ fn scan_and_backfill_sha256(
                                 job["root"] = json!(canonical_root.to_string_lossy().into_owned());
                                 changed = true;
                             }
-                            if string(&job["folder"]).is_empty() {
+                            if string(&job["folder"]) != name {
                                 job["folder"] = json!(name);
                                 changed = true;
                             }
@@ -1448,12 +1739,47 @@ fn scan_and_backfill_sha256(
                         continue;
                     }
                 }
+                if let Some(job) = jobs.iter_mut().find(|j| {
+                    let id = string(&j["id"]);
+                    !id.is_empty()
+                        && !matched_job_ids.contains(id)
+                        && folder_matches_job(&name, &canonical_root, j)
+                }) {
+                    let job_id = string(&job["id"]).to_owned();
+                    if let Ok((digest, count)) = compute_folder_sha256(&canon_dir)
+                        && count > 0
+                        && fs::write(&marker, job_id.as_bytes()).is_ok()
+                    {
+                        matched_job_ids.insert(job_id);
+                        known_folders.insert(canon_dir);
+                        let root_s = canonical_root.to_string_lossy().into_owned();
+                        if string(&job["root"]) != root_s {
+                            job["root"] = json!(root_s);
+                            changed = true;
+                        }
+                        if string(&job["folder"]) != name {
+                            job["folder"] = json!(name);
+                            changed = true;
+                        }
+                        if string(&job["sha256"]) != digest {
+                            job["sha256"] = json!(digest);
+                            changed = true;
+                        }
+                        if job["status"] == "completed" && job["total"].as_u64().unwrap_or(0) == 0 {
+                            job["total"] = json!(count as u64);
+                            job["completed"] = json!(count as u64);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
                 if let Ok((digest, count)) = compute_folder_sha256(&canon_dir)
                     && count > 0
                 {
                     let new_id = Uuid::new_v4().to_string();
                     if fs::write(&marker, new_id.as_bytes()).is_ok() {
                         let page_count = count_folder_pages(&canon_dir) as u64;
+                        let match_name = sanitize_windows_name(&name);
                         jobs.push(json!({
                             "id": new_id,
                             "site": "eh",
@@ -1461,6 +1787,8 @@ fn scan_and_backfill_sha256(
                             "token": "",
                             "root": canonical_root.to_string_lossy().into_owned(),
                             "title": name,
+                            "displayTitle": name,
+                            "matchName": match_name,
                             "jmAlbum": false,
                             "folder": name,
                             "total": page_count,
@@ -1504,6 +1832,13 @@ pub(super) async fn scan_all_on_upgrade(app: App, latest_path: PathBuf, version:
                 for job in jobs.iter_mut() {
                     let id = string(&job["id"]).to_owned();
                     if let Some(updated) = by_id.remove(&id) {
+                        sync_job_names(job);
+                        if !string(&updated["root"]).is_empty() && string(&job["root"]).is_empty() {
+                            job["root"] = updated["root"].clone();
+                        }
+                        if !string(&updated["folder"]).is_empty() && string(&job["folder"]) != string(&updated["folder"]) {
+                            job["folder"] = updated["folder"].clone();
+                        }
                         if job["status"] == "completed" && !string(&updated["sha256"]).is_empty() {
                             job["sha256"] = updated["sha256"].clone();
                         }
@@ -1575,12 +1910,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitizes_windows_folder_names_with_spaces_and_truncation() {
+    fn sanitizes_windows_folder_names_with_underscores_and_truncation() {
         let root = Path::new(r"D:\Downloads");
         assert_eq!(
             folder_name(root, "A<b>c:d\"e/f\\g|h?i*j\n...", "画廊 123", 36),
-            "A b c d e f g h i j"
+            "A_b_c_d_e_f_g_h_i_j_"
         );
+        assert_eq!(folder_name(root, "Re:Zero / What?", "画廊 123", 36), "Re_Zero _ What_");
         assert_eq!(folder_name(root, "CON", "画廊 123", 36), "_CON");
         assert_eq!(folder_name(root, "   :<>?*  ", "画廊 456", 36), "画廊 456");
 
@@ -1602,10 +1938,10 @@ mod tests {
         let album = Path::new(r"D:\Downloads\Album");
         let mut used = std::collections::HashSet::new();
         for (chapter, expected) in [
-            (json!({"id":"101","name":"Part/One","sort":"1"}), "Part One"),
+            (json!({"id":"101","name":"Part/One","sort":"1"}), "Part_One"),
             (
                 json!({"id":"102","name":"part:one","sort":"2"}),
-                "part one (102)",
+                "part_one (102)",
             ),
             (json!({"id":"103","name":"","sort":"3"}), "第3话"),
         ] {
@@ -1726,5 +2062,123 @@ mod tests {
             .unwrap();
         assert_eq!(by_meta["status"], "downloading");
         assert_eq!(by_meta["jobId"], "job-dl");
+    }
+
+    #[tokio::test]
+    async fn matches_sanitized_folders_and_separates_display_and_match_names() {
+        let root = tempfile::tempdir().unwrap();
+        let canon_root = canonical(root.path()).unwrap();
+
+        // 1. Orphan folder on disk sanitized with '_' (no gid/token, no owner marker yet)
+        let orphan_name = "Re_Zero _ What_ _Special_";
+        let orphan_dir = canon_root.join(orphan_name);
+        fs::create_dir(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("00000001.jpeg"), b"page-1").unwrap();
+
+        // 2. Existing job record with illegal chars in displayTitle, folder missing owner marker on disk
+        let existing_folder = "Fate_Stay Night _ Unlimited_";
+        let existing_dir = canon_root.join(existing_folder);
+        fs::create_dir(&existing_dir).unwrap();
+        fs::write(existing_dir.join("00000001.jpeg"), b"fate-page-1").unwrap();
+
+        // 3. Legacy space-sanitized folder from older version
+        let legacy_folder = "Old Title   Space ";
+        let legacy_dir = canon_root.join(legacy_folder);
+        fs::create_dir(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join(OWNER), "job-legacy").unwrap();
+        fs::write(legacy_dir.join("00000001.jpeg"), b"legacy-page-1").unwrap();
+
+        let mut jobs = vec![
+            json!({
+                "id": "job-fate",
+                "site": "eh",
+                "gid": "200",
+                "token": "0123456789",
+                "root": "",
+                "title": "Fate:Stay Night / Unlimited?",
+                "folder": "",
+                "total": 1,
+                "completed": 1,
+                "status": "completed",
+                "error": null,
+                "reset": false
+            }),
+            json!({
+                "id": "job-legacy",
+                "site": "eh",
+                "gid": "",
+                "token": "",
+                "root": canon_root.to_string_lossy().into_owned(),
+                "title": legacy_folder,
+                "folder": legacy_folder,
+                "total": 1,
+                "completed": 1,
+                "status": "completed",
+                "error": null,
+                "reset": false
+            }),
+        ];
+
+        assert!(scan_and_backfill_sha256(&mut jobs, &canon_root.to_string_lossy()));
+        assert_eq!(jobs.len(), 3);
+
+        // Existing job preserved its original displayTitle while binding to the sanitized folder
+        let fate = jobs.iter().find(|j| j["id"] == "job-fate").unwrap();
+        assert_eq!(string(&fate["displayTitle"]), "Fate:Stay Night / Unlimited?");
+        assert_eq!(string(&fate["title"]), "Fate:Stay Night / Unlimited?");
+        assert_eq!(string(&fate["matchName"]), "Fate_Stay Night _ Unlimited_");
+        assert_eq!(string(&fate["folder"]), existing_folder);
+
+        // Orphan folder discovered with separate displayTitle / matchName / folder
+        let orphan = jobs.iter().find(|j| string(&j["folder"]) == orphan_name).unwrap();
+        assert_eq!(string(&orphan["displayTitle"]), orphan_name);
+        assert_eq!(string(&orphan["matchName"]), orphan_name);
+
+        // Build App to test annotate_list & verify
+        let data_dir = tempfile::tempdir().unwrap();
+        save(&job_db(data_dir.path()), &json!(jobs)).unwrap();
+        let loaded = load(data_dir.path()).unwrap();
+        let app: App = Arc::new(StateData {
+            dir: data_dir.path().to_path_buf(),
+            config: Mutex::new(json!({})),
+            attempts: Mutex::default(),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
+            client: Mutex::default(),
+            jobs: Mutex::new(loaded),
+            history: Mutex::new(json!([])),
+            search_history: Mutex::new(json!({})),
+            user_records: Mutex::default(),
+            queue: tokio::sync::Notify::new(),
+            image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
+            dictionary: Mutex::new(None),
+            tried_dictionary: Default::default(),
+            updating_tags: tokio::sync::Mutex::new(()),
+            remote: tokio::sync::Mutex::new(Remote::default()),
+            cache: Mutex::new(cache::load(data_dir.path(), cache::DEFAULT_MAX_MB)),
+            version_warning: Mutex::new(None),
+            local_port: 0,
+            desktop: false,
+        });
+
+        let mut list = json!({
+            "galleries": [
+                {"title": "Re:Zero / What? *Special*", "titleJpn": ""},
+                {"title": "Fate:Stay Night / Unlimited?", "titleJpn": ""},
+                {"title": "Old Title : Space?", "titleJpn": ""},
+                {"title": "Unrelated Book", "titleJpn": ""}
+            ]
+        });
+        annotate_list(&app, &mut list);
+        assert_eq!(list["galleries"][0]["downloaded"], json!(true));
+        assert_eq!(list["galleries"][1]["downloaded"], json!(true));
+        assert_eq!(list["galleries"][2]["downloaded"], json!(true));
+        assert!(list["galleries"][3].get("downloaded").is_none());
+
+        // Verify matches online title with illegal chars against '_' sanitized orphan folder on disk
+        let verified = verify(&app, "", "ex", "999", "abcdef0123", "Re:Zero / What? *Special*")
+            .await
+            .unwrap();
+        assert_eq!(verified["status"], "valid");
+        assert_eq!(verified["jobId"], orphan["id"]);
     }
 }
