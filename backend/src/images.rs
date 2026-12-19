@@ -166,6 +166,32 @@ pub(super) async fn stage_with_descramble(
     .map_err(|e| error(500, e.to_string()))?
 }
 
+pub(super) async fn stage_from_bytes(
+    app: &App,
+    bytes: Vec<u8>,
+    width: u32,
+    folder: &Path,
+) -> Result<tempfile::NamedTempFile> {
+    let out = tempfile::Builder::new()
+        .prefix(".partial-")
+        .suffix(".jpeg")
+        .tempfile_in(folder)?;
+    let permit = app
+        .image_decoders
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("semaphore is open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        convert_with(Cursor::new(bytes), width, 0, out.as_file(), true)?;
+        out.as_file().sync_all()?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| error(500, e.to_string()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

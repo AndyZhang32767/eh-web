@@ -10,11 +10,29 @@ const SITE_SOURCE = {
   eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
 };
 
-function downloadButton(gid, token, title) {
+function downloadButton(gid, token, title, onStarted) {
   if (!appAdmin) return null;
   const site = currentSite();
   let invalidJobId = '';
-  const button = h('button', { type: 'button', onclick: async () => {
+  const button = h('button', { type: 'button', class: 'has-btn-icon' });
+  const renderState = (state) => {
+    button.classList.remove('btn-download-done', 'btn-download-active', 'btn-download-invalid');
+    button.classList.add('has-btn-icon');
+    if (state === 'invalid') {
+      button.classList.add('btn-download-invalid');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+    } else if (state === 'done') {
+      button.classList.add('btn-download-done');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download-done', 'aria-hidden': 'true' }), '已下载');
+    } else if (state === 'downloading') {
+      button.classList.add('btn-download-active');
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download', 'aria-hidden': 'true' }), '下载中');
+    } else {
+      button.replaceChildren(h('span', { class: 'btn-icon icon-download', 'aria-hidden': 'true' }), '下载');
+    }
+  };
+  renderState('idle');
+  button.onclick = async () => {
     button.disabled = true;
     try {
       if (invalidJobId) {
@@ -25,20 +43,34 @@ function downloadButton(gid, token, title) {
           job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title, overwrite: true }, withSite: false });
         }
         invalidJobId = '';
-        button.classList.remove('btn-download-invalid', 'has-btn-icon');
-        button.textContent = '下载';
+        renderState(['queued', 'downloading', 'pausing'].includes(job?.status) ? 'downloading' : 'idle');
+        onStarted?.(job);
         toast(`已重新开始下载（覆盖原文件）：${DOWNLOAD_STATUS[job.status]}`);
       } else {
         const job = await api(`/downloads?site=${site}`, { method: 'POST', body: { gid, token, title }, withSite: false });
+        if (['queued', 'downloading', 'pausing'].includes(job?.status)) renderState('downloading');
+        else if (job?.status === 'completed') renderState('done');
+        onStarted?.(job);
         toast(`下载任务：${DOWNLOAD_STATUS[job.status]}`);
       }
     } catch (e) { toast(e.message, 4500); }
     finally { button.disabled = false; }
-  } }, '下载');
+  };
+  button.markIdle = () => {
+    invalidJobId = '';
+    renderState('idle');
+  };
+  button.markDownloading = () => {
+    invalidJobId = '';
+    renderState('downloading');
+  };
+  button.markDone = () => {
+    invalidJobId = '';
+    renderState('done');
+  };
   button.markInvalid = (jobId) => {
     invalidJobId = jobId || '';
-    button.classList.add('btn-download-invalid', 'has-btn-icon');
-    button.replaceChildren(h('span', { class: 'btn-icon icon-error', 'aria-hidden': 'true' }), '下载失效');
+    renderState('invalid');
   };
   return button;
 }
@@ -125,8 +157,9 @@ function viewDownloads() {
 
   async function change(job, action, button) {
     if (busy.has(job.id)) return;
-    if (action === 'restart' && !await m3Confirm(`重新下载「${job.title}」？此操作会清空此任务的文件夹。`, { title: '重新下载', confirmText: '重新下载', danger: true })) return;
-    if (action === 'remove' && !await m3Confirm(`删除「${job.title}」的下载记录？已下载的图片会保留。`, { title: '删除记录', confirmText: '删除', danger: true })) return;
+    const label = job.displayTitle || job.title;
+    if (action === 'restart' && !await m3Confirm(`重新下载「${label}」？此操作会清空此任务的文件夹。`, { title: '重新下载', confirmText: '重新下载', danger: true })) return;
+    if (action === 'remove' && !await m3Confirm(`删除「${label}」的下载记录？已下载的图片会保留。`, { title: '删除记录', confirmText: '删除', danger: true })) return;
     busy.add(job.id);
     button.disabled = true;
     message.textContent = '';
@@ -156,7 +189,7 @@ function viewDownloads() {
       h('a', { class: 'download-card-main', href: `#/local/${encodeURIComponent(job.id)}` },
         h('div', { class: 'thumb' }, previewImg),
         h('div', { class: 'body' },
-          h('div', { class: 'title', title: job.title }, job.title),
+          h('div', { class: 'title', title: job.displayTitle || job.title }, job.displayTitle || job.title),
           activeProgress,
           job.error ? h('span', { class: 'error download-card-error' }, job.error) : null)),
       actions.length ? h('div', { class: 'download-card-actions' }, actions) : null);

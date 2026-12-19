@@ -5,6 +5,8 @@ mod login;
 #[cfg(windows)]
 mod server;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod webview;
 #[cfg(windows)]
 mod window;

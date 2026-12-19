@@ -1,3 +1,4 @@
+use eh_web::DesktopControl;
 use std::io;
 use std::path::Path;
 use std::sync::mpsc;
@@ -10,6 +11,7 @@ pub const APP_URL: &str = "http://127.0.0.1:32178/";
 pub struct Server {
     shutdown: Option<oneshot::Sender<()>>,
     thread: JoinHandle<()>,
+    control: DesktopControl,
 }
 
 impl Server {
@@ -24,13 +26,12 @@ impl Server {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
                         .build()?;
-                    let result = runtime.block_on(eh_web::serve(
+                    let result = runtime.block_on(eh_web::serve_desktop(
                         directory,
                         "127.0.0.1",
                         32178,
-                        true,
-                        |_| {
-                            let _ = ready.send(Ok(()));
+                        |_, control| {
+                            let _ = ready.send(Ok(control));
                         },
                         async {
                             let _ = stopped.await;
@@ -43,15 +44,34 @@ impl Server {
                     let _ = ready.send(Err(error));
                 }
             })?;
-        let server = Self {
+        let control = match startup.recv_timeout(Duration::from_secs(12)) {
+            Ok(Ok(control)) => control,
+            Ok(Err(error)) => {
+                let _ = shutdown.send(());
+                return Err(io::Error::other(format!("网页服务启动失败：{error}")));
+            }
+            Err(error) => {
+                let _ = shutdown.send(());
+                return Err(io::Error::other(format!("网页服务未能启动：{error}")));
+            }
+        };
+        Ok(Self {
             shutdown: Some(shutdown),
             thread,
-        };
-        startup
-            .recv_timeout(Duration::from_secs(12))
-            .map_err(|error| io::Error::other(format!("网页服务未能启动：{error}")))?
-            .map_err(|error| io::Error::other(format!("网页服务启动失败：{error}")))?;
-        Ok(server)
+            control,
+        })
+    }
+
+    pub fn control(&self) -> DesktopControl {
+        self.control.clone()
+    }
+
+    pub fn minimize_to_tray(&self) -> bool {
+        self.control.minimize_to_tray()
+    }
+
+    pub fn lock_desktop(&self) -> bool {
+        self.control.lock_desktop()
     }
 
     pub fn exited(&mut self) -> bool {

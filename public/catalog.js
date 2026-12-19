@@ -744,7 +744,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.3.1'),
+    h('p', { class: 'muted' }, '版本 v1.3.2'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',
@@ -947,5 +947,5 @@ function remoteAccessPanel() {
     finally { save.disabled = false; }
   });
   api('/admin/remote-access', { withSite: false }).then(render, (e) => { status.textContent = e.message; });
-  return h('section', { class: 'panel' }, h('h2', {}, '远程访问'), status, form, error, urls);
+  return h('section', { class: 'panel', id: 'remoteAccessSettings' }, h('h2', {}, '远程访问'), status, form, error, urls);
 }

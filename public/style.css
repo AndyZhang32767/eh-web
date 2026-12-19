@@ -56,6 +56,44 @@
 .user-management-heading h2 { margin: 0; }
 .user-list .history-item { align-items: center; }
 .user-remark { overflow-wrap: anywhere; }
+
+.cache-usage-box {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--shape-md);
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+
+.cache-usage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cache-usage-value {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.cache-meter {
+  height: 6px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container-highest);
+  overflow: hidden;
+}
+
+.cache-meter-fill {
+  height: 100%;
+  width: 0;
+  border-radius: var(--shape-full);
+  background: var(--primary);
+  transition: width var(--motion-spatial-fast-duration) var(--motion-spatial-fast);
+}
 :root[data-motion="full"] .user-list > li {
   --enter-y: -6px;
   --enter-scale: 0.99;
@@ -113,7 +151,7 @@ button:not(:disabled):active {
   background: var(--selected);
 }
 
-:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(:disabled):active {
+:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(.admin-card-toggle):not(:disabled):active {
   border-radius: 8px;
 }
 
@@ -1449,8 +1487,19 @@ button.has-btn-icon {
   gap: 6px;
 }
 
-button.primary.is-local-ready {
-  padding-inline: 22px;
+button.btn-download-done {
+  border-color: color-mix(in srgb, var(--success) 55%, var(--outline-variant));
+  color: var(--success);
+}
+
+button.btn-download-done:not(:disabled):hover {
+  border-color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, var(--control));
+}
+
+button.btn-download-active {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--outline-variant));
+  color: var(--accent-ink);
 }
 
 button.btn-download-invalid {
@@ -1471,6 +1520,11 @@ button.btn-download-invalid:not(:disabled):hover {
   flex: 0 0 18px;
   display: inline-block;
   background-color: currentColor;
+}
+
+.btn-icon.icon-download {
+  -webkit-mask: url("icons/download.svg") center / contain no-repeat;
+  mask: url("icons/download.svg") center / contain no-repeat;
 }
 
 .btn-icon.icon-download-done {
@@ -1572,6 +1626,129 @@ button.btn-download-invalid:not(:disabled):hover {
 .feature-panel h1 { margin: 0 0 12px; font-size: 22px; font-weight: 600; }
 .admin-content { max-width: 860px; margin-inline: auto; }
 .admin-content > .panel { max-width: none; }
+
+.admin-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+.admin-collapse-all {
+  font-size: 13px;
+  min-height: 32px;
+  padding: 4px 12px;
+}
+.admin-content > .panel.admin-card {
+  padding: 0;
+  overflow: visible;
+}
+.admin-content > .panel.admin-card.is-collapsed,
+.admin-content > .panel.admin-card.is-animating {
+  overflow: hidden;
+}
+.admin-card-toggle {
+  width: 100%;
+  min-height: 52px;
+  padding: 14px 22px;
+  border: 0;
+  border-radius: var(--shape-lg) var(--shape-lg) 0 0;
+  background: transparent;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.admin-card.is-collapsed > .admin-card-toggle {
+  border-radius: var(--shape-lg);
+}
+.admin-card-toggle:not(:disabled):hover {
+  background: var(--hover);
+  border-color: transparent;
+}
+.admin-card-toggle:not(:disabled):active {
+  background: var(--selected);
+  border-color: transparent;
+}
+.admin-card-toggle h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.admin-card-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--shape-full);
+  color: var(--muted);
+  flex-shrink: 0;
+  transform: rotate(180deg);
+  transition:
+    transform var(--motion-spatial-duration) var(--motion-spatial),
+    color var(--dur-short-4) var(--motion-standard);
+}
+.admin-card-toggle:hover .admin-card-chevron {
+  color: var(--fg);
+}
+.admin-card.is-collapsed > .admin-card-toggle > .admin-card-chevron {
+  transform: rotate(0deg);
+}
+.admin-card-body {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--dur-medium-2) var(--motion-emphasized),
+    opacity var(--dur-short-4) var(--motion-standard);
+}
+.admin-card.is-collapsed > .admin-card-body {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+.admin-card-inner {
+  min-height: 0;
+  padding: 2px 22px 18px;
+  transform: translateY(0);
+  transition:
+    padding-top var(--dur-medium-2) var(--motion-emphasized),
+    padding-bottom var(--dur-medium-2) var(--motion-emphasized),
+    transform var(--dur-medium-2) var(--motion-emphasized);
+}
+.admin-card.is-collapsed > .admin-card-body > .admin-card-inner,
+.admin-card.is-animating > .admin-card-body > .admin-card-inner {
+  overflow: hidden;
+}
+.admin-card.is-collapsed > .admin-card-body > .admin-card-inner {
+  padding-top: 0;
+  padding-bottom: 0;
+  transform: translateY(-6px);
+}
+.account-card-tabs {
+  margin-bottom: 14px;
+}
+.account-card-tabs .tabs {
+  margin: 0;
+}
+.user-management-bar {
+  margin-bottom: 10px;
+}
+:root[data-motion="reduced"] .admin-card-body,
+:root[data-motion="reduced"] .admin-card-inner,
+:root[data-motion="reduced"] .admin-card-chevron {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .admin-card-body,
+  .admin-card-inner,
+  .admin-card-chevron {
+    transition: none;
+  }
+}
 
 .search-examples, .mytag-list, .suggestions { list-style: none; margin: 0; padding: 0; }
 .search-examples { margin-block: 16px; }
@@ -2970,6 +3147,10 @@ dialog.m3-dialog {
   .as-list .card .body { column-gap: 10px; }
 
   .panel { padding: 14px; }
+  .admin-content > .panel.admin-card { padding: 0; }
+  .admin-card-toggle { padding: 12px 14px; min-height: 48px; }
+  .admin-card-inner { padding: 2px 14px 14px; }
+  .admin-card.is-collapsed > .admin-card-body > .admin-card-inner { padding-top: 0; padding-bottom: 0; }
   .search-filters.panel { padding: 0; }
   .filter-flags label { min-height: 40px; }
   .gallery-head .info { min-width: 0; flex-basis: 100%; }

@@ -772,6 +772,28 @@ pub(super) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>
     Ok(bytes)
 }
 pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response> {
+    let headers = [
+        (header::CACHE_CONTROL, "private, max-age=86400"),
+        (header::CONTENT_SECURITY_POLICY, "sandbox"),
+    ];
+    let cache_title = q(query, "cache_title").trim().to_owned();
+    let cache_chapter = {
+        let s = q(query, "cache_chapter").trim();
+        (!s.is_empty()).then(|| s.to_owned())
+    };
+    let cache_page: u64 = q(query, "cache_page").parse().unwrap_or(0);
+    let use_cache = !cache_title.is_empty() && cache_page > 0;
+    if use_cache {
+        let app_c = app.clone();
+        let t_c = cache_title.clone();
+        let ch_c = cache_chapter.clone();
+        if let Ok(Some((bytes, cached_mime))) =
+            tokio::task::spawn_blocking(move || cache::read_page(&app_c, &t_c, ch_c.as_deref(), cache_page)).await
+        {
+            return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
+        }
+    }
+
     let reply = image(app, q(query, "u"), None, 60).await?;
     let mime = reply
         .headers()
@@ -811,17 +833,42 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
     } else {
         0
     };
-    let headers = [
-        (header::CACHE_CONTROL, "private, max-age=86400"),
-        (header::CONTENT_SECURITY_POLICY, "sandbox"),
-    ];
     if descramble > 1 || width > 0 {
-        return Ok((
-            headers,
-            [(header::CONTENT_TYPE, "image/jpeg")],
-            images::jpeg_with_descramble(app, reply, width, descramble).await?,
-        )
-            .into_response());
+        let bytes = images::jpeg_with_descramble(app, reply, width, descramble).await?;
+        if use_cache {
+            let app_c = app.clone();
+            let bytes_c = bytes.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cache::put_page(
+                    &app_c,
+                    &cache_title,
+                    cache_chapter.as_deref(),
+                    cache_page,
+                    "image/jpeg",
+                    &bytes_c,
+                );
+            })
+            .await;
+        }
+        return Ok((headers, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response());
+    }
+    if use_cache {
+        let bytes = bounded(reply, 64 * 1024 * 1024).await?;
+        let app_c = app.clone();
+        let bytes_c = bytes.clone();
+        let mime_c = mime.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache::put_page(
+                &app_c,
+                &cache_title,
+                cache_chapter.as_deref(),
+                cache_page,
+                &mime_c,
+                &bytes_c,
+            );
+        })
+        .await;
+        return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
     let len = reply.content_length();
     let mut res = (

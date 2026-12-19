@@ -112,6 +112,53 @@ function languageSettingsPanel() {
   return h('section', { class: 'panel', id: 'languageSettings' }, h('h2', {}, '界面语言'), field, status);
 }
 
+let closeActionWrite = Promise.resolve();
+let closeActionRevision = 0;
+
+function desktopWindowPanel(settings) {
+  if (!settings?.desktop) return null;
+  let savedAction = settings.closeAction === 'tray' ? 'tray' : 'exit';
+  const status = h('p', { class: 'appearance-status muted', role: 'status' });
+  const choices = {};
+  const options = [
+    ['exit', '退出程序', '关闭窗口时直接停止服务并退出'],
+    ['tray', '最小化到托盘', '隐藏到系统托盘并自动锁定程序'],
+  ];
+  const field = h('fieldset', { class: 'lang-options' }, h('legend', { class: 'sr-only' }, '关闭窗口动作'));
+  for (const [id, label, detail] of options) {
+    const radio = h('input', { type: 'radio', name: 'desktop-close-action', value: id, checked: savedAction === id });
+    choices[id] = radio;
+    field.append(h('label', { class: 'theme-option lang-option' },
+      radio,
+      h('span', { class: 'theme-option-label' }, h('strong', {}, label), h('small', {}, detail))));
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      const revision = ++closeActionRevision;
+      status.classList.remove('error');
+      status.textContent = '正在保存设置…';
+      closeActionWrite = closeActionWrite.then(async () => {
+        if (revision !== closeActionRevision) return;
+        try {
+          const updated = await api('/admin/settings', { method: 'POST', body: { closeAction: id }, withSite: false });
+          savedAction = updated.closeAction === 'tray' ? 'tray' : 'exit';
+          settings.closeAction = savedAction;
+          if (revision === closeActionRevision) status.textContent = '设置已保存。';
+        } catch (error) {
+          if (revision !== closeActionRevision) return;
+          choices[savedAction].checked = true;
+          status.classList.add('error');
+          status.textContent = '保存失败：' + error.message;
+        }
+      });
+    });
+  }
+  return h('section', { class: 'panel', id: 'desktopWindowSettings' },
+    h('h2', {}, '窗口与托盘'),
+    h('p', { class: 'muted' }, '选择关闭窗口时的动作。最小化到托盘后将自动锁定程序，重新打开需输入密码。'),
+    field,
+    status);
+}
+
 function readerSettingsPanel() {
   const preload = h('input', { type: 'number', min: 0, max: 100, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();
@@ -133,7 +180,105 @@ function readerSettingsPanel() {
     } catch (e) { status.textContent = e.message; }
     finally { save.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '阅读设置'), form);
+  return h('section', { class: 'panel', id: 'readerSettings' }, h('h2', {}, '阅读设置'), form);
+}
+
+function formatCacheBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function cacheSettingsPanel() {
+  const maxMb = h('input', { type: 'number', min: 0, max: 65536, step: 1, inputmode: 'numeric', required: true });
+  const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存缓存设置');
+  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清除缓存');
+  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 128 MB');
+  const meterFill = h('div', { class: 'cache-meter-fill' });
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, meterFill);
+  const usageRow = h('div', { class: 'cache-usage-head' },
+    h('span', { class: 'muted' }, '当前缓存占用'),
+    usageText);
+  const status = h('p', { role: 'status', class: 'muted' });
+  const form = h('form', { class: 'form' },
+    h('div', { class: 'cache-usage-box' }, usageRow, meter),
+    h('label', {}, '缓存大小上限（MB，默认 128，0 为关闭）', maxMb),
+    status,
+    h('div', { class: 'row' }, save, clearBtn));
+
+  let inputDirty = false;
+  maxMb.addEventListener('input', () => { inputDirty = true; });
+
+  const renderStatus = (data, syncInput = false) => {
+    const used = Number(data?.usedBytes) || 0;
+    const total = Number(data?.maxBytes) || 0;
+    const mb = Number(data?.maxMb);
+    const totalLabel = Number.isFinite(mb)
+      ? (mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`)
+      : formatCacheBytes(total);
+    usageText.textContent = `${formatCacheBytes(used)} / ${totalLabel}`;
+    const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+    meterFill.style.width = `${pct.toFixed(1)}%`;
+    if (syncInput && Number.isFinite(mb)) {
+      maxMb.value = mb;
+      inputDirty = false;
+    }
+    save.disabled = false;
+    clearBtn.disabled = false;
+  };
+
+  const refresh = async (syncInput = false) => {
+    try {
+      const data = await api('/admin/cache', { withSite: false });
+      renderStatus(data, syncInput || !inputDirty);
+    } catch (e) {
+      if (syncInput) status.textContent = e.message;
+    }
+  };
+
+  void refresh(true);
+
+  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '图片缓存'), form);
+  const timer = setInterval(() => {
+    if (!panel.isConnected) {
+      clearInterval(timer);
+      return;
+    }
+    if (!document.hidden) void refresh(false);
+  }, 3000);
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = clearBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache', { method: 'POST', body: { maxMb: Number(maxMb.value) }, withSite: false });
+      renderStatus(data, true);
+      status.textContent = '缓存设置已保存。';
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = false;
+    }
+  });
+
+  clearBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('确定清除全部本地图片缓存？', { title: '清除缓存', confirmText: '清除', danger: true })) return;
+    save.disabled = clearBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache/clear', { method: 'POST', body: {}, withSite: false });
+      renderStatus(data, false);
+      status.textContent = '已清除全部图片缓存。';
+      toast('已清除全部图片缓存');
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = false;
+    }
+  });
+
+  return panel;
 }
 
 function historySettingsPanel() {
@@ -182,7 +327,7 @@ function historySettingsPanel() {
     } catch (error) { status.textContent = '保存失败：' + error.message; }
     finally { save.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '历史设置'), form);
+  return h('section', { class: 'panel', id: 'historySettings' }, h('h2', {}, '历史设置'), form);
 }
 
 function sessionsPanel() {
@@ -212,7 +357,7 @@ function sessionsPanel() {
     finally { button.disabled = false; }
   }
   void load();
-  return h('section', { class: 'panel' }, h('h2', {}, '登录会话'), refresh, status, body);
+  return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), refresh, status, body);
 }
 
 function userManagementPanel() {
@@ -294,8 +439,9 @@ function userManagementPanel() {
   }
 
   void load();
-  return h('section', { class: 'panel' },
-    h('div', { class: 'user-management-heading' }, h('h2', {}, '用户管理'), add), list, status);
+  return h('section', { class: 'panel', id: 'userManagementSettings' },
+    h('h2', {}, '用户管理'),
+    h('div', { class: 'row user-management-bar' }, add), list, status);
 }
 
 function accountPasswordPanel(admin) {
@@ -325,7 +471,147 @@ function accountPasswordPanel(admin) {
     } catch (error) { toast(error.message); }
     finally { submit.disabled = false; }
   });
-  return h('section', { class: 'panel' }, h('h2', {}, '修改密码'), form);
+  return h('section', { class: 'panel', id: admin ? 'passwordSettings' : undefined }, h('h2', {}, '修改密码'), form);
+}
+
+const ADMIN_COLLAPSED_KEY = 'ehAdminCollapsed';
+
+function loadCollapsedAdminCards() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ADMIN_COLLAPSED_KEY) || '[]');
+    return new Set(Array.isArray(raw) ? raw.filter((v) => typeof v === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedAdminCards(set) {
+  try {
+    localStorage.setItem(ADMIN_COLLAPSED_KEY, JSON.stringify([...set]));
+  } catch { /* ignore storage errors */ }
+}
+
+function createChevronSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '20');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M6 9l6 6 6-6');
+  svg.append(path);
+  return svg;
+}
+
+function enhanceAdminCollapsibleCards(container) {
+  const panels = [...container.querySelectorAll(':scope > section.panel')];
+  if (!panels.length) return { expandById() {} };
+
+  const collapsedSet = loadCollapsedAdminCards();
+  const controllers = [];
+
+  const toggleAllBtn = h('button', { type: 'button', class: 'm3-text-btn admin-collapse-all' }, '全部折叠');
+  const toolbar = h('div', { class: 'admin-toolbar' }, toggleAllBtn);
+  const firstPanel = panels[0];
+  container.insertBefore(toolbar, firstPanel);
+
+  function syncToggleAllLabel() {
+    const allCollapsed = controllers.every((c) => c.isCollapsed());
+    toggleAllBtn.textContent = allCollapsed ? '全部展开' : '全部折叠';
+  }
+
+  panels.forEach((panel, index) => {
+    const heading = panel.querySelector(':scope > h2');
+    if (!heading) return;
+    const key = panel.id || `admin-card-${index}`;
+    const bodyId = `admin-card-body-${key}`;
+    const siblings = [...panel.childNodes].filter((node) => node !== heading);
+
+    const toggle = h('button', {
+      type: 'button',
+      class: 'admin-card-toggle',
+      'aria-expanded': 'true',
+      'aria-controls': bodyId,
+    }, heading, h('span', { class: 'admin-card-chevron', 'aria-hidden': 'true' }, createChevronSvg()));
+
+    const inner = h('div', { class: 'admin-card-inner' }, ...siblings);
+    const body = h('div', { class: 'admin-card-body', id: bodyId }, inner);
+
+    panel.classList.add('admin-card');
+    panel.replaceChildren(toggle, body);
+
+    let animTimer = null;
+    const clearAnimating = () => {
+      if (animTimer) {
+        clearTimeout(animTimer);
+        animTimer = null;
+      }
+      panel.classList.remove('is-animating');
+    };
+
+    body.addEventListener('transitionend', (event) => {
+      if (event.target === body && event.propertyName === 'grid-template-rows') {
+        clearAnimating();
+      }
+    });
+
+    const setCollapsed = (collapsed, { animate = true, persist = true } = {}) => {
+      const currentlyCollapsed = panel.classList.contains('is-collapsed');
+      if (collapsed === currentlyCollapsed && animate) return;
+      if (animate && window.AppMotion?.full?.() !== false && document.documentElement.dataset.motion !== 'reduced') {
+        if (animTimer) clearTimeout(animTimer);
+        panel.classList.add('is-animating');
+        animTimer = setTimeout(clearAnimating, 420);
+      } else {
+        clearAnimating();
+      }
+      panel.classList.toggle('is-collapsed', collapsed);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      body.inert = collapsed;
+      if (collapsed) collapsedSet.add(key);
+      else collapsedSet.delete(key);
+      if (persist) saveCollapsedAdminCards(collapsedSet);
+      syncToggleAllLabel();
+    };
+
+    if (collapsedSet.has(key)) {
+      setCollapsed(true, { animate: false, persist: false });
+    }
+
+    toggle.addEventListener('click', () => {
+      setCollapsed(!panel.classList.contains('is-collapsed'), { animate: true, persist: true });
+    });
+
+    controllers.push({
+      id: panel.id,
+      isCollapsed: () => panel.classList.contains('is-collapsed'),
+      setCollapsed,
+    });
+  });
+
+  toggleAllBtn.addEventListener('click', () => {
+    const nextCollapsed = !controllers.every((c) => c.isCollapsed());
+    controllers.forEach((c) => c.setCollapsed(nextCollapsed, { animate: true, persist: false }));
+    saveCollapsedAdminCards(collapsedSet);
+    syncToggleAllLabel();
+  });
+
+  syncToggleAllLabel();
+
+  return {
+    expandById(id) {
+      const target = controllers.find((c) => c.id === id);
+      if (target && target.isCollapsed()) {
+        target.setCollapsed(false, { animate: false, persist: true });
+      }
+    },
+  };
 }
 
 function viewUserAccount() {
