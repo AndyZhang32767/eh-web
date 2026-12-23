@@ -28,10 +28,9 @@
       display: flex;
       flex-direction: column;
       width: 100%;
-      height: 100%;
+      --header-inset: 12px;
+      --menu-inset: 8px;
       background: var(--panel);
-      border: 1px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
-      border-radius: 12px;
       overflow: hidden;
     }
 
@@ -40,8 +39,8 @@
       position: relative;
       display: flex;
       align-items: center;
-      gap: 12px;
-      padding: 12px;
+      gap: var(--header-inset);
+      padding: var(--header-inset);
     }
 
     .tray-app-icon {
@@ -57,9 +56,9 @@
     .tray-head-body {
       flex: 1;
       min-width: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
+      display: grid;
+      grid-template-rows: 22px 20px 6px;
+      gap: 6px;
     }
 
     .tray-title-row {
@@ -89,9 +88,11 @@
     }
 
     .tray-status-row {
-      display: flex;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) max-content;
+      white-space: nowrap;
+      line-height: 16px;
       align-items: center;
-      justify-content: space-between;
       gap: 6px;
     }
 
@@ -101,8 +102,9 @@
       align-items: center;
       gap: 5px;
       min-width: 0;
-      padding: 2px 4px;
-      margin-left: -4px;
+      justify-self: start;
+      max-width: 100%;
+      padding: 2px 0;
       border-radius: 6px;
       font-size: 12px;
       font-weight: 500;
@@ -160,7 +162,7 @@
 
     .cache-bar-track {
       width: 100%;
-      height: 5px;
+      height: 6px;
       border-radius: 999px;
       background: color-mix(in srgb, var(--fg) 11%, transparent);
       overflow: hidden;
@@ -182,7 +184,7 @@
       position: absolute;
       left: 10px;
       right: 10px;
-      top: 66px;
+      top: 62px;
       z-index: 30;
       padding: 10px 12px;
       border-radius: 10px;
@@ -258,16 +260,24 @@
     /* Dividers & Menu Groups */
     .divider {
       height: 1px;
-      margin: 4px 12px;
+      margin: 4px var(--header-inset);
       background: color-mix(in srgb, var(--outline-variant) 55%, transparent);
       flex: 0 0 auto;
+    }
+
+    .status-popover + .divider {
+      margin-top: 0;
     }
 
     .menu-group {
       display: flex;
       flex-direction: column;
       gap: 2px;
-      padding: 4px 8px;
+      padding: 4px var(--menu-inset);
+    }
+
+    .menu-group:last-child {
+      padding-bottom: var(--menu-inset);
     }
 
     .menu-item {
@@ -279,7 +289,8 @@
       display: flex;
       align-items: center;
       gap: 11px;
-      padding: 8px 10px;
+      height: 36px;
+      padding: 0 10px;
       border-radius: 8px;
       font: inherit;
       font-size: 13px;
@@ -667,6 +678,16 @@
 
       $popover.classList.remove('visible');
     };
+
+    function syncHeight() {
+      const card = document.getElementById('trayCard');
+      if (!card) return;
+      const h = Math.ceil(card.getBoundingClientRect().height);
+      if (h > 0) window.ipc?.postMessage(`tray-resize:${h}`);
+    }
+
+    new ResizeObserver(syncHeight).observe(document.getElementById('trayCard'));
+    syncHeight();
 
     function showPopover() {
       clearTimeout(hidePopoverTimer);

@@ -28,6 +28,7 @@ enum AppEvent {
     TrayShow,
     TrayOpenMenu(i32, i32),
     TrayHide,
+    TrayResize(f64),
     TrayClearCache,
     TrayCloseConnections,
     TrayDeleteShares,
@@ -111,7 +112,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "tray-restart-server" => Some(AppEvent::TrayRestartServer),
         "tray-exit" => Some(AppEvent::Exit),
         "tray-hide" => Some(AppEvent::TrayHide),
-        _ => None,
+        other => other
+            .strip_prefix("tray-resize:")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|height| height.is_finite())
+            .map(AppEvent::TrayResize),
     })
     .ok();
 
@@ -298,6 +303,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 AppEvent::TrayHide => {
                     if let Some(menu) = menu {
                         menu.hide();
+                    }
+                }
+                AppEvent::TrayResize(height) => {
+                    if let Some(menu) = menu {
+                        menu.resize_height(height);
                     }
                 }
                 AppEvent::TrayClearCache => {

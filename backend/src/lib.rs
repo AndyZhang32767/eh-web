@@ -626,7 +626,9 @@ async fn handle(
             )
                 .into_response());
         }
-        let cache_control = if name.ends_with(".js") || name.ends_with(".css") {
+        let cache_control = if name == "tray.html" {
+            "private, no-store"
+        } else if name.ends_with(".js") || name.ends_with(".css") {
             "no-cache"
         } else {
             "public, max-age=3600"

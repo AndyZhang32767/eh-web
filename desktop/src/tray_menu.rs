@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegr
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 const MENU_WIDTH: f64 = 320.0;
-const MENU_HEIGHT: f64 = 354.0;
+const MENU_HEIGHT: f64 = 357.0;
 
 pub struct TrayMenu {
     pub window: Window,
@@ -51,7 +51,8 @@ impl TrayMenu {
             );
         }
 
-        let tray_url = format!("{APP_URL}tray.html");
+        // Bypass the old unversioned page cached by earlier WebView2 releases.
+        let tray_url = format!("{APP_URL}tray.html?v={}", env!("CARGO_PKG_VERSION"));
         let view = WebViewBuilder::new_with_web_context(context)
             .with_url(&tray_url)
             .with_background_color((28, 27, 32, 255))
@@ -97,6 +98,14 @@ impl TrayMenu {
         self.window.set_visible(true);
         self.window.set_focus();
         unsafe { SetForegroundWindow(self.window.hwnd() as _) };
+    }
+
+    pub fn resize_height(&self, height: f64) {
+        let clamped = height.clamp(200.0, 640.0);
+        let pixels = (clamped * self.window.scale_factor()).round() as u32;
+        if self.window.inner_size().height != pixels {
+            self.window.set_inner_size(LogicalSize::new(MENU_WIDTH, clamped));
+        }
     }
 
     pub fn is_foreground(&self) -> bool {
