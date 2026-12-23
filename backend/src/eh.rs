@@ -268,7 +268,7 @@ pub(super) async fn status(app: &App) -> Value {
     json!({"loggedIn":!member.is_empty() && !string(&cfg["cookies"]["ipb_pass_hash"]).is_empty(),"username":cfg["username"],
         "memberId":(!member.is_empty()).then_some(member),"eh":info(eh),"ex":info(ex),"hasIgneous":!string(&cfg["cookies"]["igneous"]).is_empty()})
 }
-fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^\d+$", gid) && matches(r"^[0-9a-f]{10}$", token)
 }
 fn list_url(site: &str, query: &Query) -> Result<Url> {

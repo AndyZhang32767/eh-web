@@ -971,6 +971,39 @@ body.has-overlay {
 .layer-gallery {
   z-index: 25;
   box-shadow: var(--elev-3);
+  display: flex;
+  flex-direction: column;
+}
+
+.gallery-top-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: max(6px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    6px max(12px, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--outline-variant);
+  background: var(--panel);
+}
+
+.gallery-top-bar .gallery-back { margin: 0; }
+
+.layer-gallery > .view-layer-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.gallery-tabs { margin-top: 22px; }
+.gallery-panels { min-height: 120px; touch-action: pan-y pinch-zoom; }
+.gallery-panels [hidden] { display: none; }
+.gallery-panels .comments { margin-top: 14px; }
+.share-links { display: grid; gap: 10px; margin-top: 12px; }
+.share-link-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
+.share-link-row small { display: block; overflow-wrap: anywhere; }
+dialog textarea[readonly] { width: 100%; }
+.ssl-form-fields { min-inline-size: 0; border: 0; padding: 0; margin: 0; }
+.shared-reader img { display: block; max-width: 100%; margin: 16px auto; }
+.ssl-nginx-config { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 .layer-reader {
@@ -2994,7 +3027,7 @@ dialog.m3-dialog {
   main { padding: 12px; }
 
   .layer-gallery .view-layer-content {
-    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(24px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
   }
 
   .view-layer {

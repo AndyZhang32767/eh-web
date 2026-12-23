@@ -7,6 +7,8 @@ mod images;
 mod jm;
 mod nh;
 mod parser;
+mod shares;
+mod ssl;
 mod tags;
 mod users;
 
@@ -163,6 +165,7 @@ struct StateData {
     tried_dictionary: std::sync::atomic::AtomicBool,
     updating_tags: tokio::sync::Mutex<()>,
     remote: tokio::sync::Mutex<Remote>,
+    ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
     version_warning: Mutex<Option<String>>,
     local_port: u16,
@@ -278,10 +281,10 @@ impl Drop for Remote {
         }
     }
 }
-fn router(app: &App, remote: bool, tls: bool) -> Router {
+fn router(app: &App, remote: bool, tls: bool, ssl: Option<(u64, bool)>) -> Router {
     Router::new()
         .fallback(any(dispatch))
-        .with_state((app.clone(), remote, tls))
+        .with_state((app.clone(), remote, tls, ssl))
 }
 async fn remote_settings(app: &App, local: bool) -> Value {
     let cfg = app.config();
@@ -376,7 +379,7 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
         old.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
     }
     if let Some((listener, tls_config, handle)) = next {
-        let service = router(app, true, tls).into_make_service_with_connect_info::<SocketAddr>();
+        let service = router(app, true, tls, None).into_make_service_with_connect_info::<SocketAddr>();
         let live = handle.clone();
         tokio::spawn(async move {
             let result = if let Some(config) = tls_config {
@@ -405,8 +408,8 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
 struct Assets;
 
 async fn dispatch(
-    State((app, remote, tls)): State<(App, bool, bool)>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State((app, remote, tls, ssl_listener)): State<(App, bool, bool, Option<(u64, bool)>)>,
+    ConnectInfo(mut peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
     if app.desktop
@@ -419,21 +422,45 @@ async fn dispatch(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut result = handle(
-        &app,
-        !remote && peer.ip().to_canonical().is_loopback(),
-        tls,
-        peer,
-        req,
-    )
-    .await
-    .unwrap_or_else(IntoResponse::into_response);
+    let generation = ssl_listener.map(|(generation, _)| generation);
+    if let Some((_, true)) = ssl_listener
+        && let Some(ip) = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+    {
+        peer.set_ip(ip);
+    }
+    let mut result = if req.method() == Method::GET && req.uri().path() == "/api/web-revision" {
+        ssl::revision(&app, generation).await
+    } else if let Some(generation) = generation
+        && !ssl::live(&app, generation).await
+    {
+        ([(header::CACHE_CONTROL, "no-store")], StatusCode::SERVICE_UNAVAILABLE).into_response()
+    } else {
+        handle(
+            &app,
+            !remote && peer.ip().to_canonical().is_loopback(),
+            tls,
+            generation.is_some(),
+            peer,
+            req,
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+    };
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("x-frame-options", "DENY"),
     ] {
         result.headers_mut().insert(name, value.parse().unwrap());
+    }
+    if result.status().is_client_error() || result.status().is_server_error() {
+        result
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     }
     result
 }
@@ -454,12 +481,18 @@ async fn handle(
     app: &App,
     local: bool,
     tls: bool,
+    ssl_listener: bool,
     peer: SocketAddr,
     req: Request,
 ) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let desktop_only = app.desktop && local;
+    if ssl_listener && parts.method == Method::GET
+        && let Some(result) = shares::public(app, path, parts.uri.query()).await?
+    {
+        return Ok(result);
+    }
     if !path.starts_with("/api/") {
         if !matches!(parts.method, Method::GET | Method::HEAD) {
             return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
@@ -547,7 +580,11 @@ async fn handle(
         let limit = if path == "/api/tags/dictionary/import" {
             tags::LIMIT
         } else {
-            64 * 1024
+            match path {
+                "/api/admin/ssl" if local => 512 * 1024,
+                "/api/admin/shares" => 128 * 1024,
+                _ => 64 * 1024,
+            }
         };
         let bytes = to_bytes(body, limit)
             .await
@@ -660,6 +697,17 @@ async fn handle(
             return Ok(res);
         }
         (&Method::GET, ["admin", "remote-access"]) => remote_settings(app, local).await,
+        (&Method::GET, ["admin", "ssl"]) => ssl::settings(app, local).await,
+        (&Method::POST, ["admin", "ssl"]) => {
+            if !local {
+                return Err(error(403, "请在服务所在电脑的本机页面修改 SSL 设置"));
+            }
+            ssl::apply(app, &body, true).await?;
+            ssl::settings(app, local).await
+        }
+        (&Method::POST, ["shares"]) => shares::create(app, &body).await?,
+        (&Method::GET, ["admin", "shares"]) => shares::list(app).await?,
+        (&Method::POST, ["admin", "shares"]) => shares::manage(app, &body).await?,
         (&Method::POST, ["admin", "remote-access"]) => {
             if !local {
                 return Err(error(403, "请在服务所在电脑的本机页面修改远程访问设置"));
@@ -1016,6 +1064,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     let mut defaults = cfg.clone();
     merge(&mut cfg, saved.clone());
+    let mut ssl_defaults = ssl::defaults();
+    merge(&mut ssl_defaults, saved["sslAccess"].clone());
+    cfg["sslAccess"] = ssl_defaults;
     for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader", "cache"] {
         merge(&mut defaults[field], saved[field].clone());
         cfg[field] = defaults[field].take();
@@ -1051,6 +1102,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         tried_dictionary: Default::default(),
         updating_tags: tokio::sync::Mutex::new(()),
         remote: tokio::sync::Mutex::new(Remote::default()),
+        ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
         version_warning: Mutex::new(None),
         local_port: address.port(),
@@ -1081,11 +1133,12 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     {
         app.remote.lock().await.failure = Some(e.1);
     }
+    ssl::start(&app).await;
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
     let result = axum::serve(
         listener,
-        router(&app, false, false).into_make_service_with_connect_info::<SocketAddr>(),
+        router(&app, false, false, None).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await;
@@ -1095,6 +1148,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         task.abort();
     }
     *app.remote.lock().await = Remote::default();
+    *app.ssl.lock().await = ssl::Ssl::default();
     Ok(result?)
 }
 
@@ -1152,6 +1206,7 @@ mod tests {
             tried_dictionary: Default::default(),
             updating_tags: tokio::sync::Mutex::new(()),
             remote: tokio::sync::Mutex::new(Remote::default()),
+            ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
             version_warning: Mutex::new(None),
             local_port: 0,

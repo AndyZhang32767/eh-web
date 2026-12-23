@@ -80,9 +80,11 @@ function createViewLayer(kind, noEnterAnim = false) {
   const scrollEl = h('div', { class: 'view-layer-scroll', tabindex: '-1' });
   const el = h('div', { class: `view-layer layer-${kind}${noEnterAnim ? ' no-enter-anim' : ''}` }, scrollEl);
   if (kind === 'gallery') {
+    const bar = h('header', { class: 'gallery-top-bar' });
     const contentEl = h('div', { class: 'view-layer-content' });
     scrollEl.append(contentEl);
-    return { el, scrollEl, contentEl };
+    el.prepend(bar);
+    return { el, scrollEl, contentEl, bar };
   }
   return { el, scrollEl };
 }
@@ -182,6 +184,7 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
 
 function img(url, width = 0) {
   const raw = String(url || '');
+  if (raw.startsWith('/api/share/')) return raw;
   if (raw.startsWith('/api/img?')) {
     return width && !raw.includes('&width=') ? `${raw}&width=${width}` : raw;
   }
@@ -932,6 +935,81 @@ function sprite(s, box = { w: 100, h: 142 }) {
   return h('div', { class: 'sprite-wrap' }, el);
 }
 
+function galleryTabs(comments, loadThumbs, showThumbs = false) {
+  const panels = [
+    h('div', { id: 'gallery-comments-panel', role: 'tabpanel', 'aria-labelledby': 'gallery-comments-tab', tabindex: 0 }, comments),
+    h('div', { id: 'gallery-thumbs-panel', role: 'tabpanel', 'aria-labelledby': 'gallery-thumbs-tab', tabindex: 0, hidden: true }),
+  ];
+  let selected = 0;
+  let loaded = false;
+  const tabs = ['评论', '缩略图'].map((label, index) => h('button', {
+    id: index ? 'gallery-thumbs-tab' : 'gallery-comments-tab',
+    type: 'button', role: 'tab', 'aria-controls': panels[index].id,
+    onclick: () => select(index),
+  }, label));
+  const tablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '画廊内容' }, tabs);
+  const region = h('div', { class: 'gallery-panels' }, panels);
+  function select(index) {
+    selected = index;
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      panels[i].hidden = i !== index;
+    });
+    if (index === 1 && !loaded) {
+      loaded = true;
+      loadThumbs(panels[1]);
+    }
+  }
+  tablist.addEventListener('keydown', (event) => {
+    const index = { ArrowLeft: 1 - selected, ArrowRight: 1 - selected, Home: 0, End: 1 }[event.key];
+    if (index === undefined) return;
+    event.preventDefault();
+    select(index);
+    tabs[index].focus();
+  });
+  let start;
+  region.addEventListener('touchstart', (event) => {
+    start = event.touches.length === 1 ? event.touches[0] : null;
+  }, { passive: true });
+  region.addEventListener('touchcancel', () => { start = null; }, { passive: true });
+  region.addEventListener('touchend', (event) => {
+    if (!start || event.touches.length) { start = null; return; }
+    const end = event.changedTouches[0];
+    const dx = end.clientX - start.clientX;
+    const dy = end.clientY - start.clientY;
+    start = null;
+    if (Math.abs(dx) >= 45 && Math.abs(dx) > 1.4 * Math.abs(dy)) {
+      select(dx < 0 ? 1 : 0);
+    }
+  }, { passive: true });
+  select(showThumbs ? 1 : 0);
+  return h('section', { class: 'gallery-tabs' }, tablist, region);
+}
+
+function galleryComments(comments) {
+  return h('section', { class: 'comments', 'aria-label': '评论' },
+    comments.length ? h('h2', {}, `评论 (${comments.length})`) : h('p', { class: 'muted' }, '暂无评论'),
+    comments.map((c) => h('div', { class: 'comment' },
+      h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
+      h('p', {}, c.text))));
+}
+
+function shareGalleryButton(site, gid, token, title) {
+  return h('button', { type: 'button', async onclick(event) {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await copyShareLinks(api('/shares', { method: 'POST', body: { site, gid, token, title }, withSite: false })
+        .then(({ url }) => url));
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  } }, '分享');
+}
+
 function renderJmImage(image, segments) {
   const height = image.naturalHeight;
   if (!Number.isInteger(segments) || segments <= 1 || segments > height) return image;
@@ -1037,14 +1115,15 @@ async function viewGallery(gid, token, params, opts = {}) {
       returnScroll = galleryOrigin;
     }
   });
-  contentEl.replaceChildren(back, loading());
+  targetLayer.bar.replaceChildren(back);
+  contentEl.replaceChildren(loading());
   let g, historyList;
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
       getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      contentEl.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params, opts)));
+      contentEl.replaceChildren(errorBox(e, () => viewGallery(gid, token, params, opts)));
     }
     return;
   }
@@ -1122,22 +1201,7 @@ async function viewGallery(gid, token, params, opts = {}) {
     chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
   }
 
-  const thumbs = listChapters ? null : h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
-    h('a', { href: '#' + readPath(activeToken, t.page), title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
-
-  const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
-  if (g.detailPageCount > 1) {
-    const mk = (label, n) => h('a', { href: `#/g/${gid}/${token}?p=${n}${sourceParam}` }, h('button', { type: 'button', tabindex: '-1' }, label));
-    if (p > 0) pager.append(mk('‹ 上一页', p - 1));
-    pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
-    if (p < g.detailPageCount - 1) pager.append(mk('下一页 ›', p + 1));
-  }
-
-  const comments = h('section', { class: 'comments', 'aria-label': '评论' },
-    h('h2', {}, `评论 (${g.comments.length})`),
-    g.comments.map((c) => h('div', { class: 'comment' },
-      h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
-      h('p', {}, c.text))));
+  let thumbs;
 
   let currentProgress = progress;
   const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' });
@@ -1165,12 +1229,6 @@ async function viewGallery(gid, token, params, opts = {}) {
     coverEl.addEventListener('load', syncCoverRatio);
     if (coverEl.complete) syncCoverRatio();
   }
-
-  const originUrl = isJm
-    ? `https://18comic.vip/album/${gid}/`
-    : isNh
-      ? `https://nhentai.net/g/${gid}/`
-      : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
 
   let pollTimer = 0;
   const syncReadLinks = () => {
@@ -1230,7 +1288,6 @@ async function viewGallery(gid, token, params, opts = {}) {
     }
   });
   contentEl.replaceChildren(...[
-    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
@@ -1241,12 +1298,24 @@ async function viewGallery(gid, token, params, opts = {}) {
           listChapters ? null : readLink,
           dlBtn,
           favBtn,
-          h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
+          shareGalleryButton(site, gid, token, g.title)))),
     chaptersBar,
     tags,
-    thumbs,
-    pager,
-    comments,
+    galleryTabs(galleryComments(g.comments), (panel) => {
+      if (!g.thumbs.length) panel.append(h('p', { class: 'muted' }, '暂无缩略图'));
+      thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
+        h('a', { href: '#' + readPath(activeToken, t.page), title: t.title, 'aria-label': `第 ${t.page} 页` },
+          sprite(t.sprite), h('span', {}, t.page))));
+      panel.append(thumbs);
+      if (g.detailPageCount > 1) {
+        const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
+        const link = (label, page) => h('a', { href: `#/g/${gid}/${token}?p=${page}&tab=thumbs${sourceParam}` }, label);
+        if (p > 0) pager.append(link('‹ 上一页', p - 1));
+        pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
+        if (p < g.detailPageCount - 1) pager.append(link('下一页 ›', p + 1));
+        panel.append(pager);
+      }
+    }, params.get('tab') === 'thumbs'),
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
@@ -1284,14 +1353,15 @@ async function viewLocalGallery(jobId, opts = {}) {
       returnScroll = galleryOrigin;
     }
   });
-  contentEl.replaceChildren(back, loading());
+  targetLayer.bar.replaceChildren(back);
+  contentEl.replaceChildren(loading());
 
   let detail;
   try {
     detail = await api(`/downloads/local/${encodeURIComponent(jobId)}/detail`, { withSite: false });
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      contentEl.replaceChildren(back, errorBox(e, () => viewLocalGallery(jobId, opts)));
+      contentEl.replaceChildren(errorBox(e, () => viewLocalGallery(jobId, opts)));
     }
     return;
   }
@@ -1351,29 +1421,29 @@ async function viewLocalGallery(jobId, opts = {}) {
       }));
   }
 
-  let thumbs = null;
-  if (!listChapters && detail.available && totalPages > 0) {
-    const chParam = chapters[0]?.id || '';
-    const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
-    thumbs = h('div', { class: 'thumbs' }, Array.from({ length: totalPages }, (_, idx) => {
-      const pageNum = idx + 1;
-      return h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
-        h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
-        h('span', {}, pageNum));
-    }));
-  }
+  let thumbs;
+  const chParam = chapters[0]?.id || '';
+  const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
+  const availablePages = new Set(detail.available && !listChapters
+    ? Array.from({ length: totalPages }, (_, idx) => idx + 1) : []);
+  const renderThumb = (pageNum) => h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
+    h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
+    h('span', {}, pageNum));
 
   contentEl.replaceChildren(...[
-    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
         h('h1', {}, detail.title || '本地下载'),
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
-          dlBtn))),
+          dlBtn,
+          detail.gid && detail.token && detail.site ? shareGalleryButton(detail.site, detail.gid, detail.token, detail.title) : null))),
     chaptersBar,
-    thumbs,
+    galleryTabs(galleryComments([]), (panel) => {
+      thumbs = h('div', { class: 'thumbs' }, [...availablePages].sort((a, b) => a - b).map(renderThumb));
+      panel.append(thumbs);
+    }),
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
@@ -1394,26 +1464,17 @@ async function viewLocalGallery(jobId, opts = {}) {
     runLocalVerify();
   } else if (isDownloading) {
     dlBtn?.markDownloading?.();
-    let renderedCount = totalPages;
     const pollLocalProgress = () => {
       if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-      const chParam = chapters[0]?.id || '';
       void api(`/downloads/local/${encodeURIComponent(jobId)}/progress?` + new URLSearchParams({ chapter: chParam }), { withSite: false }).then((prog) => {
         if (version !== galleryVersion || galleryLayer !== targetLayer) return;
         const availPages = Array.isArray(prog?.pages) ? prog.pages : [];
-        if (!listChapters && availPages.length > renderedCount) {
-          if (!thumbs) {
-            thumbs = h('div', { class: 'thumbs' });
-            contentEl.append(thumbs);
+        if (!listChapters) {
+          const newPages = availPages.filter((page) => !availablePages.has(page));
+          newPages.forEach((page) => availablePages.add(page));
+          if (thumbs && newPages.length) {
+            thumbs.replaceChildren(...[...availablePages].sort((a, b) => a - b).map(renderThumb));
           }
-          const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
-          for (const pageNum of availPages) {
-            if (pageNum <= renderedCount) continue;
-            thumbs.append(h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
-              h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
-              h('span', {}, pageNum)));
-          }
-          renderedCount = Math.max(renderedCount, ...availPages);
         }
         if (prog?.status === 'completed') {
           runLocalVerify();
@@ -2619,6 +2680,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     accountPanel,
     h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络与站点'), setForm),
     remoteAccessPanel(),
+    sslSettingsPanel(),
     downloadSettingsPanel(),
     appearanceSettingsPanel(),
     languageSettingsPanel(),
@@ -2639,6 +2701,9 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   } else if (section === 'tags') {
     collapsible.expandById('myTagsSettings');
     document.getElementById('myTagsSettings')?.scrollIntoView();
+  } else if (section === 'ssl') {
+    collapsible.expandById('sslSettings');
+    document.getElementById('sslSettings')?.scrollIntoView();
   }
   renderStatus();
   renderNhStatus();
@@ -2696,14 +2761,15 @@ async function viewRandom(opts = {}) {
       history.back();
     }
   });
-  targetLayer.contentEl.replaceChildren(back, loading());
+  targetLayer.bar.replaceChildren(back);
+  targetLayer.contentEl.replaceChildren(loading());
   try {
     const data = await api('/random');
     if (version !== galleryVersion || galleryLayer !== targetLayer) return;
     location.replace(`#/g/${data.gid}/${data.token}`);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      targetLayer.contentEl.replaceChildren(back, errorBox(e, () => viewRandom({ noEnterAnim: true })));
+      targetLayer.contentEl.replaceChildren(errorBox(e, () => viewRandom({ noEnterAnim: true })));
     }
   }
 }
@@ -3213,6 +3279,10 @@ function showVersionWarning(lastVersion) {
 }
 
 (async function init() {
+  watchWebRevision();
+  if (/^\/[0-9a-f]{32}$/.test(location.pathname)) {
+    return viewSharedGallery(location.pathname.slice(1));
+  }
   try {
     const session = await api('/session', { withSite: false });
     if (session.versionWarning) {
