@@ -199,7 +199,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
             .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
         return Ok(Some(response));
     }
-    if !matches!(action, "gallery" | "page") {
+    if !matches!(action, "gallery" | "page" | "comments") {
         return Err(missing());
     }
     let query: Query = url::form_urlencoded::parse(query.as_bytes())
@@ -208,6 +208,9 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
     let site = string(&row["site"]);
     let gid = string(&row["gid"]);
     let token = string(&row["token"]);
+    if action == "comments" {
+        return Ok(Some(ssl::no_store(gallery_comments(app, site, gid, token, &query).await?)));
+    }
     let detail_page = q(&query, "p").parse().unwrap_or(0);
     let chapter = q(&query, "chapter");
     // Only chapter IDs advertised by the shared album can be opened.

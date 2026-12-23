@@ -65,10 +65,35 @@ impl Drop for Ssl {
 }
 
 pub(super) fn defaults() -> Value {
-    json!({"enabled": false, "origin": "", "port": 8443, "nginx": false, "certificate": null})
+    json!({"enabled": false, "origin": "", "port": 8443, "nginx": false, "redirect":false, "certificate": null})
 }
 
-fn origin(raw: &str) -> Result<String> {
+pub(super) async fn redirect(app: &App, uri: &axum::http::Uri) -> Option<Response> {
+    let ssl = app.ssl.lock().await;
+    let cfg = app.config.lock().unwrap();
+    let settings = &cfg["sslAccess"];
+    if settings["enabled"] != true || settings["redirect"] != true {
+        return (cfg["remoteAccess"]["enabled"] != true)
+            .then(|| StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    if ssl.active.is_none() {
+        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    let target = format!("{}{}", string(&settings["origin"]), path);
+    Some(
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            [
+                (header::LOCATION, target.as_str()),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+        )
+            .into_response(),
+    )
+}
+
+fn origin(raw: &str, default_port: u16) -> Result<String> {
     let invalid = || {
         error(
             400,
@@ -85,10 +110,21 @@ fn origin(raw: &str) -> Result<String> {
     {
         return Err(invalid());
     }
+    let authority = raw.trim().trim_end_matches('/');
+    let explicit_port = authority
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    let port = if explicit_port {
+        url.port_or_known_default()
+            .filter(|port| *port != 0)
+            .ok_or_else(invalid)?
+    } else {
+        default_port
+    };
     Ok(format!(
         "https://{}:{}",
         url.host().ok_or_else(invalid)?,
-        url.port_or_known_default().ok_or_else(invalid)?
+        port
     ))
 }
 
@@ -99,6 +135,19 @@ fn certificate_paths(app: &App, id: &Value) -> Option<(PathBuf, PathBuf)> {
     }
     let dir = app.dir.join("ssl").join(id);
     Some((dir.join("certificate.pem"), dir.join("key.pem")))
+}
+
+#[test]
+fn external_port_defaults_to_listener_and_respects_explicit_ports() {
+    assert_eq!(
+        origin("https://example.org", 8443).unwrap(),
+        "https://example.org:8443"
+    );
+    assert_eq!(
+        origin("https://example.org:443/", 8443).unwrap(),
+        "https://example.org:443"
+    );
+    assert!(origin("https://example.org:0", 8443).is_err());
 }
 
 fn store_pem(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
@@ -114,7 +163,8 @@ pub(super) async fn settings(app: &App, local: bool) -> Value {
     let cfg = app.config();
     let value = &cfg["sslAccess"];
     json!({"enabled":value["enabled"],"origin":value["origin"],"port":value["port"],
-        "nginx":value["nginx"],"hasCertificate":value["certificate"].is_string(),
+        "nginx":value["nginx"],"redirect":value["redirect"],"httpPort":cfg["remoteAccess"]["port"],
+        "hasCertificate":value["certificate"].is_string(),
         "running":ssl.active.is_some(),"canManage":local,"error":ssl.failure})
 }
 
@@ -154,8 +204,9 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
         .filter(|port| *port != 0 && *port != app.local_port)
         .ok_or_else(|| error(400, "请输入 1–65535 之间且与本机管理端口不同的端口"))?;
     let raw_origin = string(&input["origin"]);
+    let redirect = enabled && input.get("redirect").unwrap_or(&previous["redirect"]) == true;
     let origin = if enabled || !raw_origin.trim().is_empty() {
-        origin(raw_origin)?
+        origin(raw_origin, if nginx { 443 } else { port })?
     } else {
         String::new()
     };
@@ -237,10 +288,9 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
         return Err(error(400, "请启用 SSL 后应用证书"));
     }
     if persist {
-        app.patch(
-            json!({"sslAccess":{"enabled":enabled,"origin":origin,"port":port,
-            "nginx":nginx,"certificate":certificate}}),
-        )?;
+        let settings = json!({"enabled":enabled,"origin":origin,"port":port,
+            "nginx":nginx,"redirect":redirect,"certificate":certificate});
+        super::apply_remote(app, cfg["remoteAccess"].clone(), true, Some(settings)).await?;
     }
     if let Some(dir) = staged {
         let _ = dir.keep();

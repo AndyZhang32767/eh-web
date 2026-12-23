@@ -469,6 +469,44 @@ fn date(seconds: u64) -> String {
     )
 }
 
+fn comment_page(data: &Value, page: u64) -> Result<Value> {
+    let rows = data["result"]
+        .as_array()
+        .ok_or_else(|| error(502, "Invalid NH comments"))?;
+    let comments: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "head":row["poster"]["username"],
+                "score":row["post_date"].as_u64().map(date),
+                "text":row["body"]
+            })
+        })
+        .collect();
+    Ok(json!({"comments":comments,"more":page < data["num_pages"].as_u64().unwrap_or(1)}))
+}
+
+pub(super) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
+    let data = get(
+        app,
+        &format!("/galleries/{gid}/comments"),
+        &[("page", page.to_string())],
+    )
+    .await?;
+    comment_page(&data, page)
+}
+
+#[test]
+fn parses_gallery_comments() {
+    let data =
+        json!({"result":[{"poster":{"username":"A"},"body":"test","post_date":0}],"num_pages":2});
+    let result = comment_page(&data, 1).unwrap();
+    assert_eq!(result["comments"][0]["head"], "A");
+    assert_eq!(result["comments"][0]["text"], "test");
+    assert_eq!(result["more"], true);
+    assert_eq!(comment_page(&data, 2).unwrap()["more"], false);
+}
+
 pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
     let raw = checked(app, gid, token).await?;
     let id = raw["id"].as_u64().unwrap_or_default();

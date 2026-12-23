@@ -44,7 +44,7 @@ function openPaste(hash) {
 
 function recognizePaste(text) {
   const links = pastedLinks(text);
-  if (!links.length) return toast('未识别到链接或车号');
+  if (!links.length) return;
   const hash = '#/paste/' + links.join(',');
   if (!pasteEntries(hash)) return toast('链接过多，请分批粘贴');
   openPaste(hash);
@@ -96,12 +96,8 @@ function viewPaste(entries) {
       else if (token) query.set('token', token);
       const card = await api('/preview/' + gid + '?' + query, { withSite: false, signal });
       if (!signal.aborted) slot.replaceWith(galleryCard(card, site));
-    } catch (error) {
-      if (signal.aborted) return;
-      slot.replaceChildren(h('strong', {}, site.toUpperCase() + ' ' + gid), errorBox(error, () => {
-        slot.replaceChildren(loading());
-        void load(index);
-      }));
+    } catch {
+      if (!signal.aborted) slot.remove();
     }
   }
   let next = 0;

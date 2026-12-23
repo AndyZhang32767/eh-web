@@ -41,7 +41,12 @@ function watchWebRevision() {
     if (checking || navigating) return;
     checking = true;
     try {
-      const response = await fetch('/api/web-revision', { cache: 'no-store' });
+      const response = await fetch('/api/web-revision', { cache: 'no-store', redirect: 'manual' });
+      if (response.type === 'opaqueredirect') {
+        navigating = true;
+        location.reload();
+        return;
+      }
       if (!response.ok) return;
       const next = await response.json();
       if (next.retired) {
@@ -155,6 +160,9 @@ function shareManagement() {
 function sslSettingsPanel() {
   const enabled = h('input', { type: 'checkbox' });
   const nginx = h('input', { type: 'checkbox' });
+  const redirect = h('input', { type: 'checkbox' });
+  const redirectHelp = h('p', { class: 'muted' });
+  let httpPort;
   const origin = h('input', { type: 'url', placeholder: 'https://gallery.example.com:443', autocomplete: 'off' });
   const port = h('input', { type: 'number', min: 1, max: 65535, step: 1, required: true });
   const certificate = h('input', { type: 'file', accept: '.pem,.crt,.cer' });
@@ -170,6 +178,8 @@ function sslSettingsPanel() {
     h('label', { class: 'checkbox-label' }, enabled, '启用 SSL'),
     h('label', {}, '外部访问地址', origin),
     h('label', {}, 'EH Web HTTPS 监听端口', port),
+    h('label', { class: 'checkbox-label' }, redirect, 'HTTP 自动跳转到 HTTPS'),
+    redirectHelp,
     h('label', { class: 'checkbox-label' }, nginx, '通过同机 Nginx 反向代理'),
     nginxSettings,
     filesHelp,
@@ -181,16 +191,27 @@ function sslSettingsPanel() {
   const shares = h('div', { hidden: true });
   const sync = () => {
     origin.required = enabled.checked;
+    redirect.disabled = !enabled.checked;
+    redirectHelp.hidden = !enabled.checked || !redirect.checked;
+    redirectHelp.textContent = `启用后自动监听远程访问的 HTTP 端口 ${httpPort}，跳转至外部访问地址。请在地址中填写实际对外的 HTTPS 端口。`;
     certificate.disabled = key.disabled = chain.disabled = !enabled.checked;
     nginxSettings.hidden = !nginx.checked;
     proxy.textContent = `proxy_pass https://127.0.0.1:${port.value};\nproxy_set_header X-Real-IP $remote_addr;`;
   };
   enabled.addEventListener('change', sync);
+  redirect.addEventListener('change', sync);
+  const panel = h('section', { class: 'panel', id: 'sslSettings' }, h('h2', {}, 'SSL设置'), form, shares);
+  panel.addEventListener('eh:remote-port', (event) => {
+    httpPort = event.detail;
+    sync();
+  });
   nginx.addEventListener('change', sync);
   port.addEventListener('input', sync);
   api('/admin/ssl', { withSite: false }).then((settings) => {
     enabled.checked = settings.enabled;
     nginx.checked = settings.nginx;
+    redirect.checked = settings.redirect;
+    httpPort = settings.httpPort;
     origin.value = settings.origin;
     port.value = settings.port;
     filesHelp.textContent = settings.hasCertificate
@@ -209,6 +230,7 @@ function sslSettingsPanel() {
     try {
       const files = [certificate.files[0], key.files[0], chain.files[0]];
       const body = { enabled: enabled.checked, nginx: nginx.checked, origin: origin.value.trim(), port: Number(port.value) };
+      body.redirect = body.enabled && redirect.checked;
       if (body.enabled && files.some(Boolean)) {
         if (!files[0] || !files[1]) throw new Error('请同时上传站点证书和私钥。');
         if (files.reduce((size, file) => size + (file?.size || 0), 0) > 384 * 1024) {
@@ -227,72 +249,53 @@ function sslSettingsPanel() {
       apply.disabled = false;
     }
   });
-  return h('section', { class: 'panel', id: 'sslSettings' }, h('h2', {}, 'SSL设置'), form, shares);
+  return panel;
 }
 
 async function viewSharedGallery(id) {
   const prefix = `/share/${id}`;
-  let version = 0;
-  async function show(detailPage = 0, chapter = '', openThumbs = false) {
-    const current = ++version;
-    const query = new URLSearchParams({ p: detailPage, chapter });
-    $main.replaceChildren(loading());
-    try {
-      const gallery = await api(`${prefix}/gallery?${query}`, { withSite: false });
-      if (current !== version) return;
-      document.title = gallery.title || 'EH Web';
-      const pages = gallery.thumbs.map((thumb) => thumb.page);
-      const details = h('div', { class: 'panel' },
-        h('div', { class: 'gallery-head' },
-          gallery.cover ? h('img', { class: 'cover', src: gallery.cover, alt: '封面' }) : null,
-          h('div', { class: 'info' }, h('h1', {}, gallery.title), gallery.titleJpn ? h('h2', {}, gallery.titleJpn) : null,
-            h('p', { class: 'muted' }, [gallery.category, gallery.pages ? `${gallery.pages} 页` : ''].filter(Boolean).join(' · ')),
-            pages.length ? h('button', { type: 'button', class: 'primary', onclick: () => read(pages[0]) }, '开始阅读') : null)));
-      if (gallery.chapters?.length > 1) {
-        const chapters = h('select', {}, gallery.chapters.map((entry) =>
-          h('option', { value: entry.id, selected: entry.id === gallery.activeChapter }, entry.name)));
-        chapters.addEventListener('change', () => void show(0, chapters.value, openThumbs));
-        details.append(h('label', {}, '章节', chapters));
-      }
-      details.append(galleryTabs(galleryComments(gallery.comments), (panel) => {
-        panel.append(h('div', { class: 'thumbs' }, gallery.thumbs.map((thumb) =>
-          h('button', { type: 'button', 'aria-label': `第 ${thumb.page} 页`, onclick: () => read(thumb.page) },
-            sprite(thumb.sprite), h('span', {}, thumb.page)))));
-        if (gallery.detailPageCount > 1) {
-          panel.append(h('nav', { class: 'pager', 'aria-label': '缩略图分页' },
-            h('button', { disabled: detailPage <= 0, onclick: () => show(detailPage - 1, chapter, true) }, '‹ 上一页'),
-            h('span', {}, `${detailPage + 1} / ${gallery.detailPageCount}`),
-            h('button', { disabled: detailPage + 1 >= gallery.detailPageCount, onclick: () => show(detailPage + 1, chapter, true) }, '下一页 ›')));
-        }
-      }, openThumbs));
-      $main.replaceChildren(details);
-      const first = pages[0];
-      const last = pages.at(-1);
-      async function read(page, p = detailPage, rangeStart = first, rangeEnd = last) {
-        const reading = ++version;
-        const nav = h('nav', { class: 'row', 'aria-label': '页面导航' },
-          h('button', { type: 'button', onclick: () => show(p, chapter, true) }, '返回画廊'),
-          h('button', { type: 'button', disabled: page <= 1, onclick: () => read(page - 1, page === rangeStart ? p - 1 : p) }, '‹ 上一页'),
-          h('span', {}, `${page} / ${gallery.pages}`),
-          h('button', { type: 'button', disabled: page >= gallery.pages, onclick: () => read(page + 1, page === rangeEnd ? p + 1 : p) }, '下一页 ›'));
-        const content = h('div', {}, loading());
-        $main.replaceChildren(h('article', { class: 'shared-reader' }, nav, content));
-        window.scrollTo(0, 0);
-        try {
-          const args = new URLSearchParams({ p, chapter, page });
-          const result = await api(`${prefix}/page?${args}`, { withSite: false });
-          if (reading === version) {
-            rangeStart = result.first;
-            rangeEnd = result.last;
-            content.replaceChildren(h('img', { src: result.src, alt: `第 ${page} 页` }));
-          }
-        } catch (error) {
-          if (reading === version) content.replaceChildren(errorBox(error, () => read(page, p)));
-        }
-      }
-    } catch (error) {
-      if (current === version) $main.replaceChildren(errorBox(error, () => show(detailPage, chapter, openThumbs)));
-    }
+  $main.replaceChildren(loading());
+  let gallery;
+  try {
+    gallery = await api(prefix + '/gallery?p=0', { withSite: false });
+  } catch (error) {
+    $main.replaceChildren(errorBox(error, () => viewSharedGallery(id)));
+    return;
   }
-  await show();
+  $main.replaceChildren();
+  document.title = gallery.title || 'EH Web';
+  const token = gallery.activeChapter || 'default';
+  let initialGallery = gallery;
+  sharedGallery = {
+    prefix, site: gallery.site || 'eh', token,
+    async detail(chapter, p) {
+      if (initialGallery && p === 0 && chapter === token) {
+        initialGallery = null;
+        return gallery;
+      }
+      const query = new URLSearchParams({ p, chapter: chapter === 'default' ? '' : chapter });
+      return api(prefix + '/gallery?' + query, { withSite: false });
+    },
+  };
+
+  // Only allow navigation within the shared album, including on a reader reload.
+  function navigate(event) {
+    const { path, params } = parseHash();
+    const [, kind, gid, chapter] = path.split('/');
+    if (kind === 'read' && gid === id && (chapter === token ||
+        gallery.chapters?.some(entry => String(entry.id) === chapter))) {
+      return viewReader(id, chapter, params, {
+        fromGallery: Boolean(event && !new URL(event.oldURL).hash.startsWith('#/read/')),
+      });
+    }
+    closeReaderLayer(false);
+    const p = Math.max(0, Number(params.get('p')) || 0);
+    if (galleryLayer?.p === p) {
+      galleryLayer.scrollEl.focus({ preventScroll: true });
+      return;
+    }
+    return viewGallery(id, token, params);
+  }
+  window.addEventListener('hashchange', navigate);
+  return navigate();
 }

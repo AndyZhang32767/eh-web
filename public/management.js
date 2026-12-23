@@ -331,6 +331,33 @@ function historySettingsPanel() {
 }
 
 function sessionsPanel() {
+  const enabled = h('input', { type: 'checkbox', disabled: true });
+  const minutes = h('input', { type: 'number', min: 1, max: 525600, step: 1, value: 60, required: true, disabled: true });
+  const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存会话设置');
+  const message = h('p', { role: 'status', class: 'muted' });
+  const timeoutForm = h('form', { class: 'form' },
+    h('label', { class: 'checkbox-label' }, enabled, '限制登录会话有效期'),
+    h('label', {}, '有效期（分钟）', minutes),
+    h('p', { class: 'muted' }, '从登录时开始计时。缩短有效期会同时限制已有会话的剩余时间，延长或关闭限制从下次登录生效。'),
+    h('div', { class: 'row' }, save), message);
+  enabled.addEventListener('change', () => { minutes.disabled = !enabled.checked; });
+  api('/admin/session-timeout', { withSite: false }).then((settings) => {
+    enabled.checked = settings.minutes > 0;
+    minutes.value = settings.minutes || 60;
+    minutes.disabled = !enabled.checked;
+    enabled.disabled = save.disabled = false;
+  }).catch((error) => { message.textContent = error.message; });
+  timeoutForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      await api('/admin/session-timeout', { method: 'POST', withSite: false,
+        body: { minutes: enabled.checked ? Number(minutes.value) : 0 } });
+      message.textContent = '会话设置已保存';
+      await load();
+    } catch (error) { message.textContent = error.message; }
+    finally { save.disabled = false; }
+  });
   const body = h('div', {}, loading());
   const status = h('p', { class: 'error', role: 'alert' });
   const refresh = h('button', { type: 'button', onclick: load }, '刷新会话');
@@ -342,7 +369,8 @@ function sessionsPanel() {
       body.replaceChildren(h('ul', { class: 'download-list' }, sessions.map((session) => h('li', { class: 'download-job' },
         h('div', { class: 'history-info' }, h('strong', {}, session.current ? '当前会话' : session.remark || session.ip || '其他会话'),
           h('span', { class: 'muted' }, session.agent || '未知浏览器'),
-          h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`)),
+          h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`),
+          h('span', { class: 'muted' }, session.expires ? `到期时间 ${new Date(session.expires).toLocaleString()}` : '未限制有效期')),
         h('button', { type: 'button', onclick: (event) => revoke(session, event.currentTarget) }, session.current ? '退出当前会话' : '踢除')))));
     } catch (e) { status.textContent = e.message; }
     finally { refresh.disabled = false; }
@@ -357,7 +385,7 @@ function sessionsPanel() {
     finally { button.disabled = false; }
   }
   void load();
-  return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), refresh, status, body);
+  return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), timeoutForm, refresh, status, body);
 }
 
 function userManagementPanel() {
@@ -474,23 +502,6 @@ function accountPasswordPanel(admin) {
   return h('section', { class: 'panel', id: admin ? 'passwordSettings' : undefined }, h('h2', {}, '修改密码'), form);
 }
 
-const ADMIN_COLLAPSED_KEY = 'ehAdminCollapsed';
-
-function loadCollapsedAdminCards() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(ADMIN_COLLAPSED_KEY) || '[]');
-    return new Set(Array.isArray(raw) ? raw.filter((v) => typeof v === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveCollapsedAdminCards(set) {
-  try {
-    localStorage.setItem(ADMIN_COLLAPSED_KEY, JSON.stringify([...set]));
-  } catch { /* ignore storage errors */ }
-}
-
 function createChevronSvg() {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -513,7 +524,6 @@ function enhanceAdminCollapsibleCards(container) {
   const panels = [...container.querySelectorAll(':scope > section.panel')];
   if (!panels.length) return { expandById() {} };
 
-  const collapsedSet = loadCollapsedAdminCards();
   const controllers = [];
 
   const toggleAllBtn = h('button', { type: 'button', class: 'm3-text-btn admin-collapse-all' }, '全部折叠');
@@ -561,7 +571,7 @@ function enhanceAdminCollapsibleCards(container) {
       }
     });
 
-    const setCollapsed = (collapsed, { animate = true, persist = true } = {}) => {
+    const setCollapsed = (collapsed, { animate = true } = {}) => {
       const currentlyCollapsed = panel.classList.contains('is-collapsed');
       if (collapsed === currentlyCollapsed && animate) return;
       if (animate && window.AppMotion?.full?.() !== false && document.documentElement.dataset.motion !== 'reduced') {
@@ -574,18 +584,13 @@ function enhanceAdminCollapsibleCards(container) {
       panel.classList.toggle('is-collapsed', collapsed);
       toggle.setAttribute('aria-expanded', String(!collapsed));
       body.inert = collapsed;
-      if (collapsed) collapsedSet.add(key);
-      else collapsedSet.delete(key);
-      if (persist) saveCollapsedAdminCards(collapsedSet);
       syncToggleAllLabel();
     };
 
-    if (collapsedSet.has(key)) {
-      setCollapsed(true, { animate: false, persist: false });
-    }
+    setCollapsed(true, { animate: false });
 
     toggle.addEventListener('click', () => {
-      setCollapsed(!panel.classList.contains('is-collapsed'), { animate: true, persist: true });
+      setCollapsed(!panel.classList.contains('is-collapsed'));
     });
 
     controllers.push({
@@ -597,8 +602,7 @@ function enhanceAdminCollapsibleCards(container) {
 
   toggleAllBtn.addEventListener('click', () => {
     const nextCollapsed = !controllers.every((c) => c.isCollapsed());
-    controllers.forEach((c) => c.setCollapsed(nextCollapsed, { animate: true, persist: false }));
-    saveCollapsedAdminCards(collapsedSet);
+    controllers.forEach((c) => c.setCollapsed(nextCollapsed));
     syncToggleAllLabel();
   });
 
@@ -608,7 +612,7 @@ function enhanceAdminCollapsibleCards(container) {
     expandById(id) {
       const target = controllers.find((c) => c.id === id);
       if (target && target.isCollapsed()) {
-        target.setCollapsed(false, { animate: false, persist: true });
+        target.setCollapsed(false, { animate: false });
       }
     },
   };

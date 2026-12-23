@@ -9,6 +9,7 @@ const state = {
   readerWidth: Number(localStorage.getItem('readerWidth')) || 900,
   galleryLayout: localStorage.getItem('galleryLayout') === 'list' ? 'list' : 'cards',
 };
+let sharedGallery = null;
 let appAuthed = false;
 let appAdmin = false;
 let routeVersion = 0;
@@ -175,6 +176,7 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (res.status === 401 && data?.error === 'Unauthorized') {
+    if (!appAuthed) throw new Error('浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。');
     showGate();
     throw new Error('需要登录');
   }
@@ -259,6 +261,7 @@ function overlaySite() {
 }
 
 function currentSite(defaultSite = serverDefaultSite) {
+  if (sharedGallery) return sharedGallery.site;
   const raw = overlaySite() || state.site || defaultSite;
   return raw === 'ex' || raw === 'nh' || raw === 'jm' ? raw : 'eh';
 }
@@ -880,7 +883,10 @@ function getEntry(gid, token) {
 function fetchDetailPage(gid, token, p) {
   const e = getEntry(gid, token);
   if (!e.fetched.has(p)) {
-    const pr = api(`/gallery/${gid}/${token}?p=${p}`).then((info) => {
+    const request = sharedGallery
+      ? sharedGallery.detail(token, p)
+      : api(`/gallery/${gid}/${token}?p=${p}`);
+    const pr = request.then((info) => {
       if (info.site === 'jm' && info.pages === 0) {
         e.fetched.delete(p);
       }
@@ -987,12 +993,77 @@ function galleryTabs(comments, loadThumbs, showThumbs = false) {
   return h('section', { class: 'gallery-tabs' }, tablist, region);
 }
 
-function galleryComments(comments) {
-  return h('section', { class: 'comments', 'aria-label': '评论' },
-    comments.length ? h('h2', {}, `评论 (${comments.length})`) : h('p', { class: 'muted' }, '暂无评论'),
-    comments.map((c) => h('div', { class: 'comment' },
-      h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
-      h('p', {}, c.text))));
+function galleryComments(comments, endpoint) {
+  const section = h('section', { class: 'comments', 'aria-label': '评论' });
+  const heading = h('h2');
+  const list = h('div');
+  const footer = h('div');
+  section.append(heading, list, footer);
+  const item = (c) => h('div', { class: 'comment' },
+    h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
+    h('p', {}, c.text), (c.replies || []).map(item));
+  function append(rows) {
+    list.append(...rows.map(item));
+    heading.hidden = !list.childElementCount;
+    heading.textContent = `评论 (${list.childElementCount})`;
+    footer.replaceChildren();
+    if (heading.hidden) footer.append(h('p', { class: 'muted' }, '暂无评论'));
+  }
+  async function load(page) {
+    footer.replaceChildren(loading());
+    try {
+      const data = await api(endpoint + '?page=' + page, { withSite: !sharedGallery });
+      if (!section.isConnected) return;
+      append(data.comments);
+      if (data.comments.length && (data.more || list.childElementCount < data.total)) {
+        footer.append(h('button', { type: 'button', onclick: () => load(page + 1) }, '加载更多评论'));
+      }
+    } catch (error) {
+      footer.replaceChildren(errorBox(error, () => load(page)));
+    }
+  }
+  if (endpoint) void load(1);
+  else append(comments);
+  return section;
+}
+
+function ratingButton(gid, token, gallery, update) {
+  const button = h('button', { type: 'button', onclick: open, 'aria-label': '评分' },
+    gallery.myRating ? `★ ${gallery.myRating / 2}` : '评分');
+  function open() {
+    const select = h('select', { 'aria-label': '评分', required: true },
+      h('option', { value: '', disabled: true, selected: !gallery.myRating }, '选择评分'),
+      Array.from({ length: 10 }, (_, i) => {
+        const value = 10 - i;
+        return h('option', { value, selected: gallery.myRating === value }, `★ ${value / 2} / 5`);
+      }));
+    const save = h('button', { type: 'submit', class: 'primary', disabled: !select.value }, '保存');
+    const cancel = h('button', { type: 'button', onclick: () => dlg.close() }, '取消');
+    const form = h('form', { class: 'form' }, h('h2', {}, '评分'), select,
+      h('div', { class: 'm3-dialog-actions' }, cancel, save));
+    const dlg = h('dialog', { class: 'panel m3-dialog', 'aria-label': '评分' }, form);
+    select.addEventListener('change', () => { save.disabled = !select.value; });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!select.value || save.disabled) return;
+      save.disabled = cancel.disabled = select.disabled = true;
+      const rating = Number(select.value);
+      try {
+        const result = await api(`/rating/${gid}/${token}`, { method: 'POST', body: { rating } });
+        Object.assign(gallery, result, { myRating: rating });
+        update();
+        button.textContent = `★ ${rating / 2}`;
+        dlg.close();
+      } catch (error) {
+        save.disabled = cancel.disabled = select.disabled = false;
+        toast(error.message);
+      }
+    });
+    dlg.addEventListener('close', () => dlg.remove(), { once: true });
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+  return button;
 }
 
 function shareGalleryButton(site, gid, token, title) {
@@ -1115,12 +1186,13 @@ async function viewGallery(gid, token, params, opts = {}) {
       returnScroll = galleryOrigin;
     }
   });
-  targetLayer.bar.replaceChildren(back);
+  if (sharedGallery) targetLayer.bar.remove();
+  else targetLayer.bar.replaceChildren(back);
   contentEl.replaceChildren(loading());
   let g, historyList;
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
-      getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
+      sharedGallery ? [] : getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
       contentEl.replaceChildren(errorBox(e, () => viewGallery(gid, token, params, opts)));
@@ -1138,12 +1210,17 @@ async function viewGallery(gid, token, params, opts = {}) {
   add('分类', g.category);
   add('上传者', g.uploader);
   for (const [k, v] of Object.entries(g.info)) add(k, v);
-  if (g.rating !== null) add('评分', `${g.rating} (${g.ratingCount})`);
+  const ratingValue = h('dd');
+  const updateRating = () => {
+    if (!ratingValue.parentNode) kv.append(h('dt', {}, '评分'), ratingValue);
+    ratingValue.textContent = `${g.rating} (${g.ratingCount})`;
+  };
+  if (g.rating != null) updateRating();
 
   const isNh = site === 'nh';
   const isJm = site === 'jm';
   let favToggleState = Boolean(g.favorited);
-  const favBtn = (!appAdmin || isNh || isJm)
+  const favBtn = sharedGallery ? h('button', { disabled: true }, '♡ 收藏') : (!appAdmin || isNh || isJm)
     ? h('button', { type: 'button', async onclick(event) {
       const btn = event.currentTarget;
       btn.disabled = true;
@@ -1168,9 +1245,11 @@ async function viewGallery(gid, token, params, opts = {}) {
         const ns = t.ns || group.namespace;
         return h('a', {
           class: 'tag' + (t.weak ? ' weak' : ''),
-          href: tagSearch(ns, t.name),
           title: `${ns}:${t.name}`,
-          onclick: () => saveSearchHistory(tagSearchQuery(ns, t.name)),
+          ...(!sharedGallery && {
+            href: tagSearch(ns, t.name),
+            onclick: () => saveSearchHistory(tagSearchQuery(ns, t.name)),
+          }),
         }, t.translation || t.name);
       })));
   }
@@ -1297,11 +1376,15 @@ async function viewGallery(gid, token, params, opts = {}) {
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
           dlBtn,
-          favBtn,
-          shareGalleryButton(site, gid, token, g.title)))),
+          appAdmin && !isNh && !isJm
+            ? h('div', { class: 'rating-actions' }, favBtn, ratingButton(gid, token, g, updateRating))
+            : favBtn,
+          sharedGallery ? h('button', { disabled: true }, '分享') : shareGalleryButton(site, gid, token, g.title)))),
     chaptersBar,
     tags,
-    galleryTabs(galleryComments(g.comments), (panel) => {
+    galleryTabs(galleryComments(g.comments, isJm || isNh
+      ? (sharedGallery ? sharedGallery.prefix + '/comments' : `/comments/${gid}/${token}`)
+      : null), (panel) => {
       if (!g.thumbs.length) panel.append(h('p', { class: 'muted' }, '暂无缩略图'));
       thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
         h('a', { href: '#' + readPath(activeToken, t.page), title: t.title, 'aria-label': `第 ${t.page} 页` },
@@ -1495,8 +1578,9 @@ async function openFavDialog(gid, token, btn) {
   if (!info.cats.length) { toast('请先在管理页登录 EH 账号'); return; }
   const note = h('textarea', { rows: 2, maxlength: 200, id: 'favNote' });
   note.value = info.note;
-  const radios = info.cats.filter((c) => /^\d$/.test(c.value)).map((c) =>
-    h('label', {}, h('input', { type: 'radio', name: 'favcat', value: c.value, checked: c.checked }), ' ', c.name || 'Favorites ' + c.value));
+  const folders = info.cats.filter((c) => /^\d$/.test(c.value));
+  const folder = h('select', { name: 'favcat', 'aria-label': '收藏到' }, folders.map((c) =>
+    h('option', { value: c.value, selected: c.checked }, c.name || 'Favorites ' + c.value)));
   const dlg = h('dialog', { class: 'panel m3-dialog', 'aria-label': '收藏' });
   const close = () => {
     if (dlg.open) dlg.close();
@@ -1514,7 +1598,7 @@ async function openFavDialog(gid, token, btn) {
     } catch (e) { toast('操作失败：' + e.message); }
   };
   const form = h('form', { class: 'form', method: 'dialog' },
-    h('h2', {}, '收藏到'), ...radios,
+    h('h2', {}, '收藏到'), folder,
     h('label', { for: 'favNote' }, '备注', note),
     h('div', { class: 'row' },
       h('button', { class: 'primary', type: 'submit' }, '保存'),
@@ -1522,8 +1606,7 @@ async function openFavDialog(gid, token, btn) {
       h('button', { type: 'button', onclick: close }, '关闭')));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const sel = form.querySelector('input[name="favcat"]:checked');
-    submit(sel ? sel.value : '0');
+    submit(folder.value);
   });
   dlg.append(form);
   dlg.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
@@ -1645,8 +1728,8 @@ async function viewReader(gid, token, params, opts = {}) {
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
   const isLocalRoute = Boolean(opts.isLocalRoute);
-  let localJobId = isLocalRoute ? gid : (params.get('local') || '');
-  let activeDownloadJobId = !isLocalRoute ? (params.get('dl') || '') : '';
+  let localJobId = isLocalRoute ? gid : (sharedGallery ? '' : params.get('local') || '');
+  let activeDownloadJobId = !sharedGallery && !isLocalRoute ? (params.get('dl') || '') : '';
   const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
   const matchingGallery = Boolean(galleryLayer && (isLocalRoute
     ? galleryLayer.site === 'local' && galleryLayer.gid === gid
@@ -1663,7 +1746,7 @@ async function viewReader(gid, token, params, opts = {}) {
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
   const sourceParam = overlaySite() ? '?source=' + site : '';
-  const backHash = matchingGallery ? galleryLayer.hash : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}${sourceParam}`);
+  const backHash = matchingGallery ? galleryLayer.hash : sharedGallery ? `#/g/${gid}/${sharedGallery.token}` : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}${sourceParam}`);
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (readerLayer?.openedFromGallery && history.length > 1) {
@@ -1674,7 +1757,10 @@ async function viewReader(gid, token, params, opts = {}) {
 
   let info, preferences;
   try {
-    if (isLocalRoute) {
+    if (sharedGallery) {
+      info = await fetchDetailPage(gid, token, 0);
+      preferences = { preload: 5, resolution: 0 };
+    } else if (isLocalRoute) {
       [info, preferences] = await Promise.all([
         api(`/downloads/local/${encodeURIComponent(localJobId)}/detail`, { withSite: false }),
         api('/reader-settings', { withSite: false }),
@@ -1700,7 +1786,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const chapterToken = isLocalRoute
     ? (localChapterParam || info.chapters?.[0]?.id || info.token || '')
     : (site === 'jm' ? info.activeChapter || token : token);
-  const cacheTitle = !isLocalRoute ? String(info.title || '').trim() : '';
+  const cacheTitle = !sharedGallery && !isLocalRoute ? String(info.title || '').trim() : '';
   const cacheChapter = (!isLocalRoute && site === 'jm')
     ? (() => {
       const list = Array.isArray(info.chapters) ? info.chapters : [];
@@ -1761,7 +1847,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const start = clampPage(params.get('page'));
   const saveProgress = (page) => {
     if (!isLocalRoute) {
-      saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+      if (!sharedGallery) saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
       if (matchingGallery) {
         galleryLayer?.updateProgress?.(chapterToken, page);
       }
@@ -1871,6 +1957,15 @@ async function viewReader(gid, token, params, opts = {}) {
           ? '?' + new URLSearchParams({ chapter: chapterToken })
           : '';
         srcUrl = `/api/downloads/local/${encodeURIComponent(jobRef)}/${n}${localQs}`;
+      } else if (sharedGallery) {
+        const query = new URLSearchParams({
+          p: Math.floor((n - 1) / Math.max(1, info.thumbs.length)),
+          chapter: site === 'jm' ? chapterToken : '',
+          page: n,
+        });
+        data = await api(sharedGallery.prefix + '/page?' + query, { withSite: false });
+        if (version !== readerVersion) return;
+        srcUrl = data.src;
       } else if (fromCache) {
         srcUrl = '/api/cache/page?' + new URLSearchParams({
           title: cacheTitle,
@@ -2679,19 +2774,19 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     h('h1', { class: 'sr-only' }, '管理'),
     accountPanel,
     h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络与站点'), setForm),
-    remoteAccessPanel(),
-    sslSettingsPanel(),
+    myTags.element,
+    dictionary,
+    readerSettingsPanel(),
+    historySettingsPanel(),
     downloadSettingsPanel(),
+    cacheSettingsPanel(),
     appearanceSettingsPanel(),
     languageSettingsPanel(),
     desktopWindowPanel(settings),
-    readerSettingsPanel(),
-    cacheSettingsPanel(),
-    historySettingsPanel(),
-    dictionary,
-    myTags.element,
-    sessionsPanel(),
+    remoteAccessPanel(),
+    sslSettingsPanel(),
     userManagementPanel(),
+    sessionsPanel(),
     accountPasswordPanel(true));
   const collapsible = enhanceAdminCollapsibleCards(adminContent);
   $main.replaceChildren(adminContent);

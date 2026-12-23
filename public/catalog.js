@@ -930,6 +930,7 @@ function remoteAccessPanel() {
   function render(state) {
     form.hidden = !state.canManage;
     status.textContent = state.canManage ? state.running ? `正在监听端口 ${state.port}` : '远程访问已关闭' : '请在服务所在电脑的本机页面修改访问设置。';
+    if (state.redirect && state.canManage && state.running) status.textContent = `端口 ${state.port} 正在自动跳转到 HTTPS，可在 SSL设置 中关闭跳转。`;
     error.textContent = state.error || '';
     enabled.checked = state.enabled;
     port.value = state.port;
@@ -944,6 +945,7 @@ function remoteAccessPanel() {
     error.textContent = '';
     try {
       render(await api('/admin/remote-access', { method: 'POST', body: { enabled: enabled.checked, port: Number(port.value), tls: protocol.value === 'https' }, withSite: false }));
+      document.getElementById('sslSettings')?.dispatchEvent(new CustomEvent('eh:remote-port', { detail: Number(port.value) }));
       toast('访问设置已保存');
     } catch (e) { error.textContent = e.message; }
     finally { save.disabled = false; }
