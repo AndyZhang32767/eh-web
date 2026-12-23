@@ -173,6 +173,13 @@ function sslSettingsPanel(onSave) {
   const enabled = h('input', { type: 'checkbox' });
   const nginx = h('input', { type: 'checkbox' });
   const redirect = h('input', { type: 'checkbox' });
+  const networks = h('textarea', { name: 'httpNetworks', rows: 3, spellcheck: 'false',
+    autocapitalize: 'off', autocomplete: 'off', placeholder: '192.168.1.0/24',
+    'aria-describedby': 'httpNetworksHelp' });
+  const networkField = h('div', { class: 'http-networks', hidden: true },
+    h('label', {}, '允许 HTTP 访问的网段', networks),
+    h('p', { class: 'muted', id: 'httpNetworksHelp' },
+      '每行一个 IPv4 网段，例如 192.168.1.0/24。仅填写可信网段，HTTP 传输未加密。留空则全部跳转到 HTTPS。'));
   const redirectHelp = h('p', { class: 'muted' });
   let httpPort;
   let lastPort;
@@ -192,7 +199,7 @@ function sslSettingsPanel(onSave) {
     h('label', {}, '外部访问地址', origin),
     h('label', {}, 'EH Web HTTPS 监听端口', port),
     h('label', { class: 'checkbox-label' }, redirect, 'HTTP 自动跳转到 HTTPS'),
-    redirectHelp,
+    networkField, redirectHelp,
     h('label', { class: 'checkbox-label' }, nginx, '通过同机 Nginx 反向代理'),
     nginxSettings,
     filesHelp,
@@ -205,7 +212,7 @@ function sslSettingsPanel(onSave) {
   const sync = () => {
     origin.required = enabled.checked;
     redirect.disabled = !enabled.checked;
-    redirectHelp.hidden = !enabled.checked || !redirect.checked;
+    networkField.hidden = redirectHelp.hidden = !enabled.checked || !redirect.checked;
     redirectHelp.textContent = `启用后自动监听远程访问的 HTTP 端口 ${httpPort}，跳转至外部访问地址。请在地址中填写实际对外的 HTTPS 端口。`;
     certificate.disabled = key.disabled = chain.disabled = !enabled.checked;
     nginxSettings.hidden = !nginx.checked;
@@ -243,6 +250,7 @@ function sslSettingsPanel(onSave) {
     enabled.checked = settings.enabled;
     nginx.checked = settings.nginx;
     redirect.checked = settings.redirect;
+    networks.value = settings.httpNetworks || '';
     httpPort = settings.httpPort;
     origin.value = settings.origin;
     port.value = settings.port;
@@ -265,6 +273,7 @@ function sslSettingsPanel(onSave) {
       const files = [certificate.files[0], key.files[0], chain.files[0]];
       const body = { enabled: enabled.checked, nginx: nginx.checked, origin: origin.value.trim(), port: Number(port.value) };
       body.redirect = body.enabled && redirect.checked;
+      if (body.redirect) body.httpNetworks = networks.value;
       if (body.enabled && files.some(Boolean)) {
         if (!files[0] || !files[1]) throw new Error('请同时上传站点证书和私钥。');
         if (files.reduce((size, file) => size + (file?.size || 0), 0) > 384 * 1024) {
@@ -281,7 +290,17 @@ function sslSettingsPanel(onSave) {
       location.reload();
     } catch (error) {
       status.textContent = error.message;
-      if (onSave) status.scrollIntoView({ block: 'nearest' });
+      const invalid = /^第 (\d+) 行不是有效的 IPv4 网段/.exec(error.message);
+      if (invalid && !networkField.hidden) {
+        const lines = networks.value.split('\n');
+        const index = Number(invalid[1]) - 1;
+        const start = lines.slice(0, index).reduce((total, line) => total + line.length + 1, 0);
+        networks.focus();
+        networks.setSelectionRange(start, start + lines[index].length);
+        networks.setCustomValidity(i18n.t(error.message));
+        networks.reportValidity();
+        networks.setCustomValidity('');
+      } else if (onSave) status.scrollIntoView({ block: 'nearest' });
       apply.disabled = false;
     }
   });

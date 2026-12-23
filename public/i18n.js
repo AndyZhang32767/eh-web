@@ -11,6 +11,8 @@ const i18n = (() => {
 
   const DICT = {
     'zh-TW': {
+      '允许 HTTP 访问的网段': '允許 HTTP 存取的網段',
+      '每行一个 IPv4 网段，例如 192.168.1.0/24。仅填写可信网段，HTTP 传输未加密。留空则全部跳转到 HTTPS。': '每行輸入一個 IPv4 網段，例如 192.168.1.0/24。HTTP 傳輸未加密，請只填寫可信任的網段。留空則全部重新導向至 HTTPS。',
       '设置完成': '設定完成',
       '一切准备就绪，现在可以开始使用了。': '一切準備就緒，現在可以開始使用了。',
       '开始使用': '開始使用',
@@ -382,6 +384,8 @@ const i18n = (() => {
       '全部展开': '全部展開',
     },
     en: {
+      '允许 HTTP 访问的网段': 'Networks allowed to use HTTP',
+      '每行一个 IPv4 网段，例如 192.168.1.0/24。仅填写可信网段，HTTP 传输未加密。留空则全部跳转到 HTTPS。': 'Enter one IPv4 network per line, e.g. 192.168.1.0/24. HTTP is unencrypted. Only add trusted networks. Leave blank to redirect everyone to HTTPS.',
       '设置完成': 'Setup complete',
       '一切准备就绪，现在可以开始使用了。': 'Everything is ready. You can start using EH Web.',
       '开始使用': 'Get started',
@@ -756,6 +760,7 @@ const i18n = (() => {
 
   const PATTERNS = {
     'zh-TW': [
+      [/^第 (\d+) 行不是有效的 IPv4 网段，请输入网络地址和前缀长度$/, '第 $1 行的 IPv4 網段無效，請輸入網路位址和前綴長度'],
       [/^正在监听端口 (\d+)$/, '正在監聽連接埠 $1'],
       [/^端口 (\d+) 已被占用$/, '連接埠 $1 已被占用'],
       [/^系统拒绝监听端口 (\d+)$/, '系統拒絕監聽連接埠 $1'],
@@ -792,6 +797,7 @@ const i18n = (() => {
         '該資料庫曾透過 $1 版本的 Eh web 開啟，強制繼續可能會導致功能缺失或資料庫錯誤，建議您下載最新版本'],
     ],
     en: [
+      [/^第 (\d+) 行不是有效的 IPv4 网段，请输入网络地址和前缀长度$/, 'Invalid IPv4 network on line $1. Enter the network address and prefix length.'],
       [/^正在监听端口 (\d+)$/, 'Listening on port $1'],
       [/^端口 (\d+) 已被占用$/, 'Port $1 is in use.'],
       [/^系统拒绝监听端口 (\d+)$/, 'Permission denied for port $1.'],

@@ -444,7 +444,9 @@ async fn dispatch(
     {
         peer.set_ip(ip);
     }
-    let mut result = if remote && !tls && let Some(response) = ssl::redirect(&app, req.uri()).await {
+    let mut result = if remote && !tls
+        && let Some(response) = ssl::redirect(&app, peer.ip(), req.uri()).await
+    {
         response
     } else if req.method() == Method::GET && req.uri().path() == "/api/web-revision" {
         ssl::revision(&app, generation).await

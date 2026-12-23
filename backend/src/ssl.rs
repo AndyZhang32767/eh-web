@@ -4,7 +4,8 @@ use axum_server::{
     AddrListener, Address, Handle, Server,
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
-use std::{io::Write, time::Duration};
+use ipnet::Ipv4Net;
+use std::{io::Write, net::IpAddr, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 
 type Generation = u64;
@@ -52,6 +53,7 @@ struct Listener {
 #[derive(Default)]
 pub(super) struct Ssl {
     active: Option<Listener>,
+    http_networks: Vec<Ipv4Net>,
     revision: Generation,
     failure: Option<String>,
 }
@@ -65,10 +67,37 @@ impl Drop for Ssl {
 }
 
 pub(super) fn defaults() -> Value {
-    json!({"enabled": false, "origin": "", "port": 8443, "nginx": false, "redirect":false, "certificate": null})
+    json!({"enabled": false, "origin": "", "port": 8443, "nginx": false, "redirect":false, "httpNetworks":"", "certificate": null})
 }
 
-pub(super) async fn redirect(app: &App, uri: &axum::http::Uri) -> Option<Response> {
+fn parse_http_networks(raw: &str) -> Result<Vec<Ipv4Net>> {
+    let mut networks = Vec::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Reject host bits instead of silently broadening a mistyped exception.
+        let network = line
+            .parse::<Ipv4Net>()
+            .ok()
+            .filter(|net| net.addr() == net.network())
+            .ok_or_else(|| {
+                error(400, format!("第 {} 行不是有效的 IPv4 网段，请输入网络地址和前缀长度", index + 1))
+            })?;
+        networks.push(network);
+    }
+    Ok(networks)
+}
+
+fn allows_http(networks: &[Ipv4Net], peer: IpAddr) -> bool {
+    match peer.to_canonical() {
+        IpAddr::V4(ip) => networks.iter().any(|net| net.contains(&ip)),
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub(super) async fn redirect(app: &App, peer: IpAddr, uri: &axum::http::Uri) -> Option<Response> {
     let ssl = app.ssl.lock().await;
     let cfg = app.config.lock().unwrap();
     let settings = &cfg["sslAccess"];
@@ -78,6 +107,9 @@ pub(super) async fn redirect(app: &App, uri: &axum::http::Uri) -> Option<Respons
     }
     if ssl.active.is_none() {
         return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    if allows_http(&ssl.http_networks, peer) {
+        return None;
     }
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
     let target = format!("{}{}", string(&settings["origin"]), path);
@@ -196,7 +228,7 @@ pub(super) async fn settings(app: &App, local: bool) -> Value {
     let cfg = app.config();
     let value = &cfg["sslAccess"];
     json!({"enabled":value["enabled"],"origin":value["origin"],"port":value["port"],
-        "nginx":value["nginx"],"redirect":value["redirect"],"httpPort":cfg["remoteAccess"]["port"],
+        "nginx":value["nginx"],"redirect":value["redirect"],"httpNetworks":value["httpNetworks"],"httpPort":cfg["remoteAccess"]["port"],
         "hasCertificate":value["certificate"].is_string(),
         "running":ssl.active.is_some(),"canManage":local,"error":ssl.failure})
 }
@@ -238,6 +270,12 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
         .ok_or_else(|| error(400, "请输入 1–65535 之间且与本机管理端口不同的端口"))?;
     let raw_origin = string(&input["origin"]);
     let redirect = enabled && input.get("redirect").unwrap_or(&previous["redirect"]) == true;
+    let raw_networks = input
+        .get("httpNetworks")
+        .unwrap_or(&previous["httpNetworks"])
+        .as_str()
+        .ok_or_else(|| error(400, "SSL 设置无效"))?;
+    let http_networks = parse_http_networks(raw_networks)?;
     let previous_port = previous["port"].as_u64().and_then(|p| u16::try_from(p).ok());
     let previous_nginx = previous["nginx"] == true;
     let origin = if enabled || !raw_origin.trim().is_empty() {
@@ -324,7 +362,7 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
     }
     if persist {
         let settings = json!({"enabled":enabled,"origin":origin,"port":port,
-            "nginx":nginx,"redirect":redirect,"certificate":certificate});
+            "nginx":nginx,"redirect":redirect,"httpNetworks":raw_networks.trim(),"certificate":certificate});
         super::apply_remote(app, cfg["remoteAccess"].clone(), true, Some(settings)).await?;
     }
     if let Some(dir) = staged {
@@ -338,6 +376,7 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
         }
     }
     let old = ssl.active.take();
+    ssl.http_networks = http_networks;
     ssl.revision = revision;
     if let Some(old) = old {
         if next
@@ -378,5 +417,32 @@ pub(super) async fn start(app: &App) {
         && let Err(err) = apply(app, &value, false).await
     {
         app.ssl.lock().await.failure = Some(err.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_networks_match_only_the_configured_ranges() {
+        let networks = parse_http_networks(" 192.168.1.0/24 \r\n\n10.1.2.3/32").unwrap();
+        let allowed = |ip: &str| allows_http(&networks, ip.parse().unwrap());
+        assert!(allowed("192.168.1.0"));
+        assert!(allowed("192.168.1.255"));
+        assert!(allowed("::ffff:192.168.1.8"));
+        assert!(!allowed("192.168.2.0"));
+        assert!(allowed("10.1.2.3"));
+        assert!(!allowed("10.1.2.4"));
+        assert!(!allowed("::1"));
+        assert!(!allows_http(&[], "127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn invalid_http_networks_report_the_original_line() {
+        for invalid in ["192.168.1.1/24", "192.168.1.0/33", "10.0.0.1", "bad"] {
+            let err = parse_http_networks(&format!("10.0.0.0/8\n\n{invalid}")).unwrap_err();
+            assert!(err.1.contains("第 3 行"));
+        }
     }
 }
