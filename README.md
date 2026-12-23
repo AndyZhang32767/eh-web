@@ -24,40 +24,6 @@ EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责�
 
 > HTTP 远程访问仅用于可信局域网。对外访问请使用下面的 SSL 设置。
 
-## SSL、Nginx 与分享链接
-
-「管理 → SSL设置 → HTTP 自动跳转到 HTTPS」使用「远程访问」的端口（默认 8080）。开启后，即使远程访问原先关闭，该端口也会监听 HTTP 并跳转到配置的外部 HTTPS 地址，保留路径和查询参数。本机管理地址可继续使用。直连时省略外部端口会使用 HTTPS 监听端口，同机 Nginx 模式下默认使用 443。外部端口与监听端口不同时，请在外部地址中显式填写端口。
-
-「管理 → 登录会话」可按分钟设置登录有效期，默认关闭。启用后从登录时开始计时，持续操作也会到期。缩短有效期会限制现有会话的剩余时间，延长或关闭限制从下次登录生效。
-
-在服务所在电脑打开「管理 → SSL 设置」，勾选「启用 SSL」，填写用户实际访问的 HTTPS 地址（例如 `https://gallery.example.com:443`）和 EH Web 的 HTTPS 监听端口。上传 PEM 站点证书、对应的未加密私钥，以及可选的中间证书链，然后点击「应用 SSL 设置」。证书已保存时可以留空并继续使用。直接连接时，外部端口应能转发到 EH Web 的 HTTPS 端口。
-
-同机运行 Nginx 时勾选「通过同机 Nginx 反向代理」。EH Web 的 HTTPS 端口只监听 `127.0.0.1`。在 Nginx 中配置外部证书和端口，并将以下示例中的域名、端口和 PEM 路径替换为实际值。Nginx 的证书由 Nginx 配置管理，EH Web 上传的证书用于反代的上游连接。修改 Nginx 配置后运行 `nginx -t`，并按部署方式加载它。[Nginx 反向代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
-
-```nginx
-server {
-    listen 443 ssl;
-    server_name gallery.example.com;
-    ssl_certificate /path/to/public-fullchain.pem;
-    ssl_certificate_key /path/to/public-key.pem;
-
-    location / {
-        proxy_pass https://127.0.0.1:8443;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_ssl_name gallery.example.com;
-        proxy_ssl_server_name on;
-        proxy_ssl_verify on;
-        proxy_ssl_trusted_certificate /path/to/upstream-ca.pem;
-        proxy_ssl_verify_depth 3;
-        proxy_cache off;
-        access_log off;
-    }
-}
-```
-
-应用 SSL 设置会重启 EH Web 的 HTTPS 监听器，打开的网页会自动刷新。启用后，从画廊详情点击「分享」即可复制链接。持有链接的人可免登录查看这一个画廊。可以在「SSL 设置 → 分享链接管理」选中一个、多个或全部链接，进行复制、删除或重置。删除和重置会使旧链接失效。
-
 ## 常用功能
 
 - 搜索框支持中文标签联想，并以圆角标签显示已识别的精确标签。「分类与筛选」可设置分类、评分和页数。阅读历史保存在服务端数据目录的 `history.json`，可在「管理 → 阅读历史设置」调整保留条数。
