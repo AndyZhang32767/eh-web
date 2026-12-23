@@ -467,6 +467,7 @@ dependencies = [
  "html-escape",
  "if-addrs",
  "image",
+ "ipnet",
  "mime_guess",
  "percent-encoding",
  "regex",
