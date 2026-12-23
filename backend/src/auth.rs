@@ -38,20 +38,21 @@ pub(super) fn set_timeout(app: &App, body: &Value) -> Result<Value> {
     })
 }
 
-fn session_cookie(headers: &HeaderMap, tls: bool) -> Option<&str> {
+pub(super) fn cookie<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str> {
     // HTTP/2 may split the cookie list across multiple header fields.
-    let find = |prefix: &str| {
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|h| h.to_str().ok())
-            .flat_map(|h| h.split(';'))
-            .find_map(|pair| pair.trim().strip_prefix(prefix))
-    };
-    if tls && let Some(token) = find("__Host-ehweb_session=") {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(prefix))
+}
+
+fn session_cookie(headers: &HeaderMap, tls: bool) -> Option<&str> {
+    if tls && let Some(token) = cookie(headers, "__Host-ehweb_session=") {
         return Some(token);
     }
-    find("ehweb_session=")
+    cookie(headers, "ehweb_session=")
 }
 
 #[test]
@@ -208,6 +209,42 @@ fn is_desktop_session(row: &Value) -> bool {
             && row["user"].is_null()
             && matches!(string(&row["ip"]), "127.0.0.1" | "::1"))
 }
+pub(super) fn active_session_count(cfg: &Value) -> usize {
+    let current = now();
+    cfg.get("sessions")
+        .and_then(Value::as_object)
+        .map(|sessions| {
+            sessions
+                .values()
+                .filter(|row| {
+                    row["revoked"] != true && row["expires"].as_u64().unwrap_or(0) > current
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub(super) fn revoke_all_sessions(app: &App) -> Result<usize> {
+    let current = now();
+    app.update(|cfg| {
+        let Some(sessions) = cfg["sessions"].as_object_mut() else {
+            return Ok(0);
+        };
+        let ids: Vec<String> = sessions
+            .iter()
+            .filter_map(|(id, row)| {
+                (row["revoked"] != true && row["expires"].as_u64().unwrap_or(0) > current)
+                    .then(|| id.clone())
+            })
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            let _ = revoke_in(cfg, &id);
+        }
+        Ok(count)
+    })
+}
+
 pub(super) fn revoke_desktop_sessions(app: &App) -> Result<bool> {
     let has_desktop = app
         .config()

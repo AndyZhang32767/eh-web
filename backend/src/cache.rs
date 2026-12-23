@@ -523,6 +523,9 @@ mod tests {
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache),
             version_warning: Mutex::new(None),
+            recent_errors: Mutex::default(),
+            recent_warnings: Mutex::default(),
+            started_at: now(),
             local_port: 0,
             desktop: false,
         })

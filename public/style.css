@@ -161,7 +161,7 @@ button:not(:disabled):active {
   background: var(--selected);
 }
 
-:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(.admin-card-toggle):not(:disabled):active {
+:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(.admin-card-toggle):not([role="tab"]):not(:disabled):active {
   border-radius: 8px;
 }
 
@@ -1005,7 +1005,8 @@ body.has-overlay {
 
 .gallery-tabs { margin-top: 22px; }
 .gallery-panels { min-height: 120px; touch-action: pan-y pinch-zoom; }
-.gallery-panels [hidden] { display: none; }
+.gallery-panels [hidden],
+.tab-surface [hidden] { display: none; }
 .gallery-panels .comments { margin-top: 14px; }
 .share-links { display: grid; gap: 10px; margin-top: 12px; }
 .share-link-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
@@ -2540,54 +2541,197 @@ dialog.m3-dialog {
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--outline); }
 .dot.ok { background: var(--success); } .dot.bad { background: var(--error); }
 
-/* M3 Connected Button Group for Account & Login Tabs */
-.tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-bottom: 12px;
+/* Chromium-inspired attached tab strip (PC/desktop) + M3 segmented buttons (mobile) */
+@media (min-width: 641px) {
+  .tab-group {
+    --tab-strip-bg: var(--surface-container-high);
+    --tab-surface: var(--panel);
+  }
+  .account-tab-group {
+    --tab-strip-bg: var(--surface-container-high);
+    --tab-surface: var(--surface-container);
+  }
+  .login-tab-group {
+    --tab-strip-bg: var(--surface-container-highest);
+    --tab-surface: var(--panel);
+  }
+  .tab-strip-bar {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--tab-strip-bg);
+    padding: 6px 10px 0;
+    border-radius: 14px 14px 0 0;
+  }
+  .account-card-tabs.tab-strip-bar {
+    margin-bottom: 0;
+  }
+  .login-controls.tab-strip-bar {
+    margin-bottom: 0;
+    flex-wrap: wrap;
+  }
+  .login-controls.tab-strip-bar > button {
+    margin-bottom: 6px;
+  }
+  .tabs {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 0;
+    margin: 0;
+    padding: 0;
+    position: relative;
+  }
+  .tabs > button[role="tab"] {
+    position: relative;
+    height: 40px;
+    min-height: 40px;
+    min-width: 72px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 12px 12px 0 0;
+    background: transparent;
+    color: var(--secondary-text);
+    font-size: 13px;
+    font-weight: 500;
+    overflow: visible;
+    z-index: 1;
+    transition:
+      background-color var(--motion-effects-fast-duration) var(--motion-effects-fast),
+      color var(--motion-effects-fast-duration) var(--motion-effects-fast);
+  }
+  .tabs > button[role="tab"]:not([aria-selected="true"]):hover {
+    background: color-mix(in srgb, var(--fg) 8%, transparent);
+    border-color: transparent;
+    color: var(--fg);
+  }
+  .tabs > button[role="tab"]:not([aria-selected="true"]):not(:disabled):active {
+    background: color-mix(in srgb, var(--fg) 12%, transparent);
+    border-color: transparent;
+    transform: none;
+  }
+  .tabs > button[role="tab"]:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -3px;
+    z-index: 3;
+  }
+  .tabs > button[role="tab"]:not([aria-selected="true"]):not(:last-child):not(:has(+ button[aria-selected="true"]))::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 1px;
+    height: 18px;
+    background: color-mix(in srgb, var(--outline-variant) 70%, transparent);
+    pointer-events: none;
+    transition: opacity var(--motion-effects-fast-duration) var(--motion-effects-fast);
+  }
+  .tabs > button[role="tab"]:not([aria-selected="true"]):hover::after,
+  .tabs > button[role="tab"]:not([aria-selected="true"]):has(+ button:hover)::after {
+    opacity: 0;
+  }
+  .tabs > button[role="tab"][aria-selected="true"] {
+    background: var(--tab-surface);
+    color: var(--primary);
+    font-weight: 600;
+    z-index: 2;
+    box-shadow: none;
+  }
+  .tabs > button[role="tab"][aria-selected="true"]:hover,
+  .tabs > button[role="tab"][aria-selected="true"]:not(:disabled):active {
+    background: var(--tab-surface);
+    color: var(--primary);
+    transform: none;
+  }
+  .tabs > button[role="tab"][aria-selected="true"]::before,
+  .tabs > button[role="tab"][aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    width: 10px;
+    height: 10px;
+    pointer-events: none;
+  }
+  .tabs > button[role="tab"][aria-selected="true"]::before {
+    left: -10px;
+    background: radial-gradient(circle at 0 0, transparent 10px, var(--tab-surface) 10.25px);
+  }
+  .tabs > button[role="tab"][aria-selected="true"]::after {
+    right: -10px;
+    background: radial-gradient(circle at 100% 0, transparent 10px, var(--tab-surface) 10.25px);
+  }
+  .tab-surface {
+    background: var(--tab-surface);
+    border-radius: 0 0 14px 14px;
+    padding: 16px 18px;
+  }
+  .gallery-panels.tab-surface {
+    padding: 16px 18px;
+    min-height: 120px;
+  }
+  .gallery-panels.tab-surface .comments {
+    margin-top: 0;
+  }
+  .login-tab-surface {
+    padding: 14px 16px;
+  }
+  :root[data-motion="reduced"] .tabs > button[role="tab"],
+  :root[data-motion="reduced"] .tabs > button[role="tab"]::after {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tabs > button[role="tab"],
+    .tabs > button[role="tab"]::after {
+      transition: none;
+    }
+  }
 }
 
-.tabs button {
-  min-height: 36px;
-  padding: 6px 14px;
-  border-radius: 8px;
-  background: var(--control);
-  border: 1px solid var(--outline-variant);
-  color: var(--fg);
-  font-size: 13px;
-  font-weight: 500;
-  transition:
-    border-radius var(--motion-spatial-expressive-duration, 460ms) var(--motion-spatial-expressive, var(--motion-spatial-fast)),
-    padding var(--motion-spatial-expressive-duration, 460ms) var(--motion-spatial-expressive, var(--motion-spatial-fast)),
-    transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
-    background-color var(--motion-effects-duration) var(--motion-effects),
-    color var(--motion-effects-duration) var(--motion-effects),
-    border-color var(--motion-effects-duration) var(--motion-effects),
-    box-shadow var(--motion-effects-duration) var(--motion-effects);
-}
-
-.tabs button:first-child { border-radius: 20px 8px 8px 20px; }
-.tabs button:last-child { border-radius: 8px 20px 20px 8px; }
-.tabs button:only-child { border-radius: 20px; }
-
-.tabs button:not(:disabled):active {
-  border-radius: 6px;
-  transform: scale(0.93);
-}
-
-.tabs button[aria-selected="true"] {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: var(--on-primary);
-  padding: 6px 18px;
-  border-radius: 20px;
-  font-weight: 600;
-  box-shadow: var(--elev-1);
-}
-
-.tabs button[aria-selected="true"]:hover {
-  background: color-mix(in srgb, var(--primary), var(--on-primary) 10%);
+@media (max-width: 640px) {
+  .tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-bottom: 12px;
+  }
+  .tabs button {
+    min-height: 36px;
+    padding: 6px 14px;
+    border-radius: 8px;
+    background: var(--control);
+    border: 1px solid var(--outline-variant);
+    color: var(--fg);
+    font-size: 13px;
+    font-weight: 500;
+    transition:
+      border-radius var(--motion-spatial-expressive-duration, 460ms) var(--motion-spatial-expressive, var(--motion-spatial-fast)),
+      padding var(--motion-spatial-expressive-duration, 460ms) var(--motion-spatial-expressive, var(--motion-spatial-fast)),
+      transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast),
+      background-color var(--motion-effects-duration) var(--motion-effects),
+      color var(--motion-effects-duration) var(--motion-effects),
+      border-color var(--motion-effects-duration) var(--motion-effects),
+      box-shadow var(--motion-effects-duration) var(--motion-effects);
+  }
+  .tabs button:first-child { border-radius: 20px 8px 8px 20px; }
+  .tabs button:last-child { border-radius: 8px 20px 20px 8px; }
+  .tabs button:only-child { border-radius: 20px; }
+  .tabs button:not(:disabled):active {
+    border-radius: 6px;
+    transform: scale(0.93);
+  }
+  .tabs button[aria-selected="true"] {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--on-primary);
+    padding: 6px 18px;
+    border-radius: 20px;
+    font-weight: 600;
+    box-shadow: var(--elev-1);
+  }
+  .tabs button[aria-selected="true"]:hover {
+    background: color-mix(in srgb, var(--primary), var(--on-primary) 10%);
+  }
 }
 
 .account-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 14px; }

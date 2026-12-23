@@ -122,6 +122,7 @@
 
   window.animateConnectedButtonGroup = (group, selectedBtn) => {
     if (!group || !selectedBtn || !full()) return;
+    if (group.classList.contains('tabs') && window.matchMedia('(min-width: 641px)').matches) return;
     const buttons = [...group.querySelectorAll(':scope > button')];
     const index = buttons.indexOf(selectedBtn);
     if (index < 0) return;
@@ -144,6 +145,35 @@
         { transform: 'translateX(0) scaleX(1)' },
       ], { ...profiles['spatial-fast'], channel: 'group-nudge' });
     }
+  };
+
+  window.fadeThroughTabPanel = (panel) => {
+    if (!panel || !full()) return;
+    play(panel, [
+      { opacity: 0, transform: 'scale(0.97)' },
+      { opacity: 1, transform: 'scale(1)' },
+    ], {
+      duration: 220,
+      easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)',
+      channel: 'tab-fade-through',
+    });
+  };
+
+  window.wireTablist = (tablist, tabs, onSelect) => {
+    if (!tablist || !tabs.length) return;
+    tablist.addEventListener('keydown', (event) => {
+      const current = tabs.findIndex((tab) => tab.getAttribute('aria-selected') === 'true');
+      const activeIndex = current >= 0 ? current : 0;
+      let nextIndex;
+      if (event.key === 'ArrowLeft') nextIndex = (activeIndex - 1 + tabs.length) % tabs.length;
+      else if (event.key === 'ArrowRight') nextIndex = (activeIndex + 1) % tabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      onSelect(nextIndex);
+      tabs[nextIndex].focus();
+    });
   };
 
   window.AppMotion = { full, play, menu, profiles };

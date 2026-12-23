@@ -58,6 +58,16 @@ pub(super) struct Ssl {
     failure: Option<String>,
 }
 
+impl Ssl {
+    pub(super) fn tray_info(&self) -> (bool, Option<u16>, Option<String>) {
+        (
+            self.active.is_some(),
+            self.active.as_ref().map(|listener| listener.address.port()),
+            self.failure.clone(),
+        )
+    }
+}
+
 impl Drop for Ssl {
     fn drop(&mut self) {
         if let Some(listener) = &self.active {

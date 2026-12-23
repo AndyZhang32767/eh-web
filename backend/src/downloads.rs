@@ -2051,6 +2051,9 @@ mod tests {
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(image_cache),
             version_warning: Mutex::new(None),
+            recent_errors: Mutex::default(),
+            recent_warnings: Mutex::default(),
+            started_at: now(),
             local_port: 0,
             desktop: false,
         });
@@ -2158,6 +2161,9 @@ mod tests {
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(data_dir.path(), cache::DEFAULT_MAX_MB)),
             version_warning: Mutex::new(None),
+            recent_errors: Mutex::default(),
+            recent_warnings: Mutex::default(),
+            started_at: now(),
             local_port: 0,
             desktop: false,
         });

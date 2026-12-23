@@ -81,6 +81,23 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
     })
 }
 
+pub(super) fn count(cfg: &Value) -> usize {
+    cfg.get("shares")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+        .unwrap_or(0)
+}
+
+pub(super) fn clear_all(app: &App) -> Result<usize> {
+    app.update(|cfg| {
+        let removed = cfg["shares"].as_object().map(serde_json::Map::len).unwrap_or(0);
+        if removed > 0 {
+            cfg["shares"] = json!({});
+        }
+        Ok(removed)
+    })
+}
+
 pub(super) async fn list(app: &App) -> Result<Value> {
     available(app).await?;
     Ok(summary(&app.config()))

@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eh Web Tray</title>
+  <link rel="stylesheet" href="themes.css">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--panel);
+      color: var(--fg);
+      font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tray-card {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      background: var(--panel);
+      border: 1px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    /* Header */
+    .tray-header {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px;
+    }
+
+    .tray-app-icon {
+      flex: 0 0 60px;
+      width: 60px;
+      height: 60px;
+      border-radius: 10px;
+      object-fit: cover;
+      background: var(--surface-container-high);
+      box-shadow: var(--elev-1);
+    }
+
+    .tray-head-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tray-title-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tray-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tray-version {
+      flex: 0 0 auto;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      opacity: 0.78;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tray-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .status-trigger {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding: 2px 4px;
+      margin-left: -4px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--secondary-text);
+      cursor: default;
+      transition: background-color 140ms ease;
+    }
+
+    .status-trigger:hover,
+    .status-trigger:focus-visible {
+      background: color-mix(in srgb, var(--fg) 8%, transparent);
+      outline: none;
+    }
+
+    .status-icon {
+      flex: 0 0 15px;
+      width: 15px;
+      height: 15px;
+      background-color: var(--success);
+      mask: url('icons/check_circle.svg') center / contain no-repeat;
+      -webkit-mask: url('icons/check_circle.svg') center / contain no-repeat;
+    }
+
+    .status-trigger[data-state="warning"] .status-icon {
+      background-color: var(--warning);
+      mask-image: url('icons/warning.svg');
+      -webkit-mask-image: url('icons/warning.svg');
+    }
+
+    .status-trigger[data-state="error"] .status-icon {
+      background-color: var(--error);
+      mask-image: url('icons/error.svg');
+      -webkit-mask-image: url('icons/error.svg');
+    }
+
+    .status-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cache-meta {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cache-label {
+      font-weight: 500;
+    }
+
+    .cache-bar-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--fg) 11%, transparent);
+      overflow: hidden;
+    }
+
+    .cache-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 200ms ease, background-color 200ms ease;
+    }
+
+    .cache-bar-fill[data-level="warn"] { background: var(--warning); }
+    .cache-bar-fill[data-level="high"] { background: var(--error); }
+
+    /* Hover detail popover for status */
+    .status-popover {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      top: 66px;
+      z-index: 30;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-container-high);
+      border: 1px solid var(--outline-variant);
+      box-shadow: var(--elev-3);
+      font-size: 11.5px;
+      color: var(--fg);
+      opacity: 0;
+      transform: translateY(-4px);
+      pointer-events: none;
+      transition: opacity 150ms ease, transform 150ms ease;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+
+    .status-popover.visible {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+
+    .pop-section + .pop-section {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid color-mix(in srgb, var(--outline-variant) 65%, transparent);
+    }
+
+    .pop-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .pop-kv {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 2px 10px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pop-k { color: var(--muted); }
+    .pop-v { color: var(--fg); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .pop-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .pop-list li {
+      display: flex;
+      gap: 6px;
+      align-items: baseline;
+      word-break: break-word;
+    }
+
+    .pop-time {
+      flex: 0 0 auto;
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pop-msg-err { color: var(--error); }
+    .pop-msg-warn { color: var(--warning); }
+    .pop-empty { color: var(--muted); opacity: 0.78; }
+
+    /* Dividers & Menu Groups */
+    .divider {
+      height: 1px;
+      margin: 4px 12px;
+      background: color-mix(in srgb, var(--outline-variant) 55%, transparent);
+      flex: 0 0 auto;
+    }
+
+    .menu-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 4px 8px;
+    }
+
+    .menu-item {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--fg);
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .menu-item:hover {
+      background: color-mix(in srgb, var(--fg) 8%, transparent);
+    }
+
+    .menu-item:active {
+      background: color-mix(in srgb, var(--fg) 13%, transparent);
+    }
+
+    .menu-item:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: -2px;
+    }
+
+    .menu-item.danger:hover {
+      background: color-mix(in srgb, var(--error) 14%, transparent);
+      color: var(--error);
+    }
+
+    .menu-item .mi-icon {
+      flex: 0 0 18px;
+      width: 18px;
+      height: 18px;
+      background-color: currentColor;
+      opacity: 0.86;
+      mask-position: center;
+      mask-size: contain;
+      mask-repeat: no-repeat;
+      -webkit-mask-position: center;
+      -webkit-mask-size: contain;
+      -webkit-mask-repeat: no-repeat;
+    }
+
+    .menu-item:hover .mi-icon { opacity: 1; }
+
+    .mi-open { mask-image: url('icons/web_asset.svg'); -webkit-mask-image: url('icons/web_asset.svg'); }
+    .mi-clear { mask-image: url('icons/delete_sweep.svg'); -webkit-mask-image: url('icons/delete_sweep.svg'); }
+    .mi-disconnect { mask-image: url('icons/wifi_off.svg'); -webkit-mask-image: url('icons/wifi_off.svg'); }
+    .mi-unshare { mask-image: url('icons/link_off.svg'); -webkit-mask-image: url('icons/link_off.svg'); }
+    .mi-restart { mask-image: url('icons/restart_alt.svg'); -webkit-mask-image: url('icons/restart_alt.svg'); }
+    .mi-exit { mask-image: url('icons/power_settings_new.svg'); -webkit-mask-image: url('icons/power_settings_new.svg'); }
+
+    .mi-label {
+      flex: 1;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mi-badge {
+      flex: 0 0 auto;
+      min-width: 20px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--fg) 10%, transparent);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .mi-badge:empty { display: none; }
+  </style>
+</head>
+<body>
+  <div class="tray-card" id="trayCard">
+    <div class="tray-header">
+      <img class="tray-app-icon" src="app.png" width="60" height="60" alt="">
+      <div class="tray-head-body">
+        <div class="tray-title-row">
+          <span class="tray-title">Eh Web</span>
+          <span class="tray-version" id="versionText">v1.4.2</span>
+        </div>
+        <div class="tray-status-row">
+          <div class="status-trigger" id="statusTrigger" data-state="running" tabindex="0">
+            <span class="status-icon" aria-hidden="true"></span>
+            <span class="status-text" id="statusText">运行中</span>
+          </div>
+          <div class="cache-meta">
+            <span class="cache-label" id="cacheLabel">缓存</span>
+            <span id="cacheNumbers">0 B / 128 MB</span>
+          </div>
+        </div>
+        <div class="cache-bar-track" aria-hidden="true">
+          <div class="cache-bar-fill" id="cacheBarFill"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="status-popover" id="statusPopover" role="tooltip"></div>
+
+    <div class="divider"></div>
+
+    <div class="menu-group">
+      <button type="button" class="menu-item" data-action="tray-open-main">
+        <span class="mi-icon mi-open" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="openMain">打开主界面</span>
+      </button>
+      <button type="button" class="menu-item" data-action="tray-clear-cache">
+        <span class="mi-icon mi-clear" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="clearCache">清除缓存</span>
+      </button>
+      <button type="button" class="menu-item" data-action="tray-close-connections">
+        <span class="mi-icon mi-disconnect" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="closeConnections">关闭所有连接</span>
+        <span class="mi-badge" id="sessionsBadge"></span>
+      </button>
+      <button type="button" class="menu-item" data-action="tray-delete-shares">
+        <span class="mi-icon mi-unshare" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="deleteShares">删除所有共享链接</span>
+        <span class="mi-badge" id="sharesBadge"></span>
+      </button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="menu-group">
+      <button type="button" class="menu-item" data-action="tray-restart-server">
+        <span class="mi-icon mi-restart" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="restartServer">重启服务</span>
+      </button>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="menu-group">
+      <button type="button" class="menu-item danger" data-action="tray-exit">
+        <span class="mi-icon mi-exit" aria-hidden="true"></span>
+        <span class="mi-label" data-i18n="exitApp">退出应用</span>
+      </button>
+    </div>
+  </div>
+
+  <script>
+    const I18N = {
+      'zh-CN': {
+        running: '运行中',
+        warning: '运行中（有警告）',
+        error: '服务异常',
+        restarting: '正在重启…',
+        cache: '缓存',
+        cacheOff: '已关闭',
+        openMain: '打开主界面',
+        clearCache: '清除缓存',
+        closeConnections: '关闭所有连接',
+        deleteShares: '删除所有共享链接',
+        restartServer: '重启服务',
+        exitApp: '退出应用',
+        detailsTitle: '运行详情',
+        localService: '本地服务',
+        lanService: '局域网访问',
+        sslService: 'SSL 服务',
+        sessions: '活跃连接',
+        shares: '共享链接',
+        uptime: '运行时长',
+        on: '运行中',
+        off: '未开启',
+        stopped: '未运行',
+        recentErrors: '最近报错',
+        recentWarnings: '最近警告',
+        noErrors: '暂无报错',
+        noWarnings: '暂无警告',
+      },
+      'zh-TW': {
+        running: '執行中',
+        warning: '執行中（有警告）',
+        error: '服務異常',
+        restarting: '正在重啟…',
+        cache: '快取',
+        cacheOff: '已停用',
+        openMain: '開啟主視窗',
+        clearCache: '清除快取',
+        closeConnections: '關閉所有連線',
+        deleteShares: '刪除所有分享連結',
+        restartServer: '重啟服務',
+        exitApp: '結束應用程式',
+        detailsTitle: '執行詳情',
+        localService: '本機服務',
+        lanService: '區域網路存取',
+        sslService: 'SSL 服務',
+        sessions: '活躍連線',
+        shares: '分享連結',
+        uptime: '執行時間',
+        on: '執行中',
+        off: '未開啟',
+        stopped: '未執行',
+        recentErrors: '最近錯誤',
+        recentWarnings: '最近警告',
+        noErrors: '暫無錯誤',
+        noWarnings: '暫無警告',
+      },
+      en: {
+        running: 'Running',
+        warning: 'Running (Warnings)',
+        error: 'Service Error',
+        restarting: 'Restarting…',
+        cache: 'Cache',
+        cacheOff: 'Disabled',
+        openMain: 'Open Main Window',
+        clearCache: 'Clear Cache',
+        closeConnections: 'Close All Connections',
+        deleteShares: 'Delete All Shared Links',
+        restartServer: 'Restart Service',
+        exitApp: 'Exit',
+        detailsTitle: 'Runtime Details',
+        localService: 'Local',
+        lanService: 'LAN',
+        sslService: 'SSL',
+        sessions: 'Sessions',
+        shares: 'Shared Links',
+        uptime: 'Uptime',
+        on: 'Running',
+        off: 'Off',
+        stopped: 'Stopped',
+        recentErrors: 'Recent Errors',
+        recentWarnings: 'Recent Warnings',
+        noErrors: 'None',
+        noWarnings: 'None',
+      },
+    };
+
+    const $trigger = document.getElementById('statusTrigger');
+    const $popover = document.getElementById('statusPopover');
+    const $statusText = document.getElementById('statusText');
+    const $versionText = document.getElementById('versionText');
+    const $cacheLabel = document.getElementById('cacheLabel');
+    const $cacheNumbers = document.getElementById('cacheNumbers');
+    const $cacheBarFill = document.getElementById('cacheBarFill');
+    const $sessionsBadge = document.getElementById('sessionsBadge');
+    const $sharesBadge = document.getElementById('sharesBadge');
+
+    let hidePopoverTimer = null;
+
+    function resolveTheme(theme, site) {
+      if (theme === 'system') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'modern-dark' : 'modern-light';
+      }
+      if (theme === 'site') {
+        return ({ eh: 'eh-classic', ex: 'ex-classic', nh: 'nh-classic', jm: 'jm-classic' })[site] || 'eh-classic';
+      }
+      return theme || 'modern-dark';
+    }
+
+    function syncDesktopAppearance() {
+      try {
+        const current = JSON.parse(localStorage.getItem('ehDesktopAppearance'));
+        if (!current?.theme || !current.site) return false;
+        document.documentElement.dataset.site = current.site;
+        document.documentElement.dataset.theme = current.theme;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    syncDesktopAppearance();
+    window.addEventListener('storage', (event) => {
+      if (event.key === 'ehDesktopAppearance') syncDesktopAppearance();
+    });
+
+    function formatBytes(bytes) {
+      const n = Number(bytes) || 0;
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${+(n / 1024).toFixed(1)} KB`;
+      if (n < 1024 * 1024 * 1024) return `${+(n / (1024 * 1024)).toFixed(1)} MB`;
+      return `${+(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function formatUptime(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m`;
+      if (m > 0) return `${m}m ${r}s`;
+      return `${r}s`;
+    }
+
+    function formatClock(ms) {
+      if (!ms) return '';
+      const d = new Date(ms);
+      const pad = (v) => String(v).padStart(2, '0');
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function esc(text) {
+      return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    window.updateTrayMenu = (snapshot) => {
+      if (!snapshot) return;
+      const lang = I18N[snapshot.language] ? snapshot.language : 'zh-CN';
+      const t = I18N[lang];
+      const site = snapshot.site || 'eh';
+      document.documentElement.lang = lang;
+      if (!syncDesktopAppearance()) {
+        document.documentElement.dataset.site = site;
+        document.documentElement.dataset.theme = resolveTheme(snapshot.theme, site);
+      }
+
+      $versionText.textContent = snapshot.version ? `v${snapshot.version}` : '';
+      $cacheLabel.textContent = t.cache;
+
+      document.querySelectorAll('[data-i18n]').forEach((el) => {
+        const key = el.getAttribute('data-i18n');
+        if (t[key]) el.textContent = t[key];
+      });
+
+      const st = snapshot.status || {};
+      const state = st.state === 'error' ? 'error' : st.state === 'warning' ? 'warning' : 'running';
+      $trigger.dataset.state = state;
+      $statusText.textContent = t[state] || t.running;
+
+      $sessionsBadge.textContent = st.activeSessions > 0 ? String(st.activeSessions) : '';
+      $sharesBadge.textContent = st.shareCount > 0 ? String(st.shareCount) : '';
+
+      const cache = snapshot.cache || {};
+      const maxBytes = Number(cache.maxBytes) || 0;
+      const usedBytes = Number(cache.usedBytes) || 0;
+      if (maxBytes <= 0) {
+        $cacheNumbers.textContent = t.cacheOff;
+        $cacheBarFill.style.width = '0%';
+        $cacheBarFill.removeAttribute('data-level');
+      } else {
+        const pct = Math.min(100, Math.round((usedBytes / maxBytes) * 100));
+        $cacheNumbers.textContent = `${formatBytes(usedBytes)} / ${formatBytes(maxBytes)}`;
+        $cacheBarFill.style.width = `${pct}%`;
+        if (pct >= 95) $cacheBarFill.dataset.level = 'high';
+        else if (pct >= 85) $cacheBarFill.dataset.level = 'warn';
+        else $cacheBarFill.removeAttribute('data-level');
+      }
+
+      const lanDesc = st.remoteEnabled
+        ? (st.remoteRunning ? `${t.on} :${st.remotePort || ''}` : t.stopped)
+        : t.off;
+      const sslDesc = st.sslEnabled
+        ? (st.sslRunning ? `${t.on} :${st.sslPort || ''}` : t.stopped)
+        : t.off;
+
+      const renderLogs = (rows, cls, emptyText) => {
+        if (!Array.isArray(rows) || !rows.length) {
+          return `<div class="pop-empty">${esc(emptyText)}</div>`;
+        }
+        return `<ul class="pop-list">${rows.map((r) =>
+          `<li><span class="pop-time">${esc(formatClock(r.time))}</span><span class="${cls}">${esc(r.message)}</span></li>`
+        ).join('')}</ul>`;
+      };
+
+      $popover.innerHTML = `
+        <div class="pop-section">
+          <div class="pop-title">${esc(t.detailsTitle)}</div>
+          <div class="pop-kv">
+            <span class="pop-k">${esc(t.localService)}</span><span class="pop-v">127.0.0.1:${esc(st.localPort || 32178)}</span>
+            <span class="pop-k">${esc(t.lanService)}</span><span class="pop-v">${esc(lanDesc)}</span>
+            <span class="pop-k">${esc(t.sslService)}</span><span class="pop-v">${esc(sslDesc)}</span>
+            <span class="pop-k">${esc(t.sessions)}</span><span class="pop-v">${esc(st.activeSessions ?? 0)}</span>
+            <span class="pop-k">${esc(t.shares)}</span><span class="pop-v">${esc(st.shareCount ?? 0)}</span>
+            <span class="pop-k">${esc(t.uptime)}</span><span class="pop-v">${esc(formatUptime(st.uptimeSec))}</span>
+          </div>
+        </div>
+        <div class="pop-section">
+          <div class="pop-title">${esc(t.recentErrors)}</div>
+          ${renderLogs(st.recentErrors, 'pop-msg-err', t.noErrors)}
+        </div>
+        <div class="pop-section">
+          <div class="pop-title">${esc(t.recentWarnings)}</div>
+          ${renderLogs(st.recentWarnings, 'pop-msg-warn', t.noWarnings)}
+        </div>
+      `;
+
+      $popover.classList.remove('visible');
+    };
+
+    function showPopover() {
+      clearTimeout(hidePopoverTimer);
+      $popover.classList.add('visible');
+    }
+
+    function scheduleHidePopover() {
+      clearTimeout(hidePopoverTimer);
+      hidePopoverTimer = setTimeout(() => $popover.classList.remove('visible'), 160);
+    }
+
+    $trigger.addEventListener('mouseenter', showPopover);
+    $trigger.addEventListener('mouseleave', scheduleHidePopover);
+    $trigger.addEventListener('focus', showPopover);
+    $trigger.addEventListener('blur', scheduleHidePopover);
+    $popover.addEventListener('mouseenter', showPopover);
+    $popover.addEventListener('mouseleave', scheduleHidePopover);
+
+    document.querySelectorAll('.menu-item[data-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const action = btn.getAttribute('data-action');
+        if (action === 'tray-restart-server') {
+          const lang = document.documentElement.lang;
+          const t = I18N[lang] || I18N['zh-CN'];
+          $statusText.textContent = t.restarting;
+        }
+        window.ipc?.postMessage(action);
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.ipc?.postMessage('tray-hide');
+    });
+
+    document.addEventListener('contextmenu', (e) => e.preventDefault());
+  </script>
+</body>
+</html>
