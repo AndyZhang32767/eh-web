@@ -169,7 +169,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
         } else {
             StatusCode::NOT_FOUND
         };
-        let asset = Assets::get("index.html").expect("app shell");
+        let asset = assets::get("index.html").expect("app shell");
         return Ok(Some(
             (
                 status,
@@ -177,7 +177,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (header::CACHE_CONTROL, "private, no-store"),
                 ],
-                asset.data.into_owned(),
+                asset.bytes(),
             )
                 .into_response(),
         ));

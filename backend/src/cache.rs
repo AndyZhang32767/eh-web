@@ -141,7 +141,7 @@ fn find_page_file(dir: &Path, page: u64) -> Option<(PathBuf, &'static str)> {
 impl ImageCache {
     fn save_queue(&self) {
         let names: Vec<&str> = self.queue.iter().map(|f| f.folder.as_str()).collect();
-        let _ = save(&self.dir.join(QUEUE_FILE), &json!(names));
+        let _ = save(&self.dir.join(QUEUE_FILE), &names);
     }
 
     fn touch(&mut self, folder: &str) -> bool {
@@ -179,15 +179,10 @@ impl ImageCache {
 pub(super) fn load(data_dir: &Path, max_mb: u64) -> ImageCache {
     let dir = data_dir.join("cache");
     let _ = fs::create_dir_all(&dir);
-    let saved_names: Vec<String> = read(&dir.join(QUEUE_FILE), json!([]))
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let saved_names = match read(&dir.join(QUEUE_FILE), json!([])) {
+        Ok(Value::Array(names)) => names,
+        _ => Vec::new(),
+    };
 
     let mut disk_folders: HashMap<String, u64> = HashMap::new();
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -204,12 +199,11 @@ pub(super) fn load(data_dir: &Path, max_mb: u64) -> ImageCache {
         }
     }
 
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(disk_folders.len());
     let mut used_bytes = 0u64;
-    let mut seen = std::collections::HashSet::new();
-    for name in saved_names {
-        if let Some(bytes) = disk_folders.remove(&name)
-            && seen.insert(name.clone())
+    for entry in saved_names {
+        if let Value::String(name) = entry
+            && let Some(bytes) = disk_folders.remove(&name)
         {
             used_bytes = used_bytes.saturating_add(bytes);
             queue.push_back(CacheFolder {
@@ -506,7 +500,7 @@ mod tests {
         let cache = load(dir, max_mb);
         Arc::new(StateData {
             dir: dir.to_path_buf(),
-            config: Mutex::new(cfg),
+            config: Mutex::new(Arc::new(cfg)),
             attempts: Mutex::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
             client: Mutex::default(),

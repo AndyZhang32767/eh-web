@@ -1,3 +1,4 @@
+mod assets;
 mod auth;
 mod cache;
 mod downloads;
@@ -20,7 +21,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use rust_embed::RustEmbed;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -100,10 +100,14 @@ fn now() -> u64 {
 fn response(v: Value) -> Response {
     axum::Json(v).into_response()
 }
-fn save(path: &Path, value: &Value) -> Result<()> {
+fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("data directory"))?;
-    serde_json::to_writer_pretty(file.as_file_mut(), value)
-        .map_err(|e| error(500, e.to_string()))?;
+    {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, value).map_err(|e| error(500, e.to_string()))?;
+        writer.flush()?;
+    }
     file.as_file_mut().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
@@ -151,7 +155,7 @@ fn width(w: Option<u64>) -> Option<u32> {
 }
 struct StateData {
     dir: PathBuf,
-    config: Mutex<Value>,
+    config: Mutex<Arc<Value>>,
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     client: Mutex<Option<(String, reqwest::Client)>>,
@@ -176,15 +180,16 @@ struct StateData {
 }
 type App = Arc<StateData>;
 impl StateData {
-    fn config(&self) -> Value {
+    // Readers share an immutable snapshot. Publish changes only after saving succeeds.
+    fn config(&self) -> Arc<Value> {
         self.config.lock().unwrap().clone()
     }
     fn update<T>(&self, f: impl FnOnce(&mut Value) -> Result<T>) -> Result<T> {
         let mut config = self.config.lock().unwrap();
-        let mut next = config.clone();
+        let mut next = (**config).clone();
         let result = f(&mut next)?;
         save(&self.dir.join("config.json"), &next)?;
-        *config = next;
+        *config = Arc::new(next);
         Ok(result)
     }
     fn patch(&self, patch: Value) -> Result<()> {
@@ -215,13 +220,11 @@ impl StateData {
         }
     }
     fn client(&self) -> Result<reqwest::Client> {
-        let proxy = self.config()["proxy"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let config = self.config();
+        let proxy = string(&config["proxy"]);
         let mut cache = self.client.lock().unwrap();
         if let Some((key, client)) = &*cache
-            && *key == proxy
+            && key == proxy
         {
             return Ok(client.clone());
         }
@@ -229,10 +232,10 @@ impl StateData {
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
             .timeout(std::time::Duration::from_secs(30));
         if !proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::all(&proxy)?);
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
         let client = builder.build()?;
-        *cache = Some((proxy, client.clone()));
+        *cache = Some((proxy.to_owned(), client.clone()));
         Ok(client)
     }
 }
@@ -456,10 +459,6 @@ async fn apply_remote(app: &App, value: Value, persist: bool, ssl_patch: Option<
     Ok(())
 }
 
-#[derive(RustEmbed)]
-#[folder = "../public/"]
-struct Assets;
-
 async fn dispatch(
     State((app, remote, tls, ssl_listener)): State<(App, bool, bool, Option<(u64, bool)>)>,
     ConnectInfo(mut peer): ConnectInfo<SocketAddr>,
@@ -577,14 +576,14 @@ async fn handle(
         if name == "tray.html" && !desktop_only {
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
-        let Some(asset) = Assets::get(name) else {
+        let Some(asset) = assets::get(name) else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
         if name == "index.html" {
             let body = if parts.method == Method::HEAD {
                 Body::empty()
             } else {
-                let html = String::from_utf8_lossy(&asset.data);
+                let html = String::from_utf8_lossy(asset.bytes());
                 let session = auth::current(app, &parts.headers, peer.ip(), desktop_only, tls)?;
                 match session {
                     Some(session) => {
@@ -614,7 +613,7 @@ async fn handle(
                             1,
                         ))
                     }
-                    None => Body::from(asset.data.into_owned()),
+                    None => Body::from(asset.bytes()),
                 }
             };
             return Ok((
@@ -635,18 +634,13 @@ async fn handle(
         };
         return Ok((
             [
-                (
-                    header::CONTENT_TYPE,
-                    mime_guess::from_path(name)
-                        .first_or_octet_stream()
-                        .to_string(),
-                ),
-                (header::CACHE_CONTROL, cache_control.to_owned()),
+                (header::CONTENT_TYPE, asset.mime),
+                (header::CACHE_CONTROL, cache_control),
             ],
             if parts.method == Method::HEAD {
                 Body::empty()
             } else {
-                Body::from(asset.data.into_owned())
+                Body::from(asset.bytes())
             },
         )
             .into_response());
@@ -1287,6 +1281,28 @@ pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>
     serve_inner(data_dir, host, port, true, ready, shutdown).await
 }
 
+fn config_with_defaults(saved: Value) -> Value {
+    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
+        "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
+        "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
+        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
+        "nh":{"apiKey":"","username":"","userId":null},
+        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
+    cfg["sslAccess"] = ssl::defaults();
+    if let Value::Object(fields) = saved {
+        for (key, value) in fields {
+            match key.as_str() {
+                "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
+                | "reader" | "cache" => {
+                    merge(&mut cfg[key], value);
+                }
+                _ => cfg[key] = value,
+            }
+        }
+    }
+    cfg
+}
+
 async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
     host: &str,
@@ -1297,21 +1313,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
 ) -> Result<()> {
     fs::create_dir_all(&data_dir)?;
     let saved = read(&data_dir.join("config.json"), json!({}))?;
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
-        "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
-        "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
-        "nh":{"apiKey":"","username":"","userId":null},
-        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
-    let mut defaults = cfg.clone();
-    merge(&mut cfg, saved.clone());
-    let mut ssl_defaults = ssl::defaults();
-    merge(&mut ssl_defaults, saved["sslAccess"].clone());
-    cfg["sslAccess"] = ssl_defaults;
-    for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader", "cache"] {
-        merge(&mut defaults[field], saved[field].clone());
-        cfg[field] = defaults[field].take();
-    }
+    let mut cfg = config_with_defaults(saved);
     if string(&cfg["secret"]).is_empty() {
         cfg["secret"] = json!(format!(
             "{}{}",
@@ -1329,7 +1331,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let app = Arc::new(StateData {
         dir: data_dir,
-        config: Mutex::new(cfg),
+        config: Mutex::new(Arc::new(cfg)),
         attempts: Mutex::default(),
         password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         client: Mutex::default(),
@@ -1408,6 +1410,22 @@ mod tests {
     use std::cmp::Ordering;
 
     #[test]
+    fn config_preserves_saved_records_and_nested_defaults() {
+        let cfg = config_with_defaults(json!({
+            "downloads": {"concurrency": 7},
+            "reader": null,
+            "sessions": {"one": {"expires": 123}},
+            "custom": "keep"
+        }));
+        assert_eq!(cfg["downloads"]["concurrency"], 7);
+        assert_eq!(cfg["downloads"]["enabled"], true);
+        assert_eq!(cfg["reader"]["preload"], 5);
+        assert_eq!(cfg["sessions"]["one"]["expires"], 123);
+        assert_eq!(cfg["custom"], "keep");
+        assert_eq!(cfg["sslAccess"], ssl::defaults());
+    }
+
+    #[test]
     fn theme_cookies_are_scoped_to_the_desktop_or_current_login() {
         let cfg = json!({"theme":"modern-light"});
         let mut headers = HeaderMap::new();
@@ -1456,7 +1474,7 @@ mod tests {
         });
         let app = Arc::new(StateData {
             dir: dir.path().to_path_buf(),
-            config: Mutex::new(cfg),
+            config: Mutex::new(Arc::new(cfg)),
             attempts: Mutex::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(1)),
             client: Mutex::default(),
@@ -1481,7 +1499,11 @@ mod tests {
         });
         let control = DesktopControl { app: app.clone() };
         assert!(control.minimize_to_tray());
+        let before = app.config();
+        assert!(Arc::ptr_eq(&before, &app.config()));
         assert!(control.lock_desktop());
+        assert!(!Arc::ptr_eq(&before, &app.config()));
+        assert!(before["sessions"]["desktop-1"].is_object());
         assert!(!control.lock_desktop());
 
         let after = app.config();

@@ -12,11 +12,9 @@ fn job_db(dir: &Path) -> PathBuf {
     dir.join("downloads.json")
 }
 pub(super) fn load(dir: &Path) -> Result<Vec<Value>> {
-    let value = read(&job_db(dir), json!([]))?;
-    let mut jobs = value
-        .as_array()
-        .cloned()
-        .ok_or_else(|| error(500, "无法读取下载任务"))?;
+    let Value::Array(mut jobs) = read(&job_db(dir), json!([]))? else {
+        return Err(error(500, "无法读取下载任务"));
+    };
     let mut changed = false;
     for job in &mut jobs {
         if matches!(string(&job["status"]), "downloading" | "pausing") {
@@ -28,7 +26,7 @@ pub(super) fn load(dir: &Path) -> Result<Vec<Value>> {
         }
     }
     if changed {
-        save(&job_db(dir), &json!(jobs))?;
+        save(&job_db(dir), &jobs)?;
     }
     Ok(jobs)
 }
@@ -37,7 +35,7 @@ fn edit<T>(app: &App, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T>
     let mut next = current.clone();
     let result = f(&mut next)?;
     if *current != next {
-        save(&job_db(&app.dir), &json!(next))?;
+        save(&job_db(&app.dir), &next)?;
         *current = next;
     }
     Ok(result)
@@ -48,14 +46,14 @@ fn public(job: &Value) -> Value {
         "matchName":job_match_name(job),"folder":job["folder"],"total":job["total"],"completed":job["completed"],"status":job["status"],"error":job["error"]})
 }
 pub(super) fn list(app: &App) -> Value {
-    json!(
+    Value::Array(
         app.jobs
             .lock()
             .unwrap()
             .iter()
             .rev()
             .map(public)
-            .collect::<Vec<_>>()
+            .collect(),
     )
 }
 fn removable(job: &Value) -> bool {
@@ -2020,7 +2018,7 @@ mod tests {
         let image_cache = cache::load(dir.path(), cache::DEFAULT_MAX_MB);
         let app: App = Arc::new(StateData {
             dir: dir.path().to_path_buf(),
-            config: Mutex::new(cfg),
+            config: Mutex::new(Arc::new(cfg)),
             attempts: Mutex::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
             client: Mutex::default(),
@@ -2140,11 +2138,11 @@ mod tests {
 
         // Build App to test annotate_list & verify
         let data_dir = tempfile::tempdir().unwrap();
-        save(&job_db(data_dir.path()), &json!(jobs)).unwrap();
+        save(&job_db(data_dir.path()), &jobs).unwrap();
         let loaded = load(data_dir.path()).unwrap();
         let app: App = Arc::new(StateData {
             dir: data_dir.path().to_path_buf(),
-            config: Mutex::new(json!({})),
+            config: Mutex::new(Arc::new(json!({}))),
             attempts: Mutex::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
             client: Mutex::default(),
