@@ -122,6 +122,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     return true;
   }
   function renderHistoryTerms(rawQuery, labels) {
+    const pasted = pasteEntries(rawQuery);
+    if (pasted) return h('span', { class: 'history-text' }, pasted.length + '个粘贴链接');
     const labelMap = new Map((labels || []).map((item) => [item.term, item]));
     const container = h('div', { class: 'suggestion-history-terms' });
     const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) || [];

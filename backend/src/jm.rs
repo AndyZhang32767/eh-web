@@ -1332,6 +1332,34 @@ fn album_cover_url(img_host: &str, gid: &str, thumb_raw: &str) -> String {
     }
 }
 
+pub(super) async fn preview(app: &App, gid: &str, photo: bool) -> Result<Value> {
+    if !valid_gallery(gid, gid) {
+        return Err(error(400, "Invalid gallery id"));
+    }
+    let setting = ensure_setting(app).await?;
+    let img_host = effective_img_host(app, &setting.img_host);
+    let mut album_id = gid.to_owned();
+    if photo {
+        let chapter = raw_chapter(app, gid).await?;
+        if let Some(id) = id_str(&chapter["series_id"]).filter(|id| valid_gallery(id, id)) {
+            album_id = id;
+        }
+    }
+    let mut album = raw_album(app, &album_id).await?;
+    if !album.is_object() {
+        return Err(error(502, "Invalid JM album"));
+    }
+    album["id"] = json!(album_id);
+    if album["author"].is_array() {
+        album["author"] = album["author"][0].clone();
+    }
+    let mut result = card(&album, &img_host).ok_or_else(|| error(502, "Invalid JM album"))?;
+    if photo {
+        result["token"] = json!(gid);
+    }
+    Ok(result)
+}
+
 fn card(item: &Value, img_host: &str) -> Option<Value> {
     let gid = id_str(&item["id"]).or_else(|| id_str(&item["aid"]))?;
     let title = item["name"]

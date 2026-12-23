@@ -259,6 +259,24 @@ fn country_terms(codes: &str) -> Result<Vec<String>> {
     })
 }
 
+pub(super) async fn preview(app: &App, gid: &str) -> Result<Value> {
+    if !matches(r"^[1-9]\d{0,9}$", gid) {
+        return Err(error(400, "Invalid gallery id"));
+    }
+    let raw = raw_gallery(app, gid).await?;
+    let ids: Vec<_> = raw["tags"].as_array().into_iter().flatten()
+        .filter_map(|tag| tag["id"].as_u64()).collect();
+    let title = &raw["title"];
+    let thumbnail = string(&raw["thumbnail"]["path"]);
+    card(&json!({
+        "id": raw["id"], "media_id": raw["media_id"], "tag_ids": ids,
+        "english_title": if string(&title["english"]).is_empty() { &title["pretty"] } else { &title["english"] },
+        "japanese_title": title["japanese"], "num_pages": raw["num_pages"],
+        "num_favorites": raw["num_favorites"],
+        "thumbnail": if thumbnail.is_empty() { string(&raw["cover"]["path"]) } else { thumbnail },
+    })).ok_or_else(|| error(502, "Invalid nhentai gallery"))
+}
+
 fn card(g: &Value) -> Option<Value> {
     let id = g["id"].as_u64()?;
     let token = string(&g["media_id"]);

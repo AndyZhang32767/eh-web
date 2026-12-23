@@ -160,7 +160,8 @@ function toast(msg, ms = 3000) {
 
 async function api(path, { method = 'GET', body, withSite = true, signal, keepalive = false } = {}) {
   let url = '/api' + path;
-  if (withSite && state.site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(state.site)}`;
+  const site = withSite && (overlaySite() || state.site);
+  if (site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(site)}`;
   const res = await fetch(url, {
     method,
     signal,
@@ -247,8 +248,15 @@ function updateSiteButtons(defaultSite) {
   requestAnimationFrame(() => syncNavIndicator(false));
 }
 
+// Mixed results open on their own platform without changing the underlying list.
+function overlaySite() {
+  if (!/^#\/(?:g|read)\//.test(location.hash)) return null;
+  const source = parseHash().params.get('source');
+  return ['eh', 'ex', 'nh', 'jm'].includes(source) ? source : null;
+}
+
 function currentSite(defaultSite = serverDefaultSite) {
-  const raw = state.site || defaultSite;
+  const raw = overlaySite() || state.site || defaultSite;
   return raw === 'ex' || raw === 'nh' || raw === 'jm' ? raw : 'eh';
 }
 
@@ -547,7 +555,7 @@ function galleryText(value) {
   return /^(?:null\s*)+$/.test(text) ? '' : text;
 }
 
-function galleryCard(g) {
+function galleryCard(g, source = null) {
   const title = galleryText(g.title) || galleryText(g.titleJpn);
   const category = galleryText(g.category);
   const language = galleryText(g.language);
@@ -565,14 +573,18 @@ function galleryCard(g) {
   const dlIcon = g.downloaded
     ? h('span', { class: 'meta-downloaded', title: '已下载', 'aria-label': '已下载' })
     : null;
-  const isJm = currentSite() === 'jm';
-  const metaLead = isJm && dlIcon
-    ? h('span', { class: 'meta-lead' }, badge, dlIcon)
+  const isJm = (source || currentSite()) === 'jm';
+  const platform = source && SITE_SOURCE[source];
+  const icon = platform && h('img', { class: 'meta-source', 'data-site': source,
+    src: platform.icon, alt: platform.label, title: platform.label });
+  const metaLead = icon || (isJm && dlIcon)
+    ? h('span', { class: 'meta-lead' }, icon, badge, isJm ? dlIcon : null)
     : badge;
   const metaSummary = (!isJm && dlIcon) || summary
     ? h('span', { class: 'meta-summary' }, !isJm ? dlIcon : null, summary || null)
     : null;
-  return h('a', { class: 'card', href: `#/g/${g.gid}/${g.token}` },
+  const href = `#/g/${g.gid}/${g.token}` + (source ? '?source=' + source : '');
+  return h('a', { class: 'card', href },
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
       title ? h('div', { class: 'title', title }, title) : null,
@@ -1038,6 +1050,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   }
   if (version !== galleryVersion || galleryLayer !== targetLayer) return;
   const activeToken = g.activeChapter || token;
+  const sourceParam = overlaySite() ? '&source=' + site : '';
   const savedPage = historyList.find((entry) => entry.token === activeToken)?.page;
   const progress = Math.min(g.pages, savedPage ?? (appAdmin ? Number(localStorage.getItem(`progress:${gid}`)) || 0 : 0));
 
@@ -1091,9 +1104,10 @@ async function viewGallery(gid, token, params, opts = {}) {
   let localChapters = null;
   const readPath = (chapter, page) => {
     const useLocal = localJobId && (!listChapters || !localChapters || localChapters[chapter]);
-    if (useLocal) return `/read/${gid}/${chapter}?page=${page}&local=${encodeURIComponent(localJobId)}`;
-    if (downloadingJobId) return `/read/${gid}/${chapter}?page=${page}&dl=${encodeURIComponent(downloadingJobId)}`;
-    return `/read/${gid}/${chapter}?page=${page}`;
+    const path = `/read/${gid}/${chapter}?page=${page}${sourceParam}`;
+    if (useLocal) return path + '&local=' + encodeURIComponent(localJobId);
+    if (downloadingJobId) return path + '&dl=' + encodeURIComponent(downloadingJobId);
+    return path;
   };
   let chaptersBar = null;
   const chapterReadBtns = new Map();
@@ -1109,11 +1123,11 @@ async function viewGallery(gid, token, params, opts = {}) {
   }
 
   const thumbs = listChapters ? null : h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
-    h('a', { href: `#/read/${gid}/${activeToken}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
+    h('a', { href: '#' + readPath(activeToken, t.page), title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
 
   const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
   if (g.detailPageCount > 1) {
-    const mk = (label, n) => h('a', { href: `#/g/${gid}/${token}?p=${n}` }, h('button', { type: 'button', tabindex: '-1' }, label));
+    const mk = (label, n) => h('a', { href: `#/g/${gid}/${token}?p=${n}${sourceParam}` }, h('button', { type: 'button', tabindex: '-1' }, label));
     if (p > 0) pager.append(mk('‹ 上一页', p - 1));
     pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
     if (p < g.detailPageCount - 1) pager.append(mk('下一页 ›', p + 1));
@@ -1587,7 +1601,8 @@ async function viewReader(gid, token, params, opts = {}) {
   };
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
-  const backHash = matchingGallery ? galleryLayer.hash : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}`);
+  const sourceParam = overlaySite() ? '?source=' + site : '';
+  const backHash = matchingGallery ? galleryLayer.hash : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}${sourceParam}`);
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (readerLayer?.openedFromGallery && history.length > 1) {
@@ -2817,6 +2832,10 @@ async function route(opts = {}) {
 
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
+  if (parts[0] === 'paste') {
+    const entries = pasteEntries(destHash);
+    return entries ? viewPaste(entries) : go('/list?type=home');
+  }
   if (parts[0] === 'history') return viewHistory();
   if (parts[0] === 'downloads') return viewDownloads();
   if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags', opts);
@@ -2867,6 +2886,7 @@ const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = att
     getSite: () => currentSite(),
     beforeHistoryFetch: () => pendingSearchSave,
     onHistorySelect: (query) => {
+      if (pasteEntries(query)) return openPaste(query);
       searchTokens.set(query);
       searchDirty = true;
       window.syncEhSearchUi?.();

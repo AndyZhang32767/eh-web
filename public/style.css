@@ -1038,6 +1038,10 @@ body.has-overlay {
 .layout-switch .icon-list { --icon: url('icons/view_agenda.svg'); opacity: 0; transform: scale(0.72); }
 .layout-switch[data-layout="list"] .icon-cards { opacity: 0; transform: scale(0.72); }
 .layout-switch[data-layout="list"] .icon-list { opacity: 1; transform: scale(1); }
+.paste-search { --icon: url('icons/manage_search.svg'); }
+.meta-source { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+.meta-source[data-site="ex"] { filter: grayscale(1) brightness(.75); }
+.paste-placeholder { min-height: 100px; overflow-wrap: anywhere; }
 .filter-toggle { --icon: url('icons/add.svg'); }
 .filter-toggle[aria-expanded="true"] > span:not(.m3-ripple-surface) { transform: rotate(45deg); }
 .filter-toggle[data-active],
@@ -3129,6 +3133,16 @@ dialog.m3-dialog {
   .search-query .search-submit { height: 36px; min-height: 36px; }
   .search-query .search-submit.is-visible { width: 36px; flex-basis: 36px; }
   .search > .icon-button { width: 40px; height: 40px; min-height: 40px; flex: 0 0 40px; background: transparent; border: 0; }
+  .search > .paste-search {
+    transition: margin-left 200ms ease, transform 200ms ease, opacity 150ms ease, visibility 200ms;
+  }
+  .search-query.is-focused + .paste-search {
+    margin-left: -42px;
+    transform: translateX(-42px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
 
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea { font-size: 16px; min-width: 0; }
   button, .m3-select-trigger { min-height: 44px; }

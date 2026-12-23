@@ -839,6 +839,26 @@ async fn handle(
                 return Err(error(400, "仅 Nhentai 支持随机画廊"));
             }
         }
+        (&Method::GET, ["preview", gid]) => {
+            let card = match site {
+                "nh" => nh::preview(app, gid).await?,
+                "jm" => jm::preview(app, gid, q(&query, "photo") == "1").await?,
+                _ => {
+                    let token = q(&query, "token");
+                    let g = eh::gallery(app, site, gid, token, 0).await?;
+                    json!({
+                        "gid": gid, "token": token, "title": g["title"], "titleJpn": g["titleJpn"],
+                        "thumb": g["cover"], "category": g["category"], "pages": g["pages"],
+                        "uploader": g["uploader"], "rating": g["rating"],
+                    })
+                }
+            };
+            let mut list = json!({"galleries": [card]});
+            if user.is_none() {
+                downloads::annotate_list(app, &mut list);
+            }
+            list["galleries"][0].take()
+        }
         (&Method::GET, ["gallery", gid, token]) => {
             let mut data =
                 gallery_data(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
