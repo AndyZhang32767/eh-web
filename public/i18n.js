@@ -11,6 +11,10 @@ const i18n = (() => {
 
   const DICT = {
     'zh-TW': {
+      '设置完成': '設定完成',
+      '一切准备就绪，现在可以开始使用了。': '一切準備就緒，現在可以開始使用了。',
+      '开始使用': '開始使用',
+      'Proxy must look like http://host:port': '請輸入有效的代理伺服器網址，例如 http://127.0.0.1:10808',
       '显示 API Key': '顯示 API 金鑰',
       '隐藏 API Key': '隱藏 API 金鑰',
       '新密码': '新密碼',
@@ -378,6 +382,10 @@ const i18n = (() => {
       '全部展开': '全部展開',
     },
     en: {
+      '设置完成': 'Setup complete',
+      '一切准备就绪，现在可以开始使用了。': 'Everything is ready. You can start using EH Web.',
+      '开始使用': 'Get started',
+      'Proxy must look like http://host:port': 'Enter a proxy URL such as http://127.0.0.1:10808.',
       '显示 API Key': 'Show API key',
       '隐藏 API Key': 'Hide API key',
       '新密码': 'New password',

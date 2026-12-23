@@ -69,8 +69,7 @@ function showSetup(step = 'welcome', settings = {}) {
     const saved = await post('/admin/settings', { setupStep: destination });
     if (!shell.isConnected) return;
     if (destination !== 'done') return showSetup(destination, saved);
-    await openApp({ admin: true });
-    route();
+    await showSetupComplete(shell);
   }
   const advance = () => move(next);
   async function run(task) {
@@ -114,8 +113,8 @@ function showSetup(step = 'welcome', settings = {}) {
     };
     primary = '保存并继续';
   } else if (['remote', 'ssl', 'downloads'].includes(step)) {
-    const factory = { remote: remoteAccessPanel, ssl: sslSettingsPanel, downloads: downloadSettingsPanel }[step];
-    const panel = factory(advance);
+    const panel = step === 'remote' ? remoteAccessPanel(advance, settings)
+      : step === 'ssl' ? sslSettingsPanel(advance) : downloadSettingsPanel(advance);
     const form = panel.querySelector('form');
     const submit = form.querySelector('button[type=submit]');
     submit.hidden = true;
@@ -194,5 +193,48 @@ function showSetup(step = 'welcome', settings = {}) {
     play(progress.querySelector('[aria-current] span'), [
       { transform: 'scale(.8)' }, { transform: 'scale(1)' },
     ], profiles['spatial-fast']);
+  }
+}
+
+async function showSetupComplete(shell) {
+  const { play, profiles } = window.AppMotion;
+  const fadeOut = async node => {
+    const fade = play(node, [{ opacity: 1 }, { opacity: 0 }], { duration: 160, fill: 'forwards' });
+    await fade?.finished.catch(() => {});
+  };
+  // Keep the card in place while its two columns give way to the completion message.
+  await Promise.all([...shell.children].map(fadeOut));
+  if (!shell.isConnected) return;
+
+  const mark = h('div', { class: 'setup-check', 'aria-hidden': 'true' });
+  const title = h('h1', { tabindex: -1 }, '设置完成');
+  const copy = h('div', {}, title, h('p', {}, '一切准备就绪，现在可以开始使用了。'));
+  const error = h('div', { class: 'error', role: 'alert' });
+  const start = h('button', { type: 'button', class: 'primary' }, '开始使用');
+  const card = h('section', { class: 'setup-shell setup-continuing setup-complete' }, mark, copy, start, error);
+  start.addEventListener('click', async () => {
+    start.disabled = true;
+    error.textContent = '';
+    try {
+      await openApp({ admin: true }, () => fadeOut(card));
+      if (!appAuthed) return;
+      route({ noEnterAnim: true });
+      for (const node of [document.getElementById('topbar'), $main]) {
+        play(node, [{ opacity: 0 }, { opacity: 1 }], { duration: 220 });
+      }
+    } catch (e) {
+      card.getAnimations().forEach(animation => animation.cancel());
+      error.textContent = e.message;
+      start.disabled = false;
+    }
+  });
+  shell.replaceWith(card);
+  title.focus({ preventScroll: true });
+  play(mark, [
+    { opacity: 0, transform: 'scale(.64)' },
+    { opacity: 1, transform: 'scale(1)' },
+  ], { ...profiles['spatial-fast'], duration: 280 });
+  for (const [node, delay] of [[copy, 100], [start, 170]]) {
+    play(node, [{ opacity: 0 }, { opacity: 1 }], { delay, duration: 180, fill: 'backwards' });
   }
 }

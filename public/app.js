@@ -2810,14 +2810,20 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
 let serverDefaultSite = 'eh';
 
-async function openApp(session) {
+async function openApp(session, beforeEnter) {
+  const version = routeVersion;
   const settings = await api('/preferences', { withSite: false });
+  if (version !== routeVersion) return;
   appAdmin = session.admin === true;
   serverDefaultSite = settings.defaultSite;
   appearance.setPreference(settings.theme, true);
   if (settings.language) i18n.setLanguage(settings.language, true);
   if (appAdmin && settings.setupStep && settings.setupStep !== 'done') {
     return showSetup(settings.setupStep, await api('/admin/settings', { withSite: false }));
+  }
+  if (beforeEnter) {
+    await beforeEnter();
+    if (version !== routeVersion) return;
   }
   appAuthed = true;
   document.querySelector('[data-nav="downloads"]').hidden = !appAdmin;

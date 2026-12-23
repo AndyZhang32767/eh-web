@@ -746,7 +746,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.4.0'),
+    h('p', { class: 'muted' }, '版本 v1.4.1'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',
@@ -914,7 +914,9 @@ function myTagsPanel(hasAccount) {
   return { element, reload: () => { if (!changing) void load(); } };
 }
 
-function remoteAccessPanel(onSave) {
+function remoteAccessPanel(onSave, settings) {
+  const proxy = onSave && h('input', { type: 'url', name: 'proxy', value: settings.proxy || '',
+    placeholder: 'http://127.0.0.1:10808', autocomplete: 'off', spellcheck: 'false' });
   const enabled = h('input', { type: 'checkbox' });
   const port = h('input', { type: 'number', min: 1, max: 65535, required: true, inputmode: 'numeric' });
   const protocol = h('select', {}, h('option', { value: 'http' }, 'HTTP（局域网）'), h('option', { value: 'https' }, 'HTTPS'));
@@ -925,7 +927,8 @@ function remoteAccessPanel(onSave) {
   const tlsHelp = h('p', { class: 'muted' }, '设置 EH_TLS_CERT 和 EH_TLS_KEY 后可启用 HTTPS。');
   const form = h('form', { class: 'form', hidden: true },
     h('label', { class: 'checkbox-label' }, enabled, '允许其他设备访问'),
-    h('label', {}, '访问端口', port), h('label', {}, '访问协议', protocol),
+    h('label', {}, '访问端口', port),
+    onSave ? h('label', {}, 'HTTP 代理（留空为直连）', proxy) : h('label', {}, '访问协议', protocol),
     !onSave && h('p', { class: 'muted' }, '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。'), tlsHelp, save);
   function render(state) {
     form.closest('section').dataset.ready = 'true';
@@ -945,6 +948,10 @@ function remoteAccessPanel(onSave) {
     save.disabled = true;
     error.textContent = '';
     try {
+      if (onSave && proxy.value.trim() !== settings.proxy) {
+        const saved = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value.trim() }, withSite: false });
+        settings.proxy = saved.proxy;
+      }
       render(await api('/admin/remote-access', { method: 'POST', body: { enabled: enabled.checked, port: Number(port.value), tls: protocol.value === 'https' }, withSite: false }));
       document.getElementById('sslSettings')?.dispatchEvent(new CustomEvent('eh:remote-port', { detail: Number(port.value) }));
       if (onSave) await onSave(); else toast('访问设置已保存');
