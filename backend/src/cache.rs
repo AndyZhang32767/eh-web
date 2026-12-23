@@ -520,6 +520,7 @@ mod tests {
             tried_dictionary: Default::default(),
             updating_tags: tokio::sync::Mutex::new(()),
             remote: tokio::sync::Mutex::new(Remote::default()),
+            ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache),
             version_warning: Mutex::new(None),
             local_port: 0,

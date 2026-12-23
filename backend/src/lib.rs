@@ -7,6 +7,8 @@ mod images;
 mod jm;
 mod nh;
 mod parser;
+mod shares;
+mod ssl;
 mod tags;
 mod users;
 
@@ -163,6 +165,7 @@ struct StateData {
     tried_dictionary: std::sync::atomic::AtomicBool,
     updating_tags: tokio::sync::Mutex<()>,
     remote: tokio::sync::Mutex<Remote>,
+    ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
     version_warning: Mutex<Option<String>>,
     local_port: u16,
@@ -278,10 +281,10 @@ impl Drop for Remote {
         }
     }
 }
-fn router(app: &App, remote: bool, tls: bool) -> Router {
+fn router(app: &App, remote: bool, tls: bool, ssl: Option<(u64, bool)>) -> Router {
     Router::new()
         .fallback(any(dispatch))
-        .with_state((app.clone(), remote, tls))
+        .with_state((app.clone(), remote, tls, ssl))
 }
 async fn remote_settings(app: &App, local: bool) -> Value {
     let cfg = app.config();
@@ -308,7 +311,7 @@ async fn remote_settings(app: &App, local: bool) -> Value {
         .unwrap_or_default();
     merge(
         &mut value,
-        json!({"running":remote.active.is_some(),"canManage":local,"tlsAvailable":tls_files().is_some(),
+        json!({"running":remote.active.is_some(),"redirect":cfg["sslAccess"]["redirect"],"canManage":local,"tlsAvailable":tls_files().is_some(),
         "error":if local {remote.failure.as_deref()} else {None},"urls":urls}),
     );
     value
@@ -319,7 +322,7 @@ fn tls_files() -> Option<(PathBuf, PathBuf)> {
         env::var_os("EH_TLS_KEY")?.into(),
     ))
 }
-async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
+async fn apply_remote(app: &App, value: Value, persist: bool, ssl_patch: Option<Value>) -> Result<()> {
     let enabled = value["enabled"].as_bool();
     let tls = value["tls"].as_bool();
     let port = value["port"]
@@ -330,19 +333,27 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
         return Err(error(400, "请输入 1–65535 之间且与本机管理端口不同的端口"));
     };
     let mut remote = app.remote.lock().await;
+    let cfg = app.config();
+    let ssl = ssl_patch.as_ref().unwrap_or(&cfg["sslAccess"]);
+    let redirect = ssl["enabled"] == true && ssl["redirect"] == true;
+    if redirect && enabled && tls {
+        return Err(error(409, "自动跳转需要将远程访问协议设为 HTTP"));
+    }
+    let listen = enabled || redirect;
+    let use_tls = tls && !redirect;
     if enabled && string(&app.config()["passwordHash"]).is_empty() {
         return Err(error(409, "请先设置访问密码"));
     }
-    let same_port = enabled && remote.active.as_ref().is_some_and(|(p, _, _)| *p == port);
-    if same_port && remote.active.as_ref().is_some_and(|(_, t, _)| *t != tls) {
+    let same_port = listen && remote.active.as_ref().is_some_and(|(p, _, _)| *p == port);
+    if same_port && remote.active.as_ref().is_some_and(|(_, t, _)| *t != use_tls) {
         return Err(error(
             409,
             "请先关闭远程访问，再在同一端口切换 HTTP / HTTPS",
         ));
     }
     let mut next = None;
-    if enabled && !same_port {
-        let tls_config = if tls {
+    if listen && !same_port {
+        let tls_config = if use_tls {
             let _ = rustls::crypto::ring::default_provider().install_default();
             let invalid = || {
                 error(
@@ -370,13 +381,17 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
         next = Some((listener, tls_config, handle));
     }
     if persist {
-        app.patch(json!({"remoteAccess":{"enabled":enabled,"tls":tls,"port":port}}))?;
+        if let Some(ssl) = ssl_patch {
+            app.patch(json!({"sslAccess":ssl}))?;
+        } else {
+            app.patch(json!({"remoteAccess":{"enabled":enabled,"tls":tls,"port":port}}))?;
+        }
     }
     if !same_port && let Some((_, _, old)) = remote.active.take() {
         old.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
     }
     if let Some((listener, tls_config, handle)) = next {
-        let service = router(app, true, tls).into_make_service_with_connect_info::<SocketAddr>();
+        let service = router(app, true, use_tls, None).into_make_service_with_connect_info::<SocketAddr>();
         let live = handle.clone();
         tokio::spawn(async move {
             let result = if let Some(config) = tls_config {
@@ -394,7 +409,7 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
                 eprintln!("Remote listener: {e}");
             }
         });
-        remote.active = Some((port, tls, handle));
+        remote.active = Some((port, use_tls, handle));
     }
     remote.failure = None;
     Ok(())
@@ -405,8 +420,8 @@ async fn apply_remote(app: &App, value: Value, persist: bool) -> Result<()> {
 struct Assets;
 
 async fn dispatch(
-    State((app, remote, tls)): State<(App, bool, bool)>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State((app, remote, tls, ssl_listener)): State<(App, bool, bool, Option<(u64, bool)>)>,
+    ConnectInfo(mut peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
     if app.desktop
@@ -419,15 +434,36 @@ async fn dispatch(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut result = handle(
-        &app,
-        !remote && peer.ip().to_canonical().is_loopback(),
-        tls,
-        peer,
-        req,
-    )
-    .await
-    .unwrap_or_else(IntoResponse::into_response);
+    let generation = ssl_listener.map(|(generation, _)| generation);
+    if let Some((_, true)) = ssl_listener
+        && let Some(ip) = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+    {
+        peer.set_ip(ip);
+    }
+    let mut result = if remote && !tls && let Some(response) = ssl::redirect(&app, req.uri()).await {
+        response
+    } else if req.method() == Method::GET && req.uri().path() == "/api/web-revision" {
+        ssl::revision(&app, generation).await
+    } else if let Some(generation) = generation
+        && !ssl::live(&app, generation).await
+    {
+        ([(header::CACHE_CONTROL, "no-store")], StatusCode::SERVICE_UNAVAILABLE).into_response()
+    } else {
+        handle(
+            &app,
+            !remote && peer.ip().to_canonical().is_loopback(),
+            tls,
+            generation.is_some(),
+            peer,
+            req,
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+    };
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
@@ -435,7 +471,27 @@ async fn dispatch(
     ] {
         result.headers_mut().insert(name, value.parse().unwrap());
     }
+    if result.status().is_client_error() || result.status().is_server_error() {
+        result
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     result
+}
+
+async fn gallery_comments(
+    app: &App,
+    site: &str,
+    gid: &str,
+    token: &str,
+    query: &Query,
+) -> Result<Value> {
+    let page = q(query, "page").parse::<u64>().unwrap_or(1).clamp(1, 2000);
+    match site {
+        "nh" if nh::valid_gallery(gid, token) => nh::comments(app, gid, page).await,
+        "jm" if jm::valid_gallery(gid, token) => jm::comments(app, gid, page).await,
+        _ => Err(error(400, "Invalid gallery")),
+    }
 }
 
 async fn gallery_data(app: &App, site: &str, gid: &str, token: &str, page: u64) -> Result<Value> {
@@ -454,12 +510,18 @@ async fn handle(
     app: &App,
     local: bool,
     tls: bool,
+    ssl_listener: bool,
     peer: SocketAddr,
     req: Request,
 ) -> Result<Response> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let desktop_only = app.desktop && local;
+    if ssl_listener && parts.method == Method::GET
+        && let Some(result) = shares::public(app, path, parts.uri.query()).await?
+    {
+        return Ok(result);
+    }
     if !path.starts_with("/api/") {
         if !matches!(parts.method, Method::GET | Method::HEAD) {
             return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
@@ -474,7 +536,7 @@ async fn handle(
                 Body::empty()
             } else {
                 let html = String::from_utf8_lossy(&asset.data);
-                match auth::current(app, &parts.headers, peer.ip(), desktop_only)? {
+                match auth::current(app, &parts.headers, peer.ip(), desktop_only, tls)? {
                     Some(_) => {
                         let config = app.config();
                         let theme = saved_theme(&config);
@@ -547,7 +609,11 @@ async fn handle(
         let limit = if path == "/api/tags/dictionary/import" {
             tags::LIMIT
         } else {
-            64 * 1024
+            match path {
+                "/api/admin/ssl" if local => 512 * 1024,
+                "/api/admin/shares" => 128 * 1024,
+                _ => 64 * 1024,
+            }
         };
         let bytes = to_bytes(body, limit)
             .await
@@ -558,7 +624,7 @@ async fn handle(
             serde_json::from_slice(&bytes).map_err(|_| error(400, "JSON 格式不正确"))?
         }
     };
-    let session = auth::current(app, headers, peer.ip(), desktop_only)?;
+    let session = auth::current(app, headers, peer.ip(), desktop_only, tls)?;
     if let Some(r) = auth::route(
         app,
         &parts,
@@ -588,7 +654,7 @@ async fn handle(
     if user.is_some()
         && matches!(
             segments.as_slice(),
-            ["admin" | "downloads", ..]
+            ["admin" | "downloads" | "rating", ..]
                 | ["tags", "mine", ..]
                 | ["tags", "dictionary", "update" | "import"]
         )
@@ -650,21 +716,37 @@ async fn handle(
             settings(app)
         }
         (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session.id),
+        (&Method::GET, ["admin", "session-timeout"]) => json!({"minutes":auth::timeout(&cfg)}),
+        (&Method::POST, ["admin", "session-timeout"]) => auth::set_timeout(app, &body)?,
         (&Method::POST, ["admin", "sessions", id]) => {
             auth::revoke(app, id)?;
             let current = *id == session.id;
             let mut res = response(json!({"current":current}));
             if current {
-                auth::clear(&mut res);
+                auth::clear(&mut res, tls);
             }
             return Ok(res);
         }
         (&Method::GET, ["admin", "remote-access"]) => remote_settings(app, local).await,
+        (&Method::GET, ["admin", "ssl"]) => ssl::settings(app, local).await,
+        (&Method::POST, ["admin", "ssl"]) => {
+            if !local {
+                return Err(error(403, "请在服务所在电脑的本机页面修改 SSL 设置"));
+            }
+            ssl::apply(app, &body, true).await?;
+            ssl::settings(app, local).await
+        }
+        (&Method::POST, ["shares"]) => shares::create(app, &body).await?,
+        (&Method::GET, ["admin", "shares"]) => shares::list(app).await?,
+        (&Method::POST, ["admin", "shares"]) => shares::manage(app, &body).await?,
         (&Method::POST, ["admin", "remote-access"]) => {
             if !local {
                 return Err(error(403, "请在服务所在电脑的本机页面修改远程访问设置"));
             }
-            apply_remote(app, body, true).await?;
+            {
+                let _guard = app.ssl.lock().await;
+                apply_remote(app, body, true, None).await?;
+            }
             remote_settings(app, local).await
         }
         (&Method::GET, ["admin", "downloads"]) => {
@@ -839,6 +921,30 @@ async fn handle(
                 return Err(error(400, "仅 Nhentai 支持随机画廊"));
             }
         }
+        (&Method::GET, ["preview", gid]) => {
+            let card = match site {
+                "nh" => nh::preview(app, gid).await?,
+                "jm" => jm::preview(app, gid, q(&query, "photo") == "1").await?,
+                _ => {
+                    let token = q(&query, "token");
+                    let g = eh::gallery(app, site, gid, token, 0).await?;
+                    json!({
+                        "gid": gid, "token": token, "title": g["title"], "titleJpn": g["titleJpn"],
+                        "thumb": g["cover"], "category": g["category"], "pages": g["pages"],
+                        "uploader": g["uploader"], "rating": g["rating"],
+                    })
+                }
+            };
+            let mut list = json!({"galleries": [card]});
+            if user.is_none() {
+                downloads::annotate_list(app, &mut list);
+            }
+            list["galleries"][0].take()
+        }
+        (&Method::POST, ["rating", gid, token]) => eh::rate(app, site, gid, token, &body).await?,
+        (&Method::GET, ["comments", gid, token]) => {
+            gallery_comments(app, site, gid, token, &query).await?
+        }
         (&Method::GET, ["gallery", gid, token]) => {
             let mut data =
                 gallery_data(app, site, gid, token, q(&query, "p").parse().unwrap_or(0)).await?;
@@ -996,6 +1102,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     let mut defaults = cfg.clone();
     merge(&mut cfg, saved.clone());
+    let mut ssl_defaults = ssl::defaults();
+    merge(&mut ssl_defaults, saved["sslAccess"].clone());
+    cfg["sslAccess"] = ssl_defaults;
     for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader", "cache"] {
         merge(&mut defaults[field], saved[field].clone());
         cfg[field] = defaults[field].take();
@@ -1031,6 +1140,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         tried_dictionary: Default::default(),
         updating_tags: tokio::sync::Mutex::new(()),
         remote: tokio::sync::Mutex::new(Remote::default()),
+        ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
         version_warning: Mutex::new(None),
         local_port: address.port(),
@@ -1056,16 +1166,17 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     };
     let remote_cfg = app.config()["remoteAccess"].clone();
     ready(address, DesktopControl { app: app.clone() });
-    if remote_cfg["enabled"] == true
-        && let Err(e) = apply_remote(&app, remote_cfg, false).await
+    if (remote_cfg["enabled"] == true || app.config()["sslAccess"]["redirect"] == true)
+        && let Err(e) = apply_remote(&app, remote_cfg, false, None).await
     {
         app.remote.lock().await.failure = Some(e.1);
     }
+    ssl::start(&app).await;
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
     let result = axum::serve(
         listener,
-        router(&app, false, false).into_make_service_with_connect_info::<SocketAddr>(),
+        router(&app, false, false, None).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await;
@@ -1075,6 +1186,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         task.abort();
     }
     *app.remote.lock().await = Remote::default();
+    *app.ssl.lock().await = ssl::Ssl::default();
     Ok(result?)
 }
 
@@ -1132,6 +1244,7 @@ mod tests {
             tried_dictionary: Default::default(),
             updating_tags: tokio::sync::Mutex::new(()),
             remote: tokio::sync::Mutex::new(Remote::default()),
+            ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
             version_warning: Mutex::new(None),
             local_port: 0,

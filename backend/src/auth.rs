@@ -4,7 +4,69 @@ use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use subtle::ConstantTimeEq;
 
-const TTL: u64 = 30 * 24 * 3600 * 1000;
+// Keep the 13-digit timestamp format used by existing signed cookies.
+const NO_DEADLINE: u64 = 9_999_999_999_999;
+
+pub(super) fn timeout(cfg: &Value) -> u64 {
+    cfg["sessionMinutes"]
+        .as_u64()
+        .filter(|n| *n <= 525600)
+        .unwrap_or(0)
+}
+
+pub(super) fn set_timeout(app: &App, body: &Value) -> Result<Value> {
+    let minutes = body["minutes"]
+        .as_u64()
+        .filter(|n| *n <= 525600)
+        .ok_or_else(|| error(400, "会话有效期应为 1–525600 分钟，0 表示关闭"))?;
+    app.update(|cfg| {
+        cfg["sessionMinutes"] = json!(minutes);
+        if minutes > 0
+            && let Some(records) = cfg["sessions"].as_object_mut()
+        {
+            let deadline = now() + minutes * 60_000;
+            for row in records.values_mut() {
+                if row["expires"]
+                    .as_u64()
+                    .is_some_and(|expiry| expiry > deadline)
+                {
+                    row["expires"] = json!(deadline);
+                }
+            }
+        }
+        Ok(json!({"minutes":minutes}))
+    })
+}
+
+fn session_cookie(headers: &HeaderMap, tls: bool) -> Option<&str> {
+    // HTTP/2 may split the cookie list across multiple header fields.
+    let find = |prefix: &str| {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .flat_map(|h| h.split(';'))
+            .find_map(|pair| pair.trim().strip_prefix(prefix))
+    };
+    if tls && let Some(token) = find("__Host-ehweb_session=") {
+        return Some(token);
+    }
+    find("ehweb_session=")
+}
+
+#[test]
+fn reads_split_cookie_headers_and_prefers_https_session() {
+    let mut headers = HeaderMap::new();
+    for cookie in [
+        "other=1",
+        "ehweb_session=legacy",
+        "__Host-ehweb_session=secure",
+    ] {
+        headers.append(header::COOKIE, cookie.parse().unwrap());
+    }
+    assert_eq!(session_cookie(&headers, true), Some("secure"));
+    assert_eq!(session_cookie(&headers, false), Some("legacy"));
+}
 
 pub(super) struct Session {
     pub id: String,
@@ -86,7 +148,13 @@ fn signature(cfg: &Value, value: &str, user: Option<&str>) -> String {
     mac.update(format!("{value}.{}", password_hash(cfg, user)).as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
-fn record(headers: &HeaderMap, peer: IpAddr, expiry: u64, user: Option<&str>, desktop: bool) -> Value {
+fn record(
+    headers: &HeaderMap,
+    peer: IpAddr,
+    expiry: u64,
+    user: Option<&str>,
+    desktop: bool,
+) -> Value {
     let agent: String = headers
         .get(header::USER_AGENT)
         .and_then(|h| h.to_str().ok())
@@ -172,15 +240,9 @@ pub(super) fn current(
     headers: &HeaderMap,
     ip: IpAddr,
     desktop_only: bool,
+    tls: bool,
 ) -> Result<Option<Session>> {
-    let Some(token) = headers
-        .get(header::COOKIE)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| {
-            h.split(';')
-                .find_map(|p| p.trim().strip_prefix("ehweb_session="))
-        })
-    else {
+    let Some(token) = session_cookie(headers, tls) else {
         return Ok(None);
     };
     let token = percent_encoding::percent_decode_str(token).decode_utf8_lossy();
@@ -207,6 +269,9 @@ pub(super) fn current(
     let old = &cfg["sessions"][&key];
     let user = old["user"].as_str().map(str::to_owned);
     if old["revoked"] == true
+        || old["expires"]
+            .as_u64()
+            .is_some_and(|expiry| expiry <= now())
         || (id.is_some() && old.is_null())
         || (desktop_only && user.is_some())
         || password_hash(&cfg, user.as_deref()).is_empty()
@@ -221,7 +286,16 @@ pub(super) fn current(
     if now().saturating_sub(old["lastSeen"].as_u64().unwrap_or(0)) >= 60_000 {
         return app.update(|cfg| {
             let old = &cfg["sessions"][&key];
+            let expires = expires.min(old["expires"].as_u64().unwrap_or_else(|| {
+                let minutes = timeout(cfg);
+                if minutes == 0 {
+                    expires
+                } else {
+                    now() + minutes * 60_000
+                }
+            }));
             if old["revoked"] == true
+                || expires <= now()
                 || (id.is_some() && old.is_null())
                 || old["user"].as_str() != user.as_deref()
                 || !bool::from(
@@ -251,6 +325,9 @@ pub(super) fn list(app: &App, current: &str) -> Value {
                 continue;
             }
             let mut row = row.clone();
+            if row["expires"] == NO_DEADLINE {
+                row["expires"] = Value::Null;
+            }
             row["id"] = json!(id);
             row["current"] = json!(id == current);
             row["remark"] = cfg["users"][string(&row["user"])]["remark"].clone();
@@ -260,13 +337,21 @@ pub(super) fn list(app: &App, current: &str) -> Value {
     sessions.sort_by_key(|r| std::cmp::Reverse((r["current"] == true, r["lastSeen"].as_u64())));
     json!(sessions)
 }
-pub(super) fn clear(res: &mut Response) {
+pub(super) fn clear(res: &mut Response, tls: bool) {
     res.headers_mut().insert(
         header::SET_COOKIE,
         "ehweb_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
             .parse()
             .unwrap(),
     );
+    if tls {
+        res.headers_mut().append(
+            header::SET_COOKIE,
+            "__Host-ehweb_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
+                .parse()
+                .unwrap(),
+        );
+    }
 }
 pub(super) async fn prepare_password(
     app: &App,
@@ -340,7 +425,7 @@ pub(super) async fn route(
             let _ = revoke(app, &session.id);
         }
         let mut res = response(json!({"ok":true}));
-        clear(&mut res);
+        clear(&mut res, tls);
         return Ok(Some(res));
     }
     let cfg = app.config();
@@ -432,9 +517,14 @@ pub(super) async fn route(
         None => None,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let expires = now() + TTL;
-    let value = format!("{id}.{expires}");
-    let sig = app.update(|cfg| {
+    let (value, sig, minutes) = app.update(|cfg| {
+        let minutes = timeout(cfg);
+        let expires = if minutes == 0 {
+            NO_DEADLINE
+        } else {
+            now() + minutes * 60_000
+        };
+        let value = format!("{id}.{expires}");
         if password_hash(cfg, user.as_deref()) != stored
             || login_credentials
                 .as_ref()
@@ -468,14 +558,20 @@ pub(super) async fn route(
             &id,
             record(&parts.headers, ip, expires, user.as_deref(), desktop_only),
         );
-        Ok(signature(cfg, &value, user.as_deref()))
+        let sig = signature(cfg, &value, user.as_deref());
+        Ok((value, sig, minutes))
     })?;
     let mut res = response(json!({"ok":true,"admin":user.is_none()}));
     res.headers_mut().insert(
         header::SET_COOKIE,
         format!(
-            "ehweb_session={value}.{sig}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-            TTL / 1000,
+            "{}ehweb_session={value}.{sig}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+            if tls { "__Host-" } else { "" },
+            if minutes == 0 {
+                400 * 86400
+            } else {
+                minutes * 60
+            },
             if tls { "; Secure" } else { "" }
         )
         .parse()

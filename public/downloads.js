@@ -11,6 +11,7 @@ const SITE_SOURCE = {
 };
 
 function downloadButton(gid, token, title, onStarted) {
+  if (sharedGallery) return h('button', { disabled: true }, '下载');
   if (!appAdmin) return null;
   const site = currentSite();
   let invalidJobId = '';

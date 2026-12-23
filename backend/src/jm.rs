@@ -198,6 +198,7 @@ const EP_CATEGORIES_FILTER: u32 = 8;
 const EP_ALBUM: u32 = 9;
 const EP_CHAPTER: u32 = 10;
 const EP_WATCH_LIST: u32 = 11;
+const EP_FORUM: u32 = 12;
 
 const MEDIA_ALBUM_ID: u32 = 0;
 const MEDIA_ALBUM_FILE: u32 = 1;
@@ -625,7 +626,8 @@ async fn request_api_on_domain(
     use_content_secret: bool,
     cookie_override: Option<&str>,
 ) -> Result<(Value, Option<String>)> {
-    let path = ffi::endpoint(ep_kind);
+    // The bundled protocol library only defines paths through EP_WATCH_LIST.
+    let path = if ep_kind == EP_FORUM { "/forum".to_owned() } else { ffi::endpoint(ep_kind) };
     let mut target = Url::parse(&format!("https://{host}{path}"))
         .map_err(|e| error(400, format!("18comic 域名无效：{e}")))?;
     if !query.is_empty() {
@@ -1332,6 +1334,34 @@ fn album_cover_url(img_host: &str, gid: &str, thumb_raw: &str) -> String {
     }
 }
 
+pub(super) async fn preview(app: &App, gid: &str, photo: bool) -> Result<Value> {
+    if !valid_gallery(gid, gid) {
+        return Err(error(400, "Invalid gallery id"));
+    }
+    let setting = ensure_setting(app).await?;
+    let img_host = effective_img_host(app, &setting.img_host);
+    let mut album_id = gid.to_owned();
+    if photo {
+        let chapter = raw_chapter(app, gid).await?;
+        if let Some(id) = id_str(&chapter["series_id"]).filter(|id| valid_gallery(id, id)) {
+            album_id = id;
+        }
+    }
+    let mut album = raw_album(app, &album_id).await?;
+    if !album.is_object() {
+        return Err(error(502, "Invalid JM album"));
+    }
+    album["id"] = json!(album_id);
+    if album["author"].is_array() {
+        album["author"] = album["author"][0].clone();
+    }
+    let mut result = card(&album, &img_host).ok_or_else(|| error(502, "Invalid JM album"))?;
+    if photo {
+        result["token"] = json!(gid);
+    }
+    Ok(result)
+}
+
 fn card(item: &Value, img_host: &str) -> Option<Value> {
     let gid = id_str(&item["id"]).or_else(|| id_str(&item["aid"]))?;
     let title = item["name"]
@@ -1732,6 +1762,52 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
         "favCats": [],
         "notice": if galleries.is_empty() { Some("当前分类暂无内容") } else { None },
     }))
+}
+
+fn forum_comment(row: &Value) -> Value {
+    let name = row["nickname"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| string(&row["username"]));
+    let body = cached_regex(r"(?i)<br\s*/?>").replace_all(string(&row["content"]), "\n");
+    let text = scraper::Html::parse_fragment(&body)
+        .root_element()
+        .text()
+        .collect::<String>();
+    let replies: Vec<_> = row["replys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(forum_comment)
+        .collect();
+    json!({"head":name,"score":string(&row["addtime"]),"text":text.trim(),"replies":replies})
+}
+
+pub(super) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
+    let data = get_api(
+        app,
+        EP_FORUM,
+        &[
+            ("mode", "all".into()),
+            ("aid", gid.into()),
+            ("page", page.to_string()),
+        ],
+    )
+    .await?;
+    let rows = data["list"]
+        .as_array()
+        .ok_or_else(|| error(502, "Invalid JM comments"))?;
+    let comments: Vec<_> = rows.iter().map(forum_comment).collect();
+    Ok(json!({"comments":comments,"total":count_u64(&data["total"])}))
+}
+
+#[test]
+fn forum_preserves_replies_and_breaks() {
+    let item = forum_comment(
+        &json!({"username":"A","content":"a<br>b &amp; c","replys":[{"nickname":"B","content":"reply"}]}),
+    );
+    assert_eq!(item["text"], "a\nb & c");
+    assert_eq!(item["replies"][0]["head"], "B");
 }
 
 async fn raw_album(app: &App, gid: &str) -> Result<Value> {

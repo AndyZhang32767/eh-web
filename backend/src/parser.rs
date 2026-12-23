@@ -219,28 +219,33 @@ pub(super) fn page(html: &str) -> Result<Value> {
         json!({"src":src,"nl":key(handler).or_else(||key(html)),"info":field(root,"#i4 div"),"original":attr(root,"a[href*='/fullimg']","href")}),
     )
 }
+pub(super) fn rating_auth(html: &str) -> Option<(u64, &str)> {
+    let uid = capture(r#"\bvar\s+apiuid\s*=\s*["']?(\d+)"#, html)?
+        .parse()
+        .ok()?;
+    let key = capture(r#"\bvar\s+apikey\s*=\s*["']([\w-]+)["']"#, html)?;
+    (uid > 0).then_some((uid, key))
+}
+
 pub(super) fn favorites(html: &str) -> Value {
     let doc = Html::parse_document(html);
     let root = doc.root_element();
     let cats: Vec<_> = select(root, "input[name='favcat']")
         .map(|e| {
-            let parent = e.parent().and_then(ElementRef::wrap);
-            let label = parent
-                .and_then(|p| {
-                    p.ancestors()
-                        .filter_map(ElementRef::wrap)
-                        .find(|a| a.value().name() == "div")
-                })
-                .and_then(|a| a.parent())
-                .and_then(ElementRef::wrap)
-                .or(parent)
+            // Stop before the common container holding every category.
+            let label = e
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|row| select(*row, "input[name='favcat']").nth(1).is_none())
                 .map(text)
+                .find(|name| !name.is_empty())
                 .unwrap_or_default();
             json!({"value":e.attr("value"),"name":label,"checked":e.attr("checked").is_some()})
         })
         .collect();
     json!({"cats":cats,"note":first(root,"textarea[name='favnote']").map(|e|e.text().collect::<String>()).unwrap_or_default()})
 }
+
 pub(super) fn my_tags(html: &str) -> Result<Value> {
     let doc = Html::parse_document(html);
     let root = doc.root_element();
@@ -269,6 +274,21 @@ pub(super) fn my_tags(html: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorite_names_are_scoped_to_one_row() {
+        let data = favorites(r#"<div><div><span><input name="favcat" value="0"></span>First</div>
+            <div><input name="favcat" value="1" checked>Second</div></div>"#);
+        assert_eq!(data["cats"][0]["name"], "First");
+        assert_eq!(data["cats"][1]["name"], "Second");
+        assert_eq!(data["cats"][1]["checked"], true);
+    }
+
+    #[test]
+    fn rating_requires_a_logged_in_user() {
+        assert_eq!(rating_auth("var apiuid = 12; var apikey = 'abc';"), Some((12, "abc")));
+        assert_eq!(rating_auth("var apiuid = 0; var apikey = 'abc';"), None);
+    }
 
     #[test]
     fn listing_preserves_order_and_extracts_cursor() {

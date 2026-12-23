@@ -26,7 +26,11 @@ EH Web bundles a Windows desktop app and a web server into a single executable. 
 3. Connect your phone or tablet to the same local network as the Windows host. On the host, open **Management → Remote Access** (管理 → 远程访问) and enable the access port. Open the displayed local address in your device’s browser and enter the password. Keep the app running on the host.
 
 > [!IMPORTANT]
-> Use EH Web on a trusted local network. Avoid exposing the service directly through router port forwarding or a public tunnel.
+> Use plain HTTP only on a trusted local network. For external access, configure SSL.
+
+In **Manage → SSL Settings**, enter the external HTTPS URL and the EH Web HTTPS port. Upload the site certificate and private key in PEM format, plus an optional intermediate chain. **Apply SSL Settings** restarts the HTTPS listener and refreshes open pages. You can connect directly or use Nginx on the same host. [Nginx configuration example](README.md#sslnginx-与分享链接)
+
+With SSL enabled, **Share** copies a link that grants read-only access to one gallery without signing in. In **Manage Share Links**, select individual links or all links to copy, reset, or delete them.
 
 ## Features
 

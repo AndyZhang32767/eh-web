@@ -268,7 +268,7 @@ pub(super) async fn status(app: &App) -> Value {
     json!({"loggedIn":!member.is_empty() && !string(&cfg["cookies"]["ipb_pass_hash"]).is_empty(),"username":cfg["username"],
         "memberId":(!member.is_empty()).then_some(member),"eh":info(eh),"ex":info(ex),"hasIgneous":!string(&cfg["cookies"]["igneous"]).is_empty()})
 }
-fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^\d+$", gid) && matches(r"^[0-9a-f]{10}$", token)
 }
 fn list_url(site: &str, query: &Query) -> Result<Url> {
@@ -468,6 +468,50 @@ pub(super) async fn gallery(
         .await?,
     )
 }
+pub(super) async fn rate(
+    app: &App,
+    site: &str,
+    gid: &str,
+    token: &str,
+    body: &Value,
+) -> Result<Value> {
+    if !matches!(site, "eh" | "ex") || !valid_gallery(gid, token) {
+        return Err(error(400, "Invalid gallery"));
+    }
+    let id = gid.parse::<u64>().map_err(|_| error(400, "Invalid gid"))?;
+    let rating = body["rating"]
+        .as_u64()
+        .filter(|v| (1..=10).contains(v))
+        .ok_or_else(|| error(400, "Invalid rating"))?;
+    let target = url(&format!("{}/g/{gid}/{token}/", base(site)))?;
+    let page = html(app, target.clone(), site, Query::new()).await?;
+    let (uid, key) =
+        parser::rating_auth(&page).ok_or_else(|| error(403, "请先在管理页登录 EH 账号"))?;
+    let endpoint = if site == "ex" {
+        "https://exhentai.org/api.php"
+    } else {
+        "https://api.e-hentai.org/api.php"
+    };
+    let reply = request(app, Method::POST, url(endpoint)?, Some(&Query::new()))?
+        .header(header::REFERER, target.as_str())
+        .header(header::ORIGIN, base(site))
+        .json(
+            &json!({"method":"rategallery","gid":id,"token":token,"rating":rating,
+            "apiuid":uid,"apikey":key}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let data: Value = reply.json().await?;
+    if let Some(message) = data["error"].as_str() {
+        return Err(error(502, message.to_owned()));
+    }
+    if data["rating_avg"].is_null() || data["rating_cnt"].is_null() {
+        return Err(error(502, "评分失败"));
+    }
+    Ok(json!({"rating":data["rating_avg"],"ratingCount":data["rating_cnt"]}))
+}
+
 pub(super) async fn page(
     app: &App,
     site: &str,

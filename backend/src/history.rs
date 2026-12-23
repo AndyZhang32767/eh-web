@@ -293,7 +293,9 @@ pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Resul
         items
             .into_iter()
             .map(|(query, time)| {
-                let labels = if bucket == "jm" {
+                let labels = if query.starts_with("#/paste/") {
+                    json!([])
+                } else if bucket == "jm" {
                     tags::jm_history_labels(&query)
                 } else {
                     tags::history_labels(app, &query)
@@ -311,16 +313,18 @@ pub(super) fn store_search(
     body: &Value,
 ) -> Result<Value> {
     let raw = string(&body["query"]).trim().to_owned();
-    if raw.is_empty() || raw.encode_utf16().count() > 500 {
+    let paste = raw.starts_with("#/paste/");
+    let limit = if paste { 16384 } else { 500 };
+    if raw.is_empty() || raw.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
     }
     let bucket = search_bucket(site);
-    let resolved = if bucket == "jm" {
+    let resolved = if paste || bucket == "jm" {
         raw
     } else {
         tags::resolve_local(app, &raw).trim().to_owned()
     };
-    if resolved.is_empty() || resolved.encode_utf16().count() > 500 {
+    if resolved.is_empty() || resolved.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
     }
     let stamp = now();

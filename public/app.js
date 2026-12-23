@@ -9,6 +9,7 @@ const state = {
   readerWidth: Number(localStorage.getItem('readerWidth')) || 900,
   galleryLayout: localStorage.getItem('galleryLayout') === 'list' ? 'list' : 'cards',
 };
+let sharedGallery = null;
 let appAuthed = false;
 let appAdmin = false;
 let routeVersion = 0;
@@ -80,9 +81,11 @@ function createViewLayer(kind, noEnterAnim = false) {
   const scrollEl = h('div', { class: 'view-layer-scroll', tabindex: '-1' });
   const el = h('div', { class: `view-layer layer-${kind}${noEnterAnim ? ' no-enter-anim' : ''}` }, scrollEl);
   if (kind === 'gallery') {
+    const bar = h('header', { class: 'gallery-top-bar' });
     const contentEl = h('div', { class: 'view-layer-content' });
     scrollEl.append(contentEl);
-    return { el, scrollEl, contentEl };
+    el.prepend(bar);
+    return { el, scrollEl, contentEl, bar };
   }
   return { el, scrollEl };
 }
@@ -160,7 +163,8 @@ function toast(msg, ms = 3000) {
 
 async function api(path, { method = 'GET', body, withSite = true, signal, keepalive = false } = {}) {
   let url = '/api' + path;
-  if (withSite && state.site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(state.site)}`;
+  const site = withSite && (overlaySite() || state.site);
+  if (site) url += (url.includes('?') ? '&' : '?') + `site=${encodeURIComponent(site)}`;
   const res = await fetch(url, {
     method,
     signal,
@@ -172,6 +176,7 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (res.status === 401 && data?.error === 'Unauthorized') {
+    if (!appAuthed) throw new Error('浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。');
     showGate();
     throw new Error('需要登录');
   }
@@ -181,6 +186,7 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
 
 function img(url, width = 0) {
   const raw = String(url || '');
+  if (raw.startsWith('/api/share/')) return raw;
   if (raw.startsWith('/api/img?')) {
     return width && !raw.includes('&width=') ? `${raw}&width=${width}` : raw;
   }
@@ -247,8 +253,16 @@ function updateSiteButtons(defaultSite) {
   requestAnimationFrame(() => syncNavIndicator(false));
 }
 
+// Mixed results open on their own platform without changing the underlying list.
+function overlaySite() {
+  if (!/^#\/(?:g|read)\//.test(location.hash)) return null;
+  const source = parseHash().params.get('source');
+  return ['eh', 'ex', 'nh', 'jm'].includes(source) ? source : null;
+}
+
 function currentSite(defaultSite = serverDefaultSite) {
-  const raw = state.site || defaultSite;
+  if (sharedGallery) return sharedGallery.site;
+  const raw = overlaySite() || state.site || defaultSite;
   return raw === 'ex' || raw === 'nh' || raw === 'jm' ? raw : 'eh';
 }
 
@@ -547,7 +561,7 @@ function galleryText(value) {
   return /^(?:null\s*)+$/.test(text) ? '' : text;
 }
 
-function galleryCard(g) {
+function galleryCard(g, source = null) {
   const title = galleryText(g.title) || galleryText(g.titleJpn);
   const category = galleryText(g.category);
   const language = galleryText(g.language);
@@ -565,14 +579,18 @@ function galleryCard(g) {
   const dlIcon = g.downloaded
     ? h('span', { class: 'meta-downloaded', title: '已下载', 'aria-label': '已下载' })
     : null;
-  const isJm = currentSite() === 'jm';
-  const metaLead = isJm && dlIcon
-    ? h('span', { class: 'meta-lead' }, badge, dlIcon)
+  const isJm = (source || currentSite()) === 'jm';
+  const platform = source && SITE_SOURCE[source];
+  const icon = platform && h('img', { class: 'meta-source', 'data-site': source,
+    src: platform.icon, alt: platform.label, title: platform.label });
+  const metaLead = icon || (isJm && dlIcon)
+    ? h('span', { class: 'meta-lead' }, icon, badge, isJm ? dlIcon : null)
     : badge;
   const metaSummary = (!isJm && dlIcon) || summary
     ? h('span', { class: 'meta-summary' }, !isJm ? dlIcon : null, summary || null)
     : null;
-  return h('a', { class: 'card', href: `#/g/${g.gid}/${g.token}` },
+  const href = `#/g/${g.gid}/${g.token}` + (source ? '?source=' + source : '');
+  return h('a', { class: 'card', href },
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
       title ? h('div', { class: 'title', title }, title) : null,
@@ -865,7 +883,10 @@ function getEntry(gid, token) {
 function fetchDetailPage(gid, token, p) {
   const e = getEntry(gid, token);
   if (!e.fetched.has(p)) {
-    const pr = api(`/gallery/${gid}/${token}?p=${p}`).then((info) => {
+    const request = sharedGallery
+      ? sharedGallery.detail(token, p)
+      : api(`/gallery/${gid}/${token}?p=${p}`);
+    const pr = request.then((info) => {
       if (info.site === 'jm' && info.pages === 0) {
         e.fetched.delete(p);
       }
@@ -918,6 +939,146 @@ function sprite(s, box = { w: 100, h: 142 }) {
     flex: 'none',
   });
   return h('div', { class: 'sprite-wrap' }, el);
+}
+
+function galleryTabs(comments, loadThumbs, showThumbs = false) {
+  const panels = [
+    h('div', { id: 'gallery-comments-panel', role: 'tabpanel', 'aria-labelledby': 'gallery-comments-tab', tabindex: 0 }, comments),
+    h('div', { id: 'gallery-thumbs-panel', role: 'tabpanel', 'aria-labelledby': 'gallery-thumbs-tab', tabindex: 0, hidden: true }),
+  ];
+  let selected = 0;
+  let loaded = false;
+  const tabs = ['评论', '缩略图'].map((label, index) => h('button', {
+    id: index ? 'gallery-thumbs-tab' : 'gallery-comments-tab',
+    type: 'button', role: 'tab', 'aria-controls': panels[index].id,
+    onclick: () => select(index),
+  }, label));
+  const tablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '画廊内容' }, tabs);
+  const region = h('div', { class: 'gallery-panels' }, panels);
+  function select(index) {
+    selected = index;
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      panels[i].hidden = i !== index;
+    });
+    if (index === 1 && !loaded) {
+      loaded = true;
+      loadThumbs(panels[1]);
+    }
+  }
+  tablist.addEventListener('keydown', (event) => {
+    const index = { ArrowLeft: 1 - selected, ArrowRight: 1 - selected, Home: 0, End: 1 }[event.key];
+    if (index === undefined) return;
+    event.preventDefault();
+    select(index);
+    tabs[index].focus();
+  });
+  let start;
+  region.addEventListener('touchstart', (event) => {
+    start = event.touches.length === 1 ? event.touches[0] : null;
+  }, { passive: true });
+  region.addEventListener('touchcancel', () => { start = null; }, { passive: true });
+  region.addEventListener('touchend', (event) => {
+    if (!start || event.touches.length) { start = null; return; }
+    const end = event.changedTouches[0];
+    const dx = end.clientX - start.clientX;
+    const dy = end.clientY - start.clientY;
+    start = null;
+    if (Math.abs(dx) >= 45 && Math.abs(dx) > 1.4 * Math.abs(dy)) {
+      select(dx < 0 ? 1 : 0);
+    }
+  }, { passive: true });
+  select(showThumbs ? 1 : 0);
+  return h('section', { class: 'gallery-tabs' }, tablist, region);
+}
+
+function galleryComments(comments, endpoint) {
+  const section = h('section', { class: 'comments', 'aria-label': '评论' });
+  const heading = h('h2');
+  const list = h('div');
+  const footer = h('div');
+  section.append(heading, list, footer);
+  const item = (c) => h('div', { class: 'comment' },
+    h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
+    h('p', {}, c.text), (c.replies || []).map(item));
+  function append(rows) {
+    list.append(...rows.map(item));
+    heading.hidden = !list.childElementCount;
+    heading.textContent = `评论 (${list.childElementCount})`;
+    footer.replaceChildren();
+    if (heading.hidden) footer.append(h('p', { class: 'muted' }, '暂无评论'));
+  }
+  async function load(page) {
+    footer.replaceChildren(loading());
+    try {
+      const data = await api(endpoint + '?page=' + page, { withSite: !sharedGallery });
+      if (!section.isConnected) return;
+      append(data.comments);
+      if (data.comments.length && (data.more || list.childElementCount < data.total)) {
+        footer.append(h('button', { type: 'button', onclick: () => load(page + 1) }, '加载更多评论'));
+      }
+    } catch (error) {
+      footer.replaceChildren(errorBox(error, () => load(page)));
+    }
+  }
+  if (endpoint) void load(1);
+  else append(comments);
+  return section;
+}
+
+function ratingButton(gid, token, gallery, update) {
+  const button = h('button', { type: 'button', onclick: open, 'aria-label': '评分' },
+    gallery.myRating ? `★ ${gallery.myRating / 2}` : '评分');
+  function open() {
+    const select = h('select', { 'aria-label': '评分', required: true },
+      h('option', { value: '', disabled: true, selected: !gallery.myRating }, '选择评分'),
+      Array.from({ length: 10 }, (_, i) => {
+        const value = 10 - i;
+        return h('option', { value, selected: gallery.myRating === value }, `★ ${value / 2} / 5`);
+      }));
+    const save = h('button', { type: 'submit', class: 'primary', disabled: !select.value }, '保存');
+    const cancel = h('button', { type: 'button', onclick: () => dlg.close() }, '取消');
+    const form = h('form', { class: 'form' }, h('h2', {}, '评分'), select,
+      h('div', { class: 'm3-dialog-actions' }, cancel, save));
+    const dlg = h('dialog', { class: 'panel m3-dialog', 'aria-label': '评分' }, form);
+    select.addEventListener('change', () => { save.disabled = !select.value; });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!select.value || save.disabled) return;
+      save.disabled = cancel.disabled = select.disabled = true;
+      const rating = Number(select.value);
+      try {
+        const result = await api(`/rating/${gid}/${token}`, { method: 'POST', body: { rating } });
+        Object.assign(gallery, result, { myRating: rating });
+        update();
+        button.textContent = `★ ${rating / 2}`;
+        dlg.close();
+      } catch (error) {
+        save.disabled = cancel.disabled = select.disabled = false;
+        toast(error.message);
+      }
+    });
+    dlg.addEventListener('close', () => dlg.remove(), { once: true });
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+  return button;
+}
+
+function shareGalleryButton(site, gid, token, title) {
+  return h('button', { type: 'button', async onclick(event) {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await copyShareLinks(api('/shares', { method: 'POST', body: { site, gid, token, title }, withSite: false })
+        .then(({ url }) => url));
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  } }, '分享');
 }
 
 function renderJmImage(image, segments) {
@@ -1025,19 +1186,22 @@ async function viewGallery(gid, token, params, opts = {}) {
       returnScroll = galleryOrigin;
     }
   });
-  contentEl.replaceChildren(back, loading());
+  if (sharedGallery) targetLayer.bar.remove();
+  else targetLayer.bar.replaceChildren(back);
+  contentEl.replaceChildren(loading());
   let g, historyList;
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
-      getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
+      sharedGallery ? [] : getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      contentEl.replaceChildren(back, errorBox(e, () => viewGallery(gid, token, params, opts)));
+      contentEl.replaceChildren(errorBox(e, () => viewGallery(gid, token, params, opts)));
     }
     return;
   }
   if (version !== galleryVersion || galleryLayer !== targetLayer) return;
   const activeToken = g.activeChapter || token;
+  const sourceParam = overlaySite() ? '&source=' + site : '';
   const savedPage = historyList.find((entry) => entry.token === activeToken)?.page;
   const progress = Math.min(g.pages, savedPage ?? (appAdmin ? Number(localStorage.getItem(`progress:${gid}`)) || 0 : 0));
 
@@ -1046,12 +1210,17 @@ async function viewGallery(gid, token, params, opts = {}) {
   add('分类', g.category);
   add('上传者', g.uploader);
   for (const [k, v] of Object.entries(g.info)) add(k, v);
-  if (g.rating !== null) add('评分', `${g.rating} (${g.ratingCount})`);
+  const ratingValue = h('dd');
+  const updateRating = () => {
+    if (!ratingValue.parentNode) kv.append(h('dt', {}, '评分'), ratingValue);
+    ratingValue.textContent = `${g.rating} (${g.ratingCount})`;
+  };
+  if (g.rating != null) updateRating();
 
   const isNh = site === 'nh';
   const isJm = site === 'jm';
   let favToggleState = Boolean(g.favorited);
-  const favBtn = (!appAdmin || isNh || isJm)
+  const favBtn = sharedGallery ? h('button', { disabled: true }, '♡ 收藏') : (!appAdmin || isNh || isJm)
     ? h('button', { type: 'button', async onclick(event) {
       const btn = event.currentTarget;
       btn.disabled = true;
@@ -1076,9 +1245,11 @@ async function viewGallery(gid, token, params, opts = {}) {
         const ns = t.ns || group.namespace;
         return h('a', {
           class: 'tag' + (t.weak ? ' weak' : ''),
-          href: tagSearch(ns, t.name),
           title: `${ns}:${t.name}`,
-          onclick: () => saveSearchHistory(tagSearchQuery(ns, t.name)),
+          ...(!sharedGallery && {
+            href: tagSearch(ns, t.name),
+            onclick: () => saveSearchHistory(tagSearchQuery(ns, t.name)),
+          }),
         }, t.translation || t.name);
       })));
   }
@@ -1091,9 +1262,10 @@ async function viewGallery(gid, token, params, opts = {}) {
   let localChapters = null;
   const readPath = (chapter, page) => {
     const useLocal = localJobId && (!listChapters || !localChapters || localChapters[chapter]);
-    if (useLocal) return `/read/${gid}/${chapter}?page=${page}&local=${encodeURIComponent(localJobId)}`;
-    if (downloadingJobId) return `/read/${gid}/${chapter}?page=${page}&dl=${encodeURIComponent(downloadingJobId)}`;
-    return `/read/${gid}/${chapter}?page=${page}`;
+    const path = `/read/${gid}/${chapter}?page=${page}${sourceParam}`;
+    if (useLocal) return path + '&local=' + encodeURIComponent(localJobId);
+    if (downloadingJobId) return path + '&dl=' + encodeURIComponent(downloadingJobId);
+    return path;
   };
   let chaptersBar = null;
   const chapterReadBtns = new Map();
@@ -1108,22 +1280,7 @@ async function viewGallery(gid, token, params, opts = {}) {
     chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
   }
 
-  const thumbs = listChapters ? null : h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
-    h('a', { href: `#/read/${gid}/${activeToken}?page=${t.page}`, title: t.title, 'aria-label': `第 ${t.page} 页` }, sprite(t.sprite), h('span', {}, t.page))));
-
-  const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
-  if (g.detailPageCount > 1) {
-    const mk = (label, n) => h('a', { href: `#/g/${gid}/${token}?p=${n}` }, h('button', { type: 'button', tabindex: '-1' }, label));
-    if (p > 0) pager.append(mk('‹ 上一页', p - 1));
-    pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
-    if (p < g.detailPageCount - 1) pager.append(mk('下一页 ›', p + 1));
-  }
-
-  const comments = h('section', { class: 'comments', 'aria-label': '评论' },
-    h('h2', {}, `评论 (${g.comments.length})`),
-    g.comments.map((c) => h('div', { class: 'comment' },
-      h('div', { class: 'head' }, h('span', {}, c.head), h('span', {}, c.score)),
-      h('p', {}, c.text))));
+  let thumbs;
 
   let currentProgress = progress;
   const readBtn = h('button', { class: 'primary', type: 'button', tabindex: '-1' });
@@ -1151,12 +1308,6 @@ async function viewGallery(gid, token, params, opts = {}) {
     coverEl.addEventListener('load', syncCoverRatio);
     if (coverEl.complete) syncCoverRatio();
   }
-
-  const originUrl = isJm
-    ? `https://18comic.vip/album/${gid}/`
-    : isNh
-      ? `https://nhentai.net/g/${gid}/`
-      : `${currentSite() === 'ex' ? 'https://exhentai.org' : 'https://e-hentai.org'}/g/${gid}/${token}/`;
 
   let pollTimer = 0;
   const syncReadLinks = () => {
@@ -1216,7 +1367,6 @@ async function viewGallery(gid, token, params, opts = {}) {
     }
   });
   contentEl.replaceChildren(...[
-    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
@@ -1226,13 +1376,29 @@ async function viewGallery(gid, token, params, opts = {}) {
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
           dlBtn,
-          favBtn,
-          h('a', { href: originUrl, target: '_blank', rel: 'noopener noreferrer' }, h('button', { type: 'button', tabindex: '-1' }, '原网页'))))),
+          appAdmin && !isNh && !isJm
+            ? h('div', { class: 'rating-actions' }, favBtn, ratingButton(gid, token, g, updateRating))
+            : favBtn,
+          sharedGallery ? h('button', { disabled: true }, '分享') : shareGalleryButton(site, gid, token, g.title)))),
     chaptersBar,
     tags,
-    thumbs,
-    pager,
-    comments,
+    galleryTabs(galleryComments(g.comments, isJm || isNh
+      ? (sharedGallery ? sharedGallery.prefix + '/comments' : `/comments/${gid}/${token}`)
+      : null), (panel) => {
+      if (!g.thumbs.length) panel.append(h('p', { class: 'muted' }, '暂无缩略图'));
+      thumbs = h('div', { class: 'thumbs' }, g.thumbs.map((t) =>
+        h('a', { href: '#' + readPath(activeToken, t.page), title: t.title, 'aria-label': `第 ${t.page} 页` },
+          sprite(t.sprite), h('span', {}, t.page))));
+      panel.append(thumbs);
+      if (g.detailPageCount > 1) {
+        const pager = h('nav', { class: 'pager', 'aria-label': '缩略图分页' });
+        const link = (label, page) => h('a', { href: `#/g/${gid}/${token}?p=${page}&tab=thumbs${sourceParam}` }, label);
+        if (p > 0) pager.append(link('‹ 上一页', p - 1));
+        pager.append(h('span', { class: 'muted' }, `${p + 1} / ${g.detailPageCount}`));
+        if (p < g.detailPageCount - 1) pager.append(link('下一页 ›', p + 1));
+        panel.append(pager);
+      }
+    }, params.get('tab') === 'thumbs'),
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
@@ -1270,14 +1436,15 @@ async function viewLocalGallery(jobId, opts = {}) {
       returnScroll = galleryOrigin;
     }
   });
-  contentEl.replaceChildren(back, loading());
+  targetLayer.bar.replaceChildren(back);
+  contentEl.replaceChildren(loading());
 
   let detail;
   try {
     detail = await api(`/downloads/local/${encodeURIComponent(jobId)}/detail`, { withSite: false });
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      contentEl.replaceChildren(back, errorBox(e, () => viewLocalGallery(jobId, opts)));
+      contentEl.replaceChildren(errorBox(e, () => viewLocalGallery(jobId, opts)));
     }
     return;
   }
@@ -1337,29 +1504,29 @@ async function viewLocalGallery(jobId, opts = {}) {
       }));
   }
 
-  let thumbs = null;
-  if (!listChapters && detail.available && totalPages > 0) {
-    const chParam = chapters[0]?.id || '';
-    const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
-    thumbs = h('div', { class: 'thumbs' }, Array.from({ length: totalPages }, (_, idx) => {
-      const pageNum = idx + 1;
-      return h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
-        h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
-        h('span', {}, pageNum));
-    }));
-  }
+  let thumbs;
+  const chParam = chapters[0]?.id || '';
+  const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
+  const availablePages = new Set(detail.available && !listChapters
+    ? Array.from({ length: totalPages }, (_, idx) => idx + 1) : []);
+  const renderThumb = (pageNum) => h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
+    h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
+    h('span', {}, pageNum));
 
   contentEl.replaceChildren(...[
-    back,
     h('div', { class: 'gallery-head' },
       coverEl,
       h('div', { class: 'info' },
         h('h1', {}, detail.title || '本地下载'),
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
-          dlBtn))),
+          dlBtn,
+          detail.gid && detail.token && detail.site ? shareGalleryButton(detail.site, detail.gid, detail.token, detail.title) : null))),
     chaptersBar,
-    thumbs,
+    galleryTabs(galleryComments([]), (panel) => {
+      thumbs = h('div', { class: 'thumbs' }, [...availablePages].sort((a, b) => a - b).map(renderThumb));
+      panel.append(thumbs);
+    }),
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
@@ -1380,26 +1547,17 @@ async function viewLocalGallery(jobId, opts = {}) {
     runLocalVerify();
   } else if (isDownloading) {
     dlBtn?.markDownloading?.();
-    let renderedCount = totalPages;
     const pollLocalProgress = () => {
       if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-      const chParam = chapters[0]?.id || '';
       void api(`/downloads/local/${encodeURIComponent(jobId)}/progress?` + new URLSearchParams({ chapter: chParam }), { withSite: false }).then((prog) => {
         if (version !== galleryVersion || galleryLayer !== targetLayer) return;
         const availPages = Array.isArray(prog?.pages) ? prog.pages : [];
-        if (!listChapters && availPages.length > renderedCount) {
-          if (!thumbs) {
-            thumbs = h('div', { class: 'thumbs' });
-            contentEl.append(thumbs);
+        if (!listChapters) {
+          const newPages = availPages.filter((page) => !availablePages.has(page));
+          newPages.forEach((page) => availablePages.add(page));
+          if (thumbs && newPages.length) {
+            thumbs.replaceChildren(...[...availablePages].sort((a, b) => a - b).map(renderThumb));
           }
-          const chQs = chParam ? `?chapter=${encodeURIComponent(chParam)}` : '';
-          for (const pageNum of availPages) {
-            if (pageNum <= renderedCount) continue;
-            thumbs.append(h('a', { href: localReadHref(pageNum, chParam), 'aria-label': `第 ${pageNum} 页` },
-              h('img', { class: 'local-thumb-img', src: `/api/downloads/local/${encodeURIComponent(jobId)}/${pageNum}${chQs}`, alt: '', loading: 'lazy' }),
-              h('span', {}, pageNum)));
-          }
-          renderedCount = Math.max(renderedCount, ...availPages);
         }
         if (prog?.status === 'completed') {
           runLocalVerify();
@@ -1420,8 +1578,9 @@ async function openFavDialog(gid, token, btn) {
   if (!info.cats.length) { toast('请先在管理页登录 EH 账号'); return; }
   const note = h('textarea', { rows: 2, maxlength: 200, id: 'favNote' });
   note.value = info.note;
-  const radios = info.cats.filter((c) => /^\d$/.test(c.value)).map((c) =>
-    h('label', {}, h('input', { type: 'radio', name: 'favcat', value: c.value, checked: c.checked }), ' ', c.name || 'Favorites ' + c.value));
+  const folders = info.cats.filter((c) => /^\d$/.test(c.value));
+  const folder = h('select', { name: 'favcat', 'aria-label': '收藏到' }, folders.map((c) =>
+    h('option', { value: c.value, selected: c.checked }, c.name || 'Favorites ' + c.value)));
   const dlg = h('dialog', { class: 'panel m3-dialog', 'aria-label': '收藏' });
   const close = () => {
     if (dlg.open) dlg.close();
@@ -1439,7 +1598,7 @@ async function openFavDialog(gid, token, btn) {
     } catch (e) { toast('操作失败：' + e.message); }
   };
   const form = h('form', { class: 'form', method: 'dialog' },
-    h('h2', {}, '收藏到'), ...radios,
+    h('h2', {}, '收藏到'), folder,
     h('label', { for: 'favNote' }, '备注', note),
     h('div', { class: 'row' },
       h('button', { class: 'primary', type: 'submit' }, '保存'),
@@ -1447,8 +1606,7 @@ async function openFavDialog(gid, token, btn) {
       h('button', { type: 'button', onclick: close }, '关闭')));
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const sel = form.querySelector('input[name="favcat"]:checked');
-    submit(sel ? sel.value : '0');
+    submit(folder.value);
   });
   dlg.append(form);
   dlg.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
@@ -1570,8 +1728,8 @@ async function viewReader(gid, token, params, opts = {}) {
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
   const isLocalRoute = Boolean(opts.isLocalRoute);
-  let localJobId = isLocalRoute ? gid : (params.get('local') || '');
-  let activeDownloadJobId = !isLocalRoute ? (params.get('dl') || '') : '';
+  let localJobId = isLocalRoute ? gid : (sharedGallery ? '' : params.get('local') || '');
+  let activeDownloadJobId = !sharedGallery && !isLocalRoute ? (params.get('dl') || '') : '';
   const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
   const matchingGallery = Boolean(galleryLayer && (isLocalRoute
     ? galleryLayer.site === 'local' && galleryLayer.gid === gid
@@ -1587,7 +1745,8 @@ async function viewReader(gid, token, params, opts = {}) {
   };
   syncOverlayBodyState();
   scrollEl.replaceChildren(loading());
-  const backHash = matchingGallery ? galleryLayer.hash : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}`);
+  const sourceParam = overlaySite() ? '?source=' + site : '';
+  const backHash = matchingGallery ? galleryLayer.hash : sharedGallery ? `#/g/${gid}/${sharedGallery.token}` : (isLocalRoute ? `#/local/${encodeURIComponent(gid)}` : `#/g/${gid}/${token}${sourceParam}`);
   const backBtn = backIcon(backHash, '返回画廊', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (readerLayer?.openedFromGallery && history.length > 1) {
@@ -1598,7 +1757,10 @@ async function viewReader(gid, token, params, opts = {}) {
 
   let info, preferences;
   try {
-    if (isLocalRoute) {
+    if (sharedGallery) {
+      info = await fetchDetailPage(gid, token, 0);
+      preferences = { preload: 5, resolution: 0 };
+    } else if (isLocalRoute) {
       [info, preferences] = await Promise.all([
         api(`/downloads/local/${encodeURIComponent(localJobId)}/detail`, { withSite: false }),
         api('/reader-settings', { withSite: false }),
@@ -1624,7 +1786,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const chapterToken = isLocalRoute
     ? (localChapterParam || info.chapters?.[0]?.id || info.token || '')
     : (site === 'jm' ? info.activeChapter || token : token);
-  const cacheTitle = !isLocalRoute ? String(info.title || '').trim() : '';
+  const cacheTitle = !sharedGallery && !isLocalRoute ? String(info.title || '').trim() : '';
   const cacheChapter = (!isLocalRoute && site === 'jm')
     ? (() => {
       const list = Array.isArray(info.chapters) ? info.chapters : [];
@@ -1685,7 +1847,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const start = clampPage(params.get('page'));
   const saveProgress = (page) => {
     if (!isLocalRoute) {
-      saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+      if (!sharedGallery) saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
       if (matchingGallery) {
         galleryLayer?.updateProgress?.(chapterToken, page);
       }
@@ -1795,6 +1957,15 @@ async function viewReader(gid, token, params, opts = {}) {
           ? '?' + new URLSearchParams({ chapter: chapterToken })
           : '';
         srcUrl = `/api/downloads/local/${encodeURIComponent(jobRef)}/${n}${localQs}`;
+      } else if (sharedGallery) {
+        const query = new URLSearchParams({
+          p: Math.floor((n - 1) / Math.max(1, info.thumbs.length)),
+          chapter: site === 'jm' ? chapterToken : '',
+          page: n,
+        });
+        data = await api(sharedGallery.prefix + '/page?' + query, { withSite: false });
+        if (version !== readerVersion) return;
+        srcUrl = data.src;
       } else if (fromCache) {
         srcUrl = '/api/cache/page?' + new URLSearchParams({
           title: cacheTitle,
@@ -2603,18 +2774,19 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     h('h1', { class: 'sr-only' }, '管理'),
     accountPanel,
     h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络与站点'), setForm),
-    remoteAccessPanel(),
+    myTags.element,
+    dictionary,
+    readerSettingsPanel(),
+    historySettingsPanel(),
     downloadSettingsPanel(),
+    cacheSettingsPanel(),
     appearanceSettingsPanel(),
     languageSettingsPanel(),
     desktopWindowPanel(settings),
-    readerSettingsPanel(),
-    cacheSettingsPanel(),
-    historySettingsPanel(),
-    dictionary,
-    myTags.element,
-    sessionsPanel(),
+    remoteAccessPanel(),
+    sslSettingsPanel(),
     userManagementPanel(),
+    sessionsPanel(),
     accountPasswordPanel(true));
   const collapsible = enhanceAdminCollapsibleCards(adminContent);
   $main.replaceChildren(adminContent);
@@ -2624,6 +2796,9 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   } else if (section === 'tags') {
     collapsible.expandById('myTagsSettings');
     document.getElementById('myTagsSettings')?.scrollIntoView();
+  } else if (section === 'ssl') {
+    collapsible.expandById('sslSettings');
+    document.getElementById('sslSettings')?.scrollIntoView();
   }
   renderStatus();
   renderNhStatus();
@@ -2681,14 +2856,15 @@ async function viewRandom(opts = {}) {
       history.back();
     }
   });
-  targetLayer.contentEl.replaceChildren(back, loading());
+  targetLayer.bar.replaceChildren(back);
+  targetLayer.contentEl.replaceChildren(loading());
   try {
     const data = await api('/random');
     if (version !== galleryVersion || galleryLayer !== targetLayer) return;
     location.replace(`#/g/${data.gid}/${data.token}`);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
-      targetLayer.contentEl.replaceChildren(back, errorBox(e, () => viewRandom({ noEnterAnim: true })));
+      targetLayer.contentEl.replaceChildren(errorBox(e, () => viewRandom({ noEnterAnim: true })));
     }
   }
 }
@@ -2817,6 +2993,10 @@ async function route(opts = {}) {
 
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
+  if (parts[0] === 'paste') {
+    const entries = pasteEntries(destHash);
+    return entries ? viewPaste(entries) : go('/list?type=home');
+  }
   if (parts[0] === 'history') return viewHistory();
   if (parts[0] === 'downloads') return viewDownloads();
   if (parts[0] === 'tags') return viewAdmin(routeVersion, 'tags', opts);
@@ -2867,6 +3047,7 @@ const { close: closeSearchSuggestions, refresh: refreshSearchSuggestions } = att
     getSite: () => currentSite(),
     beforeHistoryFetch: () => pendingSearchSave,
     onHistorySelect: (query) => {
+      if (pasteEntries(query)) return openPaste(query);
       searchTokens.set(query);
       searchDirty = true;
       window.syncEhSearchUi?.();
@@ -3193,6 +3374,10 @@ function showVersionWarning(lastVersion) {
 }
 
 (async function init() {
+  watchWebRevision();
+  if (/^\/[0-9a-f]{32}$/.test(location.pathname)) {
+    return viewSharedGallery(location.pathname.slice(1));
+  }
   try {
     const session = await api('/session', { withSite: false });
     if (session.versionWarning) {
