@@ -157,7 +157,19 @@ function shareManagement() {
   return details;
 }
 
-function sslSettingsPanel() {
+function certificateField(label, input) {
+  const name = h('span', {}, '未选择文件');
+  input.addEventListener('change', () => {
+    const file = input.files[0];
+    name.toggleAttribute('data-no-i18n', Boolean(file));
+    name.textContent = file?.name || '未选择文件';
+  });
+  input.setAttribute('aria-label', label);
+  return h('label', {}, label, h('span', { class: 'certificate-picker' },
+    input, h('span', {}, '请选择文件'), name));
+}
+
+function sslSettingsPanel(onSave) {
   const enabled = h('input', { type: 'checkbox' });
   const nginx = h('input', { type: 'checkbox' });
   const redirect = h('input', { type: 'checkbox' });
@@ -184,9 +196,9 @@ function sslSettingsPanel() {
     h('label', { class: 'checkbox-label' }, nginx, '通过同机 Nginx 反向代理'),
     nginxSettings,
     filesHelp,
-    h('label', {}, '站点证书（PEM）', certificate),
-    h('label', {}, '私钥（PEM）', key),
-    h('label', {}, '中间证书链（可选）', chain),
+    certificateField('站点证书（PEM）', certificate),
+    certificateField('私钥（PEM）', key),
+    certificateField('中间证书链（可选）', chain),
     h('div', { class: 'row' }, apply));
   const form = h('form', { class: 'form' }, fieldset, status);
   const shares = h('div', { hidden: true });
@@ -239,9 +251,10 @@ function sslSettingsPanel() {
       ? '已保存证书和私钥。留空可继续使用现有证书。'
       : '启用时上传站点证书和私钥，可附加一个中间证书链文件。';
     status.textContent = settings.error || (settings.canManage ? '' : '请在服务所在电脑的本机页面修改 SSL 设置。');
+    panel.dataset.ready = 'true';
     fieldset.disabled = !settings.canManage;
     shares.hidden = !settings.running;
-    if (settings.running) shares.replaceChildren(shareManagement());
+    if (!onSave && settings.running) shares.replaceChildren(shareManagement());
     sync();
   }).catch((error) => { status.textContent = error.message; });
   form.addEventListener('submit', async (event) => {
@@ -261,12 +274,14 @@ function sslSettingsPanel() {
         body.files = { certificate: certText, key: keyText, chain: chainText };
       }
       await api('/admin/ssl', { method: 'POST', body, withSite: false });
+      if (onSave) return await onSave();
       const target = new URL(location.href);
       target.hash = '/admin?section=ssl';
       history.replaceState(history.state, '', target);
       location.reload();
     } catch (error) {
       status.textContent = error.message;
+      if (onSave) status.scrollIntoView({ block: 'nearest' });
       apply.disabled = false;
     }
   });

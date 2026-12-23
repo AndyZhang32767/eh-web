@@ -346,3 +346,56 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     assert_eq!(desktop.get("/api/session", &admin).await["admin"], true);
     desktop.stop().await;
 }
+
+#[tokio::test]
+async fn setup_progress_survives_restart_and_completion() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), false).await;
+    let admin = session_cookie(
+        server
+            .post(
+                "/api/session/setup",
+                "",
+                json!({"password":"654321","language":"en"}),
+            )
+            .await,
+    );
+    let prefs = server.get("/api/preferences", &admin).await;
+    assert_eq!(prefs["language"], "en");
+    assert_eq!(prefs["setupStep"], "remote");
+    let path = "/api/admin/settings";
+    assert_eq!(
+        server
+            .post(path, &admin, json!({"setupStep":"invalid"}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    server
+        .post(path, &admin, json!({"setupStep":"users"}))
+        .await
+        .error_for_status()
+        .unwrap();
+    server.stop().await;
+
+    let server = Server::start(temp.path(), false).await;
+    let admin = session_cookie(
+        server
+            .post("/api/session/login", "", json!({"password":"654321"}))
+            .await,
+    );
+    assert_eq!(
+        server.get("/api/preferences", &admin).await["setupStep"],
+        "users"
+    );
+    server
+        .post(path, &admin, json!({"setupStep":"done"}))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        server.get("/api/preferences", &admin).await["setupStep"],
+        "done"
+    );
+    server.stop().await;
+}

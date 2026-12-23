@@ -54,7 +54,17 @@
 }
 .user-management-heading { justify-content: space-between; }
 .user-management-heading h2 { margin: 0; }
-.user-list .history-item { align-items: center; }
+.history-list.user-list { display: grid; gap: 12px; }
+.user-list .history-item {
+  height: auto;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-md);
+  background: var(--surface-container-high);
+}
+.user-list .user-actions { margin-inline-start: auto; }
 .user-remark { overflow-wrap: anywhere; }
 
 .cache-usage-box {
@@ -1001,6 +1011,12 @@ body.has-overlay {
 .share-link-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
 .share-link-row small { display: block; overflow-wrap: anywhere; }
 dialog textarea[readonly] { width: 100%; }
+.certificate-picker { position: relative; display: flex; align-items: center; gap: 12px; min-width: 0; }
+.certificate-picker > input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.certificate-picker > span:first-of-type { flex: none; padding: 10px 16px; border-radius: 24px; background: var(--selected); color: var(--accent); }
+.certificate-picker > span:last-child { overflow-wrap: anywhere; }
+.certificate-picker:focus-within { outline: 2px solid var(--focus); border-radius: 24px; }
+.certificate-picker:has(:disabled) { opacity: .55; }
 .ssl-form-fields { min-inline-size: 0; border: 0; padding: 0; margin: 0; }
 .ssl-nginx-config { white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -2707,6 +2723,9 @@ dialog.m3-dialog {
  * Full 8-state design: unpopulated/populated x enabled/focused/hovered/disabled,
  * floating notched label via transparent <fieldset>/<legend> cutout.
  * ============================================================================ */
+.download-location { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.download-directory { flex: 1 1 160px; overflow-wrap: anywhere; font-size: 14px; color: var(--muted); }
+.download-directory:empty { display: none; }
 .admin-content .form,
 #downloadSettings .form {
   gap: 16px;
@@ -2858,6 +2877,9 @@ dialog.m3-dialog {
   opacity: 0.38;
   pointer-events: none;
 }
+
+/* Edge and WebView2 add a native reveal button on the first keystroke. */
+:is(.m3-otf.has-trailing, .m3-password-wrap) input::-ms-reveal { display: none; }
 
 .m3-otf .password-visibility {
   right: 6px;

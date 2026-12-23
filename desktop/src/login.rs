@@ -22,13 +22,14 @@ impl LoginWindow {
         events: &EventLoopWindowTarget<T>,
         parent: &Window,
         proxy: &str,
+        title: &str,
     ) -> Result<Self, Box<dyn Error>> {
         let browser_args = proxy_args(proxy)?;
         let profile = tempfile::Builder::new().prefix("eh-web-login-").tempdir()?;
         let mut context = WebContext::new(Some(profile.path().into()));
         let window = WindowBuilder::new()
             .with_owner_window(parent.hwnd())
-            .with_title("E-Hentai Web 登录")
+            .with_title(title)
             .with_inner_size(LogicalSize::new(800.0, 680.0))
             .with_min_inner_size(LogicalSize::new(420.0, 360.0))
             .with_visible(false)

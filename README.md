@@ -19,8 +19,7 @@
 EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
 
 1. **下载并启动。** 从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest)，在 Windows 上双击运行。
-2. **设置访问密码。** 首次启动时按提示设置 6 位数字管理员密码。按需在「管理 → 站点账号」登录 EH 账号或配置 NH API Key。只在电脑上用的话，到这里就可以了。
-3. **用手机访问（可选）。** 让手机和电脑连接同一个可信 Wi-Fi。在电脑端打开「管理 → 远程访问」，勾选「允许其他设备访问」，选择「HTTP（局域网）」后点「应用访问设置」。在手机浏览器打开下方显示的电脑局域网地址，输入访问密码。
+2. 根据启动引导完成设置
 
 > HTTP 远程访问仅用于可信局域网。对外访问请使用下面的 SSL 设置。
 

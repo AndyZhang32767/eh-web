@@ -78,17 +78,23 @@ function downloadButton(gid, token, title, onStarted) {
 
 function downloadSettingsPanel(onSave) {
   const message = h('p', { role: 'status', class: 'muted' }, '正在读取设置…');
-  const input = h('input', { name: 'directory', spellcheck: 'false', placeholder: '例如 D:\\EH Downloads' });
+  const nativePicker = typeof window.ipc?.postMessage === 'function';
+  const input = nativePicker
+    ? h('output', { class: 'download-directory', 'data-no-i18n': 'true' })
+    : h('input', { name: 'directory', spellcheck: 'false', placeholder: '例如 D:\\EH Downloads' });
   const enabled = h('input', { type: 'checkbox' });
   const ascending = h('input', { type: 'checkbox' });
   const concurrency = h('input', { type: 'number', min: 1, max: 50, step: 1, inputmode: 'numeric', required: true });
   const resolution = resolutionSelect();
   const submit = h('button', { type: 'submit', class: 'primary' }, '保存下载设置');
-  const choose = h('button', { type: 'button', hidden: !window.ipc?.postMessage, onclick: () => window.ipc.postMessage('pick-download-directory') }, '选择文件夹');
+  const locationField = nativePicker
+    ? h('div', { class: 'download-location' },
+        h('button', { type: 'button', onclick: () => window.ipc.postMessage('pick-download-directory') }, '选择文件夹'), input)
+    : h('label', {}, '下载位置', input);
   const form = h('form', { class: 'form', hidden: true },
-    h('label', { class: 'checkbox-label' }, enabled, '启用下载'), h('label', {}, '下载位置', input),
+    h('label', { class: 'checkbox-label' }, enabled, '启用下载'), locationField,
     h('label', {}, '并发下载数量（1–50 张）', concurrency), h('label', {}, '下载图片解析度', resolution),
-    h('label', { class: 'checkbox-label' }, ascending, '以升序下载'), h('div', { class: 'row' }, choose, submit));
+    h('label', { class: 'checkbox-label' }, ascending, '以升序下载'), submit);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     submit.disabled = true;
@@ -97,13 +103,16 @@ function downloadSettingsPanel(onSave) {
         directory: input.value.trim(), enabled: enabled.checked, concurrency: Number(concurrency.value),
         resolution: Number(resolution.value), ascending: ascending.checked,
       }, withSite: false });
-      input.value = result.directory;
+      input.value = result.directory || '';
       message.textContent = '下载设置已保存。';
-      onSave?.();
-    } catch (e) { message.textContent = e.message; }
-    finally { submit.disabled = false; }
+      await onSave?.();
+    } catch (e) {
+      message.textContent = e.message;
+      if (onSave) message.scrollIntoView({ block: 'nearest' });
+    } finally { submit.disabled = false; }
   });
   api('/admin/downloads', { withSite: false }).then((data) => {
+    form.closest('section').dataset.ready = 'true';
     form.hidden = !data.canManage;
     input.value = data.directory || '';
     enabled.checked = data.enabled;
@@ -117,8 +126,10 @@ function downloadSettingsPanel(onSave) {
 
 // Called by the desktop folder picker on the currently open settings page.
 function setDownloadDirectory(directory) {
-  const field = document.querySelector('#downloadSettings input[name="directory"]');
-  if (field) { field.value = directory; field.focus(); }
+  const picker = document.querySelector('#downloadSettings .download-location');
+  if (!picker) return;
+  picker.querySelector('output').value = directory;
+  picker.querySelector('button').focus();
 }
 
 function viewDownloads() {

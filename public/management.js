@@ -397,7 +397,7 @@ function userManagementPanel() {
     try {
       const users = await api('/admin/users', { withSite: false });
       list.replaceChildren(...users.map(user => h('li', { class: 'history-item' },
-        h('strong', { class: 'user-remark' }, user.remark),
+        h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
         h('div', { class: 'user-actions' },
           h('button', { type: 'button', onclick: () => showEditor(user) }, '更改密码'),
           h('button', { type: 'button', onclick: () => remove(user, false) }, '删除记录'),
@@ -415,7 +415,7 @@ function userManagementPanel() {
       minlength: 6, maxlength: 128, autocomplete: 'new-password' });
     const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
     const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog', 'aria-label': title });
+    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
     const close = () => {
       if (!dialog.open) return;
       dialog.close();
@@ -424,7 +424,7 @@ function userManagementPanel() {
     };
     const form = h('form', { class: 'form' },
       h('h2', {}, title),
-      user ? h('p', { class: 'm3-dialog-body' }, user.remark) : h('label', { for: 'accountRemark' }, '备注名', remark),
+      user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '备注名', remark),
       h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
       error,
       h('div', { class: 'm3-dialog-actions' },

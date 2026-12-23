@@ -176,7 +176,7 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
   let data = null;
   try { data = await res.json(); } catch { /* non-JSON */ }
   if (res.status === 401 && data?.error === 'Unauthorized') {
-    if (!appAuthed) throw new Error('浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。');
+    if (!appAuthed && !appAdmin) throw new Error('浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。');
     showGate();
     throw new Error('需要登录');
   }
@@ -291,14 +291,14 @@ async function showGate() {
     return;
   }
   if (version !== routeVersion) return;
-  const setup = s.setup;
+  if (s.setup) return showSetup();
   const pw = h('input', { type: 'password', id: 'gatePw', required: true,
-    ...(setup || s.desktopOnly ? passcodeAttributes : {}),
-    autocomplete: setup ? 'new-password' : 'current-password' });
+    ...(s.desktopOnly ? passcodeAttributes : {}),
+    autocomplete: 'current-password' });
   const err = h('p', { class: 'error', role: 'alert' });
-  const submit = h('button', { class: 'primary', type: 'submit' }, setup ? '保存并进入' : '进入');
+  const submit = h('button', { class: 'primary', type: 'submit' }, '进入');
   const form = h('form', { class: 'form' },
-    h('label', { for: 'gatePw' }, setup ? '设置管理员密码（6 位数字）' : '密码', pw),
+    h('label', { for: 'gatePw' }, '密码', pw),
     err,
     submit);
   form.addEventListener('submit', async (ev) => {
@@ -306,17 +306,16 @@ async function showGate() {
     err.textContent = '';
     submit.disabled = true;
     try {
-      const session = await api(setup ? '/session/setup' : '/session/login', {
+      const session = await api('/session/login', {
         method: 'POST', body: { password: pw.value }, withSite: false,
       });
       await openApp(session);
-      if (setup && location.hash !== '#/admin') go('/admin'); else route();
+      route();
     } catch (e) { err.textContent = e.message; }
     finally { submit.disabled = false; }
   });
   $main.replaceChildren(h('div', { class: 'panel gate' },
-    h('h2', {}, setup ? '首次使用' : 'EH Web'),
-    setup ? h('p', { class: 'muted' }, '此密码保护本应用（包括你绑定的 EH 账号），请妥善保管。') : null,
+    h('h2', {}, 'EH Web'),
     form));
   pw.focus();
 }
@@ -2241,13 +2240,15 @@ async function saveAccountCookies(body) {
 
 if (desktopWebLogin) {
   window.completeEhWebLogin = async (cookies) => {
-    if (!appAuthed) return;
+    const wizard = document.querySelector('.setup-shell[data-step=eh]');
+    if (!appAuthed && !wizard) return;
     toast('正在保存 Web 登录会话…');
     try {
       const result = await saveAccountCookies(cookies);
       siteStatus = null;
       toast(result.ex?.ok ? 'Web 登录成功，已获取 ExHentai 权限。'
         : 'Web 登录成功。' + (result.ex?.reason ? ' ExHentai：' + result.ex.reason : ''));
+      if (wizard) return wizard.dispatchEvent(new Event('eh:connected'));
       if (['/admin', '/tags'].includes(parseHash().path)) viewAdmin();
     } catch (error) {
       toast('Web 登录保存失败：' + error.message);
@@ -2809,12 +2810,21 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
 let serverDefaultSite = 'eh';
 
-async function openApp(session) {
+async function openApp(session, beforeEnter) {
+  const version = routeVersion;
   const settings = await api('/preferences', { withSite: false });
+  if (version !== routeVersion) return;
   appAdmin = session.admin === true;
   serverDefaultSite = settings.defaultSite;
   appearance.setPreference(settings.theme, true);
   if (settings.language) i18n.setLanguage(settings.language, true);
+  if (appAdmin && settings.setupStep && settings.setupStep !== 'done') {
+    return showSetup(settings.setupStep, await api('/admin/settings', { withSite: false }));
+  }
+  if (beforeEnter) {
+    await beforeEnter();
+    if (version !== routeVersion) return;
+  }
   appAuthed = true;
   document.querySelector('[data-nav="downloads"]').hidden = !appAdmin;
   document.querySelector('[data-nav="admin"]').textContent = appAdmin ? '管理' : '账号';
