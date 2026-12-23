@@ -1001,6 +1001,12 @@ body.has-overlay {
 .share-link-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
 .share-link-row small { display: block; overflow-wrap: anywhere; }
 dialog textarea[readonly] { width: 100%; }
+.certificate-picker { position: relative; display: flex; align-items: center; gap: 12px; min-width: 0; }
+.certificate-picker > input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.certificate-picker > span:first-of-type { flex: none; padding: 10px 16px; border-radius: 24px; background: var(--selected); color: var(--accent); }
+.certificate-picker > span:last-child { overflow-wrap: anywhere; }
+.certificate-picker:focus-within { outline: 2px solid var(--focus); border-radius: 24px; }
+.certificate-picker:has(:disabled) { opacity: .55; }
 .ssl-form-fields { min-inline-size: 0; border: 0; padding: 0; margin: 0; }
 .ssl-nginx-config { white-space: pre-wrap; overflow-wrap: anywhere; }
 

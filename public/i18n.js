@@ -11,6 +11,79 @@ const i18n = (() => {
 
   const DICT = {
     'zh-TW': {
+      '显示 API Key': '顯示 API 金鑰',
+      '隐藏 API Key': '隱藏 API 金鑰',
+      '新密码': '新密碼',
+      '密码已更改': '密碼已變更',
+      '删除': '刪除',
+      '账号已删除': '帳號已刪除',
+      '记录已删除': '紀錄已刪除',
+      '应用访问设置': '套用存取設定',
+      '设置 EH_TLS_CERT 和 EH_TLS_KEY 后可启用 HTTPS。': '設定 EH_TLS_CERT 和 EH_TLS_KEY 後即可啟用 HTTPS。',
+      '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。': '連上相同 Wi‑Fi 的手機可開啟下方網址。若要從網際網路存取，請設定 HTTPS、系統防火牆及路由器連接埠轉送。',
+      '访问设置已保存': '存取設定已儲存',
+      '将同机 Nginx 的 HTTPS 反代指向下方地址，并用实际客户端 IP 覆盖 X-Real-IP。': '將同一部電腦上 Nginx 的 HTTPS 反向代理指向下方網址，並以用戶端的實際 IP 覆寫 X-Real-IP。',
+      '请在服务所在电脑的本机页面修改 SSL 设置。': '請在執行服務的電腦上修改 SSL 設定。',
+      '证书和私钥文件合计最多 384 KiB。': '憑證和私鑰檔案合計不可超過 384 KiB。',
+      '例如 D:\\EH Downloads': '例如 D:\\EH Downloads',
+      '浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。': '瀏覽器未傳回登入工作階段，請允許此網站使用 Cookie 後再試一次。',
+      '需要登录': '需要登入',
+      '正在保存 Web 登录会话…': '正在儲存網頁登入工作階段…',
+      'Web 登录成功，已获取 ExHentai 权限。': '網頁登入成功，已取得 ExHentai 權限。',
+      'Web 登录成功。': '網頁登入成功。',
+      '无权限': '沒有權限',
+      '请填写此字段。': '請填寫此欄位。',
+      '请输入有效的网址。': '請輸入有效的網址。',
+      '请输入有效的整数。': '請輸入有效的整數。',
+      '请选择文件': '請選擇檔案',
+      '未选择文件': '未選擇檔案',
+      '请输入 6 位数字作为管理员密码': '請輸入 6 位數字作為管理員密碼',
+      '请输入 6–128 个字符的密码': '請輸入 6–128 個字元的密碼',
+      '此密码已被使用，请换一个密码': '此密碼已有人使用，請改用其他密碼',
+      '请输入 1–80 个字符的备注名': '請輸入 1–80 個字元的備註名稱',
+      '账号密码已更新，请重试': '帳號密碼已更新，請重試',
+      '找不到普通用户': '找不到一般使用者',
+      '无法读取用户记录': '無法讀取使用者紀錄',
+      '密码错误': '密碼錯誤',
+      '请输入 HTTPS 外部访问地址，例如 https://gallery.example.com:8443': '請輸入 HTTPS 外部存取網址，例如 https://gallery.example.com:8443',
+      'SSL 设置无效': 'SSL 設定無效',
+      '请输入 1–65535 之间且与本机管理端口不同的端口': '請輸入 1–65535 之間且不同於本機管理連接埠的連接埠',
+      '请先设置访问密码': '請先設定存取密碼',
+      '无法加载 PEM 证书和私钥，请检查证书顺序、格式以及私钥是否匹配': '無法載入 PEM 憑證和私鑰，請檢查憑證順序、格式及私鑰是否相符',
+      '请上传 PEM 站点证书和私钥，可附加中间证书链，合计最多 384 KiB': '請上傳 PEM 網站憑證和私鑰，可附加中繼憑證鏈，合計最多 384 KiB',
+      '请先上传站点证书和私钥': '請先上傳網站憑證和私鑰',
+      '切换 Nginx 模式时，请使用不同的 HTTPS 监听端口': '切換 Nginx 模式時，請使用不同的 HTTPS 監聽連接埠',
+      '请启用 SSL 后应用证书': '請先啟用 SSL 再套用憑證',
+      '自动跳转需要将远程访问协议设为 HTTP': '自動重新導向需要將遠端存取協定設為 HTTP',
+      '请先关闭远程访问，再在同一端口切换 HTTP / HTTPS': '請先關閉遠端存取，再於同一連接埠切換 HTTP / HTTPS',
+      '无法读取 HTTPS 证书或私钥，请检查 EH_TLS_CERT 和 EH_TLS_KEY': '無法讀取 HTTPS 憑證或私鑰，請檢查 EH_TLS_CERT 和 EH_TLS_KEY',
+      '请在服务所在电脑的本机页面修改 SSL 设置': '請在執行服務的電腦上修改 SSL 設定',
+      '请在服务所在电脑的本机页面修改远程访问设置': '請在執行服務的電腦上修改遠端存取設定',
+      '主题设置无效': '佈景主題設定無效',
+      '语言设置无效': '語言設定無效',
+      '关闭窗口动作设置无效': '關閉視窗動作設定無效',
+      '请在服务所在电脑设置下载位置': '請在執行服務的電腦上設定下載位置',
+      '请选择已存在的绝对路径': '請選擇已存在的絕對路徑',
+      '下载目录不存在或无法写入': '下載資料夾不存在或無法寫入',
+      '下载设置无效': '下載設定無效',
+      '请输入有效的 Nhentai API Key': '請輸入有效的 nHentai API 金鑰',
+      '未能读取 Nhentai 用户名': '無法讀取 nHentai 使用者名稱',
+      'Nhentai 账号凭证无效或已过期，请在管理页重新登录': 'nHentai 帳號憑證無效或已過期，請在管理頁面重新登入',
+      'nhentai 返回了 Cloudflare 验证页面，请更换代理节点后重试': 'nHentai 要求 Cloudflare 驗證，請切換代理節點後重試',
+      'nhentai 请求过于频繁，请稍后再试（未登录时每分钟最多搜索 10 次）': 'nHentai 請求過於頻繁，請稍後再試（未登入時每分鐘最多搜尋 10 次）',
+      '请输入 18comic 账号和密码': '請輸入 18comic 帳號和密碼',
+      '18comic 登录未返回有效会话（AVS），请检查账号密码、代理或切换 API 线路': '18comic 登入未傳回有效工作階段（AVS），請檢查帳號密碼、代理或切換 API 線路',
+      '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试': '18comic 要求 Cloudflare 驗證，請更換代理或在管理頁面切換 API 線路後重試',
+      '18comic 登录状态已过期，请在管理页重新登录': '18comic 登入狀態已過期，請在管理頁面重新登入',
+      'The E-Hentai forum login is behind a Cloudflare challenge. Use Cookie 登录 or switch proxy nodes.': 'E-Hentai 論壇需要 Cloudflare 驗證，請使用 Cookie 登入或切換代理節點。',
+      'Login requires a captcha. Use Cookie 登录.': '登入需要驗證碼，請使用 Cookie 登入。',
+      'Login failed': '登入失敗',
+      'Username and password required': '請輸入使用者名稱和密碼',
+      'No ExHentai access for this account (igneous not issued)': '此帳號沒有 ExHentai 權限（未核發 igneous）',
+      'not logged in': '尚未登入',
+      'Failed to fetch': '無法連線至伺服器',
+      'Already set up': '已完成初始設定',
+      'Password changed, retry': '密碼已變更，請重試',
       '欢迎': '歡迎',
       '欢迎使用 EH Web': '歡迎使用 EH Web',
       '选择界面语言，稍后也可以在管理中更改。': '選擇介面語言，稍後也可以在管理中變更。',
@@ -305,6 +378,79 @@ const i18n = (() => {
       '全部展开': '全部展開',
     },
     en: {
+      '显示 API Key': 'Show API key',
+      '隐藏 API Key': 'Hide API key',
+      '新密码': 'New password',
+      '密码已更改': 'Password changed',
+      '删除': 'Delete',
+      '账号已删除': 'Account deleted',
+      '记录已删除': 'History deleted',
+      '应用访问设置': 'Apply access settings',
+      '设置 EH_TLS_CERT 和 EH_TLS_KEY 后可启用 HTTPS。': 'Set EH_TLS_CERT and EH_TLS_KEY to enable HTTPS.',
+      '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。': 'Phones on the same Wi‑Fi can open the addresses below. For public access, configure HTTPS, the firewall and port forwarding.',
+      '访问设置已保存': 'Access settings saved',
+      '将同机 Nginx 的 HTTPS 反代指向下方地址，并用实际客户端 IP 覆盖 X-Real-IP。': 'Point the local Nginx HTTPS reverse proxy to the address below and set X-Real-IP to the actual client IP.',
+      '请在服务所在电脑的本机页面修改 SSL 设置。': 'Change SSL settings on the host computer.',
+      '证书和私钥文件合计最多 384 KiB。': 'Certificate and private key files must total 384 KiB or less.',
+      '例如 D:\\EH Downloads': 'Example: D:\\EH Downloads',
+      '浏览器未返回登录会话，请允许此站点使用 Cookie 后重试。': 'Allow cookies for this site and try signing in again.',
+      '需要登录': 'Sign-in required',
+      '正在保存 Web 登录会话…': 'Saving web sign-in…',
+      'Web 登录成功，已获取 ExHentai 权限。': 'Signed in with ExHentai access.',
+      'Web 登录成功。': 'Web sign-in successful.',
+      '无权限': 'Access denied',
+      '请填写此字段。': 'Fill in this field.',
+      '请输入有效的网址。': 'Enter a valid URL.',
+      '请输入有效的整数。': 'Enter a valid whole number.',
+      '请选择文件': 'Choose file',
+      '未选择文件': 'No file selected',
+      '请输入 6 位数字作为管理员密码': 'Enter a six-digit admin passcode.',
+      '请输入 6–128 个字符的密码': 'Enter a password with 6–128 characters.',
+      '此密码已被使用，请换一个密码': 'This password is already in use. Choose another.',
+      '请输入 1–80 个字符的备注名': 'Enter a display name with 1–80 characters.',
+      '账号密码已更新，请重试': 'The password has changed. Try again.',
+      '找不到普通用户': 'User not found',
+      '无法读取用户记录': 'Could not read user records.',
+      '密码错误': 'Incorrect password',
+      '请输入 HTTPS 外部访问地址，例如 https://gallery.example.com:8443': 'Enter an external HTTPS URL, such as https://gallery.example.com:8443',
+      'SSL 设置无效': 'Invalid SSL settings',
+      '请输入 1–65535 之间且与本机管理端口不同的端口': 'Choose a port from 1 to 65535 other than the local management port.',
+      '请先设置访问密码': 'Set an access passcode first.',
+      '无法加载 PEM 证书和私钥，请检查证书顺序、格式以及私钥是否匹配': 'Could not load the PEM files. Check the certificate order and format and make sure the private key matches.',
+      '请上传 PEM 站点证书和私钥，可附加中间证书链，合计最多 384 KiB': 'Upload a PEM certificate and private key, optionally with an intermediate chain. The total limit is 384 KiB.',
+      '请先上传站点证书和私钥': 'Upload the site certificate and private key first.',
+      '切换 Nginx 模式时，请使用不同的 HTTPS 监听端口': 'Use a different HTTPS port when switching Nginx modes.',
+      '请启用 SSL 后应用证书': 'Enable SSL before applying certificates.',
+      '自动跳转需要将远程访问协议设为 HTTP': 'Set the remote access protocol to HTTP for automatic redirects.',
+      '请先关闭远程访问，再在同一端口切换 HTTP / HTTPS': 'Turn off remote access before switching HTTP and HTTPS on the same port.',
+      '无法读取 HTTPS 证书或私钥，请检查 EH_TLS_CERT 和 EH_TLS_KEY': 'Cannot read the HTTPS certificate or private key. Check EH_TLS_CERT and EH_TLS_KEY.',
+      '请在服务所在电脑的本机页面修改 SSL 设置': 'Change SSL settings on the host computer.',
+      '请在服务所在电脑的本机页面修改远程访问设置': 'Change remote access settings on the host computer.',
+      '主题设置无效': 'Invalid theme',
+      '语言设置无效': 'Invalid language',
+      '关闭窗口动作设置无效': 'Invalid window close action',
+      '请在服务所在电脑设置下载位置': 'Choose a download folder on the host computer.',
+      '请选择已存在的绝对路径': 'Enter the full path to an existing folder.',
+      '下载目录不存在或无法写入': 'The download folder is missing or not writable.',
+      '下载设置无效': 'Invalid download settings',
+      '请输入有效的 Nhentai API Key': 'Enter a valid nHentai API key.',
+      '未能读取 Nhentai 用户名': 'Could not read the nHentai username.',
+      'Nhentai 账号凭证无效或已过期，请在管理页重新登录': 'The nHentai credentials are invalid or expired. Sign in again in Admin.',
+      'nhentai 返回了 Cloudflare 验证页面，请更换代理节点后重试': 'nHentai requires Cloudflare verification. Try a different proxy.',
+      'nhentai 请求过于频繁，请稍后再试（未登录时每分钟最多搜索 10 次）': 'Too many nHentai requests. Try again later. Signed-out users can search 10 times per minute.',
+      '请输入 18comic 账号和密码': 'Enter your 18comic username and password.',
+      '18comic 登录未返回有效会话（AVS），请检查账号密码、代理或切换 API 线路': '18comic did not return a valid session (AVS). Check your credentials and proxy or switch API servers.',
+      '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试': '18comic requires Cloudflare verification. Change proxies or switch API servers in Admin.',
+      '18comic 登录状态已过期，请在管理页重新登录': 'Your 18comic session expired. Sign in again in Admin.',
+      'The E-Hentai forum login is behind a Cloudflare challenge. Use Cookie 登录 or switch proxy nodes.': 'The E-Hentai forum requires Cloudflare verification. Sign in with cookies or change proxies.',
+      'Login requires a captcha. Use Cookie 登录.': 'A CAPTCHA is required. Sign in with cookies.',
+      'Login failed': 'Login failed',
+      'Username and password required': 'Username and password required',
+      'No ExHentai access for this account (igneous not issued)': 'This account has no ExHentai access (igneous not issued).',
+      'not logged in': 'Not signed in',
+      'Failed to fetch': 'Could not reach the server.',
+      'Already set up': 'Already set up',
+      'Password changed, retry': 'Password changed, retry',
       '欢迎': 'Welcome',
       '欢迎使用 EH Web': 'Welcome to EH Web',
       '选择界面语言，稍后也可以在管理中更改。': 'Choose your language. You can change it later in Admin.',
@@ -602,6 +748,24 @@ const i18n = (() => {
 
   const PATTERNS = {
     'zh-TW': [
+      [/^正在监听端口 (\d+)$/, '正在監聽連接埠 $1'],
+      [/^端口 (\d+) 已被占用$/, '連接埠 $1 已被占用'],
+      [/^系统拒绝监听端口 (\d+)$/, '系統拒絕監聽連接埠 $1'],
+      [/^端口 (\d+) 正在自动跳转到 HTTPS，可在 SSL设置 中关闭跳转。$/, '連接埠 $1 自動重新導向至 HTTPS，可在 SSL 設定中關閉。'],
+      [/^启用后自动监听远程访问的 HTTP 端口 (\d+)，跳转至外部访问地址。请在地址中填写实际对外的 HTTPS 端口。$/, '啟用後會監聽遠端存取的 HTTP 連接埠 $1，並重新導向至外部存取網址。請在網址中填入實際對外的 HTTPS 連接埠。'],
+      [/^删除「(.+)」的账号、历史和收藏？当前登录会话也会退出。$/, '刪除「$1」的帳號、歷史紀錄和收藏？所有登入工作階段也會結束。'],
+      [/^清除「(.+)」的阅读历史和搜索历史？$/, '清除「$1」的閱讀和搜尋紀錄？'],
+      [/^请输入 (\d+)–(\d+) 之间的整数。$/, '請輸入 $1–$2 之間的整數。'],
+      [/^18comic API 线路（(.+)）返回了非 JSON 响应，请更换代理或切换 API 线路$/, '18comic API 線路（$1）未傳回 JSON，請更換代理或切換 API 線路'],
+      [/^18comic API 线路（(.+)）响应缺少状态码$/, '18comic API 線路（$1）回應缺少狀態碼'],
+      [/^18comic 接口返回错误码 (.+)$/, '18comic API 傳回錯誤碼 $1'],
+      [/^18comic API 线路 HTTP (.+)$/, '18comic API 線路 HTTP $1'],
+      [/^18comic 域名无效：(.+)$/, '18comic 網域無效：$1'],
+      [/^主题保存失败：(.*)$/, (_, detail) => '佈景主題儲存失敗：' + translateText(detail, 'zh-TW')],
+      [/^保存失败：(.*)$/, (_, detail) => '儲存失敗：' + translateText(detail, 'zh-TW')],
+      [/^Web 登录保存失败：(.*)$/, (_, detail) => '網頁登入儲存失敗：' + translateText(detail, 'zh-TW')],
+      [/^Web 登录成功。 ExHentai：(.*)$/, (_, detail) => '網頁登入成功。 ExHentai：' + translateText(detail, 'zh-TW')],
+      [/^ExHentai：(.*)$/, (_, detail) => 'ExHentai：' + translateText(detail, 'zh-TW')],
       [/^(\d+)个粘贴链接$/, '$1 個貼上連結'],
       [/^继续 (\d+)页$/, '繼續 $1 頁'],
       [/^评论 \((\d+)\)$/, '評論 ($1)'],
@@ -612,7 +776,7 @@ const i18n = (() => {
       [/^(\d+) 像素宽$/, '$1 像素寬'],
       [/^版本 (v[\d.]+)$/, '版本 $1'],
       [/^标签：(.*)$/, '標籤：$1'],
-      [/^出错了：(.*)$/, '發生錯誤：$1'],
+      [/^出错了：(.*)$/, (_, detail) => '發生錯誤：' + translateText(detail, 'zh-TW')],
       [/^下载任务：(.*)$/, (_, s) => `下載任務：${translateText(s, 'zh-TW')}`],
       [/^已重新开始下载（覆盖原文件）：(.*)$/, (_, s) => `已重新開始下載（覆蓋原檔案）：${translateText(s, 'zh-TW')}`],
       [/^已加载 ([\d,]+) 个标签(.*)$/, '已載入 $1 個標籤$2'],
@@ -620,6 +784,24 @@ const i18n = (() => {
         '該資料庫曾透過 $1 版本的 Eh web 開啟，強制繼續可能會導致功能缺失或資料庫錯誤，建議您下載最新版本'],
     ],
     en: [
+      [/^正在监听端口 (\d+)$/, 'Listening on port $1'],
+      [/^端口 (\d+) 已被占用$/, 'Port $1 is in use.'],
+      [/^系统拒绝监听端口 (\d+)$/, 'Permission denied for port $1.'],
+      [/^端口 (\d+) 正在自动跳转到 HTTPS，可在 SSL设置 中关闭跳转。$/, 'Port $1 redirects to HTTPS. You can disable this in SSL settings.'],
+      [/^启用后自动监听远程访问的 HTTP 端口 (\d+)，跳转至外部访问地址。请在地址中填写实际对外的 HTTPS 端口。$/, 'Requests to HTTP port $1 will redirect to the external URL. Include the public HTTPS port in that URL.'],
+      [/^删除「(.+)」的账号、历史和收藏？当前登录会话也会退出。$/, 'Delete the account, history and favorites for “$1”? This will also sign the user out.'],
+      [/^清除「(.+)」的阅读历史和搜索历史？$/, 'Clear reading and search history for “$1”?'],
+      [/^请输入 (\d+)–(\d+) 之间的整数。$/, 'Enter a whole number from $1 to $2.'],
+      [/^18comic API 线路（(.+)）返回了非 JSON 响应，请更换代理或切换 API 线路$/, 'The 18comic API server ($1) did not return JSON. Change proxies or switch API servers.'],
+      [/^18comic API 线路（(.+)）响应缺少状态码$/, 'The 18comic API server ($1) returned no status code.'],
+      [/^18comic 接口返回错误码 (.+)$/, '18comic API error $1'],
+      [/^18comic API 线路 HTTP (.+)$/, '18comic API HTTP $1'],
+      [/^18comic 域名无效：(.+)$/, 'Invalid 18comic domain: $1'],
+      [/^主题保存失败：(.*)$/, (_, detail) => 'Could not save theme: ' + translateText(detail, 'en')],
+      [/^保存失败：(.*)$/, (_, detail) => 'Save failed: ' + translateText(detail, 'en')],
+      [/^Web 登录保存失败：(.*)$/, (_, detail) => 'Could not save web sign-in: ' + translateText(detail, 'en')],
+      [/^Web 登录成功。 ExHentai：(.*)$/, (_, detail) => 'Signed in. ExHentai: ' + translateText(detail, 'en')],
+      [/^ExHentai：(.*)$/, (_, detail) => 'ExHentai: ' + translateText(detail, 'en')],
       [/^(\d+)个粘贴链接$/, (_, count) => count + (count === '1' ? ' pasted link' : ' pasted links')],
       [/^继续 (\d+)页$/, 'Continue p.$1'],
       [/^评论 \((\d+)\)$/, 'Comments ($1)'],
@@ -630,7 +812,7 @@ const i18n = (() => {
       [/^(\d+) 像素宽$/, '$1 px wide'],
       [/^版本 (v[\d.]+)$/, 'Version $1'],
       [/^标签：(.*)$/, 'Tag: $1'],
-      [/^出错了：(.*)$/, 'Error: $1'],
+      [/^出错了：(.*)$/, (_, detail) => 'Error: ' + translateText(detail, 'en')],
       [/^下载任务：(.*)$/, (_, s) => `Download: ${translateText(s, 'en')}`],
       [/^已重新开始下载（覆盖原文件）：(.*)$/, (_, s) => `Redownloading (overwrite): ${translateText(s, 'en')}`],
       [/^已加载 ([\d,]+) 个标签(.*)$/, 'Loaded $1 tags$2'],
@@ -682,6 +864,18 @@ const i18n = (() => {
     return Boolean(el.matches?.(SKIP_SELECTOR) || el.closest?.(SKIP_SELECTOR));
   }
 
+  function translateAttribute(el, attr) {
+    if (!el.hasAttribute(attr) || shouldSkipElement(el)) return;
+    let map = attrOriginals.get(el);
+    if (!map) { map = {}; attrOriginals.set(el, map); }
+    const value = el.getAttribute(attr);
+    const previous = map[attr];
+    const source = previous && previous.rendered === value ? previous.source : value;
+    const rendered = translateText(source);
+    map[attr] = { source, rendered };
+    if (value !== rendered) el.setAttribute(attr, rendered);
+  }
+
   function translateNode(node) {
     if (!node) return;
     if (node.nodeType === 3) {
@@ -696,15 +890,7 @@ const i18n = (() => {
     if (node.nodeType !== 1) return;
     const el = node;
     if (el.matches?.('script, style, [data-no-i18n]')) return;
-    let map = attrOriginals.get(el);
-    for (const attr of ATTRS) {
-      if (!el.hasAttribute(attr)) continue;
-      if (!map) { map = {}; attrOriginals.set(el, map); }
-      const orig = Object.prototype.hasOwnProperty.call(map, attr) ? map[attr] : el.getAttribute(attr);
-      const next = translateText(orig, current);
-      if (next !== orig) map[attr] = orig;
-      if (el.getAttribute(attr) !== next) el.setAttribute(attr, next);
-    }
+    for (const attr of ATTRS) translateAttribute(el, attr);
     if (shouldSkipElement(el)) return;
     for (const child of el.childNodes) translateNode(child);
   }
@@ -745,7 +931,9 @@ const i18n = (() => {
     translating = true;
     try {
       for (const m of mutations) {
-        if (m.type === 'characterData') {
+        if (m.type === 'attributes') {
+          translateAttribute(m.target, m.attributeName);
+        } else if (m.type === 'characterData') {
           // A translation also queues a characterData mutation. Keep its source for later switches.
           const source = textOriginals.get(m.target);
           if (source && m.target.nodeValue === translateText(source, current)) continue;
@@ -763,7 +951,7 @@ const i18n = (() => {
   function startObserver() {
     if (!document.body) return;
     translateTree(document.body);
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: ATTRS });
   }
 
   root.lang = current;

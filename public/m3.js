@@ -625,7 +625,9 @@ function enhancePasswordInput(input) {
     try { if (start !== null) input.setSelectionRange(start, end, direction); } catch { /* ignore */ }
     input.scrollLeft = scroll;
 
-    const label = visible ? '隐藏密码' : '显示密码';
+    const label = input.hasAttribute('data-api-key')
+      ? (visible ? '隐藏 API Key' : '显示 API Key')
+      : (visible ? '隐藏密码' : '显示密码');
     toggle.title = label;
     toggle.setAttribute('aria-label', label);
     toggle.setAttribute('aria-pressed', String(visible));

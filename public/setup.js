@@ -1,5 +1,24 @@
 'use strict';
 
+// Browser validation normally follows the operating system language.
+function setupValidation(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !input.closest('.setup-shell, .user-editor')) return;
+  input.setCustomValidity('');
+  if (event.type !== 'invalid') return;
+  const state = input.validity;
+  let message;
+  if (state.badInput || state.stepMismatch) message = '请输入有效的整数。';
+  else if (state.valueMissing) message = '请填写此字段。';
+  else if (state.typeMismatch) message = '请输入有效的网址。';
+  else if (state.patternMismatch) message = '请输入 6 位数字';
+  else if (state.tooShort) message = '请输入 6–128 个字符的密码';
+  else if (state.rangeOverflow || state.rangeUnderflow) message = '请输入 ' + input.min + '–' + input.max + ' 之间的整数。';
+  if (message) input.setCustomValidity(i18n.t(message));
+}
+document.addEventListener('invalid', setupValidation, true);
+document.addEventListener('input', setupValidation, true);
+
 function showSetup(step = 'welcome', settings = {}) {
   const steps = [
     ['welcome', '欢迎', '欢迎使用 EH Web', '选择界面语言，稍后也可以在管理中更改。'],
@@ -29,10 +48,13 @@ function showSetup(step = 'welcome', settings = {}) {
   const progress = h('ol', {}, groups.map((label, i) =>
     h('li', { 'aria-current': i === current ? 'step' : null },
       h('span', { 'aria-hidden': 'true' }, i < current ? '✓' : String(i + 1)), label)));
+  const fill = h('span', { style: { transform: 'scaleX(' + (index + 1) / steps.length + ')' } });
+  const meter = h('div', { class: 'setup-meter', role: 'progressbar', 'aria-label': '设置进度',
+    'aria-valuemax': steps.length, 'aria-valuenow': index + 1 }, fill);
   const shell = h('div', { class: 'setup-shell', 'data-step': step },
     h('aside', {}, h('div', { class: 'setup-brand' }, h('img', { src: 'app.png', alt: '', width: 36, height: 36 }), 'EH Web'), progress),
     h('section', { class: 'setup-page' },
-      h('header', {}, h('progress', { max: steps.length, value: index + 1, 'aria-label': '设置进度' }),
+      h('header', {}, meter,
         h('span', {}, (index + 1) + ' / ' + steps.length)),
       heading, hint && h('p', { class: 'setup-hint' }, hint), content, error, actions));
 
@@ -121,7 +143,7 @@ function showSetup(step = 'welcome', settings = {}) {
       optional = true;
       const nh = step === 'nh';
       const username = !nh && field('用户名', { autocomplete: 'username' });
-      const secret = field(nh ? 'API Key' : '密码', { type: 'password', autocomplete: nh ? 'off' : 'current-password' });
+      const secret = field(nh ? 'API Key' : '密码', { type: 'password', autocomplete: nh ? 'off' : 'current-password', 'data-api-key': nh });
       if (step === 'eh' && desktopWebLogin) {
         content.append(action('Web 登录', () => window.ipc.postMessage('open-web-login:' + settings.proxy)));
         shell.addEventListener('eh:connected', () => run(advance));
@@ -148,6 +170,29 @@ function showSetup(step = 'welcome', settings = {}) {
   } else {
     actions.append(action(primary, proceed, 'primary'));
   }
+  const from = $main.querySelector('.setup-shell')?.dataset.step;
+  const oldIndex = steps.findIndex(([id]) => id === from);
+  if (oldIndex >= 0) shell.classList.add('setup-continuing');
   $main.replaceChildren(shell);
-  heading.focus();
+  heading.focus({ preventScroll: true });
+  if (oldIndex < 0 || oldIndex === index || !window.AppMotion?.full()) return;
+
+  const { play, profiles } = window.AppMotion;
+  const offset = index > oldIndex ? 20 : -20;
+  for (const node of [heading, shell.querySelector('.setup-hint'), content]) {
+    if (!node) continue;
+    play(node, [
+      { opacity: 0, transform: 'translateX(' + offset + 'px)' },
+      { opacity: 1, transform: 'translateX(0)' },
+    ], { ...profiles.effects, duration: 260 });
+  }
+  play(fill, [
+    { transform: 'scaleX(' + (oldIndex + 1) / steps.length + ')' },
+    { transform: fill.style.transform },
+  ], { ...profiles.effects, duration: 320 });
+  if (steps[oldIndex][1] !== group) {
+    play(progress.querySelector('[aria-current] span'), [
+      { transform: 'scale(.8)' }, { transform: 'scale(1)' },
+    ], profiles['spatial-fast']);
+  }
 }

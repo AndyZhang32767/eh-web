@@ -37,7 +37,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let data =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("找不到 Windows 本地应用数据目录。")?)
             .join("EH Web");
-    let mut server = Some(Server::start(&data)?);
+    let server = Server::start(&data)?;
+    let control = server.control();
+    let mut server = Some(server);
     let events = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let event_proxy = events.create_proxy();
     let menu_proxy = event_proxy.clone();
@@ -141,6 +143,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
         .ok()
     });
+    let localized = move |cn: &'static str, tw: &'static str, en: &'static str| {
+        match control.language().as_str() {
+            "en" => en,
+            "zh-TW" => tw,
+            _ => cn,
+        }
+    };
     let mut resources = Some((view, context, menu, window));
     let interval = Duration::from_secs(1);
     let mut next_check = Instant::now() + interval;
@@ -214,13 +223,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 .evaluate_script(&format!("window.completeEhWebLogin?.({cookies})"))
                                 .is_err()
                         {
-                            show_error("未能将登录结果传回主窗口，请重试。");
+                            show_error(localized(
+                                "未能将登录结果传回主窗口，请重试。",
+                                "無法將登入結果傳回主視窗，請重試。",
+                                "Could not send the sign-in result to the main window. Try again.",
+                            ));
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
                         drop(login.take());
-                        show_error(&format!("无法读取登录会话。\n{error}"));
+                        let message = localized(
+                            "无法读取登录会话。",
+                            "無法讀取登入工作階段。",
+                            "Could not read the sign-in session.",
+                        );
+                        show_error(&format!("{message}\n{error}"));
                     }
                 }
             }
@@ -233,7 +251,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 AppEvent::Menu(event) => event,
                 AppEvent::PickDownloadDirectory => {
                     if let Some(directory) = rfd::FileDialog::new()
-                        .set_title("选择下载位置")
+                        .set_title(localized("选择下载位置", "選擇下載位置", "Choose download folder"))
                         .set_parent(window)
                         .pick_folder()
                         && let Ok(value) = serde_json::to_string(&directory.to_string_lossy())
@@ -248,13 +266,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         popup.window.set_minimized(false);
                         popup.window.set_focus();
                     } else {
-                        match LoginWindow::open(target, window, &proxy) {
+                        let title = localized(
+                            "E-Hentai Web 登录",
+                            "E-Hentai 網頁登入",
+                            "E-Hentai web sign-in",
+                        );
+                        match LoginWindow::open(target, window, &proxy, title) {
                             Ok(popup) => {
                                 login = Some(popup);
                                 next_login_check = Instant::now() + Duration::from_millis(600);
                                 *flow = ControlFlow::WaitUntil(next_check.min(next_login_check));
                             }
-                            Err(error) => show_error(&format!("无法打开 Web 登录窗口。\n{error}")),
+                            Err(error) => {
+                                let message = localized(
+                                    "无法打开 Web 登录窗口。",
+                                    "無法開啟網頁登入視窗。",
+                                    "Could not open the web sign-in window.",
+                                );
+                                show_error(&format!("{message}\n{error}"));
+                            }
                         }
                     }
                     return;
