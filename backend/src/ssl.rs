@@ -137,6 +137,27 @@ fn certificate_paths(app: &App, id: &Value) -> Option<(PathBuf, PathBuf)> {
     Some((dir.join("certificate.pem"), dir.join("key.pem")))
 }
 
+fn resolve_origin(
+    raw: &str,
+    port: u16,
+    nginx: bool,
+    previous_port: Option<u16>,
+    previous_nginx: bool,
+) -> Result<String> {
+    let resolved = origin(raw, if nginx { 443 } else { port })?;
+    if !nginx
+        && !previous_nginx
+        && let Some(prev_port) = previous_port
+        && prev_port != port
+        && let Ok(url) = Url::parse(&resolved)
+        && url.port_or_known_default() == Some(prev_port)
+        && let Some(host) = url.host()
+    {
+        return Ok(format!("https://{host}:{port}"));
+    }
+    Ok(resolved)
+}
+
 #[test]
 fn external_port_defaults_to_listener_and_respects_explicit_ports() {
     assert_eq!(
@@ -148,6 +169,18 @@ fn external_port_defaults_to_listener_and_respects_explicit_ports() {
         "https://example.org:443"
     );
     assert!(origin("https://example.org:0", 8443).is_err());
+    assert_eq!(
+        resolve_origin("https://example.org:8443", 9443, false, Some(8443), false).unwrap(),
+        "https://example.org:9443"
+    );
+    assert_eq!(
+        resolve_origin("https://example.org:443", 9443, false, Some(8443), false).unwrap(),
+        "https://example.org:443"
+    );
+    assert_eq!(
+        resolve_origin("https://example.org:8443", 9443, true, Some(8443), true).unwrap(),
+        "https://example.org:8443"
+    );
 }
 
 fn store_pem(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
@@ -205,8 +238,10 @@ pub(super) async fn apply(app: &App, input: &Value, persist: bool) -> Result<()>
         .ok_or_else(|| error(400, "请输入 1–65535 之间且与本机管理端口不同的端口"))?;
     let raw_origin = string(&input["origin"]);
     let redirect = enabled && input.get("redirect").unwrap_or(&previous["redirect"]) == true;
+    let previous_port = previous["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let previous_nginx = previous["nginx"] == true;
     let origin = if enabled || !raw_origin.trim().is_empty() {
-        origin(raw_origin, if nginx { 443 } else { port })?
+        resolve_origin(raw_origin, port, nginx, previous_port, previous_nginx)?
     } else {
         String::new()
     };

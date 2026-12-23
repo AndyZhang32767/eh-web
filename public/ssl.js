@@ -163,6 +163,7 @@ function sslSettingsPanel() {
   const redirect = h('input', { type: 'checkbox' });
   const redirectHelp = h('p', { class: 'muted' });
   let httpPort;
+  let lastPort;
   const origin = h('input', { type: 'url', placeholder: 'https://gallery.example.com:443', autocomplete: 'off' });
   const port = h('input', { type: 'number', min: 1, max: 65535, step: 1, required: true });
   const certificate = h('input', { type: 'file', accept: '.pem,.crt,.cer' });
@@ -206,7 +207,26 @@ function sslSettingsPanel() {
     sync();
   });
   nginx.addEventListener('change', sync);
-  port.addEventListener('input', sync);
+  port.addEventListener('input', () => {
+    const nextPort = Number(port.value);
+    if (Number.isInteger(nextPort) && nextPort >= 1 && nextPort <= 65535) {
+      if (!nginx.checked && origin.value.trim()) {
+        try {
+          const raw = origin.value.trim().replace(/\/+$/, '');
+          const parsed = new URL(raw);
+          if (parsed.protocol === 'https:' && parsed.hostname) {
+            const explicitMatch = raw.match(/:(\d+)$/);
+            const currentPort = explicitMatch ? Number(explicitMatch[1]) : null;
+            if (currentPort === null || currentPort === lastPort) {
+              origin.value = `https://${parsed.hostname}:${nextPort}`;
+            }
+          }
+        } catch { /* Ignore incomplete URL while user is typing. */ }
+      }
+      lastPort = nextPort;
+    }
+    sync();
+  });
   api('/admin/ssl', { withSite: false }).then((settings) => {
     enabled.checked = settings.enabled;
     nginx.checked = settings.nginx;
@@ -214,6 +234,7 @@ function sslSettingsPanel() {
     httpPort = settings.httpPort;
     origin.value = settings.origin;
     port.value = settings.port;
+    lastPort = Number(settings.port);
     filesHelp.textContent = settings.hasCertificate
       ? '已保存证书和私钥。留空可继续使用现有证书。'
       : '启用时上传站点证书和私钥，可附加一个中间证书链文件。';
