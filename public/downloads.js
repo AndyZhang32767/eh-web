@@ -99,11 +99,14 @@ function downloadSettingsPanel(onSave) {
       }, withSite: false });
       input.value = result.directory;
       message.textContent = '下载设置已保存。';
-      onSave?.();
-    } catch (e) { message.textContent = e.message; }
-    finally { submit.disabled = false; }
+      await onSave?.();
+    } catch (e) {
+      message.textContent = e.message;
+      if (onSave) message.scrollIntoView({ block: 'nearest' });
+    } finally { submit.disabled = false; }
   });
   api('/admin/downloads', { withSite: false }).then((data) => {
+    form.closest('section').dataset.ready = 'true';
     form.hidden = !data.canManage;
     input.value = data.directory || '';
     enabled.checked = data.enabled;

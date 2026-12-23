@@ -551,6 +551,12 @@ pub(super) async fn route(
             } else {
                 cfg["passwordHash"] = json!(hash);
             }
+            if setup {
+                cfg["setupStep"] = json!("remote");
+                if valid_language(string(&body["language"])) {
+                    cfg["language"] = body["language"].clone();
+                }
+            }
             revoke_user_sessions(cfg, user.as_deref());
         }
         store(

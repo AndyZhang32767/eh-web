@@ -663,7 +663,11 @@ async fn handle(
     }
     let data = match (method, segments.as_slice()) {
         (&Method::GET, ["preferences"]) => {
-            json!({"theme":saved_theme(&cfg),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)})
+            let mut prefs = json!({"theme":saved_theme(&cfg),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)});
+            if user.is_none() && cfg["setupStep"].is_string() {
+                prefs["setupStep"] = cfg["setupStep"].clone();
+            }
+            prefs
         }
         (&Method::GET, ["admin", "users"]) => users::list(&cfg),
         (&Method::POST, ["admin", "users"]) => users::create(app, &body).await?,
@@ -673,6 +677,16 @@ async fn handle(
         (&Method::GET, ["admin", "settings"]) => settings(app),
         (&Method::POST, ["admin", "settings"]) => {
             let mut patch = json!({});
+            if let Some(step) = body.get("setupStep") {
+                if !matches!(
+                    step.as_str(),
+                    Some("remote" | "ssl" | "users" | "eh" | "nh" | "jm" | "downloads"
+                        | "appearance" | "window" | "done")
+                ) {
+                    return Err(error(400, "Invalid setup step"));
+                }
+                patch["setupStep"] = step.clone();
+            }
             if let Some(theme) = body.get("theme") {
                 if !valid_theme(string(theme)) {
                     return Err(error(400, "主题设置无效"));

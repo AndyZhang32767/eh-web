@@ -157,7 +157,7 @@ function shareManagement() {
   return details;
 }
 
-function sslSettingsPanel() {
+function sslSettingsPanel(onSave) {
   const enabled = h('input', { type: 'checkbox' });
   const nginx = h('input', { type: 'checkbox' });
   const redirect = h('input', { type: 'checkbox' });
@@ -239,9 +239,10 @@ function sslSettingsPanel() {
       ? '已保存证书和私钥。留空可继续使用现有证书。'
       : '启用时上传站点证书和私钥，可附加一个中间证书链文件。';
     status.textContent = settings.error || (settings.canManage ? '' : '请在服务所在电脑的本机页面修改 SSL 设置。');
+    panel.dataset.ready = 'true';
     fieldset.disabled = !settings.canManage;
     shares.hidden = !settings.running;
-    if (settings.running) shares.replaceChildren(shareManagement());
+    if (!onSave && settings.running) shares.replaceChildren(shareManagement());
     sync();
   }).catch((error) => { status.textContent = error.message; });
   form.addEventListener('submit', async (event) => {
@@ -261,12 +262,14 @@ function sslSettingsPanel() {
         body.files = { certificate: certText, key: keyText, chain: chainText };
       }
       await api('/admin/ssl', { method: 'POST', body, withSite: false });
+      if (onSave) return await onSave();
       const target = new URL(location.href);
       target.hash = '/admin?section=ssl';
       history.replaceState(history.state, '', target);
       location.reload();
     } catch (error) {
       status.textContent = error.message;
+      if (onSave) status.scrollIntoView({ block: 'nearest' });
       apply.disabled = false;
     }
   });

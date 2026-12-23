@@ -507,7 +507,7 @@ function buildOtfOutline(labelText) {
 
 function enhanceOutlinedField(control) {
   if (!control || m3OtfRegistry.has(control) || !control.parentNode) return;
-  if (!control.closest('.admin-content, #downloadSettings')) return;
+  if (!control.closest('.admin-content, #downloadSettings, .setup-content')) return;
 
   if (control instanceof HTMLInputElement) {
     const skip = ['checkbox', 'radio', 'file', 'hidden', 'submit', 'button', 'range', 'color'];

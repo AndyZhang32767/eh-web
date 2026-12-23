@@ -914,7 +914,7 @@ function myTagsPanel(hasAccount) {
   return { element, reload: () => { if (!changing) void load(); } };
 }
 
-function remoteAccessPanel() {
+function remoteAccessPanel(onSave) {
   const enabled = h('input', { type: 'checkbox' });
   const port = h('input', { type: 'number', min: 1, max: 65535, required: true, inputmode: 'numeric' });
   const protocol = h('select', {}, h('option', { value: 'http' }, 'HTTP（局域网）'), h('option', { value: 'https' }, 'HTTPS'));
@@ -926,8 +926,9 @@ function remoteAccessPanel() {
   const form = h('form', { class: 'form', hidden: true },
     h('label', { class: 'checkbox-label' }, enabled, '允许其他设备访问'),
     h('label', {}, '访问端口', port), h('label', {}, '访问协议', protocol),
-    h('p', { class: 'muted' }, '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。'), tlsHelp, save);
+    !onSave && h('p', { class: 'muted' }, '同一 Wi‑Fi 的手机可打开下方地址。公网访问请配置 HTTPS、系统防火墙和路由器端口转发。'), tlsHelp, save);
   function render(state) {
+    form.closest('section').dataset.ready = 'true';
     form.hidden = !state.canManage;
     status.textContent = state.canManage ? state.running ? `正在监听端口 ${state.port}` : '远程访问已关闭' : '请在服务所在电脑的本机页面修改访问设置。';
     if (state.redirect && state.canManage && state.running) status.textContent = `端口 ${state.port} 正在自动跳转到 HTTPS，可在 SSL设置 中关闭跳转。`;
@@ -936,7 +937,7 @@ function remoteAccessPanel() {
     port.value = state.port;
     protocol.value = state.tls ? 'https' : 'http';
     protocol.options[1].disabled = !state.tlsAvailable && !state.tls;
-    tlsHelp.hidden = state.tlsAvailable;
+    tlsHelp.hidden = Boolean(onSave) || state.tlsAvailable;
     urls.replaceChildren(...state.urls.map((url) => h('li', {}, h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, url))));
   }
   form.addEventListener('submit', async (event) => {
@@ -946,9 +947,11 @@ function remoteAccessPanel() {
     try {
       render(await api('/admin/remote-access', { method: 'POST', body: { enabled: enabled.checked, port: Number(port.value), tls: protocol.value === 'https' }, withSite: false }));
       document.getElementById('sslSettings')?.dispatchEvent(new CustomEvent('eh:remote-port', { detail: Number(port.value) }));
-      toast('访问设置已保存');
-    } catch (e) { error.textContent = e.message; }
-    finally { save.disabled = false; }
+      if (onSave) await onSave(); else toast('访问设置已保存');
+    } catch (e) {
+      error.textContent = e.message;
+      if (onSave) error.scrollIntoView({ block: 'nearest' });
+    } finally { save.disabled = false; }
   });
   api('/admin/remote-access', { withSite: false }).then(render, (e) => { status.textContent = e.message; });
   return h('section', { class: 'panel', id: 'remoteAccessSettings' }, h('h2', {}, '远程访问'), status, form, error, urls);
