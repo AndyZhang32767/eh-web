@@ -7,6 +7,8 @@ mod server;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod tray_menu;
+#[cfg(windows)]
 mod webview;
 #[cfg(windows)]
 mod window;

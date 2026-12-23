@@ -10,7 +10,7 @@ pub const APP_URL: &str = "http://127.0.0.1:32178/";
 
 pub struct Server {
     shutdown: Option<oneshot::Sender<()>>,
-    thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
     control: DesktopControl,
 }
 
@@ -57,7 +57,7 @@ impl Server {
         };
         Ok(Self {
             shutdown: Some(shutdown),
-            thread,
+            thread: Some(thread),
             control,
         })
     }
@@ -75,7 +75,16 @@ impl Server {
     }
 
     pub fn exited(&mut self) -> bool {
-        self.thread.is_finished()
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

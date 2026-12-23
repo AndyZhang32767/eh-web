@@ -947,32 +947,33 @@ function galleryTabs(comments, loadThumbs, showThumbs = false) {
   ];
   let selected = 0;
   let loaded = false;
+  let mounted = false;
   const tabs = ['评论', '缩略图'].map((label, index) => h('button', {
     id: index ? 'gallery-thumbs-tab' : 'gallery-comments-tab',
     type: 'button', role: 'tab', 'aria-controls': panels[index].id,
     onclick: () => select(index),
   }, label));
   const tablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '画廊内容' }, tabs);
-  const region = h('div', { class: 'gallery-panels' }, panels);
+  const tabbar = h('div', { class: 'tab-strip-bar' }, tablist);
+  const region = h('div', { class: 'gallery-panels tab-surface' }, panels);
   function select(index) {
+    const changed = mounted && selected !== index;
     selected = index;
     tabs.forEach((tab, i) => {
       tab.setAttribute('aria-selected', String(i === index));
       tab.tabIndex = i === index ? 0 : -1;
       panels[i].hidden = i !== index;
     });
+    if (changed) {
+      window.fadeThroughTabPanel?.(panels[index]);
+      window.animateConnectedButtonGroup?.(tablist, tabs[index]);
+    }
     if (index === 1 && !loaded) {
       loaded = true;
       loadThumbs(panels[1]);
     }
   }
-  tablist.addEventListener('keydown', (event) => {
-    const index = { ArrowLeft: 1 - selected, ArrowRight: 1 - selected, Home: 0, End: 1 }[event.key];
-    if (index === undefined) return;
-    event.preventDefault();
-    select(index);
-    tabs[index].focus();
-  });
+  window.wireTablist?.(tablist, tabs, select);
   let start;
   region.addEventListener('touchstart', (event) => {
     start = event.touches.length === 1 ? event.touches[0] : null;
@@ -989,7 +990,8 @@ function galleryTabs(comments, loadThumbs, showThumbs = false) {
     }
   }, { passive: true });
   select(showThumbs ? 1 : 0);
-  return h('section', { class: 'gallery-tabs' }, tablist, region);
+  mounted = true;
+  return h('section', { class: 'gallery-tabs tab-group' }, tabbar, region);
 }
 
 function galleryComments(comments, endpoint) {
@@ -2269,9 +2271,21 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
   // --- account status (EH, NH & JM unified card)
   let siteTab = currentSite() === 'jm' ? 'jm' : currentSite() === 'nh' ? 'nh' : 'eh';
-  const tabSiteEh = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'eh'), id: 'tab-site-eh' }, 'E-Hentai / ExHentai');
-  const tabSiteNh = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'nh'), id: 'tab-site-nh' }, 'Nhentai');
-  const tabSiteJm = h('button', { type: 'button', role: 'tab', 'aria-selected': String(siteTab === 'jm'), id: 'tab-site-jm' }, '18comic (JM)');
+  const tabSiteEh = h('button', {
+    type: 'button', role: 'tab', id: 'tab-site-eh',
+    'aria-selected': String(siteTab === 'eh'), 'aria-controls': 'panel-site-eh',
+    tabindex: siteTab === 'eh' ? 0 : -1,
+  }, 'E-Hentai / ExHentai');
+  const tabSiteNh = h('button', {
+    type: 'button', role: 'tab', id: 'tab-site-nh',
+    'aria-selected': String(siteTab === 'nh'), 'aria-controls': 'panel-site-nh',
+    tabindex: siteTab === 'nh' ? 0 : -1,
+  }, 'Nhentai');
+  const tabSiteJm = h('button', {
+    type: 'button', role: 'tab', id: 'tab-site-jm',
+    'aria-selected': String(siteTab === 'jm'), 'aria-controls': 'panel-site-jm',
+    tabindex: siteTab === 'jm' ? 0 : -1,
+  }, '18comic (JM)');
 
   const statusBox = h('div', {});
   const renderStatus = (st = siteStatus) => {
@@ -2324,8 +2338,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     } }, '退出 EH 账号'));
 
   // --- login tabs
-  const tabPw = h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', id: 'tab-pw' }, '账号密码登录');
-  const tabCk = h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', id: 'tab-ck' }, 'Cookie 登录');
+  const tabPw = h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', 'aria-controls': 'panel-pw', tabindex: 0, id: 'tab-pw' }, '账号密码登录');
+  const tabCk = h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', 'aria-controls': 'panel-ck', tabindex: -1, id: 'tab-ck' }, 'Cookie 登录');
   const loginMsg = h('p', { role: 'status' });
   const webLogin = desktopWebLogin && h('button', { type: 'button', onclick: async (event) => {
     const button = event.currentTarget;
@@ -2342,7 +2356,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
   const user = h('input', { id: 'ehUser', autocomplete: 'username', required: true });
   const pass = h('input', { id: 'ehPass', type: 'password', autocomplete: 'current-password', required: true });
-  const pwForm = h('form', { class: 'form', role: 'tabpanel', 'aria-labelledby': 'tab-pw' },
+  const pwForm = h('form', { class: 'form', id: 'panel-pw', role: 'tabpanel', 'aria-labelledby': 'tab-pw', tabindex: 0 },
     h('label', { for: 'ehUser' }, 'E-Hentai 用户名', user),
     h('label', { for: 'ehPass' }, '密码', pass),
     h('p', { class: 'muted' }, desktopWebLogin
@@ -2367,7 +2381,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     ck[k] = h('input', { id: 'ck_' + k, autocomplete: 'off', spellcheck: 'false', required: k === 'ipb_member_id' || k === 'ipb_pass_hash' });
     return h('label', { for: 'ck_' + k }, k + (k === 'igneous' ? '（可选，留空自动获取）' : k === 'sk' ? '（可选）' : ''), ck[k]);
   });
-  const ckForm = h('form', { class: 'form', role: 'tabpanel', 'aria-labelledby': 'tab-ck', hidden: true },
+  const ckForm = h('form', { class: 'form', id: 'panel-ck', role: 'tabpanel', 'aria-labelledby': 'tab-ck', tabindex: 0, hidden: true },
     h('p', { class: 'muted' }, '在浏览器登录 e-hentai.org 后，从开发者工具 → Application → Cookies 中复制以下值。'),
     ...ckFields,
     h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存 Cookie')));
@@ -2385,12 +2399,18 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     } catch (e) { loginMsg.textContent = '保存失败：' + e.message; loginMsg.className = 'error'; }
   });
   const selectTab = (pw) => {
+    const changed = tabPw.getAttribute('aria-selected') !== String(pw);
     tabPw.setAttribute('aria-selected', String(pw));
     tabCk.setAttribute('aria-selected', String(!pw));
+    tabPw.tabIndex = pw ? 0 : -1;
+    tabCk.tabIndex = pw ? -1 : 0;
     pwForm.hidden = !pw;
     ckForm.hidden = pw;
-    const activeTab = pw ? tabPw : tabCk;
-    window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
+    if (changed) {
+      window.fadeThroughTabPanel?.(pw ? pwForm : ckForm);
+      const activeTab = pw ? tabPw : tabCk;
+      window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
+    }
   };
   tabPw.addEventListener('click', () => selectTab(true));
   tabCk.addEventListener('click', () => selectTab(false));
@@ -2706,19 +2726,22 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     }
   });
 
-  const ehPane = h('div', { role: 'tabpanel', 'aria-labelledby': 'tab-site-eh', hidden: siteTab !== 'eh' },
+  const loginTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, tabPw, tabCk);
+  window.wireTablist?.(loginTablist, [tabPw, tabCk], (i) => selectTab(i === 0));
+
+  const ehPane = h('div', { id: 'panel-site-eh', role: 'tabpanel', 'aria-labelledby': 'tab-site-eh', tabindex: 0, hidden: siteTab !== 'eh' },
     statusBox, accountActions,
     h('hr', { class: 'panel-divider' }),
     h('h3', { class: 'panel-subhead' }, '登录 E-Hentai / ExHentai'),
-    h('div', { class: 'row login-controls' },
-      h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, tabPw, tabCk), webLogin),
-    pwForm, ckForm, loginMsg);
-  const nhPane = h('div', { role: 'tabpanel', 'aria-labelledby': 'tab-site-nh', hidden: siteTab !== 'nh' },
+    h('div', { class: 'tab-group login-tab-group' },
+      h('div', { class: 'tab-strip-bar login-controls' }, loginTablist, webLogin),
+      h('div', { class: 'tab-surface login-tab-surface' }, pwForm, ckForm, loginMsg)));
+  const nhPane = h('div', { id: 'panel-site-nh', role: 'tabpanel', 'aria-labelledby': 'tab-site-nh', tabindex: 0, hidden: siteTab !== 'nh' },
     nhStatusBox, nhActions,
     h('hr', { class: 'panel-divider' }),
     h('h3', { class: 'panel-subhead' }, '登录 Nhentai'),
     nhForm, nhLoginMsg);
-  const jmPane = h('div', { role: 'tabpanel', 'aria-labelledby': 'tab-site-jm', hidden: siteTab !== 'jm' },
+  const jmPane = h('div', { id: 'panel-site-jm', role: 'tabpanel', 'aria-labelledby': 'tab-site-jm', tabindex: 0, hidden: siteTab !== 'jm' },
     jmStatusBox, jmActions,
     h('hr', { class: 'panel-divider' }),
     h('h3', { class: 'panel-subhead' }, '登录 18comic (JM)'),
@@ -2728,25 +2751,36 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     jmDomainForm);
 
   const selectSiteTab = (target) => {
+    const changed = siteTab !== target;
     siteTab = target;
     tabSiteEh.setAttribute('aria-selected', String(target === 'eh'));
     tabSiteNh.setAttribute('aria-selected', String(target === 'nh'));
     tabSiteJm.setAttribute('aria-selected', String(target === 'jm'));
+    tabSiteEh.tabIndex = target === 'eh' ? 0 : -1;
+    tabSiteNh.tabIndex = target === 'nh' ? 0 : -1;
+    tabSiteJm.tabIndex = target === 'jm' ? 0 : -1;
     ehPane.hidden = target !== 'eh';
     nhPane.hidden = target !== 'nh';
     jmPane.hidden = target !== 'jm';
-    const activeTab = target === 'jm' ? tabSiteJm : target === 'eh' ? tabSiteEh : tabSiteNh;
-    window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
+    if (changed) {
+      const activePane = target === 'jm' ? jmPane : target === 'eh' ? ehPane : nhPane;
+      window.fadeThroughTabPanel?.(activePane);
+      const activeTab = target === 'jm' ? tabSiteJm : target === 'eh' ? tabSiteEh : tabSiteNh;
+      window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
+    }
   };
   tabSiteEh.addEventListener('click', () => selectSiteTab('eh'));
   tabSiteNh.addEventListener('click', () => selectSiteTab('nh'));
   tabSiteJm.addEventListener('click', () => selectSiteTab('jm'));
 
+  const siteTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh, tabSiteJm);
+  window.wireTablist?.(siteTablist, [tabSiteEh, tabSiteNh, tabSiteJm], (i) => selectSiteTab(['eh', 'nh', 'jm'][i]));
+
   const accountPanel = h('section', { class: 'panel', id: 'accountSettings' },
     h('h2', {}, '站点账号'),
-    h('div', { class: 'account-card-tabs' },
-      h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh, tabSiteJm)),
-    ehPane, nhPane, jmPane);
+    h('div', { class: 'tab-group account-tab-group' },
+      h('div', { class: 'account-card-tabs tab-strip-bar' }, siteTablist),
+      h('div', { class: 'tab-surface account-tab-surface' }, ehPane, nhPane, jmPane)));
 
   // --- settings
   const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });

@@ -10,8 +10,6 @@
   <img alt="English (US) · Current version" src="https://img.shields.io/badge/EN--US-9c387c.svg">
 </p>
 
-<p align="center">Run on Windows and browse galleries from phones, tablets, or PCs on the same LAN.</p>
-
 <p align="center">
   <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">Download Windows x64</a></strong><br>
 </p>
@@ -28,15 +26,6 @@ EH Web bundles the desktop app and web server into a single EXE. The Windows hos
 - The search bar supports Chinese tag suggestions and displays recognized exact tags as rounded chips. **Filters** lets you configure categories, minimum rating, and page counts. Reading history is saved to `history.json` in the server data directory and can be adjusted under **Admin → History Settings**.
 - After selecting a folder under **Admin → Download Settings** on the host computer, you can start downloads from any gallery. Each page is converted to JPEG.
 - Downloads can be disabled independently, with 1–50 concurrent downloads, configurable image width, and ascending disk write order. Reader settings allow 0–100 preload pages (0 disables preloading). **Login Sessions** lets you view or revoke individual device sessions.
-
-## Share with roommates
-
-Clone the repository first, then run the corresponding command in the project root directory.
-
-```sh
-git clone https://github.com/AndyZhang32767/eh-web.git
-cd eh-web
-```
 
 ### Windows desktop app
 

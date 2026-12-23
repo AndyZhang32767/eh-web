@@ -97,22 +97,41 @@ async fn existing_data_auth_and_admin_routes() {
     .await
     .unwrap();
     assert_eq!(invalid.status(), 400);
-    let appearance: Value = post("/api/admin/settings", json!({"theme":"oled-black"}))
+    let response = post("/api/admin/settings", json!({"theme":"oled-black"}))
+        .send()
+        .await
+        .unwrap();
+    let theme_cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(theme_cookie, format!("ehweb_theme={id}.oled-black"));
+    let appearance: Value = response.json().await.unwrap();
+    assert_eq!(appearance["theme"], "oled-black");
+    assert_eq!(appearance["defaultSite"], "eh");
+    let boot = client
+        .get(&base)
+        .header("cookie", format!("{cookie}; {theme_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(boot.headers()["cache-control"], "private, no-store");
+    let html = boot.text().await.unwrap();
+    assert!(html.contains("data-saved-theme=\"oled-black\" data-default-site=\"eh\""));
+    assert!(html.find("theme.js").unwrap() < html.find("themes.css").unwrap());
+    let saved: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+    assert_ne!(saved["theme"], "oled-black");
+    let unthemed: Value = get("/api/preferences")
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(appearance["theme"], "oled-black");
-    assert_eq!(appearance["defaultSite"], "eh");
-    let boot = get("/").send().await.unwrap();
-    assert_eq!(boot.headers()["cache-control"], "private, no-store");
-    let html = boot.text().await.unwrap();
-    assert!(html.contains("data-saved-theme=\"oled-black\" data-default-site=\"eh\""));
-    assert!(html.find("theme.js").unwrap() < html.find("themes.css").unwrap());
-    let saved: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
-    assert_eq!(saved["theme"], "oled-black");
+    assert_eq!(unthemed["theme"], "modern-dark");
     let imported: Value = post(
         "/api/admin/cookies",
         json!({

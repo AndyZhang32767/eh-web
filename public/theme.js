@@ -32,7 +32,7 @@ const appearance = (() => {
   }
 
   let preference = options.includes(root.dataset.savedTheme) ? root.dataset.savedTheme
-    : options.includes(cached('ehTheme')) ? cached('ehTheme') : fallback;
+    : fallback;
   let saved = preference;
 
   function normalizeSite(site) {
@@ -54,6 +54,10 @@ const appearance = (() => {
     const current = normalizeSite(site);
     root.dataset.site = current;
     root.dataset.theme = resolve(preference, current);
+    // Only the main desktop WebView publishes the rendered colors to its tray WebView.
+    if (window.ehDesktopWebLogin) {
+      remember('ehDesktopAppearance', JSON.stringify({ theme: root.dataset.theme, site: current }));
+    }
   }
 
   function setPreference(mode, persist = false) {
@@ -64,7 +68,6 @@ const appearance = (() => {
 
   function confirm(mode) {
     saved = mode;
-    remember('ehTheme', mode);
   }
 
   function updateSite(current, serverDefault) {
@@ -283,10 +286,8 @@ const appearance = (() => {
   window.addEventListener('resize', () => stopTransition(true));
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopTransition(true); });
 
-  // Run in the head before CSS paints. A signed-in response supplies the saved setting
-  // and the local copy preserves the theme on the login screen.
+  // Apply the server-validated cookie before CSS paints.
   apply(cached('site') || root.dataset.defaultSite || cached('ehThemeDefaultSite'));
-  if (options.includes(root.dataset.savedTheme)) remember('ehTheme', preference);
   systemDark.addEventListener('change', () => apply());
 
   return {

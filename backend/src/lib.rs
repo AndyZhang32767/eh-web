@@ -1,3 +1,4 @@
+mod assets;
 mod auth;
 mod cache;
 mod downloads;
@@ -20,10 +21,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use rust_embed::RustEmbed;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env, fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -100,10 +100,14 @@ fn now() -> u64 {
 fn response(v: Value) -> Response {
     axum::Json(v).into_response()
 }
-fn save(path: &Path, value: &Value) -> Result<()> {
+fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("data directory"))?;
-    serde_json::to_writer_pretty(file.as_file_mut(), value)
-        .map_err(|e| error(500, e.to_string()))?;
+    {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, value).map_err(|e| error(500, e.to_string()))?;
+        writer.flush()?;
+    }
     file.as_file_mut().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
@@ -151,7 +155,7 @@ fn width(w: Option<u64>) -> Option<u32> {
 }
 struct StateData {
     dir: PathBuf,
-    config: Mutex<Value>,
+    config: Mutex<Arc<Value>>,
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     client: Mutex<Option<(String, reqwest::Client)>>,
@@ -168,20 +172,24 @@ struct StateData {
     ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
     version_warning: Mutex<Option<String>>,
+    recent_errors: Mutex<VecDeque<(u64, String)>>,
+    recent_warnings: Mutex<VecDeque<(u64, String)>>,
+    started_at: u64,
     local_port: u16,
     desktop: bool,
 }
 type App = Arc<StateData>;
 impl StateData {
-    fn config(&self) -> Value {
+    // Readers share an immutable snapshot. Publish changes only after saving succeeds.
+    fn config(&self) -> Arc<Value> {
         self.config.lock().unwrap().clone()
     }
     fn update<T>(&self, f: impl FnOnce(&mut Value) -> Result<T>) -> Result<T> {
         let mut config = self.config.lock().unwrap();
-        let mut next = config.clone();
+        let mut next = (**config).clone();
         let result = f(&mut next)?;
         save(&self.dir.join("config.json"), &next)?;
-        *config = next;
+        *config = Arc::new(next);
         Ok(result)
     }
     fn patch(&self, patch: Value) -> Result<()> {
@@ -190,14 +198,33 @@ impl StateData {
             Ok(())
         })
     }
+    fn record_error(&self, message: impl Into<String>) {
+        let mut list = self.recent_errors.lock().unwrap();
+        if list.len() >= 8 {
+            list.pop_back();
+        }
+        list.push_front((now(), message.into()));
+    }
+    fn record_warning(&self, message: impl Into<String>) {
+        let mut list = self.recent_warnings.lock().unwrap();
+        if list.len() >= 8 {
+            list.pop_back();
+        }
+        list.push_front((now(), message.into()));
+    }
+    fn record_http_error(&self, err: &Error) {
+        if err.0 >= 500 {
+            self.record_error(format!("[{}] {}", err.0, err.1));
+        } else if err.0 >= 400 && !matches!(err.0, 401 | 404) {
+            self.record_warning(format!("[{}] {}", err.0, err.1));
+        }
+    }
     fn client(&self) -> Result<reqwest::Client> {
-        let proxy = self.config()["proxy"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let config = self.config();
+        let proxy = string(&config["proxy"]);
         let mut cache = self.client.lock().unwrap();
         if let Some((key, client)) = &*cache
-            && *key == proxy
+            && key == proxy
         {
             return Ok(client.clone());
         }
@@ -205,14 +232,14 @@ impl StateData {
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
             .timeout(std::time::Duration::from_secs(30));
         if !proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::all(&proxy)?);
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
         let client = builder.build()?;
-        *cache = Some((proxy, client.clone()));
+        *cache = Some((proxy.to_owned(), client.clone()));
         Ok(client)
     }
 }
-fn settings(app: &App) -> Value {
+fn settings(app: &App, theme: &str) -> Value {
     let c = app.config();
     let mask_value = |raw: &str| {
         let v: Vec<_> = raw.chars().collect();
@@ -228,7 +255,7 @@ fn settings(app: &App) -> Value {
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":saved_theme(&c),"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"username":c["username"],"cookies":{
+    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":theme,"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"username":c["username"],"cookies":{
     "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
     "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
     "jm":{
@@ -267,6 +294,23 @@ fn saved_theme(config: &Value) -> &str {
     } else {
         "modern-dark"
     }
+}
+
+// The desktop WebView keeps its appearance when closing to the tray revokes its login.
+// Browser preferences are bound to the authenticated session, including on shared devices.
+fn theme_key(desktop: bool, tls: bool, session: &str) -> String {
+    if desktop {
+        "ehweb_desktop_theme=".to_owned()
+    } else {
+        let prefix = if tls { "__Host-" } else { "" };
+        format!("{prefix}ehweb_theme={session}.")
+    }
+}
+
+fn session_theme<'a>(headers: &'a HeaderMap, key: &str, cfg: &'a Value) -> &'a str {
+    auth::cookie(headers, key)
+        .filter(|theme| valid_theme(theme))
+        .unwrap_or_else(|| saved_theme(cfg))
 }
 
 #[derive(Default)]
@@ -415,10 +459,6 @@ async fn apply_remote(app: &App, value: Value, persist: bool, ssl_patch: Option<
     Ok(())
 }
 
-#[derive(RustEmbed)]
-#[folder = "../public/"]
-struct Assets;
-
 async fn dispatch(
     State((app, remote, tls, ssl_listener)): State<(App, bool, bool, Option<(u64, bool)>)>,
     ConnectInfo(mut peer): ConnectInfo<SocketAddr>,
@@ -464,7 +504,10 @@ async fn dispatch(
             req,
         )
         .await
-        .unwrap_or_else(IntoResponse::into_response)
+        .unwrap_or_else(|e| {
+            app.record_http_error(&e);
+            e.into_response()
+        })
     };
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
@@ -530,18 +573,23 @@ async fn handle(
         }
         let name = path.trim_start_matches('/');
         let name = if name.is_empty() { "index.html" } else { name };
-        let Some(asset) = Assets::get(name) else {
+        if name == "tray.html" && !desktop_only {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let Some(asset) = assets::get(name) else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
         if name == "index.html" {
             let body = if parts.method == Method::HEAD {
                 Body::empty()
             } else {
-                let html = String::from_utf8_lossy(&asset.data);
-                match auth::current(app, &parts.headers, peer.ip(), desktop_only, tls)? {
-                    Some(_) => {
+                let html = String::from_utf8_lossy(asset.bytes());
+                let session = auth::current(app, &parts.headers, peer.ip(), desktop_only, tls)?;
+                match session {
+                    Some(session) => {
                         let config = app.config();
-                        let theme = saved_theme(&config);
+                        let key = theme_key(desktop_only, tls, &session.id);
+                        let theme = session_theme(&parts.headers, &key, &config);
                         let lang = saved_language(&config);
                         let site = match string(&config["defaultSite"]) {
                             "ex" => "ex",
@@ -555,7 +603,17 @@ async fn handle(
                             1,
                         ))
                     }
-                    None => Body::from(asset.data.into_owned()),
+                    None if desktop_only => {
+                        let config = app.config();
+                        let key = theme_key(true, tls, "");
+                        let theme = session_theme(&parts.headers, &key, &config);
+                        Body::from(html.replacen(
+                            "<html ",
+                            &format!(r#"<html data-saved-theme="{theme}" "#),
+                            1,
+                        ))
+                    }
+                    None => Body::from(asset.bytes()),
                 }
             };
             return Ok((
@@ -567,25 +625,22 @@ async fn handle(
             )
                 .into_response());
         }
-        let cache_control = if name.ends_with(".js") || name.ends_with(".css") {
+        let cache_control = if name == "tray.html" {
+            "private, no-store"
+        } else if name.ends_with(".js") || name.ends_with(".css") {
             "no-cache"
         } else {
             "public, max-age=3600"
         };
         return Ok((
             [
-                (
-                    header::CONTENT_TYPE,
-                    mime_guess::from_path(name)
-                        .first_or_octet_stream()
-                        .to_string(),
-                ),
-                (header::CACHE_CONTROL, cache_control.to_owned()),
+                (header::CONTENT_TYPE, asset.mime),
+                (header::CACHE_CONTROL, cache_control),
             ],
             if parts.method == Method::HEAD {
                 Body::empty()
             } else {
-                Body::from(asset.data.into_owned())
+                Body::from(asset.bytes())
             },
         )
             .into_response());
@@ -663,9 +718,25 @@ async fn handle(
     {
         return Err(error(403, "仅管理员可使用此功能"));
     }
+    let selected_theme = match (method, segments.as_slice()) {
+        (&Method::POST, ["preferences"]) => Some(string(&body["theme"])),
+        (&Method::POST, ["admin", "settings"]) => body.get("theme").map(string),
+        _ => None,
+    };
+    if selected_theme.is_some_and(|theme| !valid_theme(theme)) {
+        return Err(error(400, "Invalid theme"));
+    }
+    let selected_theme = selected_theme.map(str::to_owned);
+    let current_theme = || {
+        selected_theme.as_deref().unwrap_or_else(|| {
+            session_theme(headers, &theme_key(desktop_only, tls, &session.id), &cfg)
+        })
+    };
+    let settings = || settings(app, current_theme());
     let data = match (method, segments.as_slice()) {
+        (&Method::POST, ["preferences"]) => json!({"theme":current_theme()}),
         (&Method::GET, ["preferences"]) => {
-            let mut prefs = json!({"theme":saved_theme(&cfg),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)});
+            let mut prefs = json!({"theme":current_theme(),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)});
             if user.is_none() && cfg["setupStep"].is_string() {
                 prefs["setupStep"] = cfg["setupStep"].clone();
             }
@@ -676,7 +747,7 @@ async fn handle(
         (&Method::POST, ["admin", "users", id, action]) => {
             users::manage(app, id, action, &body).await?
         }
-        (&Method::GET, ["admin", "settings"]) => settings(app),
+        (&Method::GET, ["admin", "settings"]) => settings(),
         (&Method::POST, ["admin", "settings"]) => {
             let mut patch = json!({});
             if let Some(step) = body.get("setupStep") {
@@ -688,12 +759,6 @@ async fn handle(
                     return Err(error(400, "Invalid setup step"));
                 }
                 patch["setupStep"] = step.clone();
-            }
-            if let Some(theme) = body.get("theme") {
-                if !valid_theme(string(theme)) {
-                    return Err(error(400, "主题设置无效"));
-                }
-                patch["theme"] = theme.clone();
             }
             if let Some(language) = body.get("language") {
                 if !valid_language(string(language)) {
@@ -728,8 +793,10 @@ async fn handle(
                     _ => "eh",
                 });
             }
-            app.patch(patch)?;
-            settings(app)
+            if patch != json!({}) {
+                app.patch(patch)?;
+            }
+            settings()
         }
         (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session.id),
         (&Method::GET, ["admin", "session-timeout"]) => json!({"minutes":auth::timeout(&cfg)}),
@@ -862,7 +929,7 @@ async fn handle(
                 return Err(error(400, "Username and password required"));
             }
             let member = eh::login(app, username, password).await?;
-            json!({"ok":true,"memberId":member,"ex":eh::refresh(app).await,"settings":settings(app)})
+            json!({"ok":true,"memberId":member,"ex":eh::refresh(app).await,"settings":settings()})
         }
         (&Method::POST, ["admin", "cookies"]) => {
             eh::set_cookies(app, &body)?;
@@ -871,23 +938,23 @@ async fn handle(
             } else {
                 Value::Null
             };
-            json!({"ok":true,"ex":ex,"settings":settings(app)})
+            json!({"ok":true,"ex":ex,"settings":settings()})
         }
         (&Method::POST, ["admin", "refresh-ex"]) => {
-            json!({"ok":true,"ex":eh::refresh(app).await,"settings":settings(app)})
+            json!({"ok":true,"ex":eh::refresh(app).await,"settings":settings()})
         }
         (&Method::POST, ["admin", "logout"]) => {
             app.patch(json!({"cookies":cookies(),"username":""}))?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::GET, ["admin", "nh", "status"]) => nh::status(app).await,
         (&Method::POST, ["admin", "nh", "login"]) => {
             nh::login(app, string(&body["apiKey"])).await?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "nh", "logout"]) => {
             nh::logout(app)?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::GET, ["admin", "jm", "status"]) => jm::status(app).await,
         (&Method::GET, ["admin", "jm", "lines"]) => {
@@ -895,19 +962,19 @@ async fn handle(
         }
         (&Method::POST, ["admin", "jm", "login"]) => {
             jm::login(app, string(&body["username"]), string(&body["password"])).await?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "logout"]) => {
             jm::logout(app)?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "settings"]) => {
             jm::save_settings(app, &body)?;
-            json!({"ok":true,"settings":settings(app)})
+            json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "tcping"]) => {
             let mut result = jm::run_tcping_now(app).await;
-            result["settings"] = settings(app);
+            result["settings"] = settings();
             result
         }
         (&Method::GET, ["list"]) => {
@@ -1033,6 +1100,15 @@ async fn handle(
         _ => return Err(error(404, "Not found")),
     };
     let mut res = response(data);
+    if let Some(theme) = selected_theme {
+        let key = theme_key(desktop_only, tls, &session.id);
+        let secure = if tls { "; Secure" } else { "" };
+        let cookie = format!(
+            "{key}{theme}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000{secure}"
+        );
+        res.headers_mut()
+            .insert(header::SET_COOKIE, cookie.parse().unwrap());
+    }
     res.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     Ok(res)
@@ -1077,6 +1153,111 @@ impl DesktopControl {
     pub fn lock_desktop(&self) -> bool {
         auth::revoke_desktop_sessions(&self.app).unwrap_or(false)
     }
+
+    pub fn revoke_all_sessions(&self) -> usize {
+        auth::revoke_all_sessions(&self.app).unwrap_or(0)
+    }
+
+    pub fn clear_all_shares(&self) -> usize {
+        shares::clear_all(&self.app).unwrap_or(0)
+    }
+
+    pub fn clear_cache(&self) -> Result<Value> {
+        cache::clear(&self.app)
+    }
+
+    pub fn tray_snapshot(&self) -> Value {
+        let cfg = self.app.config();
+        let (remote_running, remote_port, remote_error) = self
+            .app
+            .remote
+            .try_lock()
+            .map(|r| {
+                (
+                    r.active.is_some(),
+                    r.active.as_ref().map(|(port, _, _)| *port),
+                    r.failure.clone(),
+                )
+            })
+            .unwrap_or((false, None, None));
+        let (ssl_running, ssl_port, ssl_error) = self
+            .app
+            .ssl
+            .try_lock()
+            .map(|s| s.tray_info())
+            .unwrap_or((false, None, None));
+
+        let mut errors: Vec<Value> = self
+            .app
+            .recent_errors
+            .lock()
+            .unwrap()
+            .iter()
+            .take(5)
+            .map(|(ts, msg)| json!({"time": ts, "message": msg}))
+            .collect();
+        if let Some(err) = &remote_error {
+            errors.insert(0, json!({"time": now(), "message": format!("HTTP: {err}")}));
+        }
+        if let Some(err) = &ssl_error {
+            errors.insert(0, json!({"time": now(), "message": format!("SSL: {err}")}));
+        }
+        errors.truncate(5);
+
+        let mut warnings: Vec<Value> = self
+            .app
+            .recent_warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .take(5)
+            .map(|(ts, msg)| json!({"time": ts, "message": msg}))
+            .collect();
+        if let Some(prev) = self.app.version_warning.lock().unwrap().as_ref() {
+            warnings.insert(
+                0,
+                json!({"time": self.app.started_at, "message": format!("数据版本高于当前应用 (v{prev})")}),
+            );
+        }
+        warnings.truncate(5);
+
+        let state = if remote_error.is_some() || ssl_error.is_some() {
+            "error"
+        } else if !warnings.is_empty() || !errors.is_empty() {
+            "warning"
+        } else {
+            "running"
+        };
+
+        let uptime_sec = now().saturating_sub(self.app.started_at) / 1000;
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "language": saved_language(&cfg),
+            "theme": saved_theme(&cfg),
+            "site": match string(&cfg["defaultSite"]) {
+                "ex" => "ex",
+                "nh" => "nh",
+                "jm" => "jm",
+                _ => "eh",
+            },
+            "status": {
+                "state": state,
+                "localPort": self.app.local_port,
+                "remoteEnabled": cfg["remoteAccess"]["enabled"] == true,
+                "remoteRunning": remote_running,
+                "remotePort": remote_port.or_else(|| cfg["remoteAccess"]["port"].as_u64().map(|p| p as u16)),
+                "sslEnabled": cfg["sslAccess"]["enabled"] == true,
+                "sslRunning": ssl_running,
+                "sslPort": ssl_port.or_else(|| cfg["sslAccess"]["port"].as_u64().map(|p| p as u16)),
+                "activeSessions": auth::active_session_count(&cfg),
+                "shareCount": shares::count(&cfg),
+                "uptimeSec": uptime_sec,
+                "recentErrors": errors,
+                "recentWarnings": warnings,
+            },
+            "cache": cache::status(&self.app),
+        })
+    }
 }
 
 pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
@@ -1100,6 +1281,28 @@ pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>
     serve_inner(data_dir, host, port, true, ready, shutdown).await
 }
 
+fn config_with_defaults(saved: Value) -> Value {
+    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
+        "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
+        "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
+        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
+        "nh":{"apiKey":"","username":"","userId":null},
+        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
+    cfg["sslAccess"] = ssl::defaults();
+    if let Value::Object(fields) = saved {
+        for (key, value) in fields {
+            match key.as_str() {
+                "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
+                | "reader" | "cache" => {
+                    merge(&mut cfg[key], value);
+                }
+                _ => cfg[key] = value,
+            }
+        }
+    }
+    cfg
+}
+
 async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
     host: &str,
@@ -1110,21 +1313,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
 ) -> Result<()> {
     fs::create_dir_all(&data_dir)?;
     let saved = read(&data_dir.join("config.json"), json!({}))?;
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
-        "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
-        "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
-        "nh":{"apiKey":"","username":"","userId":null},
-        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
-    let mut defaults = cfg.clone();
-    merge(&mut cfg, saved.clone());
-    let mut ssl_defaults = ssl::defaults();
-    merge(&mut ssl_defaults, saved["sslAccess"].clone());
-    cfg["sslAccess"] = ssl_defaults;
-    for field in ["cookies", "nh", "jm", "remoteAccess", "downloads", "reader", "cache"] {
-        merge(&mut defaults[field], saved[field].clone());
-        cfg[field] = defaults[field].take();
-    }
+    let mut cfg = config_with_defaults(saved);
     if string(&cfg["secret"]).is_empty() {
         cfg["secret"] = json!(format!(
             "{}{}",
@@ -1142,7 +1331,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let app = Arc::new(StateData {
         dir: data_dir,
-        config: Mutex::new(cfg),
+        config: Mutex::new(Arc::new(cfg)),
         attempts: Mutex::default(),
         password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
         client: Mutex::default(),
@@ -1159,6 +1348,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
         version_warning: Mutex::new(None),
+        recent_errors: Mutex::default(),
+        recent_warnings: Mutex::default(),
+        started_at: now(),
         local_port: address.port(),
         desktop,
     });
@@ -1218,6 +1410,42 @@ mod tests {
     use std::cmp::Ordering;
 
     #[test]
+    fn config_preserves_saved_records_and_nested_defaults() {
+        let cfg = config_with_defaults(json!({
+            "downloads": {"concurrency": 7},
+            "reader": null,
+            "sessions": {"one": {"expires": 123}},
+            "custom": "keep"
+        }));
+        assert_eq!(cfg["downloads"]["concurrency"], 7);
+        assert_eq!(cfg["downloads"]["enabled"], true);
+        assert_eq!(cfg["reader"]["preload"], 5);
+        assert_eq!(cfg["sessions"]["one"]["expires"], 123);
+        assert_eq!(cfg["custom"], "keep");
+        assert_eq!(cfg["sslAccess"], ssl::defaults());
+    }
+
+    #[test]
+    fn theme_cookies_are_scoped_to_the_desktop_or_current_login() {
+        let cfg = json!({"theme":"modern-light"});
+        let mut headers = HeaderMap::new();
+        for cookie in [
+            "ehweb_desktop_theme=site",
+            "ehweb_theme=one.oled-black",
+            "__Host-ehweb_theme=one.jm-classic",
+            "ehweb_theme=three.invalid",
+        ] {
+            headers.append(header::COOKIE, cookie.parse().unwrap());
+        }
+        let read = |desktop, tls, id| session_theme(&headers, &theme_key(desktop, tls, id), &cfg);
+        assert_eq!(read(true, false, ""), "site");
+        assert_eq!(read(false, false, "one"), "oled-black");
+        assert_eq!(read(false, true, "one"), "jm-classic");
+        assert_eq!(read(false, false, "two"), "modern-light");
+        assert_eq!(read(false, false, "three"), "modern-light");
+    }
+
+    #[test]
     fn compares_semver_versions_numerically() {
         assert_eq!(compare_semver("1.3.0", "1.3.0"), Ordering::Equal);
         assert_eq!(compare_semver("1.2.1", "1.3.0"), Ordering::Less);
@@ -1246,7 +1474,7 @@ mod tests {
         });
         let app = Arc::new(StateData {
             dir: dir.path().to_path_buf(),
-            config: Mutex::new(cfg),
+            config: Mutex::new(Arc::new(cfg)),
             attempts: Mutex::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(1)),
             client: Mutex::default(),
@@ -1263,12 +1491,19 @@ mod tests {
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
             version_warning: Mutex::new(None),
+            recent_errors: Mutex::default(),
+            recent_warnings: Mutex::default(),
+            started_at: now(),
             local_port: 0,
             desktop: true,
         });
         let control = DesktopControl { app: app.clone() };
         assert!(control.minimize_to_tray());
+        let before = app.config();
+        assert!(Arc::ptr_eq(&before, &app.config()));
         assert!(control.lock_desktop());
+        assert!(!Arc::ptr_eq(&before, &app.config()));
+        assert!(before["sessions"]["desktop-1"].is_object());
         assert!(!control.lock_desktop());
 
         let after = app.config();

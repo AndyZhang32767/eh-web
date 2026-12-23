@@ -1,6 +1,6 @@
 [package]
 name = "eh-web-desktop"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -11,13 +11,12 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 eh-web = { path = "../backend" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
-muda = { version = "0.22", default-features = false }
 rfd = { version = "0.18", default-features = false }
 serde_json = "1"
 tao = "0.38"
 tempfile = "3"
 url = "2.5"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [profile.release]

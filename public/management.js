@@ -39,7 +39,7 @@ function appearanceSettingsPanel() {
       appearanceWrite = appearanceWrite.then(async () => {
         if (revision !== appearanceRevision) return;
         try {
-          const settings = await api('/admin/settings', { method: 'POST', body: { theme: id }, withSite: false });
+          const settings = await api('/preferences', { method: 'POST', body: { theme: id }, withSite: false });
           appearance.confirm(settings.theme);
           if (revision === appearanceRevision) status.textContent = '主题已保存。';
         } catch (error) {
@@ -619,5 +619,5 @@ function enhanceAdminCollapsibleCards(container) {
 }
 
 function viewUserAccount() {
-  $main.replaceChildren(accountPasswordPanel(false));
+  $main.replaceChildren(appearanceSettingsPanel(), accountPasswordPanel(false));
 }

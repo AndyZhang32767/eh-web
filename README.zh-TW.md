@@ -10,8 +10,6 @@
   <a href="README.en-US.md"><img alt="English (US)" src="https://img.shields.io/badge/EN--US-555555.svg"></a>
 </p>
 
-<p align="center">在 Windows 上執行，用同一區域網路中的手機、平板或電腦瀏覽圖庫。</p>
-
 <p align="center">
   <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下載 Windows x64 版</a></strong><br>
 </p>
@@ -28,15 +26,6 @@ EH Web 將桌面程式和網頁服務打包成單一 EXE。Windows 主機負責�
 - 搜尋框支援中文標籤聯想，並以圓角標籤顯示已識別的精確標籤。「分類與篩選」可設定分類、評分和頁數。閱讀紀錄儲存在伺服端資料目錄的 `history.json`，可在「管理 → 閱讀歷史設定」調整保留筆數。
 - 在服務所在電腦的「管理 → 下載設定」選好目錄後，可從圖庫發起下載。每頁轉換為 JPEG。
 - 下載設定可獨立停用下載，支援輸入 1–50 張並行下載，以及設定圖片寬度和升序寫入磁碟。閱讀設定可輸入 0–100 頁預載，填 0 時關閉。「登入工作階段」可檢視或踢除單一裝置的應用工作階段。
-
-## 共享給室友
-
-先複製儲存庫，再於專案根目錄執行對應指令。
-
-```sh
-git clone https://github.com/AndyZhang32767/eh-web.git
-cd eh-web
-```
 
 ### Windows 桌面版
 

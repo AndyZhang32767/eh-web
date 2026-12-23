@@ -81,6 +81,23 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
     })
 }
 
+pub(super) fn count(cfg: &Value) -> usize {
+    cfg.get("shares")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+        .unwrap_or(0)
+}
+
+pub(super) fn clear_all(app: &App) -> Result<usize> {
+    app.update(|cfg| {
+        let removed = cfg["shares"].as_object().map(serde_json::Map::len).unwrap_or(0);
+        if removed > 0 {
+            cfg["shares"] = json!({});
+        }
+        Ok(removed)
+    })
+}
+
 pub(super) async fn list(app: &App) -> Result<Value> {
     available(app).await?;
     Ok(summary(&app.config()))
@@ -152,7 +169,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
         } else {
             StatusCode::NOT_FOUND
         };
-        let asset = Assets::get("index.html").expect("app shell");
+        let asset = assets::get("index.html").expect("app shell");
         return Ok(Some(
             (
                 status,
@@ -160,7 +177,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (header::CACHE_CONTROL, "private, no-store"),
                 ],
-                asset.data.into_owned(),
+                asset.bytes(),
             )
                 .into_response(),
         ));
