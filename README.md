@@ -19,7 +19,7 @@
 EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
 
 1. **下载并启动。** 从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest)，在 Windows 上双击运行。
-2. 根据引导完成设计
+2. 根据启动引导完成设置
 
 > HTTP 远程访问仅用于可信局域网。对外访问请使用下面的 SSL 设置。
 
