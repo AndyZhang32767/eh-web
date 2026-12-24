@@ -1,0 +1,4 @@
+module CEhWebBridge {
+    header "eh_web_bridge.h"
+    export *
+}

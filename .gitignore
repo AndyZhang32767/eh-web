@@ -8,4 +8,6 @@ data/
 *.key
 *.pfx
 /backend/target/
+/macos/bridge/target/
+/macos/.build/
 /jm/

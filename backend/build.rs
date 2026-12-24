@@ -61,10 +61,20 @@ fn main() {
     embed_assets(Path::new("../public"));
     let jm_lib_dir = fs::canonicalize(Path::new("../libs/jm"))
         .unwrap_or_else(|_| Path::new("../libs/jm").to_path_buf());
-    println!(
-        "cargo:rerun-if-changed={}",
-        jm_lib_dir.join("jcon.lib").display()
-    );
-    println!("cargo:rustc-link-search=native={}", jm_lib_dir.display());
-    println!("cargo:rustc-link-lib=static=jcon");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        println!(
+            "cargo:rerun-if-changed={}",
+            jm_lib_dir.join("jcon-darwin.lib").display()
+        );
+        println!("cargo:rustc-link-search=native={}", jm_lib_dir.display());
+        println!("cargo:rustc-link-lib=static:+verbatim=jcon-darwin.lib");
+    } else {
+        println!(
+            "cargo:rerun-if-changed={}",
+            jm_lib_dir.join("jcon.lib").display()
+        );
+        println!("cargo:rustc-link-search=native={}", jm_lib_dir.display());
+        println!("cargo:rustc-link-lib=static=jcon");
+    }
 }

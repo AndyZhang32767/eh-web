@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:eh-web}/macos",
+            "name": "Debug EH-Web-Darwin-arm (macos)",
+            "target": "EH-Web-Darwin-arm",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug EH-Web-Darwin-arm (macos)"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:eh-web}/macos",
+            "name": "Release EH-Web-Darwin-arm (macos)",
+            "target": "EH-Web-Darwin-arm",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release EH-Web-Darwin-arm (macos)"
+        }
+    ]
+}

@@ -15,7 +15,7 @@ use std::{
 const CACHE_TTL: Duration = Duration::from_secs(600);
 const CACHE_SIZE: usize = 64;
 
-#[link(name = "jcon", kind = "static")]
+#[cfg_attr(not(target_os = "macos"), link(name = "jcon", kind = "static"))]
 unsafe extern "C" {
     fn jcon_default_api_domain(out: *mut u8, cap: usize) -> isize;
     fn jcon_api_domain_count() -> usize;
