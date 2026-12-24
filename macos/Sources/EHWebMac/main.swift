@@ -6,6 +6,7 @@ import WebKit
 private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let window: NSWindow
     private let webView: WKWebView
+    private var popups: [NSWindow] = []
     private var pollTimer: Timer?
     private let onComplete: (String) -> Void
     private let onClose: () -> Void
@@ -73,7 +74,16 @@ private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigat
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func closePopups() {
+        for popup in popups {
+            popup.delegate = nil
+            popup.close()
+        }
+        popups.removeAll()
+    }
+
     func closeWindow() {
+        closePopups()
         pollTimer?.invalidate()
         pollTimer = nil
         window.delegate = nil
@@ -85,8 +95,7 @@ private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigat
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self, !self.completed else { return }
             let relevant = cookies.filter { cookie in
-                let domain = cookie.domain.lowercased()
-                return domain.hasSuffix("e-hentai.org")
+                EhWebPolicy.isLoginCookieDomain(cookie.domain)
             }
             let member = relevant.first(where: { $0.name == "ipb_member_id" })?.value
             let hash = relevant.first(where: { $0.name == "ipb_pass_hash" })?.value
@@ -101,6 +110,12 @@ private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigat
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow else { return }
+        if closing !== window {
+            popups.removeAll { $0 === closing }
+            return
+        }
+        closePopups()
         pollTimer?.invalidate()
         pollTimer = nil
         if !completed {
@@ -126,7 +141,27 @@ private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigat
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        nil
+        guard let url = navigationAction.request.url, EhWebPolicy.isAllowedLoginURL(url) else {
+            return nil
+        }
+        // WebKit supplies the opener's temporary website data store.
+        let child = WKWebView(frame: webView.bounds, configuration: configuration)
+        child.navigationDelegate = self
+        child.uiDelegate = self
+        child.autoresizingMask = [.width, .height]
+        let popup = NSWindow(contentRect: child.frame, styleMask: [.titled, .closable, .resizable],
+                             backing: .buffered, defer: false)
+        popup.isReleasedWhenClosed = false
+        popup.delegate = self
+        popup.contentView = child
+        popup.center()
+        popups.append(popup)
+        popup.makeKeyAndOrderFront(nil)
+        return child
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView !== self.webView { webView.window?.close() }
     }
 }
 
