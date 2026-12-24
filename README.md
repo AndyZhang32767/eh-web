@@ -2,7 +2,7 @@
   <img src="public/app.png" width="112" alt="EH Web 图标">
 </p>
 
-<h1 align="center">EH Web</h1>
+<h1 align="center">EH Web for macOS</h1>
 
 <p align="center">
   <img alt="简体中文 · 当前版本" src="https://img.shields.io/badge/ZH--CN-9c387c.svg">
@@ -11,39 +11,58 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下载 Windows x64 版</a></strong><br>
+  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases">查看 macOS 发行版（Apple 芯片）</a></strong>
 </p>
 
-EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
+EH Web 是一款在 Mac 上运行的自托管画廊阅读器，支持 E-Hentai、ExHentai、nHentai 和 JMComic。桌面应用内置网页服务，可在 Mac 上直接阅读，也可用同一局域网内的 iPhone 或 iPad 访问。
 
-1. **下载并启动。** 从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest)，在 Windows 上双击运行。
-2. 根据启动引导完成设置
+## 安装与使用
 
-> HTTP 远程访问仅用于可信局域网。对外访问请使用下面的 SSL 设置。
+当前安装包面向 **Apple 芯片 Mac（arm64）**，最低部署目标为 macOS 13。
+
+1. 在发行版的附件中找到 `EH-Web-Darwin-arm.dmg`。若没有该文件，可按下文说明从源码构建。
+2. 打开磁盘映像，将 `EH Web.app` 拖到「应用程序」，然后从该文件夹启动应用。
+3. 首次启动时选择语言、设置 6 位数字管理员密码，按引导完成配置。
+
+**在 Mac 上使用**　应用运行期间，也可以在本机浏览器打开 <http://127.0.0.1:32178/>。如果将关闭窗口的行为设为保留后台服务，可从菜单栏图标重新打开窗口。退出应用会停止内置服务。
+
+**在 iPhone 或 iPad 上使用**　在 Mac 的「管理 → 远程访问」中启用服务，用 Safari 打开页面列出的局域网地址。保持 Mac 唤醒并运行 EH Web。HTTP 仅适用于可信局域网。
 
 ## 常用功能
 
-- 搜索框支持中文标签联想，并以圆角标签显示已识别的精确标签。「分类与筛选」可设置分类、评分和页数。阅读历史保存在服务端数据目录的 `history.json`，可在「管理 → 阅读历史设置」调整保留条数。
-- 在服务所在电脑的「管理 → 下载设置」选好目录后，可从画廊发起下载。每页转换成 JPEG。
-- 下载设置可独立停用下载，支持输入 1–50 张并发，以及设置图片宽度和升序写盘。阅读设置可输入 0–100 页预加载，填 0 时关闭。「登录会话」可查看或踢除单个设备的应用会话。
+- **搜索与筛选**　输入中文标签查看联想词，在「分类与筛选」中限定分类、评分和页数。
+- **阅读与历史**　在「管理 → 阅读设置」中设置预加载页数（0–100，0 表示关闭）。在「历史设置」中调整记录保留条数。
+- **下载**　在 Mac 的「管理 → 下载设置」中选择保存目录，设置图片宽度、并发数（1–50）和写入顺序。下载的每页保存为 JPEG。
+- **登录会话**　在「管理 → 登录会话」中查看登录设备，或结束某台设备的会话。
 
-### Windows 桌面版
+桌面应用将配置、词库和阅读历史（`history.json`）保存在 `~/Library/Application Support/EH Web/`。在访达中按 ⇧⌘G，粘贴该路径即可打开。
 
-安装 `x86_64-pc-windows-msvc` Rust 工具链和 Visual Studio C++ Build Tools，在 PowerShell 中运行：
+## 从源码构建
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
+在 Apple 芯片 Mac 上安装 Xcode 命令行工具和支持 Rust 2024 的稳定版 Rust 工具链。以下命令均在仓库根目录执行。
+
+### 打包 macOS 应用
+
+[打包脚本](macos/package.sh) 使用 Cargo 离线构建 Rust 桥接库，因此首次构建前需先下载依赖。脚本还会调用访达设置磁盘映像的窗口布局。
+
+```sh
+cargo fetch --locked --target aarch64-apple-darwin --manifest-path macos/bridge/Cargo.toml
+bash macos/package.sh
 ```
 
-生成文件为 `dist/EH-Web-Windows-x64.exe`。
+生成的安装包位于 `dist/EH-Web-Darwin-arm.dmg`。脚本使用临时签名，未执行 Apple 公证。
 
 ### 单独运行网页服务
 
+如只需开发或测试网页，可直接启动 Rust 后端。前两行命令为 macOS 链接器创建 JM 静态库的兼容文件名。
+
 ```sh
-cargo run --locked --manifest-path backend/Cargo.toml
+mkdir -p backend/target/jm-link
+ln -sf "$PWD/libs/jm/jcon-darwin.lib" backend/target/jm-link/libjcon-darwin.lib.a
+LIBRARY_PATH="$PWD/backend/target/jm-link${LIBRARY_PATH:+:$LIBRARY_PATH}" cargo run --locked --manifest-path backend/Cargo.toml
 ```
 
-打开 `http://127.0.0.1:3000`。可用 `HOST`、`PORT` 和 `EH_DATA_DIR` 分别设置监听地址、端口和数据目录。Rust 后端可以读取已有的配置、词库和下载记录。
+打开 <http://127.0.0.1:3000/>。独立服务默认使用仓库下的 `data/` 目录。可通过 `HOST`、`PORT` 和 `EH_DATA_DIR` 分别指定监听地址、端口和数据目录。
 
 ## 反馈与更新
 
