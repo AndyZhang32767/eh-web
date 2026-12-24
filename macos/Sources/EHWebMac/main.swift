@@ -3,21 +3,6 @@ import EHWebCore
 import Network
 import WebKit
 
-private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
-    private weak var target: WKScriptMessageHandler?
-
-    init(_ target: WKScriptMessageHandler) {
-        self.target = target
-    }
-
-    func userContentController(
-        _ userContentController: WKUserContentController,
-        didReceive message: WKScriptMessage
-    ) {
-        target?.userContentController(userContentController, didReceive: message)
-    }
-}
-
 private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let window: NSWindow
     private let webView: WKWebView
@@ -145,193 +130,83 @@ private final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigat
     }
 }
 
-private final class TrayPopoverController: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    private let popover = NSPopover()
-    private let webView: WKWebView
-    private let onMessage: (String) -> Void
-    private let menuWidth: CGFloat = 320
-    private var menuHeight: CGFloat = 357
-
-    init(onMessage: @escaping (String) -> Void) {
-        self.onMessage = onMessage
-
-        let contentController = WKUserContentController()
-        let bridgeScript = WKUserScript(
-            source: """
-            if (window.top === window && location.origin === '\(EhWebServer.appOrigin)') {
-              window.ipc = {
-                postMessage: function(message) {
-                  window.webkit.messageHandlers.ehTrayIpc.postMessage(String(message));
-                }
-              };
-            }
-            """,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        contentController.addUserScript(bridgeScript)
-
-        let config = WKWebViewConfiguration()
-        config.userContentController = contentController
-
-        let view = WKWebView(
-            frame: NSRect(x: 0, y: 0, width: menuWidth, height: menuHeight),
-            configuration: config
-        )
-        view.setValue(false, forKey: "drawsBackground")
-        self.webView = view
-
-        super.init()
-
-        contentController.add(WeakScriptMessageHandler(self), name: "ehTrayIpc")
-        view.navigationDelegate = self
-        view.uiDelegate = self
-
-        let vc = NSViewController()
-        #if compiler(>=6.2)
-        if #available(macOS 26, *) {
-            let glass = NSGlassEffectView(frame: view.frame)
-            glass.cornerRadius = 18
-            view.autoresizingMask = [.width, .height]
-            glass.contentView = view
-            vc.view = glass
-        } else {
-            vc.view = view
-        }
-        #else
-        vc.view = view
-        #endif
-        popover.contentViewController = vc
-        popover.contentSize = NSSize(width: menuWidth, height: menuHeight)
-        popover.behavior = .transient
-        popover.animates = true
-
-        loadPage()
-    }
-
-    func loadPage() {
-        let trayURL = "\(EhWebServer.appURLString)tray.html?v=\(EhWebServer.version)"
-        if let url = URL(string: trayURL) {
-            webView.load(URLRequest(url: url))
-        }
-    }
-
-    func reload() {
-        webView.evaluateJavaScript("location.reload()", completionHandler: nil)
-    }
-
-    var isShown: Bool {
-        popover.isShown
-    }
-
-    func show(relativeTo button: NSStatusBarButton, snapshotJSON: String) {
-        webView.evaluateJavaScript("window.updateTrayMenu?.(\(snapshotJSON))", completionHandler: nil)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        if let popoverWindow = popover.contentViewController?.view.window {
-            popoverWindow.makeKey()
-            popoverWindow.makeFirstResponder(nil)
-        }
-        webView.evaluateJavaScript("document.activeElement?.blur?.()", completionHandler: nil)
-    }
-
-    func hide() {
-        popover.performClose(nil)
-    }
-
-    func resizeHeight(_ height: Double) {
-        let clamped = CGFloat(min(max(height, 200.0), 640.0))
-        if abs(menuHeight - clamped) > 0.5 {
-            menuHeight = clamped
-            popover.contentSize = NSSize(width: menuWidth, height: clamped)
-        }
-    }
-
-    func userContentController(
-        _ userContentController: WKUserContentController,
-        didReceive message: WKScriptMessage
-    ) {
-        guard let url = message.frameInfo.request.url?.absoluteString,
-              url.hasPrefix(EhWebServer.appURLString),
-              let body = message.body as? String
-        else {
-            return
-        }
-        onMessage(body)
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-    ) {
-        if let url = navigationAction.request.url?.absoluteString,
-           url.hasPrefix(EhWebServer.appURLString)
-        {
-            decisionHandler(.allow)
-        } else {
-            decisionHandler(.cancel)
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        nil
-    }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    private var server: EhWebServer?
-    private var dataDirectory: URL!
+    private var server: ServiceStatus?
+    private var agent: NSRunningApplication?
+    private var observer: NSObjectProtocol?
     private var mainWindow: NSWindow!
     private var mainWebView: WKWebView!
-    private var statusItem: NSStatusItem?
-    private var trayController: TrayPopoverController?
     private var loginController: LoginWindowController?
     private var healthTimer: Timer?
-    private var explicitQuit = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
 
-        guard let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first else {
-            showError("找不到 macOS 应用数据目录。")
-            NSApp.terminate(nil)
-            return
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/EH Web Service.app")
+        let options = NSWorkspace.OpenConfiguration()
+        options.activates = false
+        NSWorkspace.shared.openApplication(at: helper, configuration: options) { app, error in
+            DispatchQueue.main.async {
+                guard let app else {
+                    self.showError(error?.localizedDescription ?? "无法启动菜单栏服务")
+                    NSApp.terminate(nil)
+                    return
+                }
+                self.agent = app
+                self.waitForService()
+            }
         }
-        dataDirectory = appSupport.appendingPathComponent("EH Web", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+    }
 
-        do {
-            server = try EhWebServer(dataDirectory: dataDirectory)
-        } catch {
-            showError(error.localizedDescription)
-            NSApp.terminate(nil)
-            return
+    private func waitForService() {
+        let deadline = Date().addingTimeInterval(20)
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+            guard let self, let agent = self.agent else { timer.invalidate(); return }
+            if agent.isTerminated || (self.server == nil && Date() > deadline) {
+                timer.invalidate()
+                NSApp.terminate(nil)
+                return
+            }
+            // After startup, read settings only when the agent reports a change.
+            guard self.server == nil else { return }
+            self.readStatus()
         }
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Desktop.event, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            switch note.object as? String {
+            case "status": self.readStatus()
+            case "lock": self.mainWebView?.evaluateJavaScript("window.lockEhWeb?.()")
+            case "reload":
+                self.loginController?.closeWindow()
+                self.mainWebView?.reload()
+            default: break
+            }
+        }
+    }
 
-        setupMainWindow()
-        setupStatusItem()
-        startHealthMonitor()
-
-        mainWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    private func readStatus() {
+        guard let agent, let data = try? Data(contentsOf: Desktop.status),
+              let state = try? JSONDecoder().decode(ServiceStatus.self, from: data),
+              state.pid == agent.processIdentifier else { return }
+        let initial = server == nil
+        server = state
+        if initial {
+            setupMainWindow()
+            showMainWindow()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMainWindow()
+        if mainWindow != nil { showMainWindow() }
         return true
     }
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        shutdownAll()
-        return .terminateNow
+    func applicationWillTerminate(_ notification: Notification) {
+        healthTimer?.invalidate()
+        if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
+        loginController?.closeWindow()
     }
 
     private func setupMainMenu() {
@@ -375,7 +250,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     @objc private func quitFromMenu() {
-        explicitQuit = true
         NSApp.terminate(nil)
     }
 
@@ -437,66 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
 
-    private func setupStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            if let icon = NSApp.applicationIconImage?.copy() as? NSImage {
-                icon.size = NSSize(width: 18, height: 18)
-                icon.isTemplate = false
-                button.image = icon
-            } else {
-                button.title = "EH"
-            }
-            button.toolTip = "Eh Web 控制台"
-            button.target = self
-            button.action = #selector(toggleTrayPopover)
-        }
-        statusItem = item
-        trayController = TrayPopoverController { [weak self] message in
-            self?.handleTrayMessage(message)
-        }
-    }
-
-    @objc private func toggleTrayPopover() {
-        guard let tray = trayController, let button = statusItem?.button else { return }
-        if tray.isShown {
-            tray.hide()
-        } else {
-            let snapshot = server?.traySnapshotJSON() ?? "{}"
-            tray.show(relativeTo: button, snapshotJSON: snapshot)
-        }
-    }
-
-    private func startHealthMonitor() {
-        healthTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self, let server = self.server else { return }
-            if server.exited {
-                self.healthTimer?.invalidate()
-                self.healthTimer = nil
-                self.shutdownAll()
-                self.showError("本地网页服务已停止。请重新打开 Eh Web 控制台。")
-                NSApp.terminate(nil)
-            }
-        }
-    }
-
-    private func shutdownAll() {
-        healthTimer?.invalidate()
-        healthTimer = nil
-        loginController?.closeWindow()
-        loginController = nil
-        trayController?.hide()
-        trayController = nil
-        if let item = statusItem {
-            NSStatusBar.system.removeStatusItem(item)
-            statusItem = nil
-        }
-        server?.stop()
-        server = nil
-    }
-
     private func showMainWindow() {
-        trayController?.hide()
         mainWindow.deminiaturize(nil)
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -504,16 +319,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if sender === mainWindow && !explicitQuit, let server, server.minimizeToTray {
+        if sender === mainWindow, let server, server.minimizeToTray {
             loginController?.closeWindow()
             loginController = nil
-            trayController?.hide()
-            server.lockDesktop()
+            DistributedNotificationCenter.default().postNotificationName(Desktop.lock, object: nil, userInfo: nil, deliverImmediately: true)
             mainWindow.orderOut(nil)
             mainWebView.evaluateJavaScript("window.lockEhWeb?.()", completionHandler: nil)
             return false
         }
-        explicitQuit = true
+        agent?.terminate()
         NSApp.terminate(nil)
         return true
     }
@@ -535,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             loginController?.closeWindow()
             loginController = nil
         case "exit-app":
-            explicitQuit = true
+            agent?.terminate()
             NSApp.terminate(nil)
         default:
             if body.hasPrefix("open-web-login:") {
@@ -612,54 +426,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 en: "Could not open the web sign-in window."
             ) ?? "无法打开 Web 登录窗口。"
             showError("\(msg)\n\(error.localizedDescription)")
-        }
-    }
-
-    private func handleTrayMessage(_ message: String) {
-        switch message {
-        case "tray-open-main":
-            showMainWindow()
-        case "tray-hide":
-            trayController?.hide()
-        case "tray-clear-cache":
-            trayController?.hide()
-            do {
-                try server?.clearCache()
-            } catch {
-                showError(error.localizedDescription)
-            }
-        case "tray-close-connections":
-            trayController?.hide()
-            server?.revokeAllSessions()
-            mainWebView.evaluateJavaScript("window.lockEhWeb?.()", completionHandler: nil)
-        case "tray-delete-shares":
-            trayController?.hide()
-            server?.clearAllShares()
-        case "tray-restart-server":
-            trayController?.hide()
-            loginController?.closeWindow()
-            loginController = nil
-            server?.stop()
-            server = nil
-            do {
-                server = try EhWebServer(dataDirectory: dataDirectory)
-                mainWebView.evaluateJavaScript("location.reload()", completionHandler: nil)
-                trayController?.reload()
-            } catch {
-                showError("重启本地网页服务失败：\(error.localizedDescription)")
-                explicitQuit = true
-                NSApp.terminate(nil)
-            }
-        case "tray-exit":
-            explicitQuit = true
-            NSApp.terminate(nil)
-        default:
-            if message.hasPrefix("tray-resize:"),
-               let height = Double(message.dropFirst("tray-resize:".count)),
-               height.isFinite
-            {
-                trayController?.resizeHeight(height)
-            }
         }
     }
 

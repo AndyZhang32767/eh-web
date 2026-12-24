@@ -37,9 +37,6 @@
 [data-apple] :is(main, .view-layer-scroll, .status-trigger):is(:focus, :focus-visible) { outline: none; }
 [data-apple] :is(.panel, .grid.as-list, dialog) { border-color: var(--separator); }
 [data-apple] :is(.setup-page h1, .panel h2, .card .title) { font-weight: 600; }
-[data-apple] .setup-shell aside li { border-radius: 11px; }
-[data-apple] .setup-shell { background: var(--panel); }
-[data-apple] .setup-shell aside { background: var(--surface-container); }
 [data-apple] .gate {
   margin: max(24px, 18dvh) auto 24px;
   padding: clamp(20px, 5vw, 32px);
@@ -174,7 +171,6 @@
 /* Full-size native windows keep the traffic lights in the leading corner. */
 [data-apple="macos"] { --window-inset: 52px; }
 [data-apple="macos"] :is(.gallery-top-bar, .reader-bar) { padding-left: 92px; }
-[data-apple="macos"] .setup-shell aside { padding-top: var(--window-inset); }
 
 /* The sticky header has no painted surface of its own. Its children float
    over the scrolling results, with empty space passing clicks through. */
@@ -374,10 +370,6 @@
   top: calc(6px + env(safe-area-inset-top));
   margin-top: calc(8px + env(safe-area-inset-top));
 }
-[data-apple="ios-web"] .setup-page {
-  padding-bottom: max(16px, env(safe-area-inset-bottom));
-}
-[data-apple="ios-web"] .setup-shell aside { padding-top: max(12px, env(safe-area-inset-top)); }
 [data-apple="ios-web"] #toast { bottom: calc(20px + env(safe-area-inset-bottom)); }
 @media (max-width: 640px) {
   [data-apple] .topbar { padding: 5px; gap: 2px; }

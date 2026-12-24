@@ -24,7 +24,7 @@ The current build targets **Apple silicon Macs (arm64)** with a minimum deployme
 2. Open the disk image, drag `EH Web.app` to Applications, and launch it from there.
 3. Choose a language, set a six-digit administrator passcode, and complete the setup assistant.
 
-**On your Mac**, you can also open <http://127.0.0.1:32178/> in a browser while the app is running. If you choose to keep the server running when you close the window, use the menu bar icon to reopen it. Quitting the app stops the server.
+**On your Mac**, launching EH Web starts the menu bar service. Press ⌘Q in the console to quit the Dock app and keep local network access running. Use the menu bar icon to reopen the console. To quit both apps, open the menu bar popover and press ⌘Q or choose **Exit**. While the service is running, you can open <http://127.0.0.1:32178/> in a browser on your Mac.
 
 **On your iPhone or iPad**, enable **Admin → Remote Access** on the Mac, then open the listed local network address in Safari. Keep your Mac awake and EH Web running. Use HTTP only on trusted local networks.
 

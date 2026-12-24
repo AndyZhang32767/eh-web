@@ -1,0 +1,272 @@
+/* Keep the frame and footer stable across all Setup Assistant pages. */
+[data-apple] main:has(> .setup-shell) {
+  padding: max(12px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom));
+  background: radial-gradient(ellipse at 50% 45%, color-mix(in srgb, #6489da 13%, transparent), transparent 70%);
+}
+[data-apple] .setup-shell {
+  --tint: #007aff;
+  --button-fill: #0066da;
+  --hairline: color-mix(in srgb, var(--fg) 12%, transparent);
+  --choice: color-mix(in srgb, var(--fg) 5%, var(--panel));
+  width: min(680px, 100%);
+  height: min(480px, 100dvh - 24px);
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  background: var(--panel);
+  border-radius: 18px;
+  box-shadow: inset 0 0 0 1px var(--hairline), 0 18px 60px #0002, 0 3px 10px #0001;
+  font-size: 14px;
+  accent-color: var(--tint);
+  animation: none;
+}
+[data-apple]:is([data-theme="modern-dark"], [data-theme="oled-black"], [data-theme="ex-classic"], [data-theme="nh-classic"]) .setup-shell {
+  --tint: #409cff;
+  --button-fill: #006ee6;
+}
+[data-apple] .setup-shell aside { display: none; }
+[data-apple] .setup-page { padding: 0; align-items: center; }
+[data-apple] .setup-page header {
+  width: 100%;
+  flex: 0 0 44px;
+  padding: 0 22px;
+  gap: 8px;
+  font-weight: 500;
+  font-size: 12px;
+}
+[data-apple] .setup-group { flex: 1; }
+[data-apple] .setup-page img[src="app.png"] { border-radius: 22%; }
+[data-apple] .setup-page header img { width: 22px; height: 22px; }
+[data-apple] .setup-page > img {
+  width: 66px;
+  height: 66px;
+  margin-top: 2px;
+  box-shadow: inset 0 1px 2px #fff4, 0 5px 12px #0002;
+}
+[data-apple] .setup-shell h1 {
+  margin: 12px 20px 0;
+  font: 600 26px/1.25 -apple-system, system-ui, sans-serif;
+  letter-spacing: -.02em;
+  text-align: center;
+  outline: none;
+}
+[data-apple] .setup-hint, [data-apple] .setup-complete p {
+  margin: 6px 22px 0;
+  font-size: 14px;
+  line-height: 1.45;
+  text-align: center;
+  color: var(--muted);
+}
+[data-apple] .setup-content {
+  width: 100%;
+  margin: 8px 0 0;
+  padding: 12px 32px 18px;
+  overscroll-behavior: contain;
+}
+[data-apple] .setup-content > :is(.form, .panel) { width: 100%; max-width: 400px; margin-inline: auto; }
+[data-apple] .setup-content > :is(#languageSettings, #appearanceSettings, #desktopWindowSettings) { max-width: none; }
+[data-apple] .setup-shell:is([data-step="welcome"], [data-step="window"], [data-step="password"], [data-step="eh"], [data-step="nh"], [data-step="jm"]) .setup-content {
+  display: grid;
+  align-items: safe center;
+}
+[data-apple] .setup-content > [role="status"] { text-align: center; }
+[data-apple] .setup-page > .error { margin-inline: 20px; }
+[data-apple] .setup-content .lang-options { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+[data-apple] .setup-content .theme-option {
+  background: var(--choice);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  min-width: 0;
+  transition: background-color .16s, box-shadow .16s;
+}
+[data-apple] .setup-content .theme-option:hover { background: var(--state-hover); }
+[data-apple] .setup-content .theme-option:has(:checked) {
+  background: color-mix(in srgb, var(--tint) 10%, var(--panel));
+  border-color: var(--tint);
+  box-shadow: 0 0 0 1px var(--tint);
+}
+[data-apple] .setup-content .theme-option:has(:focus-visible) { outline-color: var(--tint); }
+[data-apple] .setup-content .lang-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 15px 10px;
+  min-height: 138px;
+}
+[data-apple] .setup-content .lang-option input {
+  appearance: none;
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  background: transparent;
+  margin: 0;
+  padding: 0;
+}
+[data-apple] .setup-content .lang-option input:checked {
+  background: var(--button-fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='m5 9 3 3 5-6' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+[data-apple] .setup-content .lang-option::before {
+  font: 500 32px/1.25 -apple-system, system-ui, sans-serif;
+  color: var(--secondary-text);
+}
+[data-apple] .setup-content .lang-option:has([value="zh-CN"])::before { content: "简" / ""; }
+[data-apple] .setup-content .lang-option:has([value="zh-TW"])::before { content: "繁" / ""; }
+[data-apple] .setup-content .lang-option:has([value="en"])::before { content: "Aa" / ""; }
+[data-apple] .setup-content .lang-option:has(:checked)::before { color: var(--tint); }
+[data-apple] .setup-content :is(input[type="checkbox"], input[type="radio"]) { accent-color: var(--tint); }
+[data-apple] .setup-content .theme-options { gap: 8px; }
+[data-apple] .setup-shell[data-step="appearance"] .setup-content { padding-block: 4px 10px; }
+[data-apple] .setup-content .appearance-status:empty { display: none; }
+[data-apple] .setup-content .theme-options .theme-option { padding: 5px 7px; gap: 3px 8px; }
+[data-apple] .setup-content .theme-preview { min-height: 0; height: 30px; }
+[data-apple] .setup-content .theme-swatch { padding: 9px 5px 3px; }
+[data-apple] .setup-content .theme-swatch-card { height: 16px; padding: 3px; }
+[data-apple] .setup-content .theme-option-label { min-width: 0; overflow-wrap: anywhere; }
+[data-apple] .setup-content .lang-option strong { font-size: 15px; font-weight: 600; }
+
+/* Use the existing field labels and password controls, with a fixed label above each field. */
+[data-apple] .setup-content .m3-otf {
+  --otf-height: 36px;
+  min-height: 0;
+  margin: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+[data-apple] .setup-content .m3-otf .m3-otf-label {
+  position: static;
+  order: -1;
+  transform: none;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 18px;
+  max-width: 100%;
+  pointer-events: auto;
+}
+[data-apple] .setup-content .m3-otf-outline { display: none; }
+[data-apple] .setup-content .m3-otf > :is(input, textarea) {
+  min-height: var(--otf-height);
+  padding-block: 6px;
+  background: var(--choice);
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+}
+[data-apple] .setup-content .m3-otf > :is(input, textarea):focus {
+  outline: 3px solid color-mix(in srgb, var(--tint) 45%, transparent);
+  outline-offset: 0;
+  border-color: var(--tint);
+}
+[data-apple] .setup-content .m3-otf .password-visibility {
+  top: auto;
+  bottom: 0;
+  right: 2px;
+  transform: none;
+  height: var(--otf-height);
+  min-height: 0;
+}
+[data-apple] .setup-page footer {
+  position: relative;
+  flex: 0 0 64px;
+  width: 100%;
+  padding: 0 24px;
+  gap: 8px;
+  border-top: 1px solid var(--hairline);
+  background: var(--state-hover);
+}
+[data-apple] .setup-page footer button,
+[data-apple] .setup-complete > button {
+  min-height: 32px;
+  padding-inline: 18px;
+  font-size: 14px;
+  font-weight: 500;
+  border: 0;
+  box-shadow: var(--glass-shadow);
+}
+[data-apple] .setup-page footer button:not(.primary) { background: var(--surface); color: var(--fg); }
+[data-apple] .setup-page footer button.setup-skip { background: transparent; box-shadow: none; }
+[data-apple] .setup-shell button.primary { background: var(--button-fill); color: white; }
+[data-apple] .setup-shell button.primary:hover { background: #005cc4; }
+[data-apple] .setup-shell button:disabled { opacity: .55; }
+[data-apple] .setup-space { display: flex; justify-content: center; }
+[data-apple] .setup-meter {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  align-self: center;
+  display: flex;
+  gap: 7px;
+  width: max-content;
+  height: auto;
+  padding: 2px;
+  background: transparent;
+}
+[data-apple] .setup-meter i { width: 6px; height: 6px; border-radius: 50%; background: var(--separator); }
+[data-apple] .setup-meter .current { background: var(--tint); }
+[data-apple] .setup-complete .setup-check { background: var(--button-fill); color: white; }
+
+[data-apple="ios-web"] .setup-content .m3-otf { --otf-height: 44px; }
+[data-apple="ios-web"] .setup-content .m3-otf input { font-size: 16px; }
+[data-apple="ios-web"] .setup-page footer button,
+[data-apple="ios-web"] .setup-complete > button { min-height: 44px; }
+@media (max-width: 710px), (max-height: 510px) {
+  [data-apple] main:has(> .setup-shell) { padding: 0; }
+  [data-apple] .setup-shell {
+    height: 100dvh;
+    width: 100%;
+    border-radius: 0;
+    box-shadow: none;
+    padding: max(var(--window-inset, 0px), env(safe-area-inset-top)) env(safe-area-inset-right)
+             env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  [data-apple] .setup-page footer { padding-inline: 14px; }
+  [data-apple] .setup-content { padding-inline: 18px; }
+}
+@media (max-width: 600px) {
+  [data-apple] .setup-page header { padding-inline: 16px; flex-basis: 38px; }
+  [data-apple] .setup-page h1 { font-size: 23px; margin-top: 8px; }
+  [data-apple] .setup-content .lang-options { grid-template-columns: 1fr; gap: 10px; }
+  [data-apple] .setup-content .lang-option {
+    min-height: 68px;
+    padding: 12px 44px 12px 16px;
+    flex-direction: row;
+    justify-content: start;
+    text-align: left;
+  }
+  [data-apple] .setup-content .lang-option::before { font-size: 25px; min-width: 38px; text-align: center; }
+  [data-apple] .setup-content .lang-option input { top: calc(50% - 9px); right: 16px; }
+  [data-apple] .setup-page footer { flex-basis: 82px; padding-top: 18px; gap: 4px; flex-wrap: nowrap; }
+  [data-apple] .setup-page footer button { padding-inline: 10px; font-size: 13px; }
+  [data-apple] .setup-content .lang-option:has([value="en"]) small { display: none; }
+  [data-apple] .setup-space { min-width: 0; }
+  [data-apple] .setup-meter { top: 8px; }
+}
+@media (max-height: 550px) {
+  [data-apple] .setup-page > img { display: none; }
+  [data-apple] .setup-page h1 { font-size: 22px; margin-top: 0; }
+  [data-apple] .setup-page header { flex-basis: 32px; }
+  [data-apple] .setup-content { margin-top: 0; }
+  [data-apple] .setup-content .lang-option { min-height: 54px; padding-block: 7px; }
+}
+@media (max-height: 390px) {
+  [data-apple] .setup-page .setup-hint { font-size: 12px; }
+  [data-apple] .setup-page footer { flex-basis: 66px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-apple] .setup-content .theme-option { transition: none; }
+}
+
+/* Capture the page only. The shell, background and window stay in place. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-apple]:has(.setup-shell) { view-transition-name: none; }
+  [data-apple] .setup-page { view-transition-name: setup-page; }
+  ::view-transition-group(setup-page) { animation-duration: 160ms; }
+  ::view-transition-old(setup-page) { animation: setup-out 150ms ease-out both; }
+  ::view-transition-new(setup-page) { animation: none; }
+  @keyframes setup-out { to { opacity: 0; } }
+}

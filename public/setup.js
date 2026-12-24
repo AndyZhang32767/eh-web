@@ -169,12 +169,36 @@ function showSetup(step = 'welcome', settings = {}) {
   } else {
     actions.append(action(primary, proceed, 'primary'));
   }
-  const from = $main.querySelector('.setup-shell')?.dataset.step;
-  const oldIndex = steps.findIndex(([id]) => id === from);
+  const apple = document.documentElement.dataset.apple;
+  if (apple) {
+    const icon = shell.querySelector('.setup-brand img');
+    const header = shell.querySelector('header');
+    header.prepend(h('span', { class: 'setup-group' }, group));
+    if (step === 'welcome') heading.before(icon);
+    else header.prepend(icon);
+    const space = actions.querySelector('.setup-space');
+    fill.replaceWith(...steps.map((_, i) => h('i', {
+      'aria-hidden': 'true', class: i === index ? 'current' : '',
+    })));
+    space.append(meter);
+  }
+  const previousShell = $main.querySelector('.setup-shell');
+  const oldIndex = steps.findIndex(([id]) => id === previousShell?.dataset.step);
   if (oldIndex >= 0) shell.classList.add('setup-continuing');
-  $main.replaceChildren(shell);
-  heading.focus({ preventScroll: true });
-  if (oldIndex < 0 || oldIndex === index || !window.AppMotion?.full()) return;
+  const animate = oldIndex !== index && window.AppMotion?.full();
+  const present = () => {
+    if (previousShell && !previousShell.isConnected) return;
+    $main.replaceChildren(shell);
+    heading.focus({ preventScroll: true });
+    // Let the field enhancer finish replacing labels before animating rows.
+    if (apple && animate) queueMicrotask(() => animateAppleSetup(shell, oldIndex, index));
+  };
+  if (apple && animate && oldIndex >= 0 && document.startViewTransition && !document.hidden) {
+    // Crossfade the outgoing page without keeping duplicate forms or IDs in the DOM.
+    return document.startViewTransition(present).updateCallbackDone;
+  }
+  present();
+  if (apple || !animate || oldIndex < 0) return;
 
   const { play, profiles } = window.AppMotion;
   const offset = index > oldIndex ? 20 : -20;
@@ -193,6 +217,39 @@ function showSetup(step = 'welcome', settings = {}) {
     play(progress.querySelector('[aria-current] span'), [
       { transform: 'scale(.8)' }, { transform: 'scale(1)' },
     ], profiles['spatial-fast']);
+  }
+}
+
+function animateAppleSetup(shell, from, to) {
+  if (!shell.isConnected) return;
+  const { play } = window.AppMotion;
+  const distance = from < 0 ? 0 : to > from ? 14 : -14;
+  const timing = { duration: 190, easing: 'cubic-bezier(.2,.7,.25,1)', fill: 'backwards' };
+  function reveal(node, delay, x = distance) {
+    if (!node) return;
+    play(node, [
+      { opacity: 0, transform: `translate(${x}px, 5px)` },
+      { opacity: 1, transform: 'translate(0, 0)' },
+    ], { ...timing, delay });
+  }
+  reveal(shell.querySelector('header'), 0, 0);
+  reveal(shell.querySelector('.setup-page > img'), 0);
+  reveal(shell.querySelector('h1'), 12);
+  reveal(shell.querySelector('.setup-hint'), 30);
+  const content = shell.querySelector('.setup-content');
+  const rows = content.querySelectorAll('.theme-option, .form:not([hidden]) > :not([hidden])');
+  if (!rows.length) reveal(content, 48);
+  else {
+    reveal(content, 32, 0);
+    rows.forEach((row, i) => reveal(row, 48 + Math.min(i, 5) * 18));
+  }
+  shell.querySelectorAll('footer button').forEach((button, i) => reveal(button, 72 + i * 16, 0));
+  const dots = shell.querySelector('.setup-meter').children;
+  if (dots[from]) {
+    play(dots[to], [
+      { transform: `translateX(${dots[from].offsetLeft - dots[to].offsetLeft}px)` },
+      { transform: 'translateX(0)' },
+    ], { ...timing, duration: 240 });
   }
 }
 
