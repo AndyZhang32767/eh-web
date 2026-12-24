@@ -146,8 +146,13 @@ trap cleanup EXIT
 
 ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
 DEVICE="$(echo "$ATTACH_OUT" | awk '/\/Volumes\//{print $1; exit}')"
-MOUNT_DIR="$(echo "$ATTACH_OUT" | awk '/\/Volumes\//{sub(/^[^\/]*\/Volumes\//, "/Volumes/"); print; exit}')"
+MOUNT_DIR="$(echo "$ATTACH_OUT" | awk '/\/Volumes\//{sub(/^.*\/Volumes\//, "/Volumes/"); print; exit}')"
 MOUNTED_VOL="$(basename "$MOUNT_DIR")"
+
+if [[ ! -d "$MOUNT_DIR" ]]; then
+  echo "Failed to resolve mount directory from hdiutil attach output: $ATTACH_OUT" >&2
+  exit 1
+fi
 
 if [[ -f "$MOUNT_DIR/.background/background.png" ]]; then
   osascript <<APPLESCRIPT
@@ -181,7 +186,8 @@ APPLESCRIPT
     sleep 0.5
   done
   if [[ ! -s "$MOUNT_DIR/.DS_Store" ]]; then
-    echo "Warning: Finder did not write .DS_Store into $MOUNT_DIR" >&2
+    echo "Error: Finder did not write .DS_Store into $MOUNT_DIR" >&2
+    exit 1
   fi
 fi
 
