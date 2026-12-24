@@ -188,7 +188,19 @@ private final class TrayPopoverController: NSObject, WKScriptMessageHandler, WKN
         view.uiDelegate = self
 
         let vc = NSViewController()
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView(frame: view.frame)
+            glass.cornerRadius = 18
+            view.autoresizingMask = [.width, .height]
+            glass.contentView = view
+            vc.view = glass
+        } else {
+            vc.view = view
+        }
+        #else
         vc.view = view
+        #endif
         popover.contentViewController = vc
         popover.contentSize = NSSize(width: menuWidth, height: menuHeight)
         popover.behavior = .transient
@@ -215,7 +227,11 @@ private final class TrayPopoverController: NSObject, WKScriptMessageHandler, WKN
     func show(relativeTo button: NSStatusBarButton, snapshotJSON: String) {
         webView.evaluateJavaScript("window.updateTrayMenu?.(\(snapshotJSON))", completionHandler: nil)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        if let popoverWindow = popover.contentViewController?.view.window {
+            popoverWindow.makeKey()
+            popoverWindow.makeFirstResponder(nil)
+        }
+        webView.evaluateJavaScript("document.activeElement?.blur?.()", completionHandler: nil)
     }
 
     func hide() {
@@ -398,10 +414,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             backing: .buffered,
             defer: false
         )
+        mainWindow.styleMask.insert(.fullSizeContentView)
+        mainWindow.titleVisibility = .hidden
+        mainWindow.titlebarAppearsTransparent = true
+        mainWindow.titlebarSeparatorStyle = .none
         mainWindow.title = "Eh Web 控制台"
         mainWindow.minSize = NSSize(width: 560, height: 420)
-        mainWindow.backgroundColor = NSColor(srgbRed: 31.0 / 255.0, green: 32.0 / 255.0, blue: 38.0 / 255.0, alpha: 1.0)
-        mainWindow.contentView = mainWebView
+        mainWindow.backgroundColor = NSColor.windowBackgroundColor
+        // The page leaves only its sidebar transparent over the system material.
+        let material = NSVisualEffectView(frame: mainWindow.contentView?.bounds ?? rect)
+        material.material = .sidebar
+        material.blendingMode = .behindWindow
+        mainWebView.frame = material.bounds
+        material.addSubview(mainWebView)
+        mainWindow.contentView = material
         mainWindow.delegate = self
         mainWindow.isReleasedWhenClosed = false
         mainWindow.center()

@@ -364,6 +364,8 @@
 
     .mi-badge:empty { display: none; }
   </style>
+  <script src="apple.js"></script>
+  <link rel="stylesheet" href="apple.css">
 </head>
 <body>
   <div class="tray-card" id="trayCard">
@@ -676,6 +678,10 @@
         </div>
       `;
 
+      keyboardNav = false;
+      if (document.activeElement && document.activeElement !== document.body) {
+        document.activeElement.blur?.();
+      }
       $popover.classList.remove('visible');
     };
 
@@ -689,6 +695,14 @@
     new ResizeObserver(syncHeight).observe(document.getElementById('trayCard'));
     syncHeight();
 
+    let keyboardNav = false;
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') keyboardNav = true;
+    }, true);
+    document.addEventListener('pointerdown', () => {
+      keyboardNav = false;
+    }, true);
+
     function showPopover() {
       clearTimeout(hidePopoverTimer);
       $popover.classList.add('visible');
@@ -701,7 +715,9 @@
 
     $trigger.addEventListener('mouseenter', showPopover);
     $trigger.addEventListener('mouseleave', scheduleHidePopover);
-    $trigger.addEventListener('focus', showPopover);
+    $trigger.addEventListener('focus', () => {
+      if (keyboardNav) showPopover();
+    });
     $trigger.addEventListener('blur', scheduleHidePopover);
     $popover.addEventListener('mouseenter', showPopover);
     $popover.addEventListener('mouseleave', scheduleHidePopover);

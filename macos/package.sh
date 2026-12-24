@@ -61,7 +61,14 @@ trap 'rm -rf "$WORK_TMP"' EXIT
 
 SRC_PNG="$PROJECT_DIR/public/app.png"
 if [[ -f "$SRC_PNG" ]]; then
-  sips -s format icns -z 512 512 "$SRC_PNG" --out "$APP_STAGING/Contents/Resources/AppIcon.icns" >/dev/null
+  ICON_PNG="$WORK_TMP/AppIcon-1024.png"
+  if [[ -f "$SCRIPT_DIR/make-app-icon.swift" ]]; then
+    CLANG_MODULE_CACHE_PATH="$MODULE_CACHE" \
+    swift -module-cache-path "$MODULE_CACHE" "$SCRIPT_DIR/make-app-icon.swift" "$SRC_PNG" "$ICON_PNG" >/dev/null
+    sips -s format icns -z 512 512 "$ICON_PNG" --out "$APP_STAGING/Contents/Resources/AppIcon.icns" >/dev/null
+  else
+    sips -s format icns -z 512 512 "$SRC_PNG" --out "$APP_STAGING/Contents/Resources/AppIcon.icns" >/dev/null
+  fi
 fi
 
 # 5. Assemble "EH Web.app" in staging

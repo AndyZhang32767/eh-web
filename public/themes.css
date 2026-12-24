@@ -289,7 +289,7 @@
   --on-secondary-container: color-mix(in srgb, var(--primary) 35%, var(--fg));
 }
 
-[data-theme="jm-classic"] .topbar {
+[data-theme="jm-classic"] .topbar:not(:where([data-apple] *)) {
   color-scheme: dark;
   --topbar-bg: #323232;
   --bg: #242424;

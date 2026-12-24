@@ -299,7 +299,7 @@ input:disabled, select:disabled, textarea:disabled {
   transition: box-shadow var(--dur-medium-1) var(--motion-standard), background-color var(--dur-medium-1) var(--motion-standard);
 }
 
-[data-theme="jm-classic"] .topbar::before {
+[data-theme="jm-classic"] .topbar:not(:where([data-apple] *))::before {
   background: #323232;
   border-bottom-color: #242424;
 }
