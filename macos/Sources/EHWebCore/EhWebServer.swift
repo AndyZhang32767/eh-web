@@ -118,16 +118,14 @@ public enum EhWebPolicy {
     public static let loginURLString = "https://forums.e-hentai.org/index.php?act=Login&CODE=00"
 
     public static func isAllowedLoginURL(_ url: URL) -> Bool {
-        guard url.scheme == "https",
-              let host = url.host,
-              host == "forums.e-hentai.org" || host == "e-hentai.org",
-              url.user == nil,
-              url.password == nil,
-              url.port == nil
-        else {
-            return false
-        }
-        return true
+        if url.absoluteString == "about:blank" { return true }
+        guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else { return false }
+        return scheme == "https" || scheme == "http"
+    }
+
+    public static func isLoginCookieDomain(_ domain: String) -> Bool {
+        let host = domain.lowercased()
+        return host == "e-hentai.org" || host.hasSuffix(".e-hentai.org")
     }
 
     public static func isApprovedExternalURL(_ url: URL) -> Bool {

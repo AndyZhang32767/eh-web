@@ -42,10 +42,9 @@ mkdir -p "$MODULE_CACHE"
     -Xcc -fmodules-cache-path="$MODULE_CACHE"
 )
 
-BINARY="$SCRIPT_DIR/.build/arm64-apple-macosx/release/$BIN_NAME"
-if [[ ! -f "$BINARY" ]]; then
-  BINARY="$SCRIPT_DIR/.build/release/$BIN_NAME"
-fi
+# SwiftPM may use the Xcode build system or the native build system.
+BIN_DIR="$(cd "$SCRIPT_DIR" && swift build --disable-sandbox -c release --arch arm64 --show-bin-path)"
+BINARY="$BIN_DIR/$BIN_NAME"
 if [[ ! -f "$BINARY" ]]; then
   echo "Built executable not found: $BINARY" >&2
   exit 1
@@ -113,7 +112,20 @@ cat > "$APP_STAGING/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_STAGING" >/dev/null 2>&1 || true
+# Sign the independent menu bar application before its enclosing controller.
+AGENT="$APP_STAGING/Contents/Helpers/EH Web Service.app"
+mkdir -p "$AGENT/Contents/MacOS" "$AGENT/Contents/Resources"
+cp "$BIN_DIR/EHWebAgent" "$AGENT/Contents/MacOS/EHWebAgent"
+cp "$APP_STAGING/Contents/Resources/AppIcon.icns" "$AGENT/Contents/Resources/"
+cp "$APP_STAGING/Contents/Info.plist" "$AGENT/Contents/Info.plist"
+AGENT_INFO="$AGENT/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string com.andyzhang.eh-web.agent "$AGENT_INFO"
+plutil -replace CFBundleExecutable -string EHWebAgent "$AGENT_INFO"
+plutil -replace CFBundleDisplayName -string "EH Web Service" "$AGENT_INFO"
+plutil -replace CFBundleName -string "EH Web Service" "$AGENT_INFO"
+plutil -insert LSUIElement -bool true "$AGENT_INFO"
+codesign --force --sign - "$AGENT"
+codesign --force --sign - "$APP_STAGING"
 
 # 6. Create styled DMG with background image and icon positions
 ln -s /Applications "$DMG_ROOT/Applications"
@@ -136,7 +148,7 @@ hdiutil create \
   -volname "$VOL_NAME" \
   -srcfolder "$DMG_ROOT" \
   -fs HFS+ \
-  -size 64m \
+  -size 96m \
   -ov \
   -format UDRW \
   "$RW_DMG" >/dev/null

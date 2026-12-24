@@ -7,6 +7,7 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
+        .executable(name: "EHWebAgent", targets: ["EHWebAgent"]),
         .library(
             name: "EHWebCore",
             targets: ["EHWebCore"]
@@ -37,6 +38,7 @@ let package = Package(
                 .linkedLibrary("resolv")
             ]
         ),
+        .executableTarget(name: "EHWebAgent", dependencies: ["EHWebCore"]),
         .executableTarget(
             name: "EHWebMac",
             dependencies: ["EHWebCore"],
