@@ -2782,58 +2782,198 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       h('div', { class: 'account-card-tabs tab-strip-bar' }, siteTablist),
       h('div', { class: 'tab-surface account-tab-surface' }, ehPane, nhPane, jmPane)));
 
-  // --- settings
-  const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
+  // --- site settings (default site)
   const defSite = h('select', { id: 'defSite' },
     h('option', { value: 'eh', selected: settings.defaultSite === 'eh' }, 'E-Hentai'),
     h('option', { value: 'ex', selected: settings.defaultSite === 'ex' }, 'ExHentai'),
     h('option', { value: 'nh', selected: settings.defaultSite === 'nh' }, 'nhentai'),
     h('option', { value: 'jm', selected: settings.defaultSite === 'jm' }, '18comic (JM)'));
-  const setForm = h('form', { class: 'form' },
-    h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
+  const siteForm = h('form', { class: 'form' },
     h('label', { for: 'defSite' }, '默认站点', defSite),
     h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
-  setForm.addEventListener('submit', async (ev) => {
+  siteForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      settings = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value, defaultSite: defSite.value }, withSite: false });
+      settings = await api('/admin/settings', { method: 'POST', body: { defaultSite: defSite.value }, withSite: false });
       toast('设置已保存');
       serverDefaultSite = settings.defaultSite;
       updateSiteButtons(serverDefaultSite);
+    } catch (e) { toast('保存失败：' + e.message); }
+  });
+  const siteSettingsPanel = h('section', { class: 'panel', id: 'siteSettings' }, h('h2', {}, '站点设置'), siteForm);
+
+  // --- network settings (HTTP proxy)
+  const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
+  const networkForm = h('form', { class: 'form' },
+    h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
+    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
+  networkForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      settings = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value }, withSite: false });
+      toast('设置已保存');
       resetStatus();
     } catch (e) { toast('保存失败：' + e.message); }
   });
+  const networkSettingsPanel = h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络设置'), networkForm);
 
+  const categories = [
+    {
+      id: 'general',
+      label: '常规',
+      icon: 'tune',
+      items: [
+        { label: '外观', icon: 'palette', panel: appearanceSettingsPanel() },
+        { label: '界面语言', icon: 'translate', panel: languageSettingsPanel() },
+        { label: '窗口与托盘', icon: 'desktop_windows', panel: desktopWindowPanel(settings) },
+      ],
+    },
+    {
+      id: 'site',
+      label: '站点',
+      icon: 'public',
+      items: [
+        { label: '站点账号', icon: 'badge', panel: accountPanel },
+        { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
+        { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
+        { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
+        { label: '我的标签', icon: 'label', panel: myTags.element },
+        { label: '标签词库', icon: 'library_books', panel: dictionary },
+      ],
+    },
+    {
+      id: 'network',
+      label: '网络与存储',
+      icon: 'hub',
+      items: [
+        { label: '网络设置', icon: 'lan', panel: networkSettingsPanel },
+        { label: '下载设置', icon: 'download', panel: downloadSettingsPanel() },
+        { label: '图片缓存', icon: 'storage', panel: cacheSettingsPanel() },
+        { label: '远程访问', icon: 'devices', panel: remoteAccessPanel() },
+        { label: 'SSL 设置', icon: 'lock', panel: sslSettingsPanel() },
+      ],
+    },
+    {
+      id: 'security',
+      label: '账号与安全',
+      icon: 'admin_panel_settings',
+      items: [
+        { label: '修改密码', icon: 'password', panel: accountPasswordPanel(true) },
+        { label: '登录会话', icon: 'key', panel: sessionsPanel() },
+        { label: '用户管理', icon: 'group', panel: userManagementPanel() },
+      ],
+    },
+  ];
 
-  const adminContent = h('div', { class: 'admin-content' },
-    h('h1', { class: 'sr-only' }, '管理'),
-    accountPanel,
-    h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络与站点'), setForm),
-    myTags.element,
-    dictionary,
-    readerSettingsPanel(),
-    historySettingsPanel(),
-    downloadSettingsPanel(),
-    cacheSettingsPanel(),
-    appearanceSettingsPanel(),
-    languageSettingsPanel(),
-    desktopWindowPanel(settings),
-    remoteAccessPanel(),
-    sslSettingsPanel(),
-    userManagementPanel(),
-    sessionsPanel(),
-    accountPasswordPanel(true));
-  const collapsible = enhanceAdminCollapsibleCards(adminContent);
+  const deepLinkMap = {
+    downloads: { category: 'network', panelId: 'downloadSettings' },
+    tags: { category: 'site', panelId: 'myTagsSettings' },
+    ssl: { category: 'network', panelId: 'sslSettings' },
+  };
+  const initialCategory = deepLinkMap[section]?.category
+    || (categories.some((c) => c.id === section) ? section : null);
+
+  const hubView = h('section', { class: 'admin-hub', hidden: Boolean(initialCategory) },
+    h('h1', { class: 'admin-hub-title' }, '设置'));
+  const hubGrid = h('div', { class: 'admin-hub-grid' });
+  hubView.append(hubGrid);
+
+  const detailContainer = h('div', { class: 'admin-detail-host', hidden: !initialCategory });
+  const panes = new Map();
+  const collapsibles = new Map();
+
+  const showHub = ({ animate = true } = {}) => {
+    detailContainer.hidden = true;
+    panes.forEach((pane) => { pane.hidden = true; });
+    hubView.hidden = false;
+    if (animate) window.fadeThroughTabPanel?.(hubView);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const openCategory = (id, { animate = true } = {}) => {
+    const pane = panes.get(id);
+    if (!pane) return;
+    hubView.hidden = true;
+    detailContainer.hidden = false;
+    panes.forEach((el, key) => { el.hidden = key !== id; });
+    collapsibles.get(id)?.expandAll();
+    if (animate) window.fadeThroughTabPanel?.(pane);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  for (const cat of categories) {
+    const activeItems = cat.items.filter((item) => Boolean(item.panel));
+    const itemIcons = {};
+    const panels = activeItems.map((item) => {
+      item.panel.dataset.icon = item.icon;
+      if (item.panel.id) itemIcons[item.panel.id] = item.icon;
+      return item.panel;
+    });
+
+    const hubCard = h('button', {
+      type: 'button',
+      class: 'admin-hub-card',
+      onclick: () => openCategory(cat.id),
+    },
+    h('div', { class: 'admin-hub-card-head' },
+      h('span', { class: 'admin-hub-icon-wrap', 'aria-hidden': 'true' },
+        h('span', {
+          class: 'admin-hub-icon',
+          style: `--item-icon: url('icons/${cat.icon}.svg')`,
+        })),
+      h('span', { class: 'admin-hub-card-title' }, cat.label),
+      h('span', { class: 'admin-hub-arrow', 'aria-hidden': 'true' })));
+    hubGrid.append(hubCard);
+
+    const toolbarActions = h('div', { class: 'admin-detail-actions' });
+    const backBtn = h('button', {
+      type: 'button',
+      class: 'm3-text-btn admin-back-btn',
+      onclick: () => showHub(),
+    },
+    h('span', {
+      class: 'admin-back-icon',
+      style: `--item-icon: url('icons/arrow_back.svg')`,
+      'aria-hidden': 'true',
+    }),
+    h('span', {}, '返回设置'));
+
+    const detailHead = h('div', { class: 'admin-detail-bar' },
+      backBtn,
+      h('div', { class: 'admin-detail-title-wrap' },
+        h('span', {
+          class: 'admin-detail-cat-icon',
+          style: `--item-icon: url('icons/${cat.icon}.svg')`,
+          'aria-hidden': 'true',
+        }),
+        h('h1', { class: 'admin-category-heading' }, cat.label)),
+      toolbarActions);
+
+    const pane = h('div', {
+      class: 'admin-category-pane',
+      id: `admin-pane-${cat.id}`,
+      hidden: cat.id !== initialCategory,
+    }, detailHead, ...panels);
+
+    collapsibles.set(cat.id, enhanceAdminCollapsibleCards(pane, {
+      defaultCollapsed: false,
+      icons: itemIcons,
+      toolbarSlot: toolbarActions,
+    }));
+    panes.set(cat.id, pane);
+    detailContainer.append(pane);
+  }
+
+  const adminContent = h('div', { class: 'admin-content' }, hubView, detailContainer);
   $main.replaceChildren(adminContent);
-  if (section === 'downloads') {
-    collapsible.expandById('downloadSettings');
-    document.getElementById('downloadSettings')?.scrollIntoView();
-  } else if (section === 'tags') {
-    collapsible.expandById('myTagsSettings');
-    document.getElementById('myTagsSettings')?.scrollIntoView();
-  } else if (section === 'ssl') {
-    collapsible.expandById('sslSettings');
-    document.getElementById('sslSettings')?.scrollIntoView();
+
+  if (initialCategory) {
+    openCategory(initialCategory, { animate: false });
+    if (deepLinkMap[section]?.panelId) {
+      const targetId = deepLinkMap[section].panelId;
+      collapsibles.get(initialCategory)?.expandById(targetId);
+      document.getElementById(targetId)?.scrollIntoView();
+    }
   }
   renderStatus();
   renderNhStatus();

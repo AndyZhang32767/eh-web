@@ -220,7 +220,7 @@ function sslSettingsPanel(onSave) {
   };
   enabled.addEventListener('change', sync);
   redirect.addEventListener('change', sync);
-  const panel = h('section', { class: 'panel', id: 'sslSettings' }, h('h2', {}, 'SSL设置'), form, shares);
+  const panel = h('section', { class: 'panel', id: 'sslSettings' }, h('h2', {}, 'SSL 设置'), form, shares);
   panel.addEventListener('eh:remote-port', (event) => {
     httpPort = event.detail;
     sync();

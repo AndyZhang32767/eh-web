@@ -161,7 +161,7 @@ button:not(:disabled):active {
   background: var(--selected);
 }
 
-:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(.admin-card-toggle):not([role="tab"]):not(:disabled):active {
+:root[data-motion="full"] button:not(.icon-button):not(.m3-select-trigger):not(.m3-list-item):not(.password-visibility):not(.search-clear):not(.search-token-remove):not(.m3-filter-chip):not(.nav-toggle):not(.suggestion-remove):not(.admin-card-toggle):not(.admin-hub-card):not([role="tab"]):not(:disabled):active {
   border-radius: 8px;
 }
 
@@ -1683,26 +1683,198 @@ button.btn-download-invalid:not(:disabled):hover {
 
 .feature-panel { max-width: 860px; margin-inline: auto; }
 .feature-panel h1 { margin: 0 0 12px; font-size: 22px; font-weight: 600; }
-.admin-content { max-width: 860px; margin-inline: auto; }
-.admin-content > .panel { max-width: none; }
+.admin-content {
+  max-width: 880px;
+  margin-inline: auto;
+}
+
+/* 4-Card Settings Hub */
+.admin-hub-title {
+  margin: 0 0 16px;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--fg);
+  letter-spacing: -0.01em;
+}
+.admin-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.admin-hub-card {
+  display: flex;
+  align-items: center;
+  justify-content: stretch;
+  width: 100%;
+  min-height: 88px;
+  padding: 20px 22px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-lg);
+  background: var(--panel);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--elev-1);
+  transition:
+    background-color var(--dur-short-4) var(--motion-standard),
+    border-color var(--dur-short-4) var(--motion-standard),
+    box-shadow var(--dur-short-4) var(--motion-standard),
+    transform var(--motion-spatial-fast-duration) var(--motion-spatial-fast);
+}
+.admin-hub-card:hover {
+  background: color-mix(in srgb, var(--panel), var(--fg) 4%);
+  border-color: var(--outline);
+  box-shadow: var(--elev-2);
+  transform: translateY(-2px);
+}
+.admin-hub-card:active {
+  transform: scale(0.99);
+}
+.admin-hub-card-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+}
+.admin-hub-icon-wrap {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.admin-hub-icon {
+  width: 24px;
+  height: 24px;
+  background-color: currentColor;
+  mask: var(--item-icon) center / contain no-repeat;
+  -webkit-mask: var(--item-icon) center / contain no-repeat;
+}
+.admin-hub-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--fg);
+}
+.admin-hub-arrow {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  background-color: var(--muted);
+  mask: url('icons/arrow_forward.svg') center / contain no-repeat;
+  -webkit-mask: url('icons/arrow_forward.svg') center / contain no-repeat;
+  transition: transform var(--dur-short-4) var(--motion-standard), background-color var(--dur-short-4) var(--motion-standard);
+}
+.admin-hub-card:hover .admin-hub-arrow {
+  background-color: var(--primary);
+  transform: translateX(3px);
+}
+
+/* Category Detail Header & Sub-item Icons */
+.admin-detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+}
+.admin-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px 6px 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.admin-back-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  background-color: currentColor;
+  mask: var(--item-icon) center / contain no-repeat;
+  -webkit-mask: var(--item-icon) center / contain no-repeat;
+}
+.admin-detail-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-detail-cat-icon {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  background-color: var(--primary);
+  mask: var(--item-icon) center / contain no-repeat;
+  -webkit-mask: var(--item-icon) center / contain no-repeat;
+}
+.admin-detail-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+}
+.admin-category-pane > .panel { max-width: none; }
 
 .admin-toolbar {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 10px;
+}
+.admin-category-heading {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--fg);
 }
 .admin-collapse-all {
   font-size: 13px;
   min-height: 32px;
   padding: 4px 12px;
 }
-.admin-content > .panel.admin-card {
+.admin-card-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.admin-card-title-group > h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.admin-item-icon {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  background-color: var(--primary);
+  mask: var(--item-icon) center / contain no-repeat;
+  -webkit-mask: var(--item-icon) center / contain no-repeat;
+}
+.admin-category-pane > .panel.admin-card {
   padding: 0;
   overflow: visible;
 }
-.admin-content > .panel.admin-card.is-collapsed,
-.admin-content > .panel.admin-card.is-animating {
+.admin-category-pane > .panel.admin-card.is-collapsed,
+.admin-category-pane > .panel.admin-card.is-animating {
   overflow: hidden;
+}
+@media (max-width: 640px) {
+  .admin-hub-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .admin-hub-card {
+    padding: 16px;
+  }
 }
 .admin-card-toggle {
   width: 100%;
@@ -3365,7 +3537,7 @@ dialog.m3-dialog {
   .as-list .card .body { column-gap: 10px; }
 
   .panel { padding: 14px; }
-  .admin-content > .panel.admin-card { padding: 0; }
+  .admin-category-pane > .panel.admin-card { padding: 0; }
   .admin-card-toggle { padding: 12px 14px; min-height: 48px; }
   .admin-card-inner { padding: 2px 14px 14px; }
   .admin-card.is-collapsed > .admin-card-body > .admin-card-inner { padding-top: 0; padding-bottom: 0; }
