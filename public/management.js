@@ -520,16 +520,23 @@ function createChevronSvg() {
   return svg;
 }
 
-function enhanceAdminCollapsibleCards(container) {
+function enhanceAdminCollapsibleCards(container, opts = {}) {
   const panels = [...container.querySelectorAll(':scope > section.panel')];
-  if (!panels.length) return { expandById() {} };
+  if (!panels.length) return { expandById() {}, expandAll() {} };
 
+  const defaultCollapsed = opts.defaultCollapsed !== false;
+  const icons = opts.icons || {};
   const controllers = [];
 
   const toggleAllBtn = h('button', { type: 'button', class: 'm3-text-btn admin-collapse-all' }, '全部折叠');
-  const toolbar = h('div', { class: 'admin-toolbar' }, toggleAllBtn);
-  const firstPanel = panels[0];
-  container.insertBefore(toolbar, firstPanel);
+  if (opts.toolbarSlot) {
+    opts.toolbarSlot.append(toggleAllBtn);
+  } else {
+    const toolbar = h('div', { class: 'admin-toolbar' },
+      opts.title ? h('h2', { class: 'admin-category-heading' }, opts.title) : null,
+      toggleAllBtn);
+    container.insertBefore(toolbar, panels[0]);
+  }
 
   function syncToggleAllLabel() {
     const allCollapsed = controllers.every((c) => c.isCollapsed());
@@ -542,13 +549,21 @@ function enhanceAdminCollapsibleCards(container) {
     const key = panel.id || `admin-card-${index}`;
     const bodyId = `admin-card-body-${key}`;
     const siblings = [...panel.childNodes].filter((node) => node !== heading);
+    const iconName = icons[panel.id] || panel.dataset.icon;
+    const titleGroup = h('span', { class: 'admin-card-title-group' },
+      iconName ? h('span', {
+        class: 'admin-item-icon',
+        style: `--item-icon: url('icons/${iconName}.svg')`,
+        'aria-hidden': 'true',
+      }) : null,
+      heading);
 
     const toggle = h('button', {
       type: 'button',
       class: 'admin-card-toggle',
       'aria-expanded': 'true',
       'aria-controls': bodyId,
-    }, heading, h('span', { class: 'admin-card-chevron', 'aria-hidden': 'true' }, createChevronSvg()));
+    }, titleGroup, h('span', { class: 'admin-card-chevron', 'aria-hidden': 'true' }, createChevronSvg()));
 
     const inner = h('div', { class: 'admin-card-inner' }, ...siblings);
     const body = h('div', { class: 'admin-card-body', id: bodyId }, inner);
@@ -587,7 +602,7 @@ function enhanceAdminCollapsibleCards(container) {
       syncToggleAllLabel();
     };
 
-    setCollapsed(true, { animate: false });
+    setCollapsed(defaultCollapsed, { animate: false });
 
     toggle.addEventListener('click', () => {
       setCollapsed(!panel.classList.contains('is-collapsed'));
@@ -614,6 +629,10 @@ function enhanceAdminCollapsibleCards(container) {
       if (target && target.isCollapsed()) {
         target.setCollapsed(false, { animate: false });
       }
+    },
+    expandAll() {
+      controllers.forEach((c) => c.setCollapsed(false, { animate: false }));
+      syncToggleAllLabel();
     },
   };
 }
