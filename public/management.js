@@ -481,19 +481,29 @@ function sitePermissionOptions() {
   ];
 }
 
-function pluginManagementPanel(onPluginsChanged) {
+function createPluginPanels(onPluginsChanged) {
   let currentChannel = 'stable';
   let busy = false;
+  let lastData = null;
 
   const dirText = h('code', { class: 'plugin-dir-code', 'data-no-i18n': 'true' }, '...');
+  const openDirBtn = window.ipc?.postMessage
+    ? h('button', {
+      type: 'button',
+      onclick: () => window.ipc.postMessage('open-plugin-directory'),
+    }, '打开插件目录')
+    : null;
+  const rescanBtn = h('button', { type: 'button', onclick: () => void rescan() }, '扫描本地插件');
+  const installedStatus = h('p', { class: 'muted', role: 'status' });
+  const installedList = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
+
   const channelSelect = h('select', { 'aria-label': '插件来源分支' },
     h('option', { value: 'stable' }, '正式版 (GitHub main:/plugin)'),
     h('option', { value: 'beta' }, 'Beta (GitHub dev-v2:/plugin)'));
-  const refreshBtn = h('button', { type: 'button', onclick: () => void load(true) }, '刷新列表');
-  const rescanBtn = h('button', { type: 'button', onclick: () => void rescan() }, '扫描本地插件');
-  const status = h('p', { class: 'muted', role: 'status' });
+  const refreshBtn = h('button', { type: 'button', onclick: () => void load(true) }, '刷新云端列表');
+  const cloudStatus = h('p', { class: 'muted', role: 'status' });
   const remoteWarn = h('p', { class: 'error', role: 'alert', hidden: true });
-  const list = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
+  const cloudList = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
 
   const channelLabel = (ch) => ch === 'beta' ? 'Beta' : ch === 'stable' ? '正式版' : '本地';
 
@@ -502,43 +512,122 @@ function pluginManagementPanel(onPluginsChanged) {
     channelSelect.disabled = flag;
     refreshBtn.disabled = flag;
     rescanBtn.disabled = flag;
-    list.querySelectorAll('button').forEach((b) => { b.disabled = flag; });
+    if (openDirBtn) openDirBtn.disabled = flag;
+    installedList.querySelectorAll('button, input').forEach((el) => { el.disabled = flag; });
+    cloudList.querySelectorAll('button').forEach((el) => { el.disabled = flag; });
   }
 
-  function mergeItems(data) {
-    const map = new Map();
-    for (const item of data.catalog || []) {
-      map.set(item.id, { ...item, fromCatalog: true });
+  function renderInstalled(data) {
+    const installed = Array.isArray(data.installed) ? data.installed : [];
+    const catalogById = new Map((data.catalog || []).map((c) => [c.id, c]));
+    dirText.textContent = data.dir || '';
+
+    if (!installed.length) {
+      installedList.replaceChildren(h('p', { class: 'muted' }, '尚未安装任何本地插件，可从下方「云端插件」下载，或将插件放入目录后点击「扫描本地插件」。'));
+      return;
     }
-    for (const local of data.installed || []) {
-      const existing = map.get(local.id);
-      if (existing) {
-        existing.installed = true;
-        existing.loaded = local.loaded;
-        existing.installedVersion = local.version;
-        existing.installedChannel = local.channel;
-        existing.localIcon = local.icon;
-        if (!existing.size && local.size) existing.size = local.size;
-      } else {
-        map.set(local.id, {
-          ...local,
-          localIcon: local.icon,
-          installed: true,
-          loaded: local.loaded,
-          installedVersion: local.version,
-          installedChannel: local.channel,
-          updateAvailable: false,
-          fromCatalog: false,
-        });
+
+    installedList.replaceChildren(...installed.map((item) => {
+      const remote = catalogById.get(item.id);
+      const isLoaded = Boolean(item.loaded);
+      const isEnabled = item.enabled !== false && isLoaded;
+      const hasUpdate = Boolean(remote?.updateAvailable);
+
+      const iconEl = item.icon
+        ? h('img', {
+          class: 'provider-mgmt-icon',
+          src: item.icon,
+          alt: '',
+          width: 24,
+          height: 24,
+          onerror() { this.style.display = 'none'; },
+        })
+        : null;
+
+      let badgeText = `已加载 · ${channelLabel(item.channel)}`;
+      let badgeClass = 'provider-badge is-ok';
+      if (!isLoaded) {
+        badgeText = '已安装（未加载）';
+        badgeClass = 'provider-badge is-err';
+      } else if (!isEnabled) {
+        badgeText = '已停用';
+        badgeClass = 'provider-badge is-disabled';
       }
-    }
-    return [...map.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+      const updateBadge = hasUpdate
+        ? h('span', { class: 'provider-badge is-update' }, `有更新 (${item.version || '?'} → ${remote.version || '?'})`)
+        : null;
+
+      const metaParts = [
+        item.version ? `v${item.version}` : null,
+        item.size ? formatCacheBytes(item.size) : null,
+      ].filter(Boolean);
+
+      const controls = h('div', { class: 'provider-mgmt-controls' });
+      if (isLoaded) {
+        const toggle = h('input', {
+          type: 'checkbox',
+          checked: isEnabled,
+          disabled: busy,
+          'aria-label': `启用 ${item.name || item.id}`,
+        });
+        toggle.addEventListener('change', async () => {
+          toggle.disabled = true;
+          try {
+            await api(`/providers/${encodeURIComponent(item.id)}/toggle`, {
+              method: 'POST',
+              body: { enabled: toggle.checked },
+              withSite: false,
+            });
+            toast(`${item.name || item.id} 已${toggle.checked ? '启用' : '停用'}`);
+            if (onPluginsChanged) {
+              await onPluginsChanged();
+              return;
+            }
+            await load(false);
+          } catch (e) {
+            toggle.checked = !toggle.checked;
+            toast(e.message);
+          } finally {
+            toggle.disabled = false;
+          }
+        });
+        controls.append(h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用')));
+      }
+      if (hasUpdate && remote) {
+        controls.append(h('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: busy,
+          onclick: () => void installPlugin(remote),
+        }, '下载更新'));
+      }
+      controls.append(h('button', {
+        type: 'button',
+        class: 'm3-danger-btn',
+        disabled: busy,
+        onclick: () => void uninstallPlugin(item),
+      }, '卸载'));
+
+      return h('div', { class: 'provider-mgmt-row plugin-mgmt-row' },
+        h('div', { class: 'provider-mgmt-info' },
+          iconEl,
+          h('div', { class: 'provider-mgmt-text' },
+            h('div', { class: 'provider-mgmt-head' },
+              h('strong', { 'data-no-i18n': 'true' }, item.name || item.id),
+              item.shortName ? h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${item.shortName})`) : null,
+              h('span', { class: badgeClass }, badgeText),
+              updateBadge),
+            item.description ? h('p', { class: 'plugin-mgmt-desc muted' }, item.description) : null,
+            metaParts.length ? h('div', { class: 'provider-cap-pills' },
+              ...metaParts.map((t) => h('span', { class: 'provider-cap-pill', 'data-no-i18n': 'true' }, t))) : null)),
+        controls);
+    }));
   }
 
-  function render(data) {
+  function renderCloud(data) {
     currentChannel = data.channel === 'beta' ? 'beta' : 'stable';
     channelSelect.value = currentChannel;
-    dirText.textContent = data.dir || '';
     if (data.remoteError) {
       remoteWarn.textContent = data.remoteError;
       remoteWarn.hidden = false;
@@ -547,18 +636,19 @@ function pluginManagementPanel(onPluginsChanged) {
       remoteWarn.hidden = true;
     }
 
-    const items = mergeItems(data);
-    if (!items.length) {
-      list.replaceChildren(h('p', { class: 'muted' }, '暂无可用插件'));
+    const installedById = new Map((data.installed || []).map((i) => [i.id, i]));
+    const catalog = Array.isArray(data.catalog) ? data.catalog : [];
+    if (!catalog.length) {
+      cloudList.replaceChildren(h('p', { class: 'muted' }, data.remoteError ? '未能拉取云端插件列表，请检查代理或网络后重试。' : '当前频道暂无云端插件'));
       return;
     }
 
-    list.replaceChildren(...items.map((item) => {
-      const isInstalled = Boolean(item.installed);
-      const isLoaded = Boolean(item.loaded);
+    cloudList.replaceChildren(...catalog.map((item) => {
+      const local = installedById.get(item.id);
+      const isInstalled = Boolean(local || item.installed);
       const hasUpdate = Boolean(item.updateAvailable);
-      const channelDiff = isInstalled && item.fromCatalog && item.installedChannel && item.installedChannel !== currentChannel;
-      const iconSrc = item.localIcon || item.remoteIcon || '';
+      const channelDiff = isInstalled && item.installedChannel && item.installedChannel !== currentChannel;
+      const iconSrc = local?.icon || item.remoteIcon || '';
       const iconEl = iconSrc
         ? h('img', {
           class: 'provider-mgmt-icon',
@@ -573,14 +663,11 @@ function pluginManagementPanel(onPluginsChanged) {
       let badgeText = '未安装';
       let badgeClass = 'provider-badge';
       if (isInstalled) {
-        if (!isLoaded) {
-          badgeText = '已安装（未加载）';
-          badgeClass = 'provider-badge is-err';
-        } else if (hasUpdate) {
+        if (hasUpdate) {
           badgeText = `有更新 (${item.installedVersion || '?'} → ${item.version || '?'})`;
           badgeClass = 'provider-badge is-update';
         } else {
-          badgeText = `已安装 · ${channelLabel(item.installedChannel)}`;
+          badgeText = `已安装 · ${channelLabel(item.installedChannel || local?.channel)}`;
           badgeClass = 'provider-badge is-ok';
         }
       }
@@ -590,33 +677,22 @@ function pluginManagementPanel(onPluginsChanged) {
         item.size ? formatCacheBytes(item.size) : null,
       ].filter(Boolean);
 
-      const controls = h('div', { class: 'provider-mgmt-controls' });
-      if (!isInstalled && item.fromCatalog) {
-        controls.append(h('button', {
+      const actionLabel = !isInstalled
+        ? '下载安装'
+        : hasUpdate
+          ? '下载更新'
+          : channelDiff
+            ? `切换至${channelLabel(currentChannel)}`
+            : '重新下载';
+      const isPrimary = !isInstalled || hasUpdate || channelDiff;
+
+      const controls = h('div', { class: 'provider-mgmt-controls' },
+        h('button', {
           type: 'button',
-          class: 'primary',
+          class: isPrimary ? 'primary' : '',
           disabled: busy,
           onclick: () => void installPlugin(item),
-        }, '安装'));
-      } else if (isInstalled) {
-        if (item.fromCatalog) {
-          const actionLabel = hasUpdate || channelDiff
-            ? (channelDiff ? `切换至${channelLabel(currentChannel)}` : '更新')
-            : '重新安装';
-          controls.append(h('button', {
-            type: 'button',
-            class: hasUpdate || channelDiff ? 'primary' : '',
-            disabled: busy,
-            onclick: () => void installPlugin(item),
-          }, actionLabel));
-        }
-        controls.append(h('button', {
-          type: 'button',
-          class: 'm3-danger-btn',
-          disabled: busy,
-          onclick: () => void uninstallPlugin(item),
-        }, '卸载'));
-      }
+        }, actionLabel));
 
       return h('div', { class: 'provider-mgmt-row plugin-mgmt-row' },
         h('div', { class: 'provider-mgmt-info' },
@@ -633,19 +709,27 @@ function pluginManagementPanel(onPluginsChanged) {
     }));
   }
 
+  function renderAll(data) {
+    lastData = data;
+    renderInstalled(data);
+    renderCloud(data);
+  }
+
   async function load(fetchRemote = true, channelOverride = null) {
     setBusy(true);
-    status.textContent = fetchRemote ? '正在获取插件列表…' : '';
+    cloudStatus.textContent = fetchRemote ? '正在获取云端插件列表…' : '';
     try {
       const qs = new URLSearchParams();
       if (!fetchRemote) qs.set('fetch', '0');
       if (channelOverride) qs.set('channel', channelOverride);
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       const data = await api(`/admin/plugins${suffix}`, { withSite: false });
-      render(data);
-      status.textContent = '';
+      renderAll(data);
+      cloudStatus.textContent = '';
+      installedStatus.textContent = '';
     } catch (e) {
-      status.textContent = e.message;
+      cloudStatus.textContent = e.message;
+      if (lastData) renderInstalled(lastData);
     } finally {
       setBusy(false);
     }
@@ -653,7 +737,7 @@ function pluginManagementPanel(onPluginsChanged) {
 
   async function installPlugin(item) {
     setBusy(true);
-    status.textContent = `正在从 ${channelLabel(currentChannel)} 频道下载并安装 ${item.name || item.id}…`;
+    cloudStatus.textContent = `正在从 ${channelLabel(currentChannel)} 频道下载并安装 ${item.name || item.id}…`;
     try {
       await api('/admin/plugins/install', {
         method: 'POST',
@@ -667,7 +751,7 @@ function pluginManagementPanel(onPluginsChanged) {
       }
       await load(true);
     } catch (e) {
-      status.textContent = '安装失败：' + e.message;
+      cloudStatus.textContent = '安装失败：' + e.message;
       toast('安装失败：' + e.message);
     } finally {
       setBusy(false);
@@ -681,7 +765,7 @@ function pluginManagementPanel(onPluginsChanged) {
       danger: true,
     })) return;
     setBusy(true);
-    status.textContent = `正在卸载 ${item.name || item.id}…`;
+    installedStatus.textContent = `正在卸载 ${item.name || item.id}…`;
     try {
       await api('/admin/plugins/uninstall', {
         method: 'POST',
@@ -695,7 +779,7 @@ function pluginManagementPanel(onPluginsChanged) {
       }
       await load(true);
     } catch (e) {
-      status.textContent = '卸载失败：' + e.message;
+      installedStatus.textContent = '卸载失败：' + e.message;
       toast('卸载失败：' + e.message);
     } finally {
       setBusy(false);
@@ -704,18 +788,18 @@ function pluginManagementPanel(onPluginsChanged) {
 
   async function rescan() {
     setBusy(true);
-    status.textContent = '正在扫描本地插件目录…';
+    installedStatus.textContent = '正在扫描本地插件目录…';
     try {
       const r = await api('/admin/plugins/rescan', { method: 'POST', body: {}, withSite: false });
       const count = Array.isArray(r.loaded) ? r.loaded.length : 0;
-      toast(count ? `已加载 ${count} 个本地插件` : '未发现可加载的本地插件');
+      toast(count ? `已新加载 ${count} 个本地插件` : '扫描完成，当前插件均已加载');
       if (onPluginsChanged) {
         await onPluginsChanged();
         return;
       }
       await load(true);
     } catch (e) {
-      status.textContent = e.message;
+      installedStatus.textContent = e.message;
     } finally {
       setBusy(false);
     }
@@ -724,31 +808,40 @@ function pluginManagementPanel(onPluginsChanged) {
   channelSelect.addEventListener('change', async () => {
     const next = channelSelect.value;
     setBusy(true);
-    status.textContent = '正在切换插件源…';
+    cloudStatus.textContent = '正在切换插件源…';
     try {
       await api('/admin/plugins/channel', { method: 'POST', body: { channel: next }, withSite: false });
       currentChannel = next;
       await load(true, next);
     } catch (e) {
       channelSelect.value = currentChannel;
-      status.textContent = e.message;
+      cloudStatus.textContent = e.message;
       setBusy(false);
     }
   });
 
-  const toolbar = h('div', { class: 'plugin-mgmt-toolbar' },
-    h('label', { class: 'plugin-channel-label' }, h('span', {}, '插件源频道'), channelSelect),
-    h('div', { class: 'row' }, refreshBtn, rescanBtn));
-
-  void load(true);
-  return h('section', { class: 'panel', id: 'pluginSettings' },
-    h('h2', {}, '插件管理'),
-    h('p', { class: 'muted' }, '扩展来源站点（如 Nhentai、18comic、Hitomi.la）以独立插件形式按需从 GitHub 安装，启动时自动加载。'),
+  const installedPanel = h('section', { class: 'panel', id: 'installedPluginsSettings' },
+    h('h2', {}, '已安装插件'),
+    h('p', { class: 'muted' }, '管理已下载到本地插件目录的站点插件，启动时自动加载，可随时启用、停用、更新或卸载。'),
     h('p', { class: 'muted plugin-dir-line' }, '插件安装目录：', dirText),
-    toolbar,
+    h('div', { class: 'row' }, rescanBtn, openDirBtn),
+    installedList,
+    installedStatus);
+
+  const cloudPanel = h('section', { class: 'panel', id: 'cloudPluginsSettings' },
+    h('h2', {}, '云端插件'),
+    h('p', { class: 'muted' }, '从 GitHub 官方仓库按需下载扩展站点插件（正式版对应 main:/plugin，Beta 对应 dev-v2:/plugin）。'),
+    h('div', { class: 'plugin-mgmt-toolbar' },
+      h('label', { class: 'plugin-channel-label' }, h('span', {}, '插件源频道'), channelSelect),
+      h('div', { class: 'row' }, refreshBtn)),
     remoteWarn,
-    list,
-    status);
+    cloudList,
+    cloudStatus);
+
+  // Load local plugins immediately, then refresh cloud catalog
+  void load(false).then(() => load(true));
+
+  return { installedPanel, cloudPanel };
 }
 
 function providerManagementPanel(onProvidersChanged) {

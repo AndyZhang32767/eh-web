@@ -2837,9 +2837,11 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     renderSiteSwitch();
     updateSiteButtons(serverDefaultSite);
     if (version === routeVersion) {
-      await viewAdmin(routeVersion, 'site', { keepContent: true, preserveScroll: prevScroll });
+      await viewAdmin(routeVersion, 'plugins', { keepContent: true, preserveScroll: prevScroll });
     }
   };
+
+  const pluginPanels = createPluginPanels(syncAfterPluginsChanged);
 
   const categories = [
     {
@@ -2857,7 +2859,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '站点',
       icon: 'public',
       items: [
-        { label: '插件管理', icon: 'extension', panel: pluginManagementPanel(syncAfterPluginsChanged) },
         { label: '来源站点管理', icon: 'hub', panel: providerManagementPanel(() => {
           allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
           renderSiteSwitch();
@@ -2869,6 +2870,15 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
         { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
         { label: '我的标签', icon: 'label', panel: myTags.element },
         { label: '标签词库', icon: 'library_books', panel: dictionary },
+      ],
+    },
+    {
+      id: 'plugins',
+      label: '插件',
+      icon: 'extension',
+      items: [
+        { label: '已安装插件', icon: 'extension', panel: pluginPanels.installedPanel },
+        { label: '云端插件', icon: 'download', panel: pluginPanels.cloudPanel },
       ],
     },
     {
@@ -2899,6 +2909,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     downloads: { category: 'network', panelId: 'downloadSettings' },
     tags: { category: 'site', panelId: 'myTagsSettings' },
     ssl: { category: 'network', panelId: 'sslSettings' },
+    plugins: { category: 'plugins' },
   };
   const initialCategory = deepLinkMap[section]?.category
     || (categories.some((c) => c.id === section) ? section : null);

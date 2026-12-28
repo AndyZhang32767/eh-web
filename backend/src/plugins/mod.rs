@@ -68,7 +68,7 @@ impl PluginManager {
         }
     }
 
-    /// Scans `self.dir` for installed plugins and dynamically loads & registers them.
+    /// Scans `self.dir` for installed plugins and dynamically loads & registers any not yet loaded.
     pub fn load_installed(&self, app: &App) -> Vec<String> {
         let mut loaded = Vec::new();
         let Ok(entries) = fs::read_dir(&self.dir) else {
@@ -84,6 +84,12 @@ impl PluginManager {
             let manifest_path = plugin_dir.join("manifest.json");
             if !manifest_path.is_file() {
                 continue;
+            }
+            if let Ok(manifest) = read(&manifest_path, Value::Null) {
+                let id = string(&manifest["id"]).trim();
+                if valid_plugin_id(id) && app.providers.contains(id) {
+                    continue;
+                }
             }
             match self.load_one(app, &plugin_dir) {
                 Ok(id) => loaded.push(id),
@@ -124,6 +130,7 @@ impl PluginManager {
     }
 
     pub fn installed_list(&self, app: &App) -> Vec<Value> {
+        let cfg = app.config();
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return out;
@@ -144,6 +151,7 @@ impl PluginManager {
             }
             let source = read(&dir.join(".source.json"), json!({})).unwrap_or_else(|_| json!({}));
             let loaded = app.providers.contains(&id);
+            let enabled = loaded && app.providers.is_enabled(&cfg, &id);
             let icon = string(&manifest["icon"]);
             let icon_url = if let Some(asset_name) = icon.strip_prefix("assets/") {
                 format!("api/plugins/{id}/assets/{asset_name}")
@@ -162,6 +170,7 @@ impl PluginManager {
                 "channel": source["channel"].as_str().unwrap_or("local"),
                 "installedAt": source["installedAt"],
                 "loaded": loaded,
+                "enabled": enabled,
             }));
         }
         out

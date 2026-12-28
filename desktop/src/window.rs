@@ -23,6 +23,7 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 enum AppEvent {
     PickDownloadDirectory,
+    OpenPluginDirectory,
     OpenWebLogin(String),
     CancelWebLogin,
     TrayShow,
@@ -86,6 +87,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             let event = match request.body().as_str() {
                 "pick-download-directory" => AppEvent::PickDownloadDirectory,
+                "open-plugin-directory" => AppEvent::OpenPluginDirectory,
                 "cancel-web-login" => AppEvent::CancelWebLogin,
                 "exit-app" => AppEvent::Exit,
                 message => {
@@ -249,6 +251,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         let _ = view
                             .evaluate_script(&format!("window.setDownloadDirectory?.({value})"));
                     }
+                }
+                AppEvent::OpenPluginDirectory => {
+                    let dir = eh_web::plugins::default_plugin_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let operation = wide("open");
+                    let target = wide(&dir.to_string_lossy());
+                    unsafe {
+                        ShellExecuteW(
+                            null_mut(),
+                            operation.as_ptr(),
+                            target.as_ptr(),
+                            null_mut(),
+                            null_mut(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
                 }
                 AppEvent::OpenWebLogin(proxy) => {
                     if let Some(popup) = &login {
