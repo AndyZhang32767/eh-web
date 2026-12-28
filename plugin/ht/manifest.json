@@ -6,11 +6,11 @@
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
-    "description":  "Hitomi.la 代码插件（纯 JS，无 DLL），支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
+    "description":  "Hitomi.la 代码插件（纯 JS，无 DLL，tagSearch: specified/ht），支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
     "entry":  "plugin.js",
-    "sha256":  "6e9451af660d0ee2f8ebf8ad6fa942bf3f9034a192b052818d3048594a0cf617",
-    "size":  31304,
+    "sha256":  "07b0907423484f5379b8aff80f002f1071c58a790b241ad819b7446546a8e02d",
+    "size":  31718,
     "assets":  [
                    "assets/hitomi-icon.png"
                ],

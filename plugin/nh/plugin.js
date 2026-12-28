@@ -586,6 +586,20 @@ globalThis.plugin = {
           minRating: false, pageRange: false, extraFlags: [], filtersOnPopular: false,
           totalCount: true, nativeRanking: true, cursorPagination: true,
           searchGuide: true, panelTitle: '国家/地区与排序',
+          tagSearch: {
+            type: 'specified',
+            source: 'nh',
+            fallbackPolicy: 'keep_original',
+            operators: {
+              and: true,
+              or: false,
+              exclude: true,
+              exact: false,
+              excludePrefix: '-',
+              maxBranches: 4,
+              maxTermsPerConcept: 4,
+            },
+          },
         },
         auth: {
           supported: true, required: false, kind: 'api_key', accountGroup: 'nh',

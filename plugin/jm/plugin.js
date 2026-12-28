@@ -240,6 +240,10 @@ function requestApiOnDomain(host, method, epKind, queryPairs, formObj, useConten
     throw httpError(502, `连接 18comic (${host}) 失败：${resp.error}`);
   }
   if (!resp.ok) {
+    if (resp.status === 429) {
+      const ra = resp.headers?.['retry-after'] || '';
+      throw httpError(429, ra ? `18comic 请求频繁 (Retry-After: ${ra})` : '18comic 请求过于频繁，请稍后重试');
+    }
     if (resp.status === 403 || String(resp.text || '').includes('cf-browser-verification')) {
       throw httpError(403, '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试');
     }
@@ -892,6 +896,25 @@ globalThis.plugin = {
           cursorPagination: true,
           hint: '多条件语法：+词条 = 并且（包含搜尋），-词条 = 排除搜尋，无符号 = 我都要搜尋（包含）',
           searchGuide: false, panelTitle: '分类与排序',
+          tagSearch: {
+            type: 'fuzzy',
+            fallbackPolicy: 'keep_original',
+            operators: {
+              and: true,
+              or: true,
+              exclude: true,
+              exact: false,
+              andPrefix: '+',
+              excludePrefix: '-',
+              maxBranches: 6,
+              maxTermsPerConcept: 4,
+            },
+            concurrency: {
+              maxConcurrency: 3,
+              minIntervalMs: 1000,
+              timeoutMs: 20000,
+            },
+          },
         },
         auth: {
           supported: true, required: false, kind: 'username_password', accountGroup: 'jm',

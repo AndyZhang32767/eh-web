@@ -16,8 +16,10 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+const JS_WORKER_POOL_SIZE: usize = 3;
 
 struct JsRequest {
     payload: Value,
@@ -26,14 +28,14 @@ struct JsRequest {
 
 pub struct JsPluginRuntime {
     tx: Option<mpsc::Sender<JsRequest>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
     manifest: Value,
 }
 
 impl Drop for JsPluginRuntime {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.worker.take() {
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
@@ -49,42 +51,63 @@ impl JsPluginRuntime {
     ) -> Result<Self> {
         let rt_handle = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::channel::<JsRequest>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<Value>>(1);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(JS_WORKER_POOL_SIZE);
+        let mut manifest_out: Option<Value> = None;
 
-        let thread_name = format!("eh-plugin-{id}");
-        let worker = std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let mut ctx = Context::default();
-                install_host_api(&mut ctx, app, rt_handle, plugin_dir, jcon);
+        for idx in 0..JS_WORKER_POOL_SIZE {
+            let (init_tx, init_rx) = mpsc::sync_channel::<Result<Value>>(1);
+            let app_c = app.clone();
+            let rt_c = rt_handle.clone();
+            let pdir_c = plugin_dir.clone();
+            let src_c = source_code.clone();
+            let jcon_c = jcon.clone();
+            let rx_c = shared_rx.clone();
 
-                if let Err(e) = ctx.eval(Source::from_bytes(source_code.as_bytes())) {
-                    let _ = init_tx.send(Err(error(500, format!("加载插件 JS 失败：{e}"))));
-                    return;
-                }
+            let thread_name = format!("eh-plugin-{id}-{idx}");
+            let worker = std::thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    let mut ctx = Context::default();
+                    install_host_api(&mut ctx, app_c, rt_c, pdir_c, jcon_c);
 
-                let manifest_res = call_plugin_manifest(&mut ctx);
-                let ok = manifest_res.is_ok();
-                let _ = init_tx.send(manifest_res);
-                if !ok {
-                    return;
-                }
+                    if let Err(e) = ctx.eval(Source::from_bytes(src_c.as_bytes())) {
+                        let _ = init_tx.send(Err(error(500, format!("加载插件 JS 失败：{e}"))));
+                        return;
+                    }
 
-                while let Ok(req) = rx.recv() {
-                    let res = call_plugin_invoke(&mut ctx, &req.payload);
-                    let _ = req.reply.send(res);
-                }
-            })
-            .map_err(|e| error(500, format!("无法启动插件工作线程：{e}")))?;
+                    let manifest_res = call_plugin_manifest(&mut ctx);
+                    let ok = manifest_res.is_ok();
+                    let _ = init_tx.send(manifest_res);
+                    if !ok {
+                        return;
+                    }
 
-        let manifest = init_rx
-            .recv()
-            .map_err(|_| error(500, "插件初始化线程异常退出"))??;
+                    loop {
+                        let next = {
+                            let guard = rx_c.lock().unwrap();
+                            guard.recv()
+                        };
+                        let Ok(req) = next else { break };
+                        let res = call_plugin_invoke(&mut ctx, &req.payload);
+                        let _ = req.reply.send(res);
+                    }
+                })
+                .map_err(|e| error(500, format!("无法启动插件工作线程：{e}")))?;
+
+            let manifest = init_rx
+                .recv()
+                .map_err(|_| error(500, "插件初始化线程异常退出"))??;
+            if manifest_out.is_none() {
+                manifest_out = Some(manifest);
+            }
+            workers.push(worker);
+        }
 
         Ok(Self {
             tx: Some(tx),
-            worker: Some(worker),
-            manifest,
+            workers,
+            manifest: manifest_out.unwrap_or(Value::Null),
         })
     }
 
@@ -208,10 +231,13 @@ fn install_host_api(
             let req_str = arg_str(args, 0, ctx)?;
             let reqs: Vec<Value> = serde_json::from_str(&req_str)
                 .map_err(|e| JsError::from_opaque(JsValue::from(JsString::from(e.to_string()))))?;
-            let resps = rt_batch.block_on(async {
-                let futs = reqs.iter().map(|r| exec_http(&app_batch, r));
-                join_all(futs).await
-            });
+            let opts: Value = if args.len() > 1 && !args[1].is_undefined() && !args[1].is_null() {
+                let s = arg_str(args, 1, ctx)?;
+                serde_json::from_str(&s).unwrap_or(json!({}))
+            } else {
+                json!({})
+            };
+            let resps = rt_batch.block_on(exec_http_batch(&app_batch, &reqs, &opts));
             let out = serde_json::to_string(&resps).unwrap_or_else(|_| "[]".into());
             Ok(JsValue::from(JsString::from(out)))
         })
@@ -387,7 +413,7 @@ fn install_host_api(
 
     let eh_obj = ObjectInitializer::new(ctx)
         .function(fn_http, js_string!("http"), 1)
-        .function(fn_http_batch, js_string!("httpBatch"), 1)
+        .function(fn_http_batch, js_string!("httpBatch"), 2)
         .function(fn_tcping, js_string!("tcping"), 3)
         .function(fn_tcping_batch, js_string!("tcpingBatch"), 1)
         .function(fn_cfg_get, js_string!("configGet"), 0)
@@ -548,6 +574,51 @@ async fn exec_http(app: &App, req: &Value) -> Value {
             "text": text,
         })
     }
+}
+
+async fn exec_http_batch(app: &App, reqs: &[Value], opts: &Value) -> Vec<Value> {
+    let max_conc = opts["maxConcurrency"].as_u64().unwrap_or(6).clamp(1, 16) as usize;
+    let min_interval_ms = opts["minIntervalMs"].as_u64().unwrap_or(0);
+    let abort_on_403 = opts["abortOn403"].as_bool().unwrap_or(false);
+
+    if min_interval_ms == 0 && !abort_on_403 && reqs.len() <= max_conc {
+        let futs = reqs.iter().map(|r| exec_http(app, r));
+        return join_all(futs).await;
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let abort_tx = Arc::new(abort_tx);
+    let futs = reqs.iter().enumerate().map(|(idx, req)| {
+        let app = app.clone();
+        let req = req.clone();
+        let sem = sem.clone();
+        let abort_tx = abort_tx.clone();
+        let mut abort_rx = abort_rx.clone();
+        async move {
+            if idx > 0 && min_interval_ms > 0 {
+                let delay = Duration::from_millis(min_interval_ms * idx as u64);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = abort_rx.changed() => {
+                        return json!({ "ok": false, "status": 499, "aborted": true, "error": "aborted after 403" });
+                    }
+                }
+            }
+            if *abort_rx.borrow() {
+                return json!({ "ok": false, "status": 499, "aborted": true, "error": "aborted after 403" });
+            }
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return json!({ "ok": false, "status": 500, "error": "semaphore closed" });
+            };
+            let resp = exec_http(&app, &req).await;
+            if abort_on_403 && resp["status"].as_u64() == Some(403) {
+                let _ = abort_tx.send(true);
+            }
+            resp
+        }
+    });
+    join_all(futs).await
 }
 
 async fn exec_tcping(host: &str, port: u16, timeout_ms: u64) -> i64 {

@@ -6,11 +6,11 @@
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
-    "description":  "18comic / JMComic 代码插件（JS 源码 + 独立 jcon.dll 协议库），内置分流节点测速、多章节阅读下载、反混淆拼图与账号同步。",
+    "description":  "18comic / JMComic 代码插件（JS 源码 + 独立线程安全 jcon.dll ABI v2，tagSearch: fuzzy），支持 UTD 多词条并发搜索、分流节点测速、多章节阅读下载与账号同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
-    "sha256":  "9eafb12660ccfe022043c40419accad66a03ae76bb2b4167a617a2c9659c39d9",
-    "size":  170153,
+    "sha256":  "1ef6223972fcbbd7ab3e837078431300d26d56b6a580c4673c8dd6f8b15ce0ee",
+    "size":  172434,
     "assets":  [
                    "assets/jm-icon.jpg"
                ],
@@ -18,8 +18,9 @@
                        {
                            "name":  "jcon",
                            "path":  "bin/windows-x64/jcon.dll",
-                           "sha256":  "4f2626266a95aef14c922a70b79addb4748c51d13a8239784d6cbfd7f7efe691",
-                           "size":  129536
+                           "abiVersion":  2,
+                           "sha256":  "c779e8c16b05ffffd555353070aa7918a36ecf276e468600fbe86078f7af4255",
+                           "size":  131072
                        }
                    ]
 }
