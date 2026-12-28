@@ -17,49 +17,40 @@ EH Web 采用 **纯净主程序 + 按需云端拉取的可读代码插件** 架�
 
 ---
 
-## 2. 目录结构与文件构成
+## 2. 单个插件的目录结构与文件构成
+
+开发一个新插件时，只需创建一个以插件 ID 命名的独立目录（例如 `<plugin-id>/`，本地调试时放置于 `%LOCALAPPDATA%\Eh-web\plugin\<plugin-id>\`，提交云端仓库时放置于 `/plugin/<plugin-id>/`）：
 
 ```text
-plugin/
-├── PLUGIN.md                           # 本文档（插件架构、接口与开发规范）
-├── index.json                          # 云端插件仓库目录索引（schemaVersion: 2）
-├── nh/                                 # 纯 JS 代码插件示例（specified/nh）
-│   ├── manifest.json                   # 插件元数据、入口与 SHA-256 校验清单
-│   ├── plugin.js                       # 插件主脚本（零 DLL）
-│   └── assets/                         # 静态资源（经 /api/plugins/nh/assets/<file> 暴露）
-│       ├── nh.svg
-│       └── nh-favicon.png
-├── ht/                                 # 纯 JS 代码插件示例（specified/ht）
-│   ├── manifest.json
-│   ├── plugin.js
-│   └── assets/
-│       └── hitomi-icon.png
-└── jm/                                 # JS + 独立协议库示例（fuzzy）
-    ├── manifest.json
-    ├── plugin.js
-    ├── assets/
-    │   └── jm-icon.jpg
-    └── bin/
-        └── windows-x64/
-            └── jcon.dll                # 仅用于 JM 私有协议签名/解密/分段的线程安全 ABI v2 原生库
+<plugin-id>/
+├── manifest.json                       # [必需] 插件元数据、脚本入口、静态资源与 SHA-256 校验清单
+├── plugin.js                           # [必需] 插件主源码（纯可读 JS，导出 globalThis.plugin）
+├── assets/                             # [推荐] 静态资源目录，运行时经 /api/plugins/<plugin-id>/assets/<file> 暴露
+│   ├── icon.svg                        #        站点主图标（支持 SVG / PNG / JPG / ICO / WebP）
+│   └── favicon.png                     #        [可选] 站点小图标 / 标签页图标
+├── bin/                                # [可选，仅特例] 原生协议库目录（普通插件严禁使用 DLL）
+│   └── windows-x64/
+│       └── <lib>.dll                   #        需在 manifest.json 的 nativeLibs 中声明并校验 SHA-256
+└── .source.json                        # [运行时自动生成] 记录安装频道与安装时间，请勿手动创建或提交 Git
 ```
 
 ### 各文件职责与安全限制
 
-| 文件 | 必需 | 职责与约束 |
+| 文件路径（相对插件根目录） | 必需 | 职责与约束 |
 |---|---|---|
-| `index.json` | 仓库根必需 | 云端插件列表索引，供「管理 → 插件 → 云端插件」展示版本、体积、变更与更新检测。 |
-| `<id>/manifest.json` | 必需 | 声明插件 ID、版本、入口路径、SHA-256、静态资源列表及可选原生库清单。 |
-| `<id>/plugin.js` | 必需 | 可读 JS 源码，运行于内置纯 Rust `boa_engine` 线程池；文件大小上限 **2 MB**。 |
-| `<id>/assets/*` | 推荐 | 站点图标（SVG / PNG / JPG / ICO / WebP），单文件上限 **4 MB**；仅允许相对路径，严禁 `..` 穿越。 |
-| `<id>/bin/windows-x64/*.dll` | 仅特例 | 独立非开源协议库，单文件上限 **8 MB**，加载前强制校验 SHA-256（目前仅授权 JM 使用 `jcon.dll`）。 |
-| `<id>/.source.json` | 运行时自动生成 | 由宿主在安装插件时写入本地，记录 `channel` 与 `installedAt`，**不要提交到 Git 仓库**。 |
+| `manifest.json` | 必需 | 声明插件 `id`、版本、入口文件、SHA-256、静态资源列表及可选原生库清单。 |
+| `plugin.js` | 必需 | 可读 JS 源码，运行于内置纯 Rust `boa_engine` 线程池；文件大小上限 **2 MB**。 |
+| `assets/*` | 推荐 | 站点图标（SVG / PNG / JPG / ICO / WebP），单文件上限 **4 MB**；仅允许相对路径，严禁 `..` 路径穿越。 |
+| `bin/windows-x64/*.dll` | 仅特例 | 独立非开源协议库，单文件上限 **8 MB**，加载前强制校验 SHA-256（目前仅授权 JM 使用 `jcon.dll`）。 |
+| `.source.json` | 自动生成 | 由主程序在云端安装时写入本地目录，记录 `channel` 与 `installedAt`，**不要提交到 Git 仓库**。 |
+
+> **说明**：向官方云端仓库发布时，顶层的 `plugin/index.json` 仅作为仓库目录索引由脚本自动生成，不属于单个插件包的内部文件。
 
 ---
 
-## 3. 插件索引与清单格式
+## 3. 插件清单与仓库索引格式
 
-### 3.1 `plugin/<id>/manifest.json`
+### 3.1 `<plugin-id>/manifest.json`
 
 ```json
 {
