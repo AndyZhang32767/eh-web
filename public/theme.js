@@ -35,18 +35,33 @@ const appearance = (() => {
     : fallback;
   let saved = preference;
 
+  const providerThemes = new Map([
+    ['eh', 'eh-classic'],
+    ['ex', 'ex-classic'],
+    ['nh', 'nh-classic'],
+    ['jm', 'jm-classic'],
+    ['ht', 'modern-dark'],
+  ]);
+
+  function syncProviders(list) {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const id = item?.id;
+      const defaultTheme = item?.metadata?.theme?.defaultTheme;
+      if (id && defaultTheme) providerThemes.set(id, defaultTheme);
+    }
+    apply();
+  }
+
   function normalizeSite(site) {
-    return site === 'ex' || site === 'nh' || site === 'jm' || site === 'ht' ? site : 'eh';
+    if (site && (providerThemes.has(site) || window.ProviderRegistry?.has(site))) return site;
+    return 'eh';
   }
 
   function resolve(mode, site) {
     if (mode === 'system') return systemDark.matches ? 'modern-dark' : 'modern-light';
     if (mode === 'site') {
-      if (site === 'jm') return 'jm-classic';
-      if (site === 'nh') return 'nh-classic';
-      if (site === 'ex') return 'ex-classic';
-      if (site === 'ht') return 'modern-dark';
-      return 'eh-classic';
+      return window.ProviderRegistry?.themeFor(site) || providerThemes.get(site) || 'modern-dark';
     }
     return mode;
   }
@@ -292,7 +307,7 @@ const appearance = (() => {
   systemDark.addEventListener('change', () => apply());
 
   return {
-    themes, setPreference, confirm, updateSite, transitionTheme,
+    themes, setPreference, confirm, updateSite, syncProviders, transitionTheme,
     get preference() { return preference; },
     get saved() { return saved; },
   };

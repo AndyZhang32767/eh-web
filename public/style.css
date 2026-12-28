@@ -1686,6 +1686,34 @@ button.btn-download-invalid:not(:disabled):hover {
 .sprite-wrap { width: 100px; height: 142px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .fit-thumb-wrap .fit-thumb { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: var(--shape-sm); display: block; }
 .jm-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+/* Provider management panel */
+.provider-mgmt-list { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+.provider-mgmt-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; border-radius: var(--shape-md);
+  background: var(--surface-container-low, var(--panel2));
+  border: 1px solid var(--outline-variant);
+}
+.provider-mgmt-info { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 240px; }
+.provider-mgmt-icon { width: 24px; height: 24px; border-radius: 6px; object-fit: contain; flex: none; }
+.provider-mgmt-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.provider-mgmt-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.provider-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: var(--shape-full);
+  background: var(--panel); color: var(--muted); border: 1px solid var(--outline-variant);
+}
+.provider-badge.is-ok { color: #2e7d32; border-color: rgba(46, 125, 50, 0.35); background: rgba(46, 125, 50, 0.12); }
+.provider-badge.is-err { color: var(--error); border-color: color-mix(in srgb, var(--error) 40%, transparent); background: color-mix(in srgb, var(--error) 12%, transparent); }
+.provider-badge.is-disabled { opacity: 0.7; }
+.provider-cap-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+.provider-cap-pill {
+  font-size: 11px; padding: 1px 7px; border-radius: var(--shape-sm);
+  background: var(--control); color: var(--muted);
+}
+.provider-mgmt-controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.provider-weight-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.provider-weight-input { width: 72px; padding: 4px 8px; text-align: center; }
 .jm-image { position: relative; width: 100%; overflow: hidden; }
 .jm-image-strip {
   position: absolute;

@@ -223,45 +223,66 @@ function go(path) {
   location.hash = '#' + path;
 }
 
+function renderSiteSwitch() {
+  const container = document.getElementById('siteSwitch');
+  if (!container) return;
+  const list = window.ProviderRegistry?.all() || [];
+  container.replaceChildren(...list.map((p) => h('button', {
+    type: 'button',
+    'data-site': p.id,
+    title: p.metadata?.name || p.id,
+  }, p.metadata?.shortName || p.id.toUpperCase())));
+}
+
 function updateSiteButtons(defaultSite) {
+  const container = document.getElementById('siteSwitch');
+  if (container && !container.childElementCount) renderSiteSwitch();
   const cur = currentSite(defaultSite);
+  const meta = window.ProviderRegistry?.meta(cur);
+  const cap = window.ProviderRegistry?.caps(cur);
   appearance.updateSite(cur, defaultSite);
   document.querySelectorAll('.site-switch button').forEach((b) => {
     const allowed = allowedSites.includes(b.dataset.site);
     b.hidden = !allowed;
     b.setAttribute('aria-pressed', String(allowed && b.dataset.site === cur));
   });
-  const isNh = cur === 'nh';
-  const isJm = cur === 'jm';
-  const isHt = cur === 'ht';
-  const icon = isJm ? 'jm-icon.jpg' : isNh ? 'nh.svg' : isHt ? 'hitomi-icon.png' : 'app.ico';
+  const icon = meta?.icon || 'app.ico';
+  const brandName = (cur === 'eh' || cur === 'ex') ? 'EH Web' : (meta?.name || 'EH Web');
+  const homeLabel = meta?.nav?.home || '首页';
   for (const id of ['brandIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
   }
   for (const id of ['brandLabel', 'drawerLabel']) {
     const el = document.getElementById(id);
-    if (el) el.textContent = isJm ? '18comic' : isNh ? 'Nhentai' : isHt ? 'Hitomi.la' : 'EH Web';
+    if (el) el.textContent = brandName;
   }
   const brandLink = document.querySelector('.topbar .brand');
-  if (brandLink) brandLink.setAttribute('aria-label', isJm ? '18comic 首页' : isNh ? 'Nhentai 首页' : isHt ? 'Hitomi.la Recent' : 'EH Web 首页');
+  if (brandLink) brandLink.setAttribute('aria-label', `${brandName} ${homeLabel}`);
   const homeDrawer = document.querySelector('[data-nav="home"]');
-  if (homeDrawer) homeDrawer.textContent = isHt ? 'Recent' : '首页';
+  if (homeDrawer) homeDrawer.textContent = homeLabel;
   const popularNav = document.querySelector('[data-nav="popular"]');
   if (popularNav) {
-    popularNav.textContent = isJm ? '每周' : '热门';
+    popularNav.hidden = cap?.catalog?.popular === false;
+    popularNav.textContent = meta?.nav?.popular || '热门';
     popularNav.setAttribute('href', '#/list?type=popular');
   }
   const watchedNav = document.querySelector('[data-nav="watched"]');
   if (watchedNav) {
-    watchedNav.hidden = isHt || (!appAdmin && !isJm && !isNh);
-    watchedNav.textContent = isJm ? '推荐' : isNh ? '随机' : '订阅';
-    watchedNav.setAttribute('href', isNh ? '#/random' : '#/list?type=watched');
+    const hasWatched = Boolean(cap?.catalog?.watched || cap?.catalog?.random);
+    const adminBlocked = !appAdmin && Boolean(cap?.subscription?.adminOnly);
+    watchedNav.hidden = !hasWatched || adminBlocked;
+    watchedNav.textContent = meta?.nav?.watched || '订阅';
+    watchedNav.setAttribute('href', meta?.nav?.watchedHref || '#/list?type=watched');
   }
   const favNav = document.querySelector('[data-nav="favorites"]');
   if (favNav) {
-    favNav.textContent = '收藏';
+    favNav.hidden = cap?.favorites?.supported === false;
+    favNav.textContent = meta?.nav?.favorites || '收藏';
     favNav.setAttribute('href', '#/list?type=favorites');
+  }
+  if (meta?.searchPlaceholder && searchInput) {
+    searchInput.placeholder = meta.searchPlaceholder;
   }
   requestAnimationFrame(() => syncNavIndicator(false));
 }
@@ -270,13 +291,13 @@ function updateSiteButtons(defaultSite) {
 function overlaySite() {
   if (!/^#\/(?:g|read)\//.test(location.hash)) return null;
   const source = parseHash().params.get('source');
-  return ['eh', 'ex', 'nh', 'jm', 'ht'].includes(source) ? source : null;
+  return source && window.ProviderRegistry?.has(source) ? source : null;
 }
 
 function currentSite(defaultSite = serverDefaultSite) {
   if (sharedGallery) return sharedGallery.site;
   const raw = overlaySite() || state.site || defaultSite;
-  const normalized = raw === 'ex' || raw === 'nh' || raw === 'jm' || raw === 'ht' ? raw : 'eh';
+  const normalized = window.ProviderRegistry?.has(raw) ? raw : 'eh';
   if (allowedSites.includes(normalized)) return normalized;
   if (allowedSites.includes(defaultSite)) return defaultSite;
   return allowedSites[0] || 'eh';
@@ -484,291 +505,18 @@ const EXTRA_FILTERS = [
 ];
 const FILTER_KEYS = ['cats', 'types', 'lang', 'countries', 'sort', 'minRating', 'minPages', 'maxPages', ...EXTRA_FILTERS.map(([key]) => key)];
 
-function nhSearchFilters(params) {
-  const keys = NH_COUNTRIES.map(([key]) => key);
-  const selected = keys.filter((key) => (params.get('countries') || '').split(',').includes(key));
-  const enabled = new Set(selected.length ? selected : keys);
-  const countries = h('fieldset', {}, h('legend', {}, '指定国家/地区'));
-  const countryButtons = NH_COUNTRIES.map(([key, label]) => h('button', {
-    type: 'button', class: `m3-filter-chip country-chip l-${key}`, 'aria-pressed': String(enabled.has(key)),
-    onclick(event) {
-      if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
-      event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
-    },
-  }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label)));
-  countries.append(h('div', { class: 'filters' }, countryButtons,
-    h('button', { type: 'button', onclick() {
-      keys.forEach((key) => enabled.add(key));
-      countryButtons.forEach((button) => button.setAttribute('aria-pressed', 'true'));
-    } }, '全选')));
-
-  const savedSort = params.get('sort') || 'date';
-  const isPopular = savedSort.startsWith('popular');
-  const sortMode = h('select', { name: 'sortMode' },
-    NH_SORT_MODES.map(([value, label]) => h('option', { value, selected: (isPopular ? 'popular' : 'date') === value }, label)));
-  const popularRange = h('select', { name: 'popularRange', disabled: !isPopular },
-    NH_POPULAR_RANGES.map(([value, label]) => h('option', { value, selected: (isPopular ? savedSort : 'popular') === value }, label)));
-  sortMode.addEventListener('change', () => {
-    popularRange.disabled = sortMode.value !== 'popular';
-  });
-
-  const error = h('p', { class: 'error', role: 'alert', hidden: true });
-  const form = h('form', { class: 'form' }, countries,
-    h('fieldset', {}, h('legend', {}, '进阶筛选'),
-      h('div', { class: 'filter-values' },
-        h('label', {}, '排序方式', sortMode),
-        h('label', {}, '热门时段', popularRange))),
-    error,
-    h('div', { class: 'row' }, h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
-      h('button', { type: 'button', onclick: () => apply(false) }, '清除筛选'), h('a', { href: '#/search-guide' }, '搜索指引')));
-  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
-    h('h2', { id: 'searchFiltersHeading' }, '国家/地区与排序'), form);
-
-  function apply(withValues) {
-    const query = new URLSearchParams(params);
-    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
-    if (withValues) {
-      if (enabled.size !== keys.length) query.set('countries', keys.filter((key) => enabled.has(key)).join(','));
-      if (sortMode.value === 'popular') query.set('sort', popularRange.value);
-    }
-    setSearchFiltersOpen(false);
-    const target = '/list?' + query;
-    if (location.hash === '#' + target) route({ forceBase: true });
-    else go(target);
-  }
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const issue = !enabled.size ? '请至少选择一个国家/地区。' : '';
-    error.textContent = issue;
-    error.hidden = !issue;
-    if (issue) return;
-    apply(true);
-  });
-  return panel;
-}
-
-const JM_CATEGORIES = [
-  ['0', '全部'], ['doujin', '同人'], ['single', '单本'], ['short', '短篇'],
-  ['another', '其他'], ['hanman', '韩漫'], ['meiman', '美漫'], ['doujin_cosplay', 'Cosplay'], ['3D', '3D'],
-];
-const JM_SORTS = [
-  ['mr', '最新上传'], ['mv', '最多浏览'], ['mv_t', '今日热门'], ['mv_w', '本周热门'],
-  ['mv_m', '本月热门'], ['mp', '最多图片'], ['tf', '最多喜欢'],
-];
-
-function jmSearchFilters(params) {
-  let activeCat = params.get('cats') || '0';
-  const catsField = h('fieldset', {}, h('legend', {}, '18comic 分类'));
-  const catBtns = JM_CATEGORIES.map(([key, label]) => {
-    const btn = h('button', {
-      type: 'button',
-      class: 'm3-filter-chip',
-      'aria-pressed': String(activeCat === key),
-      onclick() {
-        activeCat = key;
-        catBtns.forEach((b, idx) => b.setAttribute('aria-pressed', String(JM_CATEGORIES[idx][0] === activeCat)));
-      },
-    }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label));
-    return btn;
-  });
-  catsField.append(h('div', { class: 'filters' }, catBtns));
-
-  const savedSort = params.get('sort') || 'mr';
-  const sortSelect = h('select', { name: 'sort' },
-    JM_SORTS.map(([value, label]) => h('option', { value, selected: savedSort === value }, label)));
-
-  const legend = h('div', { class: 'jm-search-legend' },
-    h('span', {}, '多条件语法：'),
-    h('span', { class: 'jm-cond-badge jm-cond-and' }, '+词条 = 并且（包含搜尋）'),
-    h('span', { class: 'jm-cond-badge jm-cond-not' }, '-词条 = 排除搜尋'),
-    h('span', { class: 'jm-cond-badge jm-cond-or' }, '无符号 = 我都要搜尋（包含）'));
-
-  const form = h('form', { class: 'form' },
-    catsField,
-    h('fieldset', {}, h('legend', {}, '排序与搜索说明'),
-      h('div', { class: 'filter-values' }, h('label', {}, '排序方式', sortSelect)),
-      legend),
-    h('div', { class: 'row' },
-      h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
-      h('button', { type: 'button', onclick: () => apply(false) }, '清除筛选')));
-
-  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
-    h('h2', { id: 'searchFiltersHeading' }, '分类与排序'), form);
-
-  function apply(withValues) {
-    const query = new URLSearchParams(params);
-    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
-    if (withValues) {
-      if (activeCat && activeCat !== '0') query.set('cats', activeCat);
-      if (sortSelect.value && sortSelect.value !== 'mr') query.set('sort', sortSelect.value);
-    }
-    setSearchFiltersOpen(false);
-    const target = '/list?' + query;
-    if (location.hash === '#' + target) route({ forceBase: true });
-    else go(target);
-  }
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    apply(true);
-  });
-  return panel;
-}
-
-function htSearchFilters(params) {
-  const keys = HT_TYPES.map(([key]) => key);
-  const selected = keys.filter((key) => (params.get('types') || '').split(',').includes(key));
-  const enabled = new Set(selected.length ? selected : keys);
-  const typesField = h('fieldset', {}, h('legend', {}, '分类 (Type)'));
-  const typeButtons = HT_TYPES.map(([key, label]) => h('button', {
-    type: 'button', class: `m3-filter-chip cat ${catClass(key)}`, 'aria-pressed': String(enabled.has(key)),
-    onclick(event) {
-      if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
-      event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
-    },
-  }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label)));
-  typesField.append(h('div', { class: 'filters' }, typeButtons,
-    h('button', { type: 'button', onclick() {
-      keys.forEach((key) => enabled.add(key));
-      typeButtons.forEach((button) => button.setAttribute('aria-pressed', 'true'));
-    } }, '全选')));
-
-  const extractedSearch = extractHtLanguageTokens(params.get('search') || '');
-  const savedLang = params.get('lang') || extractedSearch.lang || 'all';
-  const langSelect = h('select', { name: 'lang' },
-    HT_LANGS.map(([value, label]) => h('option', { value, selected: savedLang === value }, label)));
-  const defaultSort = params.get('type') === 'popular' ? 'popular-week' : 'date';
-  const savedSort = params.get('sort') || defaultSort;
-  const sortSelect = h('select', { name: 'sort' },
-    HT_SORTS.map(([value, label]) => h('option', { value, selected: savedSort === value }, label)));
-  const pages = (name) => h('input', { name, type: 'number', inputmode: 'numeric', min: 1, max: 99999, value: params.get(name) || '' });
-
-  const hint = h('p', { class: 'muted', style: { margin: '8px 0 0', fontSize: '12px' } },
-    '支持多标签交集（空格分隔）、OR（~标签 或 OR）、排除（-标签）、中文标签联想及标题关键词搜索。');
-  const error = h('p', { class: 'error', role: 'alert', hidden: true });
-  const form = h('form', { class: 'form' },
-    typesField,
-    h('fieldset', {}, h('legend', {}, '进阶搜索'),
-      h('div', { class: 'filter-values' },
-        h('label', {}, '语言', langSelect),
-        h('label', {}, '排序方式', sortSelect),
-        h('label', {}, '最少页数', pages('minPages')),
-        h('label', {}, '最多页数', pages('maxPages'))),
-      hint),
-    error,
-    h('div', { class: 'row' },
-      h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
-      h('button', { type: 'button', onclick: () => apply(null) }, '清除筛选'),
-      h('a', { href: '#/search-guide' }, '搜索指引')));
-
-  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
-    h('h2', { id: 'searchFiltersHeading' }, '分类与进阶搜索'), form);
-
-  function apply(values) {
-    const query = new URLSearchParams(params);
-    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
-    // Avoid duplicating positive language filters between `lang` dropdown and `search` box.
-    const rawSearch = query.get('search') || '';
-    if (rawSearch) {
-      const stripped = extractHtLanguageTokens(rawSearch);
-      if (stripped.lang) {
-        if (stripped.cleaned) query.set('search', stripped.cleaned);
-        else query.delete('search');
-      }
-    }
-    if (values) {
-      if (enabled.size !== keys.length) query.set('types', keys.filter((key) => enabled.has(key)).join(','));
-      const lang = values.get('lang');
-      if (lang && lang !== 'all') query.set('lang', String(lang));
-      const sort = values.get('sort');
-      if (sort && sort !== defaultSort) query.set('sort', String(sort));
-      for (const name of ['minPages', 'maxPages']) {
-        const val = values.get(name);
-        if (val) query.set(name, String(Number(val)));
-      }
-    }
-    setSearchFiltersOpen(false);
-    const target = '/list?' + query;
-    if (location.hash === '#' + target) route({ forceBase: true });
-    else go(target);
-  }
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const values = new FormData(form);
-    const minimum = values.get('minPages');
-    const maximum = values.get('maxPages');
-    const issue = !enabled.size ? '请至少选择一个分类。'
-      : minimum && maximum && Number(minimum) > Number(maximum) ? '最少页数不能大于最多页数。' : '';
-    error.textContent = issue;
-    error.hidden = !issue;
-    if (issue) return;
-    apply(values);
-  });
-  return panel;
-}
-
 function searchFilters(params) {
-  if (currentSite() === 'jm') return jmSearchFilters(params);
-  if (currentSite() === 'nh') return nhSearchFilters(params);
-  if (currentSite() === 'ht') return htSearchFilters(params);
-  const keys = CATS.map(([key]) => key);
-  const selected = keys.filter((key) => (params.get('cats') || '').split(',').includes(key));
-  const enabled = new Set(selected.length ? selected : keys);
-  const cats = h('fieldset', {}, h('legend', {}, '画廊分类'));
-  const catButtons = CATS.map(([key, label]) => h('button', {
-    type: 'button', class: `m3-filter-chip cat ${catClass(key)}`, 'aria-pressed': String(enabled.has(key)),
-    onclick(event) {
-      if (enabled.has(key)) enabled.delete(key); else enabled.add(key);
-      event.currentTarget.setAttribute('aria-pressed', String(enabled.has(key)));
+  return window.ProviderRegistry?.buildSearchFilters(currentSite(), params, {
+    h,
+    filterKeys: FILTER_KEYS,
+    setOpen: setSearchFiltersOpen,
+    extractLangTokens: extractHtLanguageTokens,
+    onApply(query) {
+      const target = '/list?' + query;
+      if (location.hash === '#' + target) route({ forceBase: true });
+      else go(target);
     },
-  }, h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }), h('span', { class: 'm3-chip-label' }, label)));
-  cats.append(h('div', { class: 'filters' }, catButtons,
-    h('button', { type: 'button', onclick() {
-      keys.forEach((key) => enabled.add(key));
-      catButtons.forEach((button) => button.setAttribute('aria-pressed', 'true'));
-    } }, '全选')));
-
-  const rating = h('select', { name: 'minRating' }, h('option', { value: '' }, '不限'),
-    [2, 3, 4, 5].map((value) => h('option', { value, selected: params.get('minRating') === String(value) }, `${value} 星`)));
-  const pages = (name) => h('input', { name, type: 'number', inputmode: 'numeric', min: 1, max: 99999, value: params.get(name) || '' });
-  const flags = EXTRA_FILTERS.map(([key, label]) =>
-    h('label', { class: 'checkbox-label' }, h('input', { name: key, type: 'checkbox', value: '1', checked: params.get(key) === '1' }), label));
-  const error = h('p', { class: 'error', role: 'alert', hidden: true });
-  const form = h('form', { class: 'form' }, cats,
-    h('fieldset', {}, h('legend', {}, '进阶搜索'),
-      h('div', { class: 'filter-values' }, h('label', {}, '最低评分', rating),
-        h('label', {}, '最少页数', pages('minPages')), h('label', {}, '最多页数', pages('maxPages'))),
-      h('div', { class: 'filter-flags' }, flags)), error,
-    h('div', { class: 'row' }, h('button', { type: 'submit', class: 'primary' }, '应用筛选'),
-      h('button', { type: 'button', onclick: () => apply(null) }, '清除筛选'), h('a', { href: '#/search-guide' }, '搜索指引')));
-  const panel = h('section', { class: 'panel search-filters', id: 'searchFilters', hidden: true, 'aria-labelledby': 'searchFiltersHeading' },
-    h('h2', { id: 'searchFiltersHeading' }, '分类与筛选'), form);
-
-  function apply(values) {
-    const query = new URLSearchParams(params);
-    for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
-    if (values) {
-      if (enabled.size !== keys.length) query.set('cats', keys.filter((key) => enabled.has(key)).join(','));
-      for (const [key, value] of values) if (value) query.set(key, String(value));
-    }
-    setSearchFiltersOpen(false);
-    const target = '/list?' + query;
-    if (location.hash === '#' + target) route({ forceBase: true });
-    else go(target);
-  }
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const values = new FormData(form);
-    const minimum = values.get('minPages');
-    const maximum = values.get('maxPages');
-    const issue = !enabled.size ? '请至少选择一个分类。'
-      : minimum && maximum && Number(minimum) > Number(maximum) ? '最少页数不能大于最多页数。' : '';
-    error.textContent = issue;
-    error.hidden = !issue;
-    if (issue) return;
-    for (const name of ['minPages', 'maxPages']) if (values.get(name)) values.set(name, String(Number(values.get(name))));
-    apply(values);
-  });
-  return panel;
+  }) || null;
 }
 
 function galleryText(value) {
@@ -795,7 +543,7 @@ function galleryCard(g, source = null) {
     ? h('span', { class: 'meta-downloaded', title: '已下载', 'aria-label': '已下载' })
     : null;
   const isJm = (source || currentSite()) === 'jm';
-  const platform = source && SITE_SOURCE[source];
+  const platform = source && siteSourceMeta(source);
   const icon = platform && h('img', { class: 'meta-source', 'data-site': source,
     src: platform.icon, alt: platform.label, title: platform.label });
   const metaLead = icon || (isJm && dlIcon)
@@ -831,11 +579,20 @@ async function viewList(params, version = routeVersion) {
     if (recordQuery) saveSearchHistory(recordQuery);
   }
 
+  const curSite = currentSite();
+  const curMeta = window.ProviderRegistry?.meta(curSite);
+  const curCap = window.ProviderRegistry?.caps(curSite);
   const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
-  const toolbar = type === 'favorites' && appAdmin && currentSite() !== 'nh' && currentSite() !== 'ht' ? h('div', { class: 'results-toolbar' }, favSelect) : null;
-  const subBar = currentSite() === 'jm' && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
-  const advanced = (['home', 'watched', 'tag'].includes(type) || (currentSite() === 'ht' && type === 'popular')) ? searchFilters(activeParams) : null;
-  const heading = { home: currentSite() === 'ht' ? 'Recent' : '首页', popular: currentSite() === 'jm' ? '每周' : '热门', watched: currentSite() === 'jm' ? '推荐' : '订阅', favorites: '收藏', tag: '标签：' + (activeParams.get('tag') || '') }[type] || '列表';
+  const toolbar = type === 'favorites' && appAdmin && curCap?.favorites?.categories ? h('div', { class: 'results-toolbar' }, favSelect) : null;
+  const subBar = curCap?.catalog?.subToolbars && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
+  const advanced = (['home', 'watched', 'tag'].includes(type) || (curCap?.search?.filtersOnPopular && type === 'popular')) ? searchFilters(activeParams) : null;
+  const heading = {
+    home: curMeta?.nav?.home || '首页',
+    popular: curMeta?.nav?.popular || '热门',
+    watched: curMeta?.nav?.watched || '订阅',
+    favorites: curMeta?.nav?.favorites || '收藏',
+    tag: '标签：' + (activeParams.get('tag') || ''),
+  }[type] || '列表';
   const results = h('div', {}, loading());
   $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, subBar, advanced, results].filter(Boolean));
   filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => activeParams.has(key)));
@@ -1347,7 +1104,7 @@ function backIcon(href, label, onclick) {
 }
 
 function tagSearchQuery(ns, name) {
-  if (currentSite() === 'jm') {
+  if (window.ProviderRegistry?.caps(currentSite())?.search?.syntaxMode === 'jm') {
     const clean = String(name || '').trim().replaceAll('"', '');
     return /\s/.test(clean) ? `+"${clean}"` : `+${clean}`;
   }
@@ -1355,7 +1112,7 @@ function tagSearchQuery(ns, name) {
 }
 
 function tagSearch(ns, name) {
-  if (currentSite() === 'ht' && ns === 'language') {
+  if (window.ProviderRegistry?.caps(currentSite())?.search?.languageParam === 'lang' && ns === 'language') {
     const lang = HT_LANG_ALIAS_MAP[String(name || '').trim().toLowerCase()];
     if (lang) {
       return '#/list?' + new URLSearchParams({ type: 'home', lang });
@@ -1371,7 +1128,7 @@ function saveSearchHistory(query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return;
   const site = currentSite();
-  const bucket = site === 'nh' ? 'nh' : site === 'jm' ? 'jm' : 'eh';
+  const bucket = window.ProviderRegistry?.meta(site)?.searchBucket || site;
   const key = `${bucket}:${trimmed.toLowerCase()}`;
   const now = Date.now();
   if (lastSavedSearch.key === key && now - lastSavedSearch.ts < 1500) return;
@@ -1452,11 +1209,14 @@ async function viewGallery(gid, token, params, opts = {}) {
   };
   if (g.rating != null) updateRating();
 
-  const isNh = site === 'nh';
-  const isJm = site === 'jm';
-  const isHt = site === 'ht';
+  const siteCap = window.ProviderRegistry?.caps(site);
+  const useFavCategories = Boolean(appAdmin && siteCap?.favorites?.categories);
+  const supportsRating = Boolean(appAdmin && siteCap?.community?.rating);
+  const hasChapters = Boolean(siteCap?.reader?.chapters);
+  const commentsViaEndpoint = Boolean(siteCap?.community?.commentsEndpoint);
+  const defaultThumbsTab = siteCap?.community?.comments === false;
   let favToggleState = Boolean(g.favorited);
-  const favBtn = sharedGallery ? h('button', { disabled: true }, '♡ 收藏') : (!appAdmin || isNh || isJm || isHt)
+  const favBtn = sharedGallery ? h('button', { disabled: true }, '♡ 收藏') : !useFavCategories
     ? h('button', { type: 'button', async onclick(event) {
       const btn = event.currentTarget;
       btn.disabled = true;
@@ -1490,7 +1250,7 @@ async function viewGallery(gid, token, params, opts = {}) {
       })));
   }
 
-  const chapters = isJm ? g.chapters || [] : [];
+  const chapters = hasChapters ? g.chapters || [] : [];
   const listChapters = chapters.length > 1;
   const chapterPages = new Map(historyList.map((entry) => [entry.token, entry.page]));
   let localJobId = '';
@@ -1612,13 +1372,13 @@ async function viewGallery(gid, token, params, opts = {}) {
         h('div', { class: 'actions' },
           listChapters ? null : readLink,
           dlBtn,
-          appAdmin && !isNh && !isJm && !isHt
+          supportsRating
             ? h('div', { class: 'rating-actions' }, favBtn, ratingButton(gid, token, g, updateRating))
             : favBtn,
           sharedGallery ? h('button', { disabled: true }, '分享') : shareGalleryButton(site, gid, token, g.title)))),
     chaptersBar,
     tags,
-    galleryTabs(galleryComments(g.comments, isJm || isNh
+    galleryTabs(galleryComments(g.comments, commentsViaEndpoint
       ? (sharedGallery ? sharedGallery.prefix + '/comments' : `/comments/${gid}/${token}`)
       : null), (panel) => {
       if (!g.thumbs.length) panel.append(h('p', { class: 'muted' }, '暂无缩略图'));
@@ -1634,7 +1394,7 @@ async function viewGallery(gid, token, params, opts = {}) {
         if (p < g.detailPageCount - 1) pager.append(link('下一页 ›', p + 1));
         panel.append(pager);
       }
-    }, params.get('tab') === 'thumbs' || isHt),
+    }, params.get('tab') === 'thumbs' || defaultThumbsTab),
   ].filter(Boolean));
   targetLayer.scrollEl.focus({ preventScroll: true });
 
@@ -3019,11 +2779,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
   // --- site settings (default site)
   const defSite = h('select', { id: 'defSite' },
-    h('option', { value: 'eh', selected: settings.defaultSite === 'eh' }, 'E-Hentai'),
-    h('option', { value: 'ex', selected: settings.defaultSite === 'ex' }, 'ExHentai'),
-    h('option', { value: 'nh', selected: settings.defaultSite === 'nh' }, 'nhentai'),
-    h('option', { value: 'jm', selected: settings.defaultSite === 'jm' }, '18comic (JM)'),
-    h('option', { value: 'ht', selected: settings.defaultSite === 'ht' }, 'Hitomi.la'));
+    ...(window.ProviderRegistry?.all() || []).map((p) =>
+      h('option', { value: p.id, selected: settings.defaultSite === p.id }, p.metadata?.name || p.id)));
   const siteForm = h('form', { class: 'form' },
     h('label', { for: 'defSite' }, '默认站点', defSite),
     h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
@@ -3069,6 +2826,11 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '站点',
       icon: 'public',
       items: [
+        { label: '来源站点管理', icon: 'hub', panel: providerManagementPanel(() => {
+          allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
+          renderSiteSwitch();
+          updateSiteButtons(serverDefaultSite);
+        }) },
         { label: '站点账号', icon: 'badge', panel: accountPanel },
         { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
         { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
@@ -3222,13 +2984,19 @@ let serverDefaultSite = 'eh';
 
 async function openApp(session, beforeEnter) {
   const version = routeVersion;
-  const settings = await api('/preferences', { withSite: false });
-  if (version !== routeVersion) return;
   appAdmin = session.admin === true;
+  const [settings, providerData] = await Promise.all([
+    api('/preferences', { withSite: false }),
+    api(appAdmin ? '/providers?all=1' : '/providers', { withSite: false }).catch(() => null),
+  ]);
+  if (version !== routeVersion) return;
+  if (providerData) window.ProviderRegistry?.hydrate(providerData);
+  renderSiteSwitch();
   appUsername = settings.username || session.username || (appAdmin ? 'admin' : '');
+  const fallbackSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
-    : ['eh', 'ex', 'nh', 'jm', 'ht'];
+    : (fallbackSites.length ? fallbackSites : ['eh', 'ex', 'nh', 'jm', 'ht']);
   serverDefaultSite = allowedSites.includes(settings.defaultSite) ? settings.defaultSite : allowedSites[0];
   if (state.site && !allowedSites.includes(state.site)) {
     state.site = null;
@@ -3257,7 +3025,10 @@ async function openApp(session, beforeEnter) {
 }
 
 async function viewRandom(opts = {}) {
-  if (currentSite() !== 'nh') return viewList(new URLSearchParams({ type: 'home' }));
+  const site = currentSite();
+  if (!window.ProviderRegistry?.caps(site)?.catalog?.random) {
+    return viewList(new URLSearchParams({ type: 'home' }));
+  }
   setDrawer(false);
   closeReaderLayer(false);
   closeGalleryLayer(true);
@@ -3265,7 +3036,7 @@ async function viewRandom(opts = {}) {
   $layerHost.append(created.el);
   galleryLayer = {
     ...created,
-    site: 'nh',
+    site,
     gid: '',
     token: '',
     hash: '#/random',
@@ -3618,7 +3389,9 @@ async function checkSession() {
 setInterval(checkSession, 15_000);
 document.addEventListener('visibilitychange', checkSession);
 
-document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListener('click', async () => {
+document.getElementById('siteSwitch')?.addEventListener('click', async (event) => {
+  const b = event.target?.closest?.('button[data-site]');
+  if (!b) return;
   const prev = currentSite();
   const next = b.dataset.site;
   if (prev === next || !allowedSites.includes(next)) return;
@@ -3634,18 +3407,21 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
   const rawSearch = searchTokens.value().trim()
     || params.get('search') || params.get('tag')
     || baseParsed?.params.get('search') || baseParsed?.params.get('tag') || '';
-  const rawCountries = prev === 'nh'
+  const prevCap = window.ProviderRegistry?.caps(prev);
+  const nextCap = window.ProviderRegistry?.caps(next);
+  const rawCountries = prevCap?.search?.languageParam === 'countries'
     ? (() => {
       const fromUrl = params.get('countries') || baseParsed?.params.get('countries') || '';
       if (fromUrl) return fromUrl;
       if (existingFilters) {
-        const pressed = NH_COUNTRIES.map(([k]) => k)
+        const langOpts = prevCap.search.languages || [];
+        const pressed = langOpts.map((l) => l.value)
           .filter((k) => existingFilters.querySelector(`.country-chip.l-${k}[aria-pressed="true"]`));
-        if (pressed.length && pressed.length < NH_COUNTRIES.length) return pressed.join(',');
+        if (pressed.length && pressed.length < langOpts.length) return pressed.join(',');
       }
       return '';
     })()
-    : prev === 'ht'
+    : prevCap?.search?.languageParam === 'lang'
       ? ({ chinese: 'cn', japanese: 'jp', english: 'us' })[params.get('lang') || baseParsed?.params.get('lang') || ''] || ''
       : '';
   const sameEhFamily = (prev === 'eh' || prev === 'ex') && (next === 'eh' || next === 'ex');
@@ -3674,9 +3450,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     updateSiteButtons(serverDefaultSite);
     window.animateConnectedButtonGroup?.(group, b);
     const cur = parseHash();
-    const crossEngine = (prev === 'nh') !== (next === 'nh')
-      || (prev === 'jm') !== (next === 'jm')
-      || (prev === 'ht') !== (next === 'ht');
+    const crossEngine = !sameEhFamily;
     const syncListFilters = (keep) => {
       const curFilters = document.getElementById('searchFilters');
       if (curFilters) {
@@ -3689,8 +3463,8 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       }
     };
     const resolveListType = (origType) => (
-      ((next === 'nh' || next === 'ht') && origType === 'watched')
-      || ((mappedSearch || mappedCountries || mappedLang) && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
+      (!nextCap?.catalog?.watched && origType === 'watched')
+      || ((mappedSearch || mappedCountries || mappedLang) && (origType === 'popular' || (nextCap?.catalog?.subToolbars && origType === 'watched')))
     ) ? 'home' : origType;
     if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
       clearOverlayStack(true);
@@ -3699,8 +3473,8 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       const targetType = resolveListType(origType);
       const keep = new URLSearchParams({ type: targetType });
       if (mappedSearch) keep.set('search', mappedSearch);
-      if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
-      if (next === 'ht' && mappedLang) keep.set('lang', mappedLang);
+      if (nextCap?.search?.languageParam === 'countries' && mappedCountries) keep.set('countries', mappedCountries);
+      if (nextCap?.search?.languageParam === 'lang' && mappedLang) keep.set('lang', mappedLang);
       if (mapNotice) toast(mapNotice);
       const dest = '/list?' + keep;
       suppressNextEnterAnim = true;
@@ -3716,8 +3490,8 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
         for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
       }
       if (mappedSearch) keep.set('search', mappedSearch);
-      if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
-      if (next === 'ht' && mappedLang) keep.set('lang', mappedLang);
+      if (nextCap?.search?.languageParam === 'countries' && mappedCountries) keep.set('countries', mappedCountries);
+      if (nextCap?.search?.languageParam === 'lang' && mappedLang) keep.set('lang', mappedLang);
       syncListFilters(keep);
       openFiltersOnList = wasFiltersOpen;
       if (mapNotice) toast(mapNotice);
@@ -3748,9 +3522,11 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     const sameBaseMounted = Boolean(!galleryLayer && !readerLayer && baseRoute && baseRoute.hash === currentNormalized);
     if (sameBaseMounted && (cur.path === '/admin' || cur.path === '/tags') && $main.querySelector('.admin-content')) {
       baseRoute.site = next;
-      const targetTabId = next === 'jm' ? 'tab-site-jm' : next === 'nh' ? 'tab-site-nh' : 'tab-site-eh';
-      const targetTab = document.getElementById(targetTabId);
-      if (targetTab && targetTab.getAttribute('aria-selected') !== 'true') targetTab.click();
+      const acctGroup = nextCap?.auth?.accountGroup;
+      if (acctGroup) {
+        const targetTab = document.getElementById(`tab-site-${acctGroup}`);
+        if (targetTab && targetTab.getAttribute('aria-selected') !== 'true') targetTab.click();
+      }
       return;
     }
     if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide'].includes(cur.path)) {
@@ -3761,7 +3537,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     route({ forceBase: true, noEnterAnim: true, keepContent: true });
   };
   void appearance.transitionTheme(b, applySwitch, () => clearSiteCache(prev));
-}));
+});
 
 window.addEventListener('hashchange', async (event) => {
   if (!appAuthed) return;

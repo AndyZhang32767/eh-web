@@ -7,6 +7,7 @@
   <title>EH Web</title>
   <link rel="icon" href="app.ico" type="image/x-icon">
   <script src="theme.js"></script>
+  <script src="providers.js"></script>
   <script src="i18n.js"></script>
   <link rel="stylesheet" href="themes.css">
   <link rel="stylesheet" href="style.css">
@@ -40,13 +41,7 @@
         <a href="#/search-guide" data-nav="search-guide" class="drawer-only">搜索指引</a>
       </nav>
       <div class="nav-controls" id="navControls">
-        <div class="site-switch" role="group" aria-label="站点">
-          <button type="button" data-site="eh">EH</button>
-          <button type="button" data-site="ex">EX</button>
-          <button type="button" data-site="nh">NH</button>
-          <button type="button" data-site="jm">JM</button>
-          <button type="button" data-site="ht">HT</button>
-        </div>
+        <div class="site-switch" id="siteSwitch" role="group" aria-label="站点"></div>
       </div>
     </div>
     <form class="search" id="searchForm" role="search">

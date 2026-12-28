@@ -474,13 +474,156 @@ function sessionsPanel() {
   return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), timeoutForm, refresh, status, body);
 }
 
-const SITE_PERMISSION_OPTIONS = [
-  ['eh', 'EH', 'E-Hentai'],
-  ['ex', 'EX', 'ExHentai'],
-  ['nh', 'NH', 'Nhentai'],
-  ['jm', 'JM', '18comic (JM)'],
-  ['ht', 'HT', 'Hitomi.la'],
-];
+function sitePermissionOptions() {
+  return window.ProviderRegistry?.permissionOptions() || [
+    ['eh', 'EH', 'E-Hentai'],
+    ['ex', 'EX', 'ExHentai'],
+    ['nh', 'NH', 'Nhentai'],
+    ['jm', 'JM', '18comic'],
+    ['ht', 'HT', 'Hitomi.la'],
+  ];
+}
+
+function providerManagementPanel(onProvidersChanged) {
+  const list = h('div', { class: 'provider-mgmt-list' });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const healthBtn = h('button', { type: 'button', onclick: () => void checkHealth() }, '检测连接');
+  const saveWeightsBtn = h('button', { type: 'button', class: 'primary', onclick: () => void saveWeights() }, '保存权重');
+  const healthMap = new Map();
+  const weightInputs = new Map();
+
+  function render() {
+    const providers = window.ProviderRegistry?.all() || [];
+    weightInputs.clear();
+    list.replaceChildren(...providers.map((p) => {
+      const m = p.metadata || {};
+      const cap = p.capabilities || {};
+      const health = healthMap.get(p.id);
+      const badgeText = !p.enabled ? '已停用'
+        : health ? (health.ok ? `正常${health.latencyMs != null ? ` (${health.latencyMs}ms)` : ''}` : (health.message || '离线'))
+          : '未检测';
+      const badgeClass = !p.enabled ? 'provider-badge is-disabled'
+        : health ? (health.ok ? 'provider-badge is-ok' : 'provider-badge is-err')
+          : 'provider-badge';
+
+      const toggle = h('input', {
+        type: 'checkbox',
+        checked: p.enabled !== false,
+        'aria-label': `启用 ${m.name || p.id}`,
+      });
+      toggle.addEventListener('change', async () => {
+        toggle.disabled = true;
+        try {
+          await api(`/providers/${encodeURIComponent(p.id)}/toggle`, {
+            method: 'POST',
+            body: { enabled: toggle.checked },
+            withSite: false,
+          });
+          await refreshProviders();
+          toast(`${m.name || p.id} 已${toggle.checked ? '启用' : '停用'}`);
+        } catch (e) {
+          toggle.checked = !toggle.checked;
+          toast(e.message);
+        } finally {
+          toggle.disabled = false;
+        }
+      });
+
+      const weightInput = h('input', {
+        type: 'number',
+        min: 0,
+        max: 10,
+        step: 0.1,
+        value: String(Number(p.searchWeight ?? 1.0).toFixed(1)),
+        class: 'provider-weight-input',
+        'aria-label': `${m.name || p.id} 搜索权重`,
+      });
+      weightInputs.set(p.id, weightInput);
+
+      const capPills = [
+        cap.search?.multiTag && '多标签',
+        cap.community?.comments && '评论',
+        cap.reader?.chapters && '多章节',
+        cap.network?.supportsNodes && '分流节点',
+        cap.favorites?.localOnly ? '本地收藏' : cap.favorites?.cloudSync ? '云端收藏' : null,
+      ].filter(Boolean);
+
+      return h('div', { class: 'provider-mgmt-row' },
+        h('div', { class: 'provider-mgmt-info' },
+          m.icon ? h('img', { class: 'provider-mgmt-icon', src: m.favicon || m.icon, alt: '', width: 22, height: 22 }) : null,
+          h('div', { class: 'provider-mgmt-text' },
+            h('div', { class: 'provider-mgmt-head' },
+              h('strong', { 'data-no-i18n': 'true' }, m.name || p.id),
+              h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${m.shortName || p.id})`),
+              h('span', { class: badgeClass }, badgeText)),
+            h('div', { class: 'provider-cap-pills' },
+              ...capPills.map((text) => h('span', { class: 'provider-cap-pill' }, text))))),
+        h('div', { class: 'provider-mgmt-controls' },
+          h('label', { class: 'provider-weight-label' }, h('span', {}, '搜索权重'), weightInput),
+          h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用'))));
+    }));
+  }
+
+  async function refreshProviders() {
+    try {
+      const data = await api('/providers?all=1', { withSite: false });
+      window.ProviderRegistry?.hydrate(data);
+      render();
+      onProvidersChanged?.();
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  }
+
+  async function checkHealth() {
+    healthBtn.disabled = true;
+    status.textContent = '正在检测各站点连接…';
+    try {
+      const data = await api('/providers/health', { withSite: false });
+      healthMap.clear();
+      for (const item of data.providers || []) healthMap.set(item.providerId, item);
+      render();
+      status.textContent = '站点连接检测完成';
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      healthBtn.disabled = false;
+    }
+  }
+
+  async function saveWeights() {
+    saveWeightsBtn.disabled = true;
+    const weights = {};
+    for (const [id, input] of weightInputs.entries()) {
+      const v = Number(input.value);
+      if (!Number.isFinite(v) || v < 0 || v > 10) {
+        status.textContent = '搜索权重需在 0.0 至 10.0 之间';
+        saveWeightsBtn.disabled = false;
+        return;
+      }
+      weights[id] = v;
+    }
+    try {
+      await api('/providers/weights', { method: 'POST', body: { weights }, withSite: false });
+      await refreshProviders();
+      status.textContent = '搜索权重已保存';
+      toast('搜索权重已保存');
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      saveWeightsBtn.disabled = false;
+    }
+  }
+
+  render();
+  void refreshProviders();
+  return h('section', { class: 'panel', id: 'providersSettings' },
+    h('h2', {}, '来源站点管理'),
+    h('p', { class: 'muted' }, '控制已注册来源站点的启用状态、查看能力声明与实时连接状态，并配置统一搜索权重。'),
+    list,
+    status,
+    h('div', { class: 'row' }, saveWeightsBtn, healthBtn));
+}
 
 function userManagementPanel() {
   const list = h('ul', { class: 'history-list user-list', 'aria-label': '普通用户' });
@@ -488,14 +631,15 @@ function userManagementPanel() {
   const add = h('button', { class: 'primary', type: 'button', onclick: () => showEditor() }, '添加账号');
 
   function buildSiteCheckboxes(initialSites) {
+    const options = sitePermissionOptions();
     const selected = new Set(Array.isArray(initialSites) && initialSites.length
       ? initialSites
-      : SITE_PERMISSION_OPTIONS.map(([id]) => id));
+      : options.map(([id]) => id));
     const boxes = [];
     const group = h('fieldset', { class: 'user-sites-fieldset' },
       h('legend', {}, '可见分组'),
       h('div', { class: 'user-sites-grid' },
-        ...SITE_PERMISSION_OPTIONS.map(([id, shortLabel, fullName]) => {
+        ...options.map(([id, shortLabel, fullName]) => {
           const input = h('input', { type: 'checkbox', value: id, checked: selected.has(id) });
           boxes.push(input);
           return h('label', { class: 'checkbox-label user-site-option' },
@@ -511,12 +655,13 @@ function userManagementPanel() {
   async function load() {
     try {
       const users = await api('/admin/users', { withSite: false });
+      const options = sitePermissionOptions();
       list.replaceChildren(...users.map(user => {
         const sites = Array.isArray(user.sites) && user.sites.length
           ? user.sites
-          : SITE_PERMISSION_OPTIONS.map(([id]) => id);
+          : options.map(([id]) => id);
         const badges = h('div', { class: 'user-site-badges', 'aria-label': '可见分组' },
-          ...SITE_PERMISSION_OPTIONS
+          ...options
             .filter(([id]) => sites.includes(id))
             .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)));
         return h('li', { class: 'history-item' },

@@ -89,7 +89,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       lastActiveCandidate = null;
     }
   }
-  const isJm = () => (extra.getSite?.() || '') === 'jm';
+  const isJm = () => window.ProviderRegistry?.caps(extra.getSite?.() || '')?.search?.syntaxMode === 'jm';
   function query() {
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
@@ -148,7 +148,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     const controller = new AbortController();
     request = controller;
     const site = extra.getSite?.() || 'eh';
-    const siteLabel = site === 'jm' ? '18comic' : site === 'nh' ? 'Nhentai' : site === 'ht' ? 'Hitomi.la' : 'EH / EX';
+    const meta = window.ProviderRegistry?.meta(site);
+    const siteLabel = meta?.searchBucket === 'eh' ? 'EH / EX' : (meta?.name || site.toUpperCase());
     void (async () => {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
@@ -395,7 +396,7 @@ function bindSearchTokens(input, display, getSite) {
   let tokens = [];
   let cursorIndex = 0;
   const placeholder = input.placeholder;
-  const isJm = () => getSite?.() === 'jm';
+  const isJm = () => window.ProviderRegistry?.caps(getSite?.() || '')?.search?.syntaxMode === 'jm';
 
   function joinParts(parts) {
     let out = '';
