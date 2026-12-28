@@ -1175,6 +1175,7 @@ fn union_desc(lists: &[&[u32]]) -> Vec<u32> {
 
 // ---------- Local admin favorites cache (hitomi_favorites.json) ----------
 
+#[allow(dead_code)]
 pub(crate) fn load_favorites(dir: &Path) -> Result<Value> {
     let path = dir.join("hitomi_favorites.json");
     let data = read(&path, json!([]))?;

@@ -349,24 +349,24 @@ fn normalize_host_url(raw: &str) -> Option<String> {
 
 pub(crate) fn allowed_image_host(app: &App, host: &str) -> bool {
     let domain_host = api_domain(app);
-    if crate::providers::eh::client::domain(host, &domain_host) {
+    if domain(host, &domain_host) {
         return true;
     }
     let img_cdn = img_cdn_setting(app);
-    if !img_cdn.is_empty() && img_cdn != "main" && crate::providers::eh::client::domain(host, &img_cdn) {
+    if !img_cdn.is_empty() && img_cdn != "main" && domain(host, &img_cdn) {
         return true;
     }
     let cached = setting_cache().lock().unwrap().clone();
     if let Some(entry) = cached
         && let Ok(parsed) = Url::parse(&entry.img_host)
         && let Some(img_domain) = parsed.host_str()
-        && crate::providers::eh::client::domain(host, img_domain)
+        && domain(host, img_domain)
     {
         return true;
     }
     ffi::img_cdn_domains()
         .iter()
-        .any(|cdn| crate::providers::eh::client::domain(host, cdn))
+        .any(|cdn| domain(host, cdn))
 }
 
 pub(crate) fn preset_api_lines() -> Vec<Value> {
@@ -1225,67 +1225,65 @@ pub(crate) async fn run_tcping_now(app: &App) -> Value {
     })
 }
 
-pub(crate) async fn keep_alive_worker(app: App) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(15));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_slot: Option<(u16, u16, u16, u16, u16)> = None;
-    loop {
-        ticker.tick().await;
-        if app.config()["jm"]["autoKeepAlive"].as_bool() != Some(true) {
-            continue;
-        }
-        let clock = local_clock_now();
-        let slot = (clock.year, clock.month, clock.day, clock.hour, clock.minute);
-        if last_slot == Some(slot) {
-            continue;
+pub(crate) async fn keep_alive_tick(app: &App) {
+    static LAST_SLOT: OnceLock<Mutex<Option<(u16, u16, u16, u16, u16)>>> = OnceLock::new();
+    if app.config()["jm"]["autoKeepAlive"].as_bool() != Some(true) {
+        return;
+    }
+    let clock = local_clock_now();
+    let slot = (clock.year, clock.month, clock.day, clock.hour, clock.minute);
+    {
+        let mut guard = LAST_SLOT.get_or_init(Default::default).lock().unwrap();
+        if *guard == Some(slot) {
+            return;
         }
         let task = scheduled_task_for(clock);
         if task == KeepAliveTask::None {
-            continue;
+            return;
         }
-        last_slot = Some(slot);
+        *guard = Some(slot);
+    }
 
-        match task {
-            KeepAliveTask::DailyRefreshTcpingLogin => {
-                let r = lines(&app, true).await;
-                if r["refreshed"].as_bool() == Some(true) {
-                    keep_alive_state().lock().unwrap().last_refresh_at = Some(now());
-                }
-                let (_, api_ms, _, cdn_ms) = tcping_and_select_best(&app).await;
-                let login_msg = match check_and_relogin(&app).await {
-                    Ok(m) => m,
-                    Err(e) => format!("自动检查登录失败：{}", e.1),
-                };
-                keep_alive_state().lock().unwrap().last_message = format!(
-                    "00:10 定时维护：已刷新线路 · API {} · CDN {} · {}",
-                    api_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
-                    cdn_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
-                    login_msg
-                );
+    match scheduled_task_for(clock) {
+        KeepAliveTask::DailyRefreshTcpingLogin => {
+            let r = lines(app, true).await;
+            if r["refreshed"].as_bool() == Some(true) {
+                keep_alive_state().lock().unwrap().last_refresh_at = Some(now());
             }
-            KeepAliveTask::TcpingAndCheckLogin => {
-                let (_, api_ms, _, cdn_ms) = tcping_and_select_best(&app).await;
-                let login_msg = match check_and_relogin(&app).await {
-                    Ok(m) => m,
-                    Err(e) => format!("自动检查登录失败：{}", e.1),
-                };
-                keep_alive_state().lock().unwrap().last_message = format!(
-                    ":{:02} 测速优选：API {} · CDN {} · {}",
-                    clock.minute,
-                    api_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
-                    cdn_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
-                    login_msg
-                );
-            }
-            KeepAliveTask::CheckLoginOnly => {
-                if let Err(e) = check_and_relogin(&app).await {
-                    let mut st = keep_alive_state().lock().unwrap();
-                    st.last_check_at = Some(now());
-                    st.last_message = format!(":40 检查登录失败：{}", e.1);
-                }
-            }
-            KeepAliveTask::None => {}
+            let (_, api_ms, _, cdn_ms) = tcping_and_select_best(app).await;
+            let login_msg = match check_and_relogin(app).await {
+                Ok(m) => m,
+                Err(e) => format!("自动检查登录失败：{}", e.1),
+            };
+            keep_alive_state().lock().unwrap().last_message = format!(
+                "00:10 定时维护：已刷新线路 · API {} · CDN {} · {}",
+                api_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
+                cdn_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
+                login_msg
+            );
         }
+        KeepAliveTask::TcpingAndCheckLogin => {
+            let (_, api_ms, _, cdn_ms) = tcping_and_select_best(app).await;
+            let login_msg = match check_and_relogin(app).await {
+                Ok(m) => m,
+                Err(e) => format!("自动检查登录失败：{}", e.1),
+            };
+            keep_alive_state().lock().unwrap().last_message = format!(
+                ":{:02} 测速优选：API {} · CDN {} · {}",
+                clock.minute,
+                api_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
+                cdn_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "超时".into()),
+                login_msg
+            );
+        }
+        KeepAliveTask::CheckLoginOnly => {
+            if let Err(e) = check_and_relogin(app).await {
+                let mut st = keep_alive_state().lock().unwrap();
+                st.last_check_at = Some(now());
+                st.last_message = format!(":40 检查登录失败：{}", e.1);
+            }
+        }
+        KeepAliveTask::None => {}
     }
 }
 

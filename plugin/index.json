@@ -1,0 +1,58 @@
+{
+    "schemaVersion":  1,
+    "updatedAt":  "2026-12-28T11:33:03Z",
+    "plugins":  [
+                    {
+                        "id":  "nh",
+                        "shortName":  "NH",
+                        "name":  "Nhentai",
+                        "version":  "1.5.0",
+                        "abiVersion":  1,
+                        "minAppVersion":  "1.5.0",
+                        "description":  "Nhentai (nhentai.net) 官方 API v2 来源插件，支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
+                        "icon":  "nh/assets/nh.svg",
+                        "manifest":  "nh/manifest.json",
+                        "binary":  "nh/bin/windows-x64/nh.dll",
+                        "sha256":  "f2450f9fc73721c6e3da1e420edc2f06091c4b2981bc41df7a904cc741070d0e",
+                        "size":  4294656,
+                        "assets":  [
+                                       "nh/assets/nh.svg",
+                                       "nh/assets/nh-favicon.png"
+                                   ]
+                    },
+                    {
+                        "id":  "jm",
+                        "shortName":  "JM",
+                        "name":  "18comic (JM)",
+                        "version":  "1.5.0",
+                        "abiVersion":  1,
+                        "minAppVersion":  "1.5.0",
+                        "description":  "18comic / JMComic 来源插件，内置分流节点测速、多章节阅读下载、反混淆拼图与账号收藏/历史同步。",
+                        "icon":  "jm/assets/jm-icon.jpg",
+                        "manifest":  "jm/manifest.json",
+                        "binary":  "jm/bin/windows-x64/jm.dll",
+                        "sha256":  "6ea74e0061d302569e396c9c6997de31c00be2e1e035632e8ab5748491964d33",
+                        "size":  5254144,
+                        "assets":  [
+                                       "jm/assets/jm-icon.jpg"
+                                   ]
+                    },
+                    {
+                        "id":  "ht",
+                        "shortName":  "HT",
+                        "name":  "Hitomi.la",
+                        "version":  "1.5.0",
+                        "abiVersion":  1,
+                        "minAppVersion":  "1.5.0",
+                        "description":  "Hitomi.la 来源插件，支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
+                        "icon":  "ht/assets/hitomi-icon.png",
+                        "manifest":  "ht/manifest.json",
+                        "binary":  "ht/bin/windows-x64/ht.dll",
+                        "sha256":  "15569295a758032e03333df31da248c7a3850106b14e30c86619f5d80c05158d",
+                        "size":  4463616,
+                        "assets":  [
+                                       "ht/assets/hitomi-icon.png"
+                                   ]
+                    }
+                ]
+}

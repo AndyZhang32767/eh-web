@@ -1,0 +1,20 @@
+[package]
+name = "eh-plugin-jm"
+version = "1.5.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "jm"
+crate-type = ["cdylib"]
+
+[dependencies]
+eh-plugin-sdk = { path = "../sdk" }
+futures-util = "0.3"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "brotli"] }
+scraper = "0.24"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2"
