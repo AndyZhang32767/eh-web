@@ -1,10 +1,11 @@
-//! Dynamic `Provider` trait implementation backed by a loaded runtime plugin DLL.
+//! Dynamic `Provider` trait implementation backed by a readable JavaScript
+//! code plugin (`plugin.js`, executed via the embedded `boa_engine` runtime).
 
 use crate::models::{
     Gallery, GallerySummary, HealthStatus, ImageFetchSpec, Page, ParsedLink, ProviderCapabilities,
     ProviderConfig, ProviderHealth, ProviderMetadata, SearchQuery, SearchResult,
 };
-use crate::plugins::abi::{LoadedLibrary, parse_plugin_response};
+use crate::plugins::js_runtime::JsPluginRuntime;
 use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
 use crate::{App, Query, Result, error, saved_language, string, tags, token_regex};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use url::Url;
 pub struct DynamicPluginProvider {
     id: String,
     plugin_dir: PathBuf,
-    lib: Arc<LoadedLibrary>,
+    runtime: Arc<JsPluginRuntime>,
     metadata: ProviderMetadata,
     capabilities: ProviderCapabilities,
     config: ProviderConfig,
@@ -26,8 +27,8 @@ pub struct DynamicPluginProvider {
 }
 
 impl DynamicPluginProvider {
-    pub fn from_library(plugin_dir: PathBuf, lib: Arc<LoadedLibrary>) -> Result<Self> {
-        let manifest = lib.manifest()?;
+    pub fn from_runtime(plugin_dir: PathBuf, runtime: Arc<JsPluginRuntime>) -> Result<Self> {
+        let manifest = runtime.manifest();
         let id = manifest["id"]
             .as_str()
             .map(str::trim)
@@ -52,7 +53,7 @@ impl DynamicPluginProvider {
         Ok(Self {
             id,
             plugin_dir,
-            lib,
+            runtime,
             metadata,
             capabilities,
             config,
@@ -78,25 +79,15 @@ impl DynamicPluginProvider {
 
     fn call_sync(&self, app: &App, method: &str, params: Value) -> Result<Value> {
         let req = self.build_request(app, method, params);
-        let resp = self.lib.invoke(&req)?;
-        let (patch, res) = parse_plugin_response(resp);
-        if let Some(patch) = patch {
-            let _ = app.patch(patch);
-        }
-        res
+        self.runtime.invoke(req)
     }
 
     async fn call_async(&self, app: &App, method: &str, params: Value) -> Result<Value> {
         let req = self.build_request(app, method, params);
-        let lib = self.lib.clone();
-        let resp = tokio::task::spawn_blocking(move || lib.invoke(&req))
+        let rt = self.runtime.clone();
+        tokio::task::spawn_blocking(move || rt.invoke(req))
             .await
-            .map_err(|e| error(500, format!("插件工作线程异常：{e}")))??;
-        let (patch, res) = parse_plugin_response(resp);
-        if let Some(patch) = patch {
-            app.patch(patch)?;
-        }
-        res
+            .map_err(|e| error(500, format!("插件工作线程异常：{e}")))?
     }
 }
 
@@ -188,10 +179,10 @@ impl Provider for DynamicPluginProvider {
             "ctx": { "proxy": "", "dataDir": "", "pluginDir": "", "config": {}, "language": "zh-CN" },
             "params": { "gid": gid, "token": token }
         });
-        self.lib
-            .invoke(&req)
+        self.runtime
+            .invoke(req)
             .ok()
-            .and_then(|v| v["data"]["valid"].as_bool())
+            .and_then(|v| v["valid"].as_bool())
             .unwrap_or(false)
     }
 
@@ -205,9 +196,7 @@ impl Provider for DynamicPluginProvider {
             "ctx": { "proxy": "", "dataDir": "", "pluginDir": "", "config": {}, "language": "zh-CN" },
             "params": { "input": input }
         });
-        let resp = self.lib.invoke(&req).ok()?;
-        let (_, res) = parse_plugin_response(resp);
-        let data = res.ok()?;
+        let data = self.runtime.invoke(req).ok()?;
         if data.is_null() {
             return None;
         }

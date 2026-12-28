@@ -1,0 +1,673 @@
+'use strict';
+
+/**
+ * EH Web Plugin: Nhentai (nh)
+ *
+ * Pure readable JavaScript plugin (zero native DLLs).
+ * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
+ */
+
+const VERSION = '2.0.0-pre1';
+const API_BASE = 'https://nhentai.net/api/v2';
+const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
+const REFERER = 'https://nhentai.net/';
+
+const IMAGE_SERVERS = [
+  'https://i1.nhentai.net',
+  'https://i2.nhentai.net',
+  'https://i3.nhentai.net',
+  'https://i4.nhentai.net',
+];
+const THUMB_SERVERS = [
+  'https://t1.nhentai.net',
+  'https://t2.nhentai.net',
+  'https://t3.nhentai.net',
+  'https://t4.nhentai.net',
+];
+
+const COUNTRIES = [
+  { code: 'cn', lang: 'chinese', label: '中文' },
+  { code: 'jp', lang: 'japanese', label: '日语' },
+  { code: 'us', lang: 'english', label: '英语' },
+];
+const LANGUAGE_IDS = [
+  [29963, 'cn'],
+  [12227, 'us'],
+  [6346, 'jp'],
+];
+
+const EH_NAMESPACES = {
+  language: 'language', l: 'language',
+  artist: 'artist', a: 'artist',
+  parody: 'parody', p: 'parody',
+  character: 'character', c: 'character',
+  group: 'group', g: 'group',
+  female: 'female', f: 'female',
+  male: 'male', m: 'male',
+  mixed: 'mixed', x: 'mixed',
+  other: 'other', o: 'other',
+  location: 'location',
+  cosplayer: 'cosplayer', cos: 'cosplayer',
+  reclass: 'reclass', r: 'reclass',
+  temp: 'temp',
+};
+
+const CACHE_TTL_MS = 600_000;
+const CACHE_SIZE = 64;
+const galleryCache = new Map();
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function getConfig() {
+  return JSON.parse(eh.configGet() || '{}');
+}
+
+function getApiKey() {
+  const cfg = getConfig();
+  return String(cfg?.nh?.apiKey || '').trim();
+}
+
+function maskValue(raw) {
+  const chars = Array.from(String(raw || ''));
+  if (!chars.length) return '';
+  return chars.slice(0, 4).join('') + '…' + chars.slice(Math.max(0, chars.length - 2)).join('');
+}
+
+function validGallery(gid, token) {
+  return /^[1-9]\d{0,9}$/.test(String(gid || '')) && /^\d{1,16}$/.test(String(token || ''));
+}
+
+function formatUtcDate(seconds) {
+  const d = new Date(Number(seconds || 0) * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+function mediaUrl(servers, relPath, seed) {
+  const p = String(relPath || '');
+  if (!/^galleries\/\d{1,16}\/[\w.]{1,64}$/.test(p)) return null;
+  const idx = Math.abs(Number(seed) || 0) % servers.length;
+  return `${servers[idx]}/${p}`;
+}
+
+function buildUrl(path, queryPairs) {
+  if (!queryPairs || !queryPairs.length) return `${API_BASE}${path}`;
+  const qs = queryPairs
+    .map(([k, v]) => `${eh.urlEncode(String(k))}=${eh.urlEncode(String(v))}`)
+    .join('&');
+  return `${API_BASE}${path}?${qs}`;
+}
+
+function requestJson(method, path, queryPairs, explicitKey) {
+  const key = explicitKey !== undefined ? String(explicitKey || '').trim() : getApiKey();
+  const headers = {
+    'User-Agent': USER_AGENT,
+    Accept: 'application/json',
+  };
+  if (key) headers.Authorization = `Key ${key}`;
+  const resp = JSON.parse(eh.http(JSON.stringify({
+    method,
+    url: buildUrl(path, queryPairs),
+    headers,
+    timeoutMs: 30000,
+  })));
+  if (resp.error && !resp.status) {
+    throw httpError(502, `连接 nhentai 失败：${resp.error}`);
+  }
+  if (resp.ok) {
+    try {
+      return JSON.parse(resp.text || 'null');
+    } catch (e) {
+      throw httpError(502, `nhentai 返回了无法识别的数据：${e.message}`);
+    }
+  }
+  const challenge = String(resp.headers?.['cf-mitigated'] || '') === 'challenge';
+  let body = null;
+  try { body = JSON.parse(resp.text || 'null'); } catch { /* ignore */ }
+  const detail = body?.error || body?.detail || '';
+  if (challenge) throw httpError(403, 'nhentai 返回了 Cloudflare 验证页面，请更换代理节点后重试');
+  if (resp.status === 401) throw httpError(401, 'Nhentai 账号凭证无效或已过期，请在管理页重新登录');
+  if (resp.status === 404) throw httpError(404, 'nhentai 上找不到该画廊');
+  if (resp.status === 429) throw httpError(429, 'nhentai 请求过于频繁，请稍后再试（未登录时每分钟最多搜索 10 次）');
+  throw httpError(resp.status || 502, detail ? `nhentai：${detail}` : `nhentai HTTP ${resp.status}`);
+}
+
+function getJson(path, queryPairs) {
+  return requestJson('GET', path, queryPairs || []);
+}
+
+function quoteTerm(negate, namespace, value) {
+  const val = /\s/.test(value) ? `"${value}"` : value;
+  return namespace ? `${negate}${namespace}:${val}` : `${negate}${val}`;
+}
+
+function convertTerm(term) {
+  let rest = String(term || '').replace(/^~+/, '');
+  let negate = '';
+  if (rest.startsWith('-')) {
+    negate = '-';
+    rest = rest.slice(1).replace(/^~+/, '');
+  }
+  const bare = rest.startsWith('weak:') ? rest.slice(5) : rest;
+  let prefix = null;
+  let value = bare;
+  const colonIdx = bare.indexOf(':');
+  if (colonIdx > 0 && !bare.slice(0, colonIdx).includes('"')) {
+    prefix = bare.slice(0, colonIdx).toLowerCase();
+    value = bare.slice(colonIdx + 1);
+  }
+  value = value.replace(/"/g, '').trim().replace(/\$+$/, '').trim();
+  if (!value) return null;
+
+  let namespace = null;
+  if (prefix === null || prefix === 'title') {
+    namespace = null;
+  } else if (prefix === 'tag' || prefix === 'tags') {
+    namespace = 'tag';
+  } else if (prefix === 'category') {
+    namespace = 'category';
+  } else if (prefix === 'pages' || prefix === 'favorites' || prefix === 'uploaded') {
+    return `${negate}${prefix}:${value}`;
+  } else if (prefix === 'uploader' || prefix === 'comment' || prefix === 'favnote' || prefix === 'gid') {
+    return null;
+  } else {
+    const mapped = EH_NAMESPACES[prefix];
+    if (mapped === 'language' || mapped === 'artist' || mapped === 'parody' || mapped === 'character' || mapped === 'group') {
+      namespace = mapped;
+    } else if (mapped === 'female' || mapped === 'male' || mapped === 'mixed' || mapped === 'other' || mapped === 'location' || mapped === 'cosplayer') {
+      namespace = 'tag';
+    } else if (mapped) {
+      return null;
+    } else {
+      return quoteTerm(negate, null, bare.replace(/"/g, '').trim());
+    }
+  }
+  return quoteTerm(negate, namespace, value);
+}
+
+function convertQuery(s) {
+  const tokens = String(s || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
+  return tokens.map(convertTerm).filter(Boolean).join(' ');
+}
+
+function countryTerms(codes) {
+  if (!codes) return [];
+  const selected = new Set();
+  for (const code of String(codes).split(',')) {
+    const entry = COUNTRIES.find((c) => c.code === code);
+    if (!entry) throw httpError(400, '国家/地区筛选无效');
+    selected.add(entry.lang);
+  }
+  if (selected.size === 0 || selected.size === COUNTRIES.length) return [];
+  if (selected.size === 1) return [`language:${[...selected][0]}`];
+  return COUNTRIES.filter((c) => !selected.has(c.lang)).map((c) => `-language:${c.lang}`);
+}
+
+function rawGallery(gid) {
+  const key = String(gid);
+  const now = Date.now();
+  const cached = galleryCache.get(key);
+  if (cached && now - cached.ts < CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const data = getJson(`/galleries/${key}`);
+  if (galleryCache.size >= CACHE_SIZE) {
+    for (const [k, v] of galleryCache.entries()) {
+      if (now - v.ts >= CACHE_TTL_MS) galleryCache.delete(k);
+    }
+    if (galleryCache.size >= CACHE_SIZE) galleryCache.clear();
+  }
+  galleryCache.set(key, { ts: now, data });
+  return data;
+}
+
+function checkedGallery(gid, token) {
+  if (!validGallery(gid, token)) throw httpError(400, 'Invalid gallery id');
+  const raw = rawGallery(gid);
+  if (String(raw?.media_id || '') !== String(token)) {
+    throw httpError(404, 'nhentai 画廊编号不匹配');
+  }
+  return raw;
+}
+
+function buildCard(g) {
+  const id = Number(g?.id);
+  const token = String(g?.media_id || '');
+  if (!Number.isFinite(id) || id <= 0 || !/^\d{1,16}$/.test(token)) return null;
+  const tagIds = new Set(Array.isArray(g.tag_ids) ? g.tag_ids.map(Number) : []);
+  const langMatch = LANGUAGE_IDS.find(([tid]) => tagIds.has(tid));
+  return {
+    gid: id,
+    token,
+    title: g.english_title || '',
+    titleJpn: g.japanese_title || '',
+    thumb: mediaUrl(THUMB_SERVERS, g.thumbnail, id),
+    pages: g.num_pages ?? null,
+    favorites: g.num_favorites ?? null,
+    language: langMatch ? langMatch[1] : null,
+    category: null,
+    rating: null,
+    uploader: null,
+  };
+}
+
+function parsePageNum(raw, key) {
+  const v = String(raw?.[key] || '');
+  if (!v) return null;
+  if (!/^[1-9]\d{0,4}$/.test(v)) {
+    throw httpError(400, '请输入有效的页数范围，最少页数应小于或等于最多页数');
+  }
+  return Number(v);
+}
+
+function handleSearch(params) {
+  const raw = params?.raw || {};
+  const resolvedSearch = params?.resolvedSearch || '';
+  const kind = String(raw.type || '');
+  if (kind === 'watched') {
+    throw httpError(400, 'Nhentai 不支持订阅，请使用随机或切换到 EH/EX');
+  }
+  let page = 1;
+  for (const k of ['next', 'prev']) {
+    const n = Number(raw[k]);
+    if (Number.isInteger(n) && n >= 1 && n <= 1_000_000) {
+      page = n;
+      break;
+    }
+  }
+
+  if (kind === 'favorites') {
+    if (!getApiKey()) throw httpError(401, '请先在管理页登录 Nhentai 账号以查看收藏');
+    const qPairs = [['page', String(page)]];
+    const searchInput = resolvedSearch || String(raw.search || '');
+    if (searchInput.trim()) {
+      const converted = convertQuery(searchInput);
+      if (converted.trim()) qPairs.push(['q', converted]);
+    }
+    const data = getJson('/favorites', qPairs);
+    const items = Array.isArray(data?.result) ? data.result : [];
+    const totalPages = Number(data?.num_pages) || 1;
+    const galleries = items.map(buildCard).filter(Boolean);
+    return {
+      galleries,
+      next: page < totalPages ? String(page + 1) : null,
+      prev: page > 1 ? String(page - 1) : null,
+      favCats: [],
+      notice: galleries.length ? null : '暂无收藏的画廊',
+    };
+  }
+
+  const sort = raw.sort || 'date';
+  if (!['date', 'popular', 'popular-today', 'popular-week', 'popular-month'].includes(sort)) {
+    throw httpError(400, '排序参数无效');
+  }
+
+  let items = [];
+  let totalPages = 1;
+  if (kind === 'popular') {
+    const data = getJson('/galleries/popular');
+    items = Array.isArray(data) ? data : [];
+  } else {
+    const terms = [];
+    const searchVal = String(raw.search || '');
+    const tagVal = String(raw.tag || '');
+    if (searchVal) {
+      terms.push(convertQuery(resolvedSearch || searchVal));
+    } else if (kind === 'tag' && tagVal) {
+      const idx = tagVal.indexOf(':');
+      const ns = idx > 0 ? tagVal.slice(0, idx) : 'tag';
+      const name = (idx > 0 ? tagVal.slice(idx + 1) : tagVal).replace(/["$]/g, '');
+      terms.push(convertQuery(`${ns}:"${name}"`));
+    }
+    terms.push(...countryTerms(raw.countries || ''));
+    const minP = parsePageNum(raw, 'minPages');
+    const maxP = parsePageNum(raw, 'maxPages');
+    if (minP !== null && maxP !== null && minP > maxP) {
+      throw httpError(400, '请输入有效的页数范围，最少页数应小于或等于最多页数');
+    }
+    if (minP !== null) terms.push(`pages:>=${minP}`);
+    if (maxP !== null) terms.push(`pages:<=${maxP}`);
+    const text = terms.map((t) => t.trim()).filter(Boolean).join(' ');
+
+    const data = (!text && sort === 'date')
+      ? getJson('/galleries', [['page', String(page)], ['per_page', '25']])
+      : getJson('/search', [['query', text || 'pages:>0'], ['page', String(page)], ['sort', sort]]);
+    items = Array.isArray(data?.result) ? data.result : [];
+    totalPages = Number(data?.num_pages) || 1;
+  }
+
+  const galleries = items.map(buildCard).filter(Boolean);
+  return {
+    galleries,
+    next: page < totalPages ? String(page + 1) : null,
+    prev: page > 1 ? String(page - 1) : null,
+    favCats: [],
+    notice: galleries.length ? null : 'nhentai 上没有符合条件的画廊',
+  };
+}
+
+function handlePreview(gid) {
+  if (!/^[1-9]\d{0,9}$/.test(String(gid || ''))) throw httpError(400, 'Invalid gallery id');
+  const raw = rawGallery(gid);
+  const tagIds = (raw?.tags || []).map((t) => Number(t.id)).filter(Number.isFinite);
+  const title = raw?.title || {};
+  const thumb = raw?.thumbnail?.path || raw?.cover?.path || '';
+  const result = buildCard({
+    id: raw.id,
+    media_id: raw.media_id,
+    tag_ids: tagIds,
+    english_title: title.english || title.pretty || '',
+    japanese_title: title.japanese || '',
+    num_pages: raw.num_pages,
+    num_favorites: raw.num_favorites,
+    thumbnail: thumb,
+  });
+  if (!result) throw httpError(502, 'Invalid nhentai gallery');
+  return result;
+}
+
+function handleGallery(gid, token) {
+  const raw = checkedGallery(gid, token);
+  const id = Number(raw.id) || 0;
+  let category = '';
+  let language = null;
+  const groups = ['language', 'parody', 'character', 'group', 'artist', 'tag'].map((ns) => [ns, []]);
+  for (const tag of raw.tags || []) {
+    const kind = String(tag?.type || '');
+    const name = String(tag?.name || '');
+    if (!name) continue;
+    if (kind === 'category') { category = name; continue; }
+    if (kind === 'language' && !language) {
+      const found = COUNTRIES.find((c) => c.lang === name);
+      if (found) language = found.code;
+    }
+    const g = groups.find(([ns]) => ns === kind);
+    if (g) g[1].push({ name, ns: kind });
+  }
+  const tags = groups
+    .filter(([, list]) => list.length > 0)
+    .map(([namespace, list]) => ({ namespace, tags: list }));
+
+  const thumbs = (raw.pages || [])
+    .filter((p) => Number.isFinite(Number(p?.number)))
+    .map((p) => {
+      const number = Number(p.number);
+      return {
+        page: number,
+        ptoken: token,
+        title: `第 ${number} 页`,
+        sprite: {
+          url: mediaUrl(THUMB_SERVERS, p.thumbnail, number),
+          x: 0, y: 0,
+          w: p.thumbnail_width,
+          h: p.thumbnail_height,
+        },
+      };
+    });
+
+  const info = {};
+  const langInfo = COUNTRIES.find((c) => c.code === language);
+  if (langInfo) info['语言'] = langInfo.label;
+  if (Number.isFinite(Number(raw.upload_date))) {
+    info['上传时间'] = `${formatUtcDate(raw.upload_date)} UTC`;
+  }
+  info['页数'] = raw.num_pages;
+  info['收藏数'] = raw.num_favorites;
+  const scanlator = String(raw.scanlator || '').trim();
+  if (scanlator) info['翻译组'] = scanlator;
+
+  let favorited = false;
+  if (getApiKey()) {
+    try {
+      const fav = getJson(`/galleries/${gid}/favorite`);
+      favorited = Boolean(fav?.favorited);
+    } catch { /* ignore */ }
+  }
+
+  const title = raw.title || {};
+  return {
+    title: title.english || title.pretty || '',
+    titleJpn: title.japanese || '',
+    category,
+    uploader: '',
+    cover: mediaUrl(THUMB_SERVERS, raw?.cover?.path, id) || mediaUrl(THUMB_SERVERS, raw?.thumbnail?.path, id),
+    info,
+    pages: Number(raw.num_pages) || thumbs.length,
+    rating: null,
+    ratingCount: 0,
+    favorited,
+    favoriteName: null,
+    tags,
+    thumbs,
+    detailPageCount: 1,
+    detailPage: 0,
+    comments: [],
+    language,
+    site: 'nh',
+  };
+}
+
+function handlePage(gid, token, pageStr) {
+  if (!/^[1-9]\d{0,6}$/.test(String(pageStr || ''))) throw httpError(400, 'Invalid page id');
+  const number = Number(pageStr);
+  const raw = checkedGallery(gid, token);
+  const entry = (raw.pages || []).find((p) => Number(p?.number) === number);
+  if (!entry) throw httpError(404, `找不到第 ${number} 页`);
+  const src = mediaUrl(IMAGE_SERVERS, entry.path, number);
+  if (!src) throw httpError(502, 'nhentai 图片地址无效');
+  return {
+    src,
+    nl: null,
+    referer: REFERER,
+    original: src,
+    info: `${entry.width} × ${entry.height}`,
+  };
+}
+
+function handleComments(gid, token, page) {
+  if (!validGallery(gid, token)) throw httpError(400, 'Invalid gallery');
+  const p = Number(page) || 1;
+  const data = getJson(`/galleries/${gid}/comments`, [['page', String(p)]]);
+  if (!Array.isArray(data?.result)) throw httpError(502, 'Invalid NH comments');
+  const comments = data.result.map((row) => ({
+    head: row?.poster?.username ?? null,
+    score: Number.isFinite(Number(row?.post_date)) ? formatUtcDate(row.post_date) : null,
+    text: row?.body ?? '',
+  }));
+  return { comments, more: p < (Number(data.num_pages) || 1) };
+}
+
+function handleFavorite(gid, token, body) {
+  if (!validGallery(gid, token)) throw httpError(400, 'Invalid gallery id');
+  if (!getApiKey()) throw httpError(401, '请先在管理页登录 Nhentai 账号');
+  const path = `/galleries/${gid}/favorite`;
+  if (!body || body === null) {
+    const data = getJson(path);
+    return { favorited: Boolean(data?.favorited) };
+  }
+  if (typeof body.favorited !== 'boolean') throw httpError(400, '无效的收藏操作');
+  const data = requestJson(body.favorited ? 'POST' : 'DELETE', path, []);
+  return {
+    ok: true,
+    favorited: typeof data?.favorited === 'boolean' ? data.favorited : body.favorited,
+    numFavorites: data?.num_favorites ?? null,
+  };
+}
+
+function handleStatus() {
+  try {
+    if (getApiKey()) getJson('/user');
+    else getJson('/cdn');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message || '连接失败' };
+  }
+}
+
+function handleLogin(apiKeyRaw) {
+  const key = String(apiKeyRaw || '').trim();
+  if (!key || key.length > 256 || /[\s\x00-\x1f\x7f]/.test(key)) {
+    throw httpError(400, '请输入有效的 Nhentai API Key');
+  }
+  const user = requestJson('GET', '/user', [], key);
+  const username = String(user?.username || '').trim();
+  if (!username) throw httpError(502, '未能读取 Nhentai 用户名');
+  const userId = user?.id ?? null;
+  eh.configPatch(JSON.stringify({ nh: { apiKey: key, username, userId } }));
+  return { ok: true, username, userId };
+}
+
+function handleLogout() {
+  eh.configPatch(JSON.stringify({ nh: { apiKey: '', username: '', userId: null } }));
+  return { ok: true };
+}
+
+globalThis.plugin = {
+  manifest() {
+    return {
+      id: 'nh',
+      tagTranslationMode: 'nh',
+      tokenBoundToGid: false,
+      metadata: {
+        id: 'nh',
+        shortName: 'NH',
+        name: 'Nhentai',
+        icon: 'api/plugins/nh/assets/nh.svg',
+        favicon: 'api/plugins/nh/assets/nh-favicon.png',
+        version: VERSION,
+        homepage: 'https://nhentai.net',
+        theme: {
+          defaultTheme: 'nh-classic',
+          accentColor: '#ed2553',
+          surfaceTint: '#1f1f1f',
+          classicTheme: 'nh-classic',
+        },
+        nav: {
+          home: '首页',
+          popular: '热门',
+          watched: '随机',
+          favorites: '收藏',
+          watchedHref: '#/random',
+        },
+        searchBucket: 'nh',
+        searchPlaceholder: '标题或中文标签',
+      },
+      capabilities: {
+        catalog: {
+          home: true, popular: true, watched: false, random: true, related: false,
+          categories: [], singleCategory: false, subToolbars: false,
+        },
+        search: {
+          keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: false,
+          tagSuggest: true, tagMapping: true, syntaxMode: 'eh',
+          languages: [
+            { value: 'cn', label: '中文', cssClass: 'country-chip l-cn' },
+            { value: 'jp', label: '日本', cssClass: 'country-chip l-jp' },
+            { value: 'us', label: '英语', cssClass: 'country-chip l-us' },
+          ],
+          languageParam: 'countries',
+          languageUi: 'chips',
+          languageLabel: '指定国家/地区',
+          sorts: [
+            { value: 'date', label: '最新上传' },
+            { value: 'popular', label: '按热门排序' },
+          ],
+          splitPopularSort: true,
+          popularRanges: [
+            { value: 'popular', label: '全部时间' },
+            { value: 'popular-today', label: '今日' },
+            { value: 'popular-week', label: '本周' },
+            { value: 'popular-month', label: '本月' },
+          ],
+          minRating: false, pageRange: false, extraFlags: [], filtersOnPopular: false,
+          totalCount: true, nativeRanking: true, cursorPagination: true,
+          searchGuide: true, panelTitle: '国家/地区与排序',
+        },
+        auth: {
+          supported: true, required: false, kind: 'api_key', accountGroup: 'nh',
+          supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
+        },
+        network: { supportsProxy: true, supportsNodes: false, defaultTimeoutSecs: 30, maxRetries: 2 },
+        reader: { chapters: false, resolutions: false, reloadToken: false, descrambledImages: false },
+        favorites: { supported: true, cloudSync: true, categories: false, localOnly: false },
+        subscription: { supported: false, authors: false, tags: false, adminOnly: false },
+        community: { comments: true, commentsEndpoint: true, rating: false, likes: false },
+        download: { supported: true, multiChapter: false, tokenIsChapterOrGid: false },
+        linkParser: { supported: true, hosts: ['nhentai.net'] },
+      },
+      config: {
+        enabled: true,
+        searchWeight: 1.0,
+        network: { timeoutSecs: 30, maxRetries: 2, supportsProxy: true, supportsNodes: false },
+        defaults: { apiKey: '', username: '', userId: null },
+      },
+    };
+  },
+
+  invoke(req) {
+    const method = req?.method || '';
+    const params = req?.params || {};
+    switch (method) {
+      case 'valid_gallery':
+        return { valid: validGallery(params.gid, params.token) };
+      case 'parse_link': {
+        const input = String(params.input || '').trim();
+        const m = input.match(/^(?:https?:\/\/)?(?:www\.)?nhentai\.net\/g\/([1-9]\d{0,9})(?:\/|$|\?)/i);
+        return m ? { providerId: 'nh', gid: m[1], token: null, isChapter: false } : null;
+      }
+      case 'matches_image_host': {
+        const host = String(params.host || '').toLowerCase();
+        return { matched: host === 'nhentai.net' || host.endsWith('.nhentai.net') };
+      }
+      case 'image_fetch_spec':
+        return { referer: REFERER, userAgent: null, extraHeaders: [] };
+      case 'search':
+        return handleSearch(params);
+      case 'preview':
+        return handlePreview(params.gid);
+      case 'random': {
+        const data = getJson('/galleries/random');
+        const id = Number(data?.id);
+        if (!Number.isFinite(id) || id <= 0) throw httpError(502, 'nhentai 未返回有效的随机画廊编号');
+        const raw = rawGallery(id);
+        const token = String(raw?.media_id || '');
+        if (!/^\d{1,16}$/.test(token)) throw httpError(502, 'nhentai 画廊媒体编号无效');
+        return { gid: id, token };
+      }
+      case 'gallery':
+        return handleGallery(params.gid, params.token);
+      case 'page':
+        return handlePage(params.gid, params.token, params.page);
+      case 'comments':
+        return handleComments(params.gid, params.token, params.page);
+      case 'favorite':
+        return handleFavorite(params.gid, params.token, params.body);
+      case 'health':
+      case 'auth_status':
+        return handleStatus();
+      case 'settings_summary': {
+        const cfg = getConfig();
+        const key = String(cfg?.nh?.apiKey || '');
+        return {
+          loggedIn: Boolean(key),
+          username: cfg?.nh?.username || '',
+          userId: cfg?.nh?.userId ?? null,
+          apiKey: maskValue(key),
+        };
+      }
+      case 'admin_action': {
+        const action = String(params.action || '');
+        if (action === 'status') return handleStatus();
+        if (action === 'login') return handleLogin(params.body?.apiKey);
+        if (action === 'logout') return handleLogout();
+        throw httpError(404, 'Not found');
+      }
+      default:
+        throw httpError(400, `Unsupported plugin method: ${method}`);
+    }
+  },
+};

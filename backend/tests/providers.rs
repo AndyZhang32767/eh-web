@@ -41,14 +41,25 @@ fn copy_plugin_from_repo(id: &str, dst_root: &Path) {
         .join("plugin")
         .join(id);
     let dst = dst_root.join(id);
-    std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
     std::fs::create_dir_all(dst.join("assets")).unwrap();
     std::fs::copy(repo_plugin.join("manifest.json"), dst.join("manifest.json")).unwrap();
-    std::fs::copy(
-        repo_plugin.join("bin").join("windows-x64").join(format!("{id}.dll")),
-        dst.join("bin").join("windows-x64").join(format!("{id}.dll")),
-    )
-    .unwrap();
+    std::fs::copy(repo_plugin.join("plugin.js"), dst.join("plugin.js")).unwrap();
+    let native_dir = repo_plugin.join("bin").join("windows-x64");
+    if native_dir.is_dir() {
+        std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
+        for entry in std::fs::read_dir(&native_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(
+                    &path,
+                    dst.join("bin")
+                        .join("windows-x64")
+                        .join(path.file_name().unwrap()),
+                )
+                .unwrap();
+            }
+        }
+    }
     for entry in std::fs::read_dir(repo_plugin.join("assets")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {

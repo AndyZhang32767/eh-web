@@ -22,9 +22,10 @@ impl Server {
         let dst = plugin_dir.path().join("jm");
         std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
         std::fs::copy(repo_jm.join("manifest.json"), dst.join("manifest.json")).unwrap();
+        std::fs::copy(repo_jm.join("plugin.js"), dst.join("plugin.js")).unwrap();
         std::fs::copy(
-            repo_jm.join("bin").join("windows-x64").join("jm.dll"),
-            dst.join("bin").join("windows-x64").join("jm.dll"),
+            repo_jm.join("bin").join("windows-x64").join("jcon.dll"),
+            dst.join("bin").join("windows-x64").join("jcon.dll"),
         )
         .unwrap();
         let (ready, address) = tokio::sync::oneshot::channel();

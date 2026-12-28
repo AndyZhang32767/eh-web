@@ -1,0 +1,1088 @@
+'use strict';
+
+/**
+ * EH Web Plugin: 18comic / JMComic (jm)
+ *
+ * Readable JavaScript plugin that delegates only proprietary protocol constants,
+ * header signing, payload/domain decryption, media path formatting, and image
+ * scramble segmentation to the standalone closed-source `bin/windows-x64/jcon.dll`
+ * via the host's `eh.jcon(op, args)` bridge.
+ */
+
+const VERSION = '2.0.0-pre1';
+const CACHE_TTL_MS = 600_000;
+const CACHE_SIZE = 64;
+
+const EP_SETTING = 0;
+const EP_LOGIN = 1;
+const EP_WEEK = 2;
+const EP_WEEK_FILTER = 3;
+const EP_PROMOTE = 4;
+const EP_PROMOTE_LIST = 5;
+const EP_FAVORITE = 6;
+const EP_SEARCH = 7;
+const EP_CATEGORIES_FILTER = 8;
+const EP_ALBUM = 9;
+const EP_CHAPTER = 10;
+const EP_WATCH_LIST = 11;
+const EP_FORUM = 12;
+
+const MEDIA_ALBUM_ID = 0;
+const MEDIA_ALBUM_FILE = 1;
+const MEDIA_PHOTO_FILE = 2;
+
+let settingCache = null;
+let runtimeVersion = null;
+let liveLines = null;
+let lastKeepAliveSlot = '';
+const anonCookies = new Map();
+const albumCache = new Map();
+const chapterCache = new Map();
+const keepAliveState = {
+  lastTcpingAt: null,
+  lastCheckAt: null,
+  lastRefreshAt: null,
+  bestApiMs: null,
+  bestCdnMs: null,
+  lastMessage: '',
+};
+
+function jcon(op, args) {
+  return JSON.parse(eh.jcon(op, args ? JSON.stringify(args) : '{}'));
+}
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function getConfig() {
+  return JSON.parse(eh.configGet() || '{}');
+}
+
+function validGallery(gid, token) {
+  return /^[1-9]\d{0,9}$/.test(String(gid || '')) && /^[1-9]\d{0,9}$/.test(String(token || ''));
+}
+
+function idStr(val) {
+  if (typeof val === 'number' && Number.isInteger(val) && val > 0) return String(val);
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (/^[1-9]\d{0,9}$/.test(s)) return s;
+  }
+  return null;
+}
+
+function countU64(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val);
+  if (typeof val === 'string') {
+    const n = Number(val.trim().replace(/,/g, ''));
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  return null;
+}
+
+function normalizeDomain(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const stripped = s.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+  if (!stripped || /\s|:|@/.test(stripped) || stripped === 'localhost') return null;
+  return stripped;
+}
+
+function normalizeImgCdn(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.toLowerCase() === 'auto') return '';
+  if (s.toLowerCase() === 'main') return 'main';
+  return normalizeDomain(s);
+}
+
+function apiDomain() {
+  const cfg = getConfig();
+  const configured = normalizeDomain(cfg?.jm?.apiDomain || '');
+  if (configured && configured !== 'www.cdnmhws.cc') return configured;
+  return jcon('defaultApiDomain');
+}
+
+function imgCdnSetting() {
+  const cfg = getConfig();
+  return normalizeImgCdn(cfg?.jm?.imgCdn || '') || '';
+}
+
+function effectiveImgHost(settingImgHost) {
+  const cdn = imgCdnSetting();
+  if (cdn === 'main') return `https://${apiDomain()}`;
+  if (cdn) return `https://${cdn}`;
+  return settingImgHost;
+}
+
+function refererFor() {
+  return `https://${apiDomain()}/`;
+}
+
+function avsCookie() {
+  return String(getConfig()?.jm?.avs || '').trim();
+}
+
+function allowedImageHost(host) {
+  const h = String(host || '').toLowerCase();
+  const matchesDom = (d) => d && (h === d || h.endsWith('.' + d));
+  if (matchesDom(apiDomain())) return true;
+  const cdn = imgCdnSetting();
+  if (cdn && cdn !== 'main' && matchesDom(cdn)) return true;
+  if (settingCache?.imgHost) {
+    const m = settingCache.imgHost.match(/^https?:\/\/([^/]+)/i);
+    if (m && matchesDom(m[1].toLowerCase())) return true;
+  }
+  const presets = jcon('imgCdnDomains') || [];
+  return presets.some((d) => matchesDom(String(d).toLowerCase()));
+}
+
+function presetApiLines() {
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(liveLines)) {
+    for (const [domain, label] of liveLines) {
+      if (!seen.has(domain)) {
+        seen.add(domain);
+        out.push({ domain, label });
+      }
+    }
+  }
+  const builtins = jcon('apiDomains') || [];
+  builtins.forEach((domain, idx) => {
+    if (!seen.has(domain)) {
+      seen.add(domain);
+      out.push({ domain, label: `内置线路 ${idx + 1}` });
+    }
+  });
+  return out;
+}
+
+function presetImgCdns() {
+  return (jcon('imgCdnDomains') || []).map((domain, idx) => ({
+    domain,
+    label: `CDN 节点 ${idx + 1}`,
+  }));
+}
+
+function versionIsNewer(candidate, baseline) {
+  const parse = (s) => {
+    const parts = String(s || '').trim().split('.').map(Number);
+    return parts.length && parts.every(Number.isFinite) ? parts : null;
+  };
+  const a = parse(candidate);
+  const b = parse(baseline);
+  if (!a || !b) return false;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const va = a[i] || 0;
+    const vb = b[i] || 0;
+    if (va !== vb) return va > vb;
+  }
+  return false;
+}
+
+function extractCookies(setCookies) {
+  let foundAvs = null;
+  for (const raw of setCookies || []) {
+    const first = String(raw).split(';')[0] || '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const k = first.slice(0, eq).trim();
+    const v = first.slice(eq + 1).trim();
+    if (k.toLowerCase() === 'avs') {
+      if (v && v !== 'deleted') foundAvs = v;
+    } else if (k) {
+      if (!v || v === 'deleted') anonCookies.delete(k);
+      else anonCookies.set(k, v);
+    }
+  }
+  return foundAvs;
+}
+
+function buildCookieHeader(cookieOverride) {
+  const parts = [];
+  const avs = cookieOverride !== undefined ? cookieOverride : avsCookie();
+  if (avs) parts.push(`AVS=${avs}`);
+  for (const [k, v] of anonCookies.entries()) parts.push(`${k}=${v}`);
+  return parts.join('; ');
+}
+
+function requestApiOnDomain(host, method, epKind, queryPairs, formObj, useContentSecret, cookieOverride) {
+  const path = epKind === EP_FORUM ? '/forum' : jcon('endpoint', { kind: epKind });
+  let url = `https://${host}${path}`;
+  if (queryPairs && queryPairs.length) {
+    url += '?' + queryPairs.map(([k, v]) => `${eh.urlEncode(String(k))}=${eh.urlEncode(String(v))}`).join('&');
+  }
+  const ts = Math.max(1, Math.floor(Date.now() / 1000));
+  const sig = jcon('buildHeadersVer', {
+    ts,
+    version: runtimeVersion || '',
+    useContentSecret: Boolean(useContentSecret),
+  });
+  const headers = {
+    'User-Agent': jcon('userAgent'),
+    token: sig.token,
+    tokenparam: sig.tokenparam,
+    'X-Requested-With': 'com.JMComic3.app',
+    Accept: '*/*',
+  };
+  const cookieStr = buildCookieHeader(cookieOverride);
+  if (cookieStr) headers.Cookie = cookieStr;
+
+  const req = { method, url, headers, timeoutMs: 30000, followRedirects: true };
+  if (formObj) req.form = formObj;
+  const resp = JSON.parse(eh.http(JSON.stringify(req)));
+  const newAvs = extractCookies(resp.setCookies || []);
+  if (resp.error && !resp.status) {
+    throw httpError(502, `连接 18comic (${host}) 失败：${resp.error}`);
+  }
+  if (!resp.ok) {
+    if (resp.status === 403 || String(resp.text || '').includes('cf-browser-verification')) {
+      throw httpError(403, '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试');
+    }
+    throw httpError(resp.status || 502, `18comic API 线路 HTTP ${resp.status}`);
+  }
+
+  let envelope;
+  try {
+    envelope = JSON.parse(resp.text || 'null');
+  } catch {
+    throw httpError(502, `18comic API 线路（${host}）返回了非 JSON 响应，请更换代理或切换 API 线路`);
+  }
+  const code = Number(envelope?.code);
+  if (!Number.isFinite(code)) {
+    throw httpError(502, `18comic API 线路（${host}）响应缺少状态码`);
+  }
+  if (code === 401) {
+    throw httpError(401, '18comic 登录状态已过期，请在管理页重新登录');
+  }
+  if (code !== 200) {
+    const msg = envelope?.errorMsg || envelope?.msg || String(code);
+    throw httpError(502, `18comic 接口返回错误码 ${msg}`);
+  }
+
+  let data = envelope.data;
+  if (typeof data === 'string' && data.length > 0) {
+    const decrypted = jcon('decryptData', { ts, data });
+    data = JSON.parse(decrypted);
+  }
+  return { data, avs: newAvs };
+}
+
+function getApi(epKind, queryPairs, useContentSecret) {
+  return requestApiOnDomain(apiDomain(), 'GET', epKind, queryPairs || [], null, Boolean(useContentSecret)).data;
+}
+
+function ensureSetting() {
+  const host = apiDomain();
+  if (settingCache && settingCache.apiDomain === host && Date.now() - settingCache.fetchedAt < CACHE_TTL_MS) {
+    return settingCache;
+  }
+  const data = getApi(EP_SETTING, [], false);
+  const ver = String(data?.version || '').trim();
+  if (ver && versionIsNewer(ver, runtimeVersion || '2.1.14')) {
+    runtimeVersion = ver;
+  }
+  const rawImg = String(data?.img_host || '').trim().replace(/\/+$/, '');
+  const imgHost = rawImg ? (rawImg.includes('://') ? rawImg : `https://${rawImg}`) : `https://${host}`;
+  const sid = Number(data?.scramble_id) || jcon('defaultScrambleId');
+  settingCache = { apiDomain: host, imgHost, scrambleId: sid, fetchedAt: Date.now() };
+  return settingCache;
+}
+
+function albumCoverUrl(imgHost, gid, thumbRaw) {
+  const t = String(thumbRaw || '').trim();
+  if (t.startsWith('http://') || t.startsWith('https://')) return t;
+  if (t.startsWith('/')) return `${imgHost}${t}`;
+  if (t && !t.includes('/')) return `${imgHost}${jcon('mediaPath', { kind: MEDIA_ALBUM_FILE, id: 0, name: t })}`;
+  return `${imgHost}${jcon('mediaPath', { kind: MEDIA_ALBUM_ID, id: Number(gid) || 0, name: '' })}`;
+}
+
+function jmImgProxy(rawUrl, aid, imgName, sid) {
+  const qs = `url=${eh.urlEncode(rawUrl)}&site=jm&jm_aid=${aid}&jm_img=${eh.urlEncode(imgName)}&jm_sid=${sid}`;
+  return `api/img?${qs}`;
+}
+
+function nativeImageProxy(rawUrl) {
+  return `api/img?url=${eh.urlEncode(rawUrl)}&site=jm`;
+}
+
+function buildCard(item, imgHost) {
+  const gid = idStr(item?.id) || idStr(item?.aid);
+  const title = String(item?.name || item?.title || '').trim();
+  if (!gid || !title) return null;
+  const author = typeof item.author === 'string'
+    ? item.author.trim()
+    : Array.isArray(item.author) ? String(item.author[0] || '').trim() : '';
+  const category = String(item?.category?.title || item?.category_sub?.title || (typeof item?.category === 'string' ? item.category : '') || '18comic').trim();
+  const thumb = albumCoverUrl(imgHost, gid, item.image || item.thumb || '');
+  return {
+    gid,
+    token: gid,
+    title,
+    titleJpn: null,
+    thumb,
+    pages: countU64(item.total_views) !== null ? null : null,
+    category,
+    uploader: author || null,
+    rating: null,
+    likes: countU64(item.likes),
+  };
+}
+
+function hasNextPage(page, itemCount, total) {
+  if (total > 0) return page * 80 < total && itemCount > 0;
+  return itemCount >= 80;
+}
+
+function rawAlbum(gid) {
+  const key = String(gid);
+  const cached = albumCache.get(key);
+  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.data;
+  const data = getApi(EP_ALBUM, [['id', key]], false);
+  if (albumCache.size >= CACHE_SIZE) albumCache.clear();
+  albumCache.set(key, { ts: Date.now(), data });
+  return data;
+}
+
+function rawChapter(chapterId) {
+  const key = `${apiDomain()}:${chapterId}`;
+  const cached = chapterCache.get(key);
+  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.data;
+  const data = getApi(EP_CHAPTER, [['id', String(chapterId)]], true);
+  if (chapterCache.size >= CACHE_SIZE) chapterCache.clear();
+  chapterCache.set(key, { ts: Date.now(), data });
+  return data;
+}
+
+function chapterImages(chapter) {
+  if (Array.isArray(chapter?.images)) {
+    return chapter.images.map((x) => String(x || '').trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function stripHtmlText(html) {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+function mapComment(row) {
+  return {
+    head: row?.nickname || row?.username || '',
+    score: row?.addtime || '',
+    text: stripHtmlText(row?.content || ''),
+    replies: Array.isArray(row?.replys) ? row.replys.map(mapComment) : [],
+  };
+}
+
+// ---------- Auth, lines, TCPing & keep-alive ----------
+
+function handleLogin(usernameRaw, passwordRaw) {
+  const username = String(usernameRaw || '').trim();
+  const password = String(passwordRaw || '');
+  if (!username || !password) throw httpError(400, '请输入 18comic 账号和密码');
+  const { data, avs } = requestApiOnDomain(
+    apiDomain(), 'POST', EP_LOGIN, [], { username, password }, false, '',
+  );
+  const finalAvs = avs || String(data?.s || '').trim();
+  if (!finalAvs) {
+    throw httpError(502, '18comic 登录未返回有效会话（AVS），请检查账号密码、代理或切换 API 线路');
+  }
+  const uid = idStr(data?.uid) || String(data?.uid || '');
+  const displayName = String(data?.username || username).trim();
+  const cfg = getConfig();
+  const jm = Object.assign({}, cfg.jm || {}, {
+    username: displayName,
+    loginUsername: username,
+    password,
+    uid,
+    avs: finalAvs,
+  });
+  eh.configPatch(JSON.stringify({ jm }));
+  return { ok: true, username: displayName, uid };
+}
+
+function handleLogout() {
+  const cfg = getConfig();
+  const jm = Object.assign({}, cfg.jm || {}, {
+    username: '', loginUsername: '', password: '', uid: '', avs: '',
+  });
+  eh.configPatch(JSON.stringify({ jm }));
+  anonCookies.clear();
+  return { ok: true };
+}
+
+function handleLines(refresh) {
+  let refreshed = false;
+  let fetchError = null;
+  if (refresh) {
+    const urls = jcon('domainServerUrls') || [];
+    for (const url of urls) {
+      const resp = JSON.parse(eh.http(JSON.stringify({
+        method: 'GET',
+        url,
+        headers: { 'User-Agent': jcon('userAgent') },
+        timeoutMs: 12000,
+      })));
+      if (resp.ok && resp.text) {
+        try {
+          const decoded = JSON.parse(jcon('decryptDomainServer', { data: resp.text.trim() }));
+          const list = [];
+          const seen = new Set();
+          for (const [idx, item] of (decoded?.jm3_Server || []).entries()) {
+            const rawDom = Array.isArray(item) ? item[0] : (item?.domain || item);
+            const rawLbl = Array.isArray(item) ? item[1] : (item?.label || '');
+            const dom = normalizeDomain(rawDom);
+            if (dom && !seen.has(dom)) {
+              seen.add(dom);
+              list.push([dom, rawLbl || `官方线路 ${idx + 1}`]);
+            }
+          }
+          if (list.length) {
+            liveLines = list;
+            refreshed = true;
+            fetchError = null;
+            break;
+          }
+        } catch (e) {
+          fetchError = e.message;
+        }
+      } else {
+        fetchError = resp.error || `线路服务器返回 HTTP ${resp.status}`;
+      }
+    }
+  }
+  return {
+    apiLines: presetApiLines(),
+    imgCdns: presetImgCdns(),
+    apiDomain: apiDomain(),
+    imgCdn: imgCdnSetting(),
+    resolvedImgHost: settingCache ? effectiveImgHost(settingCache.imgHost) : null,
+    refreshed,
+    error: fetchError,
+  };
+}
+
+function tcpingBest() {
+  const apiCandidates = [...new Set([...presetApiLines().map((x) => x.domain), apiDomain()])];
+  const cdnCandidates = [...new Set([...(jcon('imgCdnDomains') || []), ...(imgCdnSetting() && imgCdnSetting() !== 'main' ? [imgCdnSetting()] : [])])];
+
+  const apiMsList = JSON.parse(eh.tcpingBatch(JSON.stringify(apiCandidates.map((host) => ({ host, port: 443, timeoutMs: 3500 })))) || '[]');
+  const cdnMsList = JSON.parse(eh.tcpingBatch(JSON.stringify(cdnCandidates.map((host) => ({ host, port: 443, timeoutMs: 3500 })))) || '[]');
+
+  const apiRanked = apiCandidates.map((host, i) => ({ host, ms: apiMsList[i] })).filter((x) => x.ms > 0).sort((a, b) => a.ms - b.ms);
+  const cdnRanked = cdnCandidates.map((host, i) => ({ host, ms: cdnMsList[i] })).filter((x) => x.ms > 0).sort((a, b) => a.ms - b.ms);
+
+  let bestApi = null;
+  for (const cand of apiRanked) {
+    try {
+      requestApiOnDomain(cand.host, 'GET', EP_SETTING, [], null, false);
+      bestApi = cand;
+      break;
+    } catch { /* try next */ }
+  }
+  const bestCdn = cdnRanked[0] || null;
+
+  if (bestApi || bestCdn) {
+    const cfg = getConfig();
+    const jm = Object.assign({}, cfg.jm || {});
+    let changed = false;
+    if (bestApi && bestApi.host !== apiDomain()) { jm.apiDomain = bestApi.host; changed = true; }
+    if (bestCdn && bestCdn.host !== imgCdnSetting()) { jm.imgCdn = bestCdn.host; changed = true; }
+    if (changed) {
+      eh.configPatch(JSON.stringify({ jm }));
+      settingCache = null;
+      anonCookies.clear();
+    }
+  }
+
+  keepAliveState.lastTcpingAt = Date.now();
+  keepAliveState.bestApiMs = bestApi ? bestApi.ms : null;
+  keepAliveState.bestCdnMs = bestCdn ? bestCdn.ms : null;
+  return { bestApi, bestCdn };
+}
+
+function checkAndRelogin() {
+  const avs = avsCookie();
+  let needRelogin = !avs;
+  if (!needRelogin) {
+    try {
+      requestApiOnDomain(apiDomain(), 'POST', EP_LOGIN, [], null, false);
+      keepAliveState.lastCheckAt = Date.now();
+      keepAliveState.lastMessage = '登录状态正常';
+      return '登录状态正常';
+    } catch (e) {
+      if (e.status === 401) needRelogin = true;
+      else throw e;
+    }
+  }
+  if (needRelogin) {
+    const cfg = getConfig();
+    const u = String(cfg?.jm?.loginUsername || '').trim();
+    const p = String(cfg?.jm?.password || '');
+    if (u && p) {
+      handleLogin(u, p);
+      keepAliveState.lastCheckAt = Date.now();
+      keepAliveState.lastMessage = '检测到会话失效，已自动重新登录';
+      return keepAliveState.lastMessage;
+    }
+  }
+  const msg = avs ? '无法确认登录状态' : '未登录 18comic（缺少自动重登凭据）';
+  keepAliveState.lastCheckAt = Date.now();
+  keepAliveState.lastMessage = msg;
+  return msg;
+}
+
+function handleTick() {
+  const cfg = getConfig();
+  if (!cfg?.jm?.autoKeepAlive) return;
+  const now = new Date();
+  const min = now.getMinutes();
+  const hour = now.getHours();
+  if (min !== 10 && min !== 40) return;
+  const slot = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${hour}-${min}`;
+  if (lastKeepAliveSlot === slot) return;
+  lastKeepAliveSlot = slot;
+
+  if (hour === 0 && min === 10) {
+    const r = handleLines(true);
+    if (r.refreshed) keepAliveState.lastRefreshAt = Date.now();
+    const { bestApi, bestCdn } = tcpingBest();
+    let loginMsg = '';
+    try { loginMsg = checkAndRelogin(); } catch (e) { loginMsg = `自动检查登录失败：${e.message}`; }
+    keepAliveState.lastMessage = `00:10 定时维护：已刷新线路 · API ${bestApi ? bestApi.ms + 'ms' : '超时'} · CDN ${bestCdn ? bestCdn.ms + 'ms' : '超时'} · ${loginMsg}`;
+  } else if (min === 10) {
+    const { bestApi, bestCdn } = tcpingBest();
+    let loginMsg = '';
+    try { loginMsg = checkAndRelogin(); } catch (e) { loginMsg = `自动检查登录失败：${e.message}`; }
+    keepAliveState.lastMessage = `:10 测速优选：API ${bestApi ? bestApi.ms + 'ms' : '超时'} · CDN ${bestCdn ? bestCdn.ms + 'ms' : '超时'} · ${loginMsg}`;
+  } else if (min === 40) {
+    try { checkAndRelogin(); } catch (e) { keepAliveState.lastMessage = `:40 检查登录失败：${e.message}`; }
+  }
+}
+
+// ---------- Search, Gallery, Page, Favorites ----------
+
+function handleSearch(params) {
+  const raw = params?.raw || {};
+  const kind = String(raw.type || '');
+  let page = 1;
+  for (const k of ['next', 'prev']) {
+    const n = Number(raw[k]);
+    if (Number.isInteger(n) && n >= 1 && n <= 100_000) { page = n; break; }
+  }
+  const setting = ensureSetting();
+  const imgHost = effectiveImgHost(setting.imgHost);
+
+  if (kind === 'favorites') {
+    if (!avsCookie()) throw httpError(401, '请先在管理页登录 18comic 账号以查看收藏');
+    const data = getApi(EP_FAVORITE, [['page', String(page)], ['o', 'mr'], ['folder_id', '0']], false);
+    const items = Array.isArray(data?.list) ? data.list : [];
+    const total = countU64(data?.total) || 0;
+    const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+    return {
+      galleries,
+      next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
+      prev: page > 1 ? String(page - 1) : null,
+      favCats: [],
+      notice: galleries.length ? null : '暂无收藏的本子',
+    };
+  }
+
+  if (kind === 'popular') {
+    const meta = getApi(EP_WEEK, [], false);
+    const categories = Array.isArray(meta?.categories) ? meta.categories : [];
+    const types = Array.isArray(meta?.type) ? meta.type : [];
+    const weekId = raw.weekId || (categories[0]?.id ? String(categories[0].id) : '0');
+    const weekType = raw.weekType || (types[0]?.id ? String(types[0].id) : 'manga');
+    const data = getApi(EP_WEEK_FILTER, [['id', weekId], ['type', weekType], ['page', String(page)]], false);
+    const items = Array.isArray(data?.list) ? data.list : [];
+    const total = countU64(data?.total) || 0;
+    const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+    return {
+      galleries,
+      next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
+      prev: page > 1 ? String(page - 1) : null,
+      favCats: [],
+      weekCategories: categories,
+      weekTypes: types,
+      selectedWeekId: weekId,
+      selectedWeekType: weekType,
+      notice: galleries.length ? null : '本周必看暂无内容',
+    };
+  }
+
+  if (kind === 'watched') {
+    const blocks = getApi(EP_PROMOTE, [['page', '0']], false);
+    const visible = (Array.isArray(blocks) ? blocks : []).filter((b) => !/广告|赞助|APP/i.test(String(b?.title || '')));
+    const sections = [{ id: '0', title: '全部推荐' }, ...visible.map((b) => ({ id: String(b.id), title: String(b.title || '') }))];
+    const selectedId = String(raw.promoteId || '0');
+    let items = [];
+    let total = 0;
+    if (selectedId === '0') {
+      for (const b of visible) {
+        const list = Array.isArray(b?.content) ? b.content : Array.isArray(b?.list) ? b.list : [];
+        items.push(...list);
+      }
+    } else if (page > 1) {
+      const data = getApi(EP_PROMOTE_LIST, [['id', selectedId], ['page', String(page)]], false);
+      items = Array.isArray(data?.list) ? data.list : [];
+      total = countU64(data?.total) || 0;
+    } else {
+      const chosen = visible.find((b) => String(b.id) === selectedId) || visible[0];
+      items = Array.isArray(chosen?.content) ? chosen.content : Array.isArray(chosen?.list) ? chosen.list : [];
+      total = countU64(chosen?.total) || 0;
+    }
+    const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+    const hasNext = selectedId !== '0' && (total > 0 ? hasNextPage(page, items.length, total) : (page === 1 && galleries.length > 0));
+    return {
+      galleries,
+      next: hasNext ? String(page + 1) : null,
+      prev: page > 1 ? String(page - 1) : null,
+      favCats: [],
+      promoteSections: sections,
+      selectedPromoteId: selectedId,
+      notice: galleries.length ? null : '当前推荐板块暂无内容',
+    };
+  }
+
+  const sortMap = {
+    '': 'mr', mr: 'mr', date: 'mr',
+    mv: 'mv', popular: 'mv',
+    mv_t: 'mv_t', 'popular-today': 'mv_t',
+    mv_w: 'mv_w', 'popular-week': 'mv_w',
+    mv_m: 'mv_m', 'popular-month': 'mv_m',
+    mp: 'mp', tf: 'tf',
+  };
+  const sort = sortMap[String(raw.sort || '')] || 'mr';
+  let search = String(raw.search || '').trim();
+  if (!search && kind === 'tag') {
+    const tag = String(raw.tag || '').trim();
+    const idx = tag.indexOf(':');
+    search = (idx > 0 ? tag.slice(idx + 1) : tag).replace(/["$]/g, '');
+  }
+
+  if (search) {
+    const jmNum = search.match(/^jm([1-9]\d{0,9})$/i);
+    const normSearch = jmNum ? jmNum[1] : search;
+    const data = getApi(EP_SEARCH, [['search_query', normSearch], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
+    const redir = idStr(data?.redirect_aid);
+    if (redir) {
+      const album = rawAlbum(redir);
+      const c = buildCard(album, imgHost);
+      return {
+        galleries: c ? [c] : [],
+        next: null,
+        prev: null,
+        favCats: [],
+        notice: c ? null : '找不到指定车号本子',
+      };
+    }
+    const items = Array.isArray(data?.content) ? data.content : Array.isArray(data?.list) ? data.list : [];
+    const total = countU64(data?.total) || 0;
+    const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+    return {
+      galleries,
+      next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
+      prev: page > 1 ? String(page - 1) : null,
+      favCats: [],
+      notice: galleries.length ? null : '18comic 上没有符合条件的本子',
+    };
+  }
+
+  const cat = /^[a-zA-Z0-9_]{1,32}$/.test(String(raw.cats || '')) ? String(raw.cats) : '0';
+  const data = getApi(EP_CATEGORIES_FILTER, [['page', String(page)], ['o', sort], ['c', cat]], false);
+  const items = Array.isArray(data?.content) ? data.content : Array.isArray(data?.list) ? data.list : [];
+  const total = countU64(data?.total) || 0;
+  const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+  return {
+    galleries,
+    next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
+    prev: page > 1 ? String(page - 1) : null,
+    favCats: [],
+    notice: galleries.length ? null : '当前分类暂无内容',
+  };
+}
+
+function handleGallery(gid, token) {
+  if (!validGallery(gid, token)) throw httpError(400, 'Invalid gallery id');
+  const setting = ensureSetting();
+  const imgHost = effectiveImgHost(setting.imgHost);
+  const album = rawAlbum(gid);
+
+  const series = Array.isArray(album?.series) ? album.series : [];
+  const chapters = series
+    .map((s, idx) => {
+      const cid = idStr(s?.id);
+      if (!cid) return null;
+      const sort = idStr(s?.sort) || String(idx + 1);
+      const name = String(s?.name || '').trim() || `第${sort}话`;
+      return { id: cid, sort, name, active: false };
+    })
+    .filter(Boolean);
+
+  let chapterId = gid;
+  if (!chapters.length) {
+    chapters.push({ id: gid, sort: '1', name: '全一话', active: true });
+  } else {
+    chapterId = chapters.some((c) => c.id === token) ? token : chapters[0].id;
+    chapters.forEach((c) => { c.active = c.id === chapterId; });
+  }
+
+  const chapter = rawChapter(chapterId);
+  const aidNum = Number(chapterId) || 0;
+  const sid = Number(chapter?.scramble_id) || setting.scrambleId;
+  const imgs = chapterImages(chapter);
+  const thumbs = imgs.map((name, idx) => {
+    const pageNum = idx + 1;
+    const rawUrl = `${imgHost}${jcon('mediaPath', { kind: MEDIA_PHOTO_FILE, id: aidNum, name })}`;
+    return {
+      page: pageNum,
+      ptoken: chapterId,
+      title: `第 ${pageNum} 页`,
+      sprite: {
+        url: jmImgProxy(rawUrl, aidNum, name, sid),
+        nativeSrc: nativeImageProxy(rawUrl),
+        segments: jcon('scrambleNum', { photoId: aidNum, filename: name, scrambleId: sid }),
+        x: 0, y: 0, w: 100, h: 142,
+      },
+    };
+  });
+
+  const tags = [];
+  for (const [field, ns, label] of [['author', 'artist', '作者'], ['works', 'parody', '作品'], ['actors', 'character', '角色'], ['tags', 'tag', '标签']]) {
+    const list = (Array.isArray(album?.[field]) ? album[field] : [])
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+      .map((name) => ({ name, translation: name, ns }));
+    if (list.length) tags.push({ namespace: ns, translation: label, tags: list });
+  }
+
+  const info = { '车号': `JM${gid}` };
+  if (chapters.length > 1) info['章节数'] = chapters.length;
+  if (album?.total_views) info['浏览量'] = album.total_views;
+  const likes = countU64(album?.likes);
+  if (likes !== null) info['喜欢数'] = likes;
+  const desc = String(album?.description || '').trim();
+  if (desc) info['简介'] = desc;
+
+  const uploader = Array.isArray(album?.author) ? String(album.author[0] || '') : '';
+  const favorited = Boolean(album?.is_favorite);
+
+  return {
+    title: album?.name || '',
+    titleJpn: null,
+    category: album?.category?.title || '18comic',
+    uploader,
+    cover: albumCoverUrl(imgHost, gid, ''),
+    info,
+    pages: thumbs.length,
+    rating: null,
+    ratingCount: 0,
+    favorited,
+    favoriteName: favorited ? '已收藏' : null,
+    tags,
+    thumbs,
+    detailPageCount: 1,
+    detailPage: 0,
+    comments: [],
+    chapters,
+    activeChapter: chapterId,
+    site: 'jm',
+  };
+}
+
+function handlePage(gid, token, pageStr) {
+  if (!validGallery(gid, token)) throw httpError(400, 'Invalid gallery id');
+  if (!/^[1-9]\d{0,6}$/.test(String(pageStr || ''))) throw httpError(400, 'Invalid page id');
+  const idx = Number(pageStr) - 1;
+  const setting = ensureSetting();
+  const imgHost = effectiveImgHost(setting.imgHost);
+  const chapter = rawChapter(token);
+  const imgs = chapterImages(chapter);
+  const name = imgs[idx];
+  if (!name) throw httpError(404, `找不到第 ${idx + 1} 页`);
+  const aidNum = Number(token) || 0;
+  const sid = Number(chapter?.scramble_id) || setting.scrambleId;
+  const rawUrl = `${imgHost}${jcon('mediaPath', { kind: MEDIA_PHOTO_FILE, id: aidNum, name })}`;
+  const proxied = jmImgProxy(rawUrl, aidNum, name, sid);
+  const segments = jcon('scrambleNum', { photoId: aidNum, filename: name, scrambleId: sid });
+  return {
+    src: proxied,
+    nativeSrc: nativeImageProxy(rawUrl),
+    segments,
+    descrambleSegments: segments,
+    rawUrl,
+    nl: null,
+    referer: refererFor(),
+    original: proxied,
+    info: name,
+    jm: { aid: aidNum, img: name, sid },
+  };
+}
+
+globalThis.plugin = {
+  manifest() {
+    return {
+      id: 'jm',
+      tagTranslationMode: 'none',
+      tokenBoundToGid: true,
+      metadata: {
+        id: 'jm',
+        shortName: 'JM',
+        name: '18comic',
+        icon: 'api/plugins/jm/assets/jm-icon.jpg',
+        favicon: 'api/plugins/jm/assets/jm-icon.jpg',
+        version: VERSION,
+        homepage: 'https://18comic.vip',
+        theme: {
+          defaultTheme: 'jm-classic',
+          accentColor: '#ff8c00',
+          surfaceTint: '#212121',
+          classicTheme: 'jm-classic',
+        },
+        nav: {
+          home: '首页',
+          popular: '每周',
+          watched: '推荐',
+          favorites: '收藏',
+          watchedHref: '#/list?type=watched',
+        },
+        searchBucket: 'jm',
+        searchPlaceholder: '标题或关键词（+并且 -排除）',
+      },
+      capabilities: {
+        catalog: {
+          home: true, popular: true, watched: true, random: false, related: false,
+          categories: [
+            { id: '0', label: '全部' }, { id: 'doujin', label: '同人' },
+            { id: 'single', label: '单本' }, { id: 'short', label: '短篇' },
+            { id: 'another', label: '其他' }, { id: 'hanman', label: '韩漫' },
+            { id: 'meiman', label: '美漫' }, { id: 'doujin_cosplay', label: 'Cosplay' },
+            { id: '3D', label: '3D' },
+          ],
+          categoryParam: 'cats',
+          singleCategory: true,
+          categoryLabel: '18comic 分类',
+          subToolbars: true,
+        },
+        search: {
+          keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,
+          tagSuggest: false, tagMapping: true, syntaxMode: 'jm',
+          languages: [],
+          sorts: [
+            { value: 'mr', label: '最新上传' }, { value: 'mv', label: '最多浏览' },
+            { value: 'mv_t', label: '今日热门' }, { value: 'mv_w', label: '本周热门' },
+            { value: 'mv_m', label: '本月热门' }, { value: 'mp', label: '最多图片' },
+            { value: 'tf', label: '最多喜欢' },
+          ],
+          splitPopularSort: false, popularRanges: [], minRating: false, pageRange: false,
+          extraFlags: [], filtersOnPopular: false, totalCount: true, nativeRanking: true,
+          cursorPagination: true,
+          hint: '多条件语法：+词条 = 并且（包含搜尋），-词条 = 排除搜尋，无符号 = 我都要搜尋（包含）',
+          searchGuide: false, panelTitle: '分类与排序',
+        },
+        auth: {
+          supported: true, required: false, kind: 'username_password', accountGroup: 'jm',
+          supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
+        },
+        network: { supportsProxy: true, supportsNodes: true, defaultTimeoutSecs: 30, maxRetries: 2 },
+        reader: { chapters: true, resolutions: false, reloadToken: false, descrambledImages: true },
+        favorites: { supported: true, cloudSync: true, categories: false, localOnly: false },
+        subscription: { supported: false, authors: false, tags: false, adminOnly: false },
+        community: { comments: true, commentsEndpoint: true, rating: false, likes: true },
+        download: { supported: true, multiChapter: true, tokenIsChapterOrGid: true },
+        linkParser: { supported: true, hosts: ['18comic.vip', '18comic.org'] },
+      },
+      config: {
+        enabled: true,
+        searchWeight: 1.0,
+        network: { timeoutSecs: 30, maxRetries: 2, supportsProxy: true, supportsNodes: true },
+        defaults: {
+          username: '', loginUsername: '', password: '', uid: '', avs: '',
+          apiDomain: '', imgCdn: '', autoKeepAlive: false,
+        },
+      },
+    };
+  },
+
+  invoke(req) {
+    const method = req?.method || '';
+    const params = req?.params || {};
+    switch (method) {
+      case 'valid_gallery':
+        return { valid: validGallery(params.gid, params.token) };
+      case 'parse_link': {
+        const input = String(params.input || '').trim();
+        const bare = input.match(/^(?:jm)?([1-9]\d{0,9})$/i);
+        if (bare) return { providerId: 'jm', gid: bare[1], token: null, isChapter: false };
+        const m = input.match(/^(?:https?:\/\/)?(?:www\.)?([a-z0-9.-]+)\/(album|photo)\/([1-9]\d{0,9})(?:\/|$|\?)/i);
+        if (m && /(?:^|\.)(?:18comic|18jm|jm-?comic|jmtt|jm18|jm365|jm)[0-9]*\.[a-z]+$/i.test(m[1])) {
+          return { providerId: 'jm', gid: m[3], token: null, isChapter: m[2].toLowerCase() === 'photo' };
+        }
+        return null;
+      }
+      case 'matches_image_host':
+        return { matched: allowedImageHost(params.host) };
+      case 'image_fetch_spec':
+        return {
+          referer: refererFor(),
+          userAgent: jcon('userAgent'),
+          extraHeaders: [
+            ['X-Requested-With', 'com.JMComic3.app'],
+            ['Accept', 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'],
+          ],
+        };
+      case 'descramble_segments': {
+        const q = params.query || {};
+        const aid = Number(q.jm_aid) || 0;
+        const img = String(q.jm_img || '');
+        const sid = Number(q.jm_sid) || 0;
+        const n = (aid > 0 && img) ? jcon('scrambleNum', { photoId: aid, filename: img, scrambleId: sid }) : 0;
+        return { segments: n };
+      }
+      case 'search':
+        return handleSearch(params);
+      case 'preview': {
+        const gid = String(params.gid || '');
+        if (!validGallery(gid, gid)) throw httpError(400, 'Invalid gallery id');
+        const setting = ensureSetting();
+        const imgHost = effectiveImgHost(setting.imgHost);
+        let albumId = gid;
+        const isPhoto = params.query?.photo === '1';
+        if (isPhoto) {
+          const ch = rawChapter(gid);
+          const sid = idStr(ch?.series_id);
+          if (sid) albumId = sid;
+        }
+        const album = Object.assign({}, rawAlbum(albumId), { id: albumId });
+        const card = buildCard(album, imgHost);
+        if (!card) throw httpError(502, 'Invalid JM album');
+        if (isPhoto) card.token = gid;
+        return card;
+      }
+      case 'gallery':
+        return handleGallery(params.gid, params.token);
+      case 'page':
+        return handlePage(params.gid, params.token, params.page);
+      case 'chapter_page_count': {
+        const ch = rawChapter(params.chapterId);
+        return { pages: chapterImages(ch).length };
+      }
+      case 'comments': {
+        if (!validGallery(params.gid, params.token)) throw httpError(400, 'Invalid gallery');
+        const data = getApi(EP_FORUM, [['mode', 'all'], ['aid', String(params.gid)], ['page', String(Number(params.page) || 1)]], false);
+        if (!Array.isArray(data?.list)) throw httpError(502, 'Invalid JM comments');
+        return { comments: data.list.map(mapComment), total: countU64(data.total) };
+      }
+      case 'favorite': {
+        if (!validGallery(params.gid, params.token)) throw httpError(400, 'Invalid gallery id');
+        if (!avsCookie()) throw httpError(401, '请先在管理页登录 18comic 账号');
+        const fresh = getApi(EP_ALBUM, [['id', String(params.gid)]], false);
+        const current = Boolean(fresh?.is_favorite);
+        if (!params.body || params.body === null) return { favorited: current };
+        if (typeof params.body.favorited !== 'boolean') throw httpError(400, '无效的收藏操作');
+        if (params.body.favorited !== current) {
+          requestApiOnDomain(apiDomain(), 'POST', EP_FAVORITE, [], { aid: String(params.gid) }, false);
+          albumCache.delete(String(params.gid));
+        }
+        return { ok: true, favorited: params.body.favorited };
+      }
+      case 'cloud_history': {
+        if (!avsCookie()) return [];
+        try {
+          const setting = ensureSetting();
+          const imgHost = effectiveImgHost(setting.imgHost);
+          const data = getApi(EP_WATCH_LIST, [['page', '1']], false);
+          return (Array.isArray(data?.list) ? data.list : []).map((it) => buildCard(it, imgHost)).filter(Boolean);
+        } catch { return []; }
+      }
+      case 'health':
+      case 'auth_status': {
+        try {
+          settingCache = null;
+          const setting = ensureSetting();
+          const activeImg = effectiveImgHost(setting.imgHost);
+          if (avsCookie()) requestApiOnDomain(apiDomain(), 'POST', EP_LOGIN, [], null, false);
+          return { ok: true, domain: apiDomain(), apiDomain: apiDomain(), imgHost: activeImg };
+        } catch (e) {
+          return { ok: false, error: e.message || '连接失败', domain: apiDomain(), apiDomain: apiDomain() };
+        }
+      }
+      case 'settings_summary': {
+        const c = getConfig();
+        return {
+          loggedIn: Boolean(avsCookie()),
+          username: c?.jm?.username || '',
+          uid: c?.jm?.uid || '',
+          apiDomain: apiDomain(),
+          imgCdn: imgCdnSetting(),
+          autoKeepAlive: Boolean(c?.jm?.autoKeepAlive),
+          hasSavedPassword: Boolean(c?.jm?.password),
+          keepAlive: keepAliveState,
+          apiLines: presetApiLines(),
+          imgCdns: presetImgCdns(),
+        };
+      }
+      case 'admin_action': {
+        const action = String(params.action || '');
+        if (action === 'status') return this.invoke({ method: 'health', params: {} });
+        if (action === 'lines') return handleLines(params.query?.refresh === '1');
+        if (action === 'login') return handleLogin(params.body?.username, params.body?.password);
+        if (action === 'logout') return handleLogout();
+        if (action === 'settings') {
+          const body = params.body || {};
+          const cfg = getConfig();
+          const jm = Object.assign({}, cfg.jm || {});
+          if (body.apiDomain !== undefined) {
+            const d = normalizeDomain(body.apiDomain);
+            if (d === null) throw httpError(400, '18comic API 域名无效');
+            jm.apiDomain = d;
+          }
+          if (body.imgCdn !== undefined) {
+            const c = normalizeImgCdn(body.imgCdn);
+            if (c === null) throw httpError(400, '18comic 图片 CDN 域名无效');
+            jm.imgCdn = c;
+          }
+          if (typeof body.autoKeepAlive === 'boolean') jm.autoKeepAlive = body.autoKeepAlive;
+          eh.configPatch(JSON.stringify({ jm }));
+          settingCache = null;
+          anonCookies.clear();
+          return { ok: true };
+        }
+        if (action === 'tcping') {
+          const { bestApi, bestCdn } = tcpingBest();
+          let loginStatus = '';
+          try { loginStatus = checkAndRelogin(); } catch (e) { loginStatus = e.message; }
+          return {
+            ok: Boolean(bestApi || bestCdn),
+            apiDomain: apiDomain(),
+            imgCdn: imgCdnSetting(),
+            bestApi: bestApi ? bestApi.host : null,
+            bestApiMs: bestApi ? bestApi.ms : null,
+            bestCdn: bestCdn ? bestCdn.host : null,
+            bestCdnMs: bestCdn ? bestCdn.ms : null,
+            loginStatus,
+          };
+        }
+        throw httpError(404, 'Not found');
+      }
+      case 'tick':
+        handleTick();
+        return { ok: true };
+      default:
+        throw httpError(400, `Unsupported plugin method: ${method}`);
+    }
+  },
+};

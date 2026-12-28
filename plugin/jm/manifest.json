@@ -3,14 +3,23 @@
     "shortName":  "JM",
     "name":  "18comic (JM)",
     "version":  "2.0.0-pre1",
-    "abiVersion":  1,
+    "runtime":  "js",
+    "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
-    "description":  "18comic / JMComic 来源插件，内置分流节点测速、多章节阅读下载、反混淆拼图与账号收藏/历史同步。",
+    "description":  "18comic / JMComic 代码插件（JS 源码 + 独立 jcon.dll 协议库），内置分流节点测速、多章节阅读下载、反混淆拼图与账号同步。",
     "icon":  "assets/jm-icon.jpg",
-    "binary":  "bin/windows-x64/jm.dll",
-    "sha256":  "2b452fc8be4eb1d3a90f28d2c4fc82437ac7e8f724c9ddcf5121b16f1ecca081",
-    "size":  5254144,
+    "entry":  "plugin.js",
+    "sha256":  "9eafb12660ccfe022043c40419accad66a03ae76bb2b4167a617a2c9659c39d9",
+    "size":  170153,
     "assets":  [
                    "assets/jm-icon.jpg"
-               ]
+               ],
+    "nativeLibs":  [
+                       {
+                           "name":  "jcon",
+                           "path":  "bin/windows-x64/jcon.dll",
+                           "sha256":  "4f2626266a95aef14c922a70b79addb4748c51d13a8239784d6cbfd7f7efe691",
+                           "size":  129536
+                       }
+                   ]
 }

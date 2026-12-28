@@ -3,14 +3,18 @@
     "shortName":  "HT",
     "name":  "Hitomi.la",
     "version":  "2.0.0-pre1",
-    "abiVersion":  1,
+    "runtime":  "js",
+    "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
-    "description":  "Hitomi.la 来源插件，支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
+    "description":  "Hitomi.la 代码插件（纯 JS，无 DLL），支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
-    "binary":  "bin/windows-x64/ht.dll",
-    "sha256":  "d342e16fc04f8fc7d9dae5aa28d4d2974d63a1531bc7979990c4063d75a92fc1",
-    "size":  4463616,
+    "entry":  "plugin.js",
+    "sha256":  "6e9451af660d0ee2f8ebf8ad6fa942bf3f9034a192b052818d3048594a0cf617",
+    "size":  31304,
     "assets":  [
                    "assets/hitomi-icon.png"
-               ]
+               ],
+    "nativeLibs":  [
+
+                   ]
 }

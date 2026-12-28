@@ -1,58 +1,75 @@
 {
-    "schemaVersion":  1,
-    "updatedAt":  "2026-12-28T12:36:27Z",
+    "schemaVersion":  2,
+    "updatedAt":  "2026-12-28T12:51:18Z",
     "plugins":  [
                     {
                         "id":  "nh",
                         "shortName":  "NH",
                         "name":  "Nhentai",
                         "version":  "2.0.0-pre1",
-                        "abiVersion":  1,
+                        "runtime":  "js",
+                        "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "Nhentai (nhentai.net) 官方 API v2 来源插件，支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
+                        "description":  "Nhentai (nhentai.net) 官方 API v2 代码插件（纯 JS，无 DLL），支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
-                        "binary":  "nh/bin/windows-x64/nh.dll",
-                        "sha256":  "f69548cdd2a36765196bafe190ea33d50e9965d8754736a162b64acbbefe2255",
-                        "size":  4294656,
+                        "entry":  "nh/plugin.js",
+                        "sha256":  "90d01c9a94ae565f79e0192251ee74dcfe6f72464b02bae6b24ed802b1e0d85e",
+                        "size":  23837,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
-                                   ]
+                                   ],
+                        "nativeLibs":  [
+
+                                       ]
                     },
                     {
                         "id":  "jm",
                         "shortName":  "JM",
                         "name":  "18comic (JM)",
                         "version":  "2.0.0-pre1",
-                        "abiVersion":  1,
+                        "runtime":  "js",
+                        "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "18comic / JMComic 来源插件，内置分流节点测速、多章节阅读下载、反混淆拼图与账号收藏/历史同步。",
+                        "description":  "18comic / JMComic 代码插件（JS 源码 + 独立 jcon.dll 协议库），内置分流节点测速、多章节阅读下载、反混淆拼图与账号同步。",
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
-                        "binary":  "jm/bin/windows-x64/jm.dll",
-                        "sha256":  "2b452fc8be4eb1d3a90f28d2c4fc82437ac7e8f724c9ddcf5121b16f1ecca081",
-                        "size":  5254144,
+                        "entry":  "jm/plugin.js",
+                        "sha256":  "9eafb12660ccfe022043c40419accad66a03ae76bb2b4167a617a2c9659c39d9",
+                        "size":  170153,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
-                                   ]
+                                   ],
+                        "nativeLibs":  [
+                                           {
+                                               "name":  "jcon",
+                                               "path":  "bin/windows-x64/jcon.dll",
+                                               "sha256":  "4f2626266a95aef14c922a70b79addb4748c51d13a8239784d6cbfd7f7efe691",
+                                               "size":  129536
+                                           }
+                                       ]
                     },
                     {
                         "id":  "ht",
                         "shortName":  "HT",
                         "name":  "Hitomi.la",
                         "version":  "2.0.0-pre1",
-                        "abiVersion":  1,
+                        "runtime":  "js",
+                        "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "Hitomi.la 来源插件，支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
+                        "description":  "Hitomi.la 代码插件（纯 JS，无 DLL），支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
-                        "binary":  "ht/bin/windows-x64/ht.dll",
-                        "sha256":  "d342e16fc04f8fc7d9dae5aa28d4d2974d63a1531bc7979990c4063d75a92fc1",
-                        "size":  4463616,
+                        "entry":  "ht/plugin.js",
+                        "sha256":  "6e9451af660d0ee2f8ebf8ad6fa942bf3f9034a192b052818d3048594a0cf617",
+                        "size":  31304,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
-                                   ]
+                                   ],
+                        "nativeLibs":  [
+
+                                       ]
                     }
                 ]
 }

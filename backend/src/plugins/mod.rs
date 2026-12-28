@@ -4,13 +4,17 @@
 //! - Remote plugin channels on GitHub:
 //!   - `stable`: `https://raw.githubusercontent.com/AndyZhang32767/eh-web/main/plugin`
 //!   - `beta`:   `https://raw.githubusercontent.com/AndyZhang32767/eh-web/dev-v2/plugin`
-//! - Scans and loads installed plugin DLLs at startup and supports hot install / update / uninstall.
+//! - Loads inspectable JavaScript code plugins (`plugin.js`) via the embedded
+//!   `boa_engine` runtime. Only plugins that declare a closed-source `nativeLibs`
+//!   entry (such as JM's `jcon.dll`) load a standalone native library.
 
-pub mod abi;
 pub mod dynamic_provider;
+pub mod jcon;
+pub mod js_runtime;
 
-use crate::plugins::abi::LoadedLibrary;
 use crate::plugins::dynamic_provider::DynamicPluginProvider;
+use crate::plugins::jcon::JconLibrary;
+use crate::plugins::js_runtime::JsPluginRuntime;
 use crate::{App, Result, error, matches, now, read, save, string};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -23,7 +27,8 @@ use std::sync::Arc;
 
 const GITHUB_RAW_MAIN: &str = "https://raw.githubusercontent.com/AndyZhang32767/eh-web/main/plugin";
 const GITHUB_RAW_BETA: &str = "https://raw.githubusercontent.com/AndyZhang32767/eh-web/dev-v2/plugin";
-const MAX_PLUGIN_BINARY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PLUGIN_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PLUGIN_NATIVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLUGIN_ASSET_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct PluginManager {
@@ -111,20 +116,53 @@ impl PluginManager {
         if !valid_plugin_id(&id) {
             return Err(error(500, "插件 manifest id 无效"));
         }
-        let rel_bin = string(&manifest["binary"]);
-        let bin_path = safe_join(plugin_dir, rel_bin)?;
-        if !bin_path.is_file() {
-            return Err(error(500, format!("找不到插件二进制文件：{rel_bin}")));
+        let rel_entry = string(&manifest["entry"]);
+        if rel_entry.is_empty() {
+            return Err(error(500, format!("插件 {id} 缺少代码入口 entry（请更新为新版代码插件）")));
+        }
+        let entry_path = safe_join(plugin_dir, rel_entry)?;
+        if !entry_path.is_file() {
+            return Err(error(500, format!("找不到插件脚本文件：{rel_entry}")));
         }
         let expected_sha = string(&manifest["sha256"]).trim().to_ascii_lowercase();
         if !expected_sha.is_empty() {
-            let actual = sha256_file(&bin_path)?;
+            let actual = sha256_file(&entry_path)?;
             if actual != expected_sha {
-                return Err(error(500, format!("插件 {id} SHA-256 校验失败，已拒绝加载")));
+                return Err(error(500, format!("插件 {id} 脚本 SHA-256 校验失败，已拒绝加载")));
             }
         }
-        let lib = Arc::new(LoadedLibrary::load(&bin_path)?);
-        let provider = DynamicPluginProvider::from_library(plugin_dir.to_path_buf(), lib)?;
+        let source_code = fs::read_to_string(&entry_path)
+            .map_err(|e| error(500, format!("读取插件脚本 {rel_entry} 失败：{e}")))?;
+
+        let mut jcon: Option<Arc<JconLibrary>> = None;
+        for lib in manifest["nativeLibs"].as_array().into_iter().flatten() {
+            let name = string(&lib["name"]);
+            let rel_path = string(&lib["path"]);
+            if name != "jcon" || rel_path.is_empty() {
+                continue;
+            }
+            let lib_path = safe_join(plugin_dir, rel_path)?;
+            if !lib_path.is_file() {
+                return Err(error(500, format!("找不到插件原生库：{rel_path}")));
+            }
+            let lib_sha = string(&lib["sha256"]).trim().to_ascii_lowercase();
+            if !lib_sha.is_empty() {
+                let actual = sha256_file(&lib_path)?;
+                if actual != lib_sha {
+                    return Err(error(500, format!("插件 {id} 原生库 {name} SHA-256 校验失败")));
+                }
+            }
+            jcon = Some(Arc::new(JconLibrary::load(&lib_path)?));
+        }
+
+        let runtime = Arc::new(JsPluginRuntime::load(
+            app.clone(),
+            id.clone(),
+            plugin_dir.to_path_buf(),
+            source_code,
+            jcon,
+        )?);
+        let provider = DynamicPluginProvider::from_runtime(plugin_dir.to_path_buf(), runtime)?;
         app.providers.register(provider);
         Ok(id)
     }
@@ -256,10 +294,10 @@ impl PluginManager {
         if string(&manifest["id"]) != id {
             return Err(error(502, "远端插件 ID 与请求不一致"));
         }
-        let rel_bin = string(&manifest["binary"]);
+        let rel_entry = string(&manifest["entry"]);
         let expected_sha = string(&manifest["sha256"]).trim().to_ascii_lowercase();
-        if rel_bin.is_empty() || expected_sha.len() != 64 {
-            return Err(error(502, "远端插件缺少二进制路径或 SHA-256 校验值"));
+        if rel_entry.is_empty() || expected_sha.len() != 64 {
+            return Err(error(502, "远端插件缺少代码入口或 SHA-256 校验值"));
         }
 
         // Download into an isolated staging directory first.
@@ -270,18 +308,37 @@ impl PluginManager {
 
         fs::write(stage_path.join("manifest.json"), &manifest_bytes)?;
 
-        // Download binary DLL and verify SHA-256.
-        let bin_url = format!("{base}/{id}/{rel_bin}");
-        let bin_bytes = fetch_bytes_bounded(app, &bin_url, MAX_PLUGIN_BINARY_BYTES).await?;
-        let actual_sha = sha256_bytes(&bin_bytes);
+        // Download inspectable code entry (`plugin.js`) and verify SHA-256.
+        let entry_url = format!("{base}/{id}/{rel_entry}");
+        let entry_bytes = fetch_bytes_bounded(app, &entry_url, MAX_PLUGIN_SCRIPT_BYTES).await?;
+        let actual_sha = sha256_bytes(&entry_bytes);
         if actual_sha != expected_sha {
-            return Err(error(502, "下载的插件文件 SHA-256 校验不匹配，已中止安装"));
+            return Err(error(502, "下载的插件脚本 SHA-256 校验不匹配，已中止安装"));
         }
-        let stage_bin = safe_join(stage_path, rel_bin)?;
-        if let Some(parent) = stage_bin.parent() {
+        let stage_entry = safe_join(stage_path, rel_entry)?;
+        if let Some(parent) = stage_entry.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&stage_bin, &bin_bytes)?;
+        fs::write(&stage_entry, &entry_bytes)?;
+
+        // Download optional closed-source native libraries (e.g. JM's `jcon.dll`) and verify SHA-256.
+        for lib in manifest["nativeLibs"].as_array().into_iter().flatten() {
+            let rel_path = string(&lib["path"]);
+            let lib_sha = string(&lib["sha256"]).trim().to_ascii_lowercase();
+            if rel_path.is_empty() || lib_sha.len() != 64 {
+                return Err(error(502, "远端插件 nativeLibs 声明缺少路径或 SHA-256 校验值"));
+            }
+            let lib_url = format!("{base}/{id}/{rel_path}");
+            let lib_bytes = fetch_bytes_bounded(app, &lib_url, MAX_PLUGIN_NATIVE_BYTES).await?;
+            if sha256_bytes(&lib_bytes) != lib_sha {
+                return Err(error(502, format!("下载的原生库 {rel_path} SHA-256 校验不匹配")));
+            }
+            let stage_lib = safe_join(stage_path, rel_path)?;
+            if let Some(parent) = stage_lib.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&stage_lib, &lib_bytes)?;
+        }
 
         // Download declared assets (icons, etc.).
         for asset in manifest["assets"].as_array().into_iter().flatten() {
