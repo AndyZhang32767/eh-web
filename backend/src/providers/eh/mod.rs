@@ -15,7 +15,8 @@ use crate::models::{
 use crate::providers::capabilities::{
     AuthCapabilities, CatalogCapabilities, CommunityCapabilities, DownloadCapabilities,
     FavoritesCapabilities, LinkParserCapabilities, NetworkCapabilities, ReaderCapabilities,
-    SearchCapabilities, SelectOption, SubscriptionCapabilities,
+    SearchCapabilities, SelectOption, SubscriptionCapabilities, TagOperatorSupport,
+    TagSearchCapabilities,
 };
 use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
 use crate::{Query, Result, cached_regex, q, tags, width};
@@ -168,6 +169,21 @@ impl Provider for EhFamilyProvider {
                 hint: None,
                 search_guide: true,
                 panel_title: Some("分类与筛选".into()),
+                tag_search: Some({
+                    let mut ts = TagSearchCapabilities::specified("eh");
+                    ts.operators = TagOperatorSupport {
+                        and: true,
+                        or: true,
+                        exclude: true,
+                        exact: true,
+                        and_prefix: None,
+                        or_prefix: Some("~".into()),
+                        exclude_prefix: "-".into(),
+                        max_branches: 4,
+                        max_terms_per_concept: 4,
+                    };
+                    ts
+                }),
             },
             auth: AuthCapabilities {
                 supported: true,

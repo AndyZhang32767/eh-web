@@ -1,16 +1,163 @@
 //! Unified search layer owned by the core application.
 //!
-//! Search query normalization, cross-site tag mapping, per-provider cursors,
-//! ranking weights, Weighted Reciprocal Rank Fusion (WRRF), deduplication,
-//! and concurrent federated search orchestration all live here—never inside
-//! individual Providers.
+//! Search query normalization, UTD-backed query planning (`specified` / `detailed` / `fuzzy`),
+//! generic concurrent branch scheduling, intra-provider fusion, per-provider cursors,
+//! ranking weights, Weighted Reciprocal Rank Fusion (WRRF), and federated search
+//! orchestration all live here—never inside individual Providers.
 
 pub mod federated;
 pub mod pagination;
+pub mod planner;
 pub mod query;
 pub mod ranking;
+pub mod scheduler;
 
 pub use federated::{FederatedRequest, FederatedResponse, ProviderSearchOutcome, search_federated};
 pub use pagination::FederatedCursor;
+pub use planner::{
+    ProviderQueryPlan, QueryOperator, ResolvedTag, SearchBranch, SearchBranchCursor,
+    effective_tag_search, plan_query,
+};
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
+pub use scheduler::{
+    BranchExecutionState, BranchFetchError, FusedBranchResult, MultiBranchCursor, SchedulerConfig,
+    SearchScheduler, fuse_branch_outcomes,
+};
+
+use crate::models::{SearchQuery, SearchResult};
+use crate::{App, Result};
+use serde_json::json;
+use std::time::Duration;
+
+/// Executes a provider search through the unified UTD query planner and concurrent
+/// multi-branch scheduler whenever a search query is present.
+///
+/// - Single-branch plans run directly on the target provider with the planned native query.
+/// - Multi-branch plans (e.g. `fuzzy` multi-synonym expansion, `specified` 1->N without native OR,
+///   or multi-branch pagination cursors `mb:...`) run through `app.scheduler` and fuse/deduplicate
+///   intra-provider results BEFORE returning a single `SearchResult` (so WRRF never inflates weight).
+pub async fn execute_planned_search(
+    app: &App,
+    provider_id: &str,
+    query: &SearchQuery,
+    source_site: &str,
+) -> Result<SearchResult> {
+    let kind = query.raw.get("type").map(String::as_str).unwrap_or("");
+    let raw_search = query
+        .raw
+        .get("search")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_tag = query
+        .raw
+        .get("tag")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let effective_input = if !raw_search.is_empty() {
+        raw_search
+    } else if kind == "tag" && !raw_tag.is_empty() {
+        raw_tag
+    } else {
+        ""
+    };
+
+    if effective_input.is_empty() || matches!(kind, "popular" | "watched" | "favorites") {
+        return app.providers.search(app, provider_id, query).await;
+    }
+
+    let Some(caps) = app.providers.capabilities(provider_id) else {
+        return app.providers.search(app, provider_id, query).await;
+    };
+
+    // Only plan with UTD when UTD is loaded OR the provider explicitly uses `detailed`/`fuzzy`.
+    let has_explicit_mode = caps.search.tag_search.is_some();
+    if !app.utd.is_loaded() && !has_explicit_mode {
+        return app.providers.search(app, provider_id, query).await;
+    }
+
+    let plan = plan_query(&app.utd, provider_id, &caps.search, effective_input, source_site)?;
+    let incoming_multi = query
+        .raw
+        .get("next")
+        .and_then(|s| MultiBranchCursor::decode(s));
+
+    if plan.branches.len() <= 1 && incoming_multi.is_none() {
+        let mut adjusted = query.clone();
+        if let Some(branch) = plan.branches.first()
+            && !branch.native_query.is_empty()
+            && (app.utd.is_loaded() || plan.mode != crate::providers::capabilities::TagSearchType::Specified)
+        {
+            adjusted.raw.insert("search".into(), branch.native_query.clone());
+            adjusted.text = branch.native_query.clone();
+        }
+        let mut res = app.providers.search(app, provider_id, &adjusted).await?;
+        if !plan.limitations.is_empty() {
+            res.extra
+                .insert("limitations".into(), json!(plan.limitations));
+        }
+        return Ok(res);
+    }
+
+    // Multi-branch concurrent execution via centralized `SearchScheduler`.
+    let (ts, _) = effective_tag_search(provider_id, &caps.search);
+    let mut cfg = SchedulerConfig::default();
+    if let Some(ref c) = ts.concurrency {
+        cfg.max_concurrency = c.max_concurrency.clamp(1, 8);
+        cfg.min_interval = Duration::from_millis(c.min_interval_ms.max(1000));
+        cfg.timeout = Duration::from_millis(c.timeout_ms.clamp(2000, 60_000));
+    }
+    // Respect stricter upstream rate limit declared on NetworkCapabilities.
+    if let Some(rps) = caps.network.rate_limit_per_sec
+        && rps > 0.0
+    {
+        let upstream_interval = Duration::from_secs_f32(1.0 / rps);
+        if upstream_interval > cfg.min_interval {
+            cfg.min_interval = upstream_interval;
+        }
+    }
+
+    let base_query = query.clone();
+    let app_clone = app.clone();
+    let pid_owned = provider_id.to_owned();
+    let fused = app
+        .scheduler
+        .execute_branches(
+            provider_id,
+            plan.branches,
+            incoming_multi.as_ref(),
+            cfg,
+            None,
+            move |native_query, cursor| {
+                let app = app_clone.clone();
+                let pid = pid_owned.clone();
+                let mut q = base_query.clone();
+                q.raw.insert("search".into(), native_query.clone());
+                q.text = native_query;
+                q.raw.remove("prev");
+                if let Some(c) = cursor {
+                    q.raw.insert("next".into(), c);
+                } else {
+                    q.raw.remove("next");
+                }
+                async move {
+                    app.providers
+                        .search(&app, &pid, &q)
+                        .await
+                        .map_err(|e| BranchFetchError::from_http_error(&e))
+                }
+            },
+        )
+        .await?;
+
+    let mut result = fused.result;
+    if !plan.limitations.is_empty() {
+        result
+            .extra
+            .insert("limitations".into(), json!(plan.limitations));
+    }
+    Ok(result)
+}

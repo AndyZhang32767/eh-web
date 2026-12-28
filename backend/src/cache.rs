@@ -929,6 +929,8 @@ mod tests {
             cache: Mutex::new(cache),
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.join("plugin"))),
+            utd: Arc::new(utd::UtdService::open_dir(dir.to_path_buf())),
+            scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

@@ -12,6 +12,7 @@ mod shares;
 mod ssl;
 mod tags;
 mod users;
+pub mod utd;
 
 use axum::{
     Router,
@@ -136,11 +137,11 @@ fn saved_language(cfg: &Value) -> &str {
     if valid_language(lang) { lang } else { "zh-CN" }
 }
 fn valid_tag_source(s: &str) -> bool {
-    matches!(s, "ehpanda" | "ehtag")
+    matches!(s, "utd" | "ehpanda" | "ehtag")
 }
 fn saved_tag_source(cfg: &Value) -> &str {
     let source = string(&cfg["tagSource"]);
-    if valid_tag_source(source) { source } else { "ehpanda" }
+    if valid_tag_source(source) { source } else { "utd" }
 }
 fn valid_close_action(s: &str) -> bool {
     matches!(s, "exit" | "tray")
@@ -173,6 +174,8 @@ pub struct StateData {
     cache: Mutex<cache::ImageCache>,
     providers: Arc<providers::ProviderManager>,
     plugins: Arc<plugins::PluginManager>,
+    utd: Arc<utd::UtdService>,
+    scheduler: Arc<search::SearchScheduler>,
     version_warning: Mutex<Option<String>>,
     recent_errors: Mutex<VecDeque<(u64, String)>>,
     recent_warnings: Mutex<VecDeque<(u64, String)>>,
@@ -1163,7 +1166,9 @@ async fn handle(
                 return Err(error(403, "仅管理员可查看站点订阅"));
             } else {
                 let sq = models::SearchQuery::from_raw(query);
-                app.providers.search(app, site, &sq).await?.to_wire_value()
+                search::execute_planned_search(app, site, &sq, site)
+                    .await?
+                    .to_wire_value()
             };
             if user.is_none() {
                 downloads::annotate_list(app, &mut data);
@@ -1201,6 +1206,30 @@ async fn handle(
         (&Method::GET, ["tags", "dictionary"]) => tags::status(app).await,
         (&Method::POST, ["tags", "dictionary", "update"]) => tags::download(app).await?,
         (&Method::POST, ["tags", "dictionary", "import"]) => tags::install(app, body).await?,
+        (&Method::GET, ["tags", "utd", "status"]) => app.utd.status_json(),
+        (&Method::GET, ["tags", "utd", "check"]) => {
+            let client = app.client()?;
+            app.utd.check_remote_version(&client, None).await?
+        }
+        (&Method::GET, ["tags", "utd", "resolve"]) => {
+            let src = q(&query, "from");
+            let dst = q(&query, "to");
+            let text = q(&query, "q");
+            let src_site = if src.is_empty() { "auto" } else { src };
+            let dst_site = if dst.is_empty() { site } else { dst };
+            serde_json::to_value(app.utd.resolve(src_site, dst_site, text))
+                .map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::GET, ["tags", "utd", "plan"]) => {
+            let target = q(&query, "to");
+            let target_site = if target.is_empty() { site } else { target };
+            let text = q(&query, "q");
+            let Some(caps) = app.providers.capabilities(target_site) else {
+                return Err(error(404, "未找到目标站点"));
+            };
+            let plan = search::plan_query(&app.utd, target_site, &caps.search, text, site)?;
+            serde_json::to_value(plan).map_err(|e| error(500, e.to_string()))?
+        }
         (&Method::GET, ["tags", "suggest"]) => tags::suggest(app, q(&query, "q")),
         (&Method::GET, ["tags", "search-labels"]) => tags::search_labels(app, q(&query, "q")),
         (&Method::GET, ["tags", "map"]) => {
@@ -1470,7 +1499,7 @@ pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>
 }
 
 fn config_with_defaults(saved: Value) -> Value {
-    let mut cfg = json!({"secret":"","passwordHash":"","adminUsername":auth::DEFAULT_ADMIN_USERNAME,"proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit","pluginChannel":"stable",
+    let mut cfg = json!({"secret":"","passwordHash":"","adminUsername":auth::DEFAULT_ADMIN_USERNAME,"proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"utd","closeAction":"exit","pluginChannel":"stable",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
@@ -1521,6 +1550,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let providers = Arc::new(providers::build_default_registry());
     let plugins = Arc::new(plugins::PluginManager::new(plugin_dir));
+    let utd = Arc::new(utd::UtdService::open_dir(data_dir.clone()));
+    let scheduler = Arc::new(search::SearchScheduler::new());
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(Arc::new(cfg)),
@@ -1541,6 +1572,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         cache: Mutex::new(image_cache),
         providers,
         plugins,
+        utd,
+        scheduler,
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
         recent_warnings: Mutex::default(),
@@ -1692,6 +1725,8 @@ mod tests {
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
+            utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
+            scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

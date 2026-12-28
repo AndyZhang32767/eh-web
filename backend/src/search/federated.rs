@@ -60,7 +60,12 @@ pub async fn search_federated(app: &App, req: FederatedRequest) -> FederatedResp
             let adapted: SearchQuery = norm.adapt_for_provider(&app, &provider_id, cursor).await;
             let result = tokio::time::timeout(
                 timeout,
-                app.providers.search(&app, &provider_id, &adapted),
+                crate::search::execute_planned_search(
+                    &app,
+                    &provider_id,
+                    &adapted,
+                    &norm.source_site,
+                ),
             )
             .await;
             let latency_ms = start.elapsed().as_millis() as u64;

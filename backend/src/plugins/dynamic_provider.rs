@@ -40,6 +40,11 @@ impl DynamicPluginProvider {
         let capabilities: ProviderCapabilities =
             serde_json::from_value(manifest["capabilities"].clone())
                 .map_err(|e| error(500, format!("解析插件 {id} capabilities 失败：{e}")))?;
+        // Pre-compile and validate declared `tagSearch` rules at plugin load time!
+        if let Some(ref ts) = capabilities.search.tag_search {
+            ts.validate_and_compile()
+                .map_err(|e| error(500, format!("插件 {id} tagSearch 规则校验失败：{}", e.1)))?;
+        }
         let config: ProviderConfig = if manifest["config"].is_object() {
             serde_json::from_value(manifest["config"].clone()).unwrap_or_default()
         } else {

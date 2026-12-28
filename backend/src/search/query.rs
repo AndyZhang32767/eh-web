@@ -64,8 +64,17 @@ impl NormalizedQuery {
 
         let mut raw = HashMap::new();
         raw.insert("type".into(), self.kind.clone());
-        if !query_text.is_empty() {
-            raw.insert("search".into(), query_text.clone());
+        // When UTD is loaded, pass raw user query directly so `execute_planned_search`
+        // performs full capability-driven (`specified` / `detailed` / `fuzzy`) planning
+        // without double-translating. Keep legacy `map_query` for language/country extraction
+        // and offline fallback.
+        let effective_query = if app.utd.is_loaded() && !self.raw_text.is_empty() {
+            self.raw_text.clone()
+        } else {
+            query_text
+        };
+        if !effective_query.is_empty() {
+            raw.insert("search".into(), effective_query.clone());
         }
         if !mapped_countries.is_empty() {
             raw.insert("countries".into(), mapped_countries);
