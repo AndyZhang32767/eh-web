@@ -847,16 +847,530 @@ function createPluginPanels(onPluginsChanged) {
   return { installedPanel, cloudPanel };
 }
 
-function providerManagementPanel(onProvidersChanged) {
+function readDotPath(obj, path) {
+  if (!obj || !path) return undefined;
+  return String(path).split('.').reduce((acc, part) => (acc != null ? acc[part] : undefined), obj);
+}
+
+function isProviderLoggedIn(provider, settings) {
+  const cap = provider?.capabilities?.auth || {};
+  if (!cap.supported) return false;
+  const key = cap.ui?.status?.summaryKey || cap.accountGroup || provider.id;
+  if (key === 'eh') {
+    return Boolean(settings?.cookies?.ipb_member_id && settings?.cookies?.ipb_pass_hash);
+  }
+  return Boolean(settings?.[key]?.loggedIn);
+}
+
+/**
+ * Schema-driven account & site configuration dialog rendered entirely from
+ * `provider.capabilities.auth.ui` (including its declared `style` preset).
+ */
+function openProviderAccountDialog(provider, accountCtx) {
+  const m = provider?.metadata || {};
+  const auth = provider?.capabilities?.auth || {};
+  const ui = auth.ui || {
+    title: `${m.name || provider.id} 账号设置`,
+    subtitle: auth.supported ? '' : '当前站点无需账号登录。',
+    emptyNotice: auth.supported ? '' : '当前站点无需配置账号凭证。',
+    style: { layout: 'card', dialogWidth: 'sm', badgeStyle: 'tonal', showStatusCard: false },
+    actions: [],
+    loginMethods: [],
+    extraSections: [],
+  };
+  const style = ui.style || {};
+  const summaryKey = ui.status?.summaryKey || auth.accountGroup || provider.id;
+  let liveStatus = null;
+
+  const widthClass = ['sm', 'md', 'lg'].includes(style.dialogWidth) ? `auth-dialog-${style.dialogWidth}` : 'auth-dialog-md';
+  const badgeStyleClass = ['tonal', 'outlined', 'filled'].includes(style.badgeStyle) ? `auth-badge-${style.badgeStyle}` : 'auth-badge-tonal';
+  const dialogClasses = ['panel', 'm3-dialog', 'provider-auth-dialog', widthClass];
+  if (style.customClass) dialogClasses.push(style.customClass);
+
+  const dialog = h('dialog', {
+    class: dialogClasses.join(' '),
+    'aria-label': ui.title || `${m.name || provider.id} 账号设置`,
+  });
+  const accent = style.accentColor || m.theme?.accentColor;
+  if (accent) dialog.style.setProperty('--auth-accent', accent);
+
+  const close = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+    else dialog.remove();
+  };
+
+  const getSettings = () => accountCtx?.getSettings?.() || {};
+  const applySettings = (next) => {
+    if (next && accountCtx?.setSettings) accountCtx.setSettings(next);
+    renderStatusCard();
+    syncDynamicSections();
+    accountCtx?.onAccountChanged?.();
+  };
+
+  const statusCard = h('div', { class: 'auth-status-card' });
+  const actionButtons = new Map();
+
+  function formatJmCdnText(cdnVal, st) {
+    if (cdnVal === 'main') return '主线路直连（不使用 CDN）';
+    if (cdnVal) return `${cdnVal}（手动指定）`;
+    return st?.imgHost ? `自动（当前：${st.imgHost}）` : '自动（服务器推荐图床）';
+  }
+
+  function renderStatusCard() {
+    const s = getSettings();
+    const loggedIn = isProviderLoggedIn(provider, s);
+    for (const [spec, btn] of actionButtons.entries()) {
+      if (spec.requireLoggedIn) btn.disabled = !loggedIn;
+    }
+    if (style.showStatusCard === false) {
+      statusCard.hidden = true;
+      return;
+    }
+    statusCard.hidden = false;
+    const rows = [];
+
+    if (summaryKey === 'eh') {
+      const cookies = s.cookies || {};
+      rows.push(h('p', {}, loggedIn
+        ? `已登录：${s.username || '(Cookie 导入)'} · member_id ${cookies.ipb_member_id}`
+        : (ui.status?.loggedOutHint || '未登录 EH 账号（未登录也可以浏览 E-Hentai 公开内容）')));
+      if (ui.status?.statusTargets?.length) {
+        rows.push(h('div', { class: 'status-row' },
+          ...ui.status.statusTargets.map((t) => statusLine(t.label, liveStatus && liveStatus[t.value]))));
+      }
+      rows.push(h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'} · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
+    } else if (summaryKey === 'jm') {
+      const jm = s.jm || {};
+      const keepInfo = jm.keepAlive || {};
+      const keepText = jm.autoKeepAlive
+        ? (keepInfo.lastMessage
+          ? `自动保活：已开启（${keepInfo.lastMessage}）`
+          : '自动保活：已开启（:10 测速选优并检活 / :40 检活 / 00:10 刷新线路）')
+        : '自动保活：未开启';
+      rows.push(h('p', {}, jm.loggedIn
+        ? `已登录：${jm.username || '18comic 用户'}${jm.uid ? ` · UID ${jm.uid}` : ''}`
+        : (ui.status?.loggedOutHint || '未登录 18comic 账号')));
+      rows.push(h('div', { class: 'status-row' }, statusLine(ui.status?.statusTargets?.[0]?.label || '18comic 站点', liveStatus)));
+      rows.push(h('p', { class: 'muted' }, `API 线路：${jm.apiDomain || 'www.cdnutc.club'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`));
+      rows.push(h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnText(jm.imgCdn || '', liveStatus)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`));
+      rows.push(h('p', { class: 'muted' }, keepText));
+      if (jm.autoKeepAlive && !jm.hasSavedPassword) {
+        rows.push(h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据'));
+      }
+    } else {
+      const info = s[summaryKey] || {};
+      if (!auth.supported) {
+        rows.push(h('p', {}, ui.status?.loggedOutHint || '无需登录'));
+      } else {
+        rows.push(h('p', {}, info.loggedIn
+          ? `已登录：${info.username || `${m.name || provider.id} 用户`}${info.userId ? ` · ID ${info.userId}` : ''}`
+          : (ui.status?.loggedOutHint || `未登录 ${m.name || provider.id} 账号`)));
+      }
+      if (ui.status?.statusTargets?.length) {
+        rows.push(h('div', { class: 'status-row' },
+          ...ui.status.statusTargets.map((t) => statusLine(t.label, t.value === 'self' ? liveStatus : (liveStatus && liveStatus[t.value])))));
+      }
+      if (info.apiKey !== undefined) {
+        rows.push(h('p', { class: 'muted' }, `API Key：${info.apiKey || '无'}`));
+      }
+      if (liveStatus?.message) {
+        rows.push(h('p', { class: 'muted' }, liveStatus.message));
+      }
+    }
+    statusCard.replaceChildren(...rows);
+  }
+
+  const loginMsg = h('p', { role: 'status' });
+  const dynamicSyncers = [];
+  const syncDynamicSections = () => {
+    for (const fn of dynamicSyncers) fn();
+  };
+
+  async function runAction(spec, btn) {
+    if (spec.behavior === 'web_login') {
+      if (!desktopWebLogin) return;
+      btn.disabled = true;
+      try {
+        const saved = await api('/admin/settings', { withSite: false });
+        if (appAuthed) window.ipc.postMessage(`${spec.endpoint || 'open-web-login'}:${saved.proxy}`);
+      } catch (e) {
+        toast('无法打开 Web 登录：' + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (spec.confirmMessage) {
+      const ok = await m3Confirm(spec.confirmMessage, {
+        title: spec.confirmTitle || spec.label,
+        confirmText: spec.confirmText || '确定',
+        danger: Boolean(spec.danger),
+      });
+      if (!ok) return;
+    }
+
+    const origText = btn.textContent;
+    btn.disabled = true;
+    if (spec.busyLabel) btn.textContent = spec.busyLabel;
+    try {
+      const method = (spec.method || 'POST').toUpperCase();
+      const opts = method === 'GET' ? { withSite: false } : { method, body: {}, withSite: false };
+      const r = await api(spec.endpoint, opts);
+      if (spec.behavior === 'status') {
+        liveStatus = r;
+        renderStatusCard();
+      } else if (spec.behavior === 'refresh_ex') {
+        liveStatus = null;
+        if (r.settings) applySettings(r.settings);
+        toast(r.ex?.ok ? '已获取 ExHentai 权限 (igneous)' : 'ExHentai：' + (r.ex?.reason || '无权限'));
+      } else if (spec.behavior === 'logout') {
+        liveStatus = null;
+        loginMsg.textContent = '';
+        loginMsg.className = '';
+        if (r.settings) applySettings(r.settings);
+        toast(spec.successToast || '已退出账号');
+      } else if (spec.behavior === 'refresh_lines') {
+        const s = getSettings();
+        s[summaryKey] = { ...(s[summaryKey] || {}), apiLines: r.apiLines, imgCdns: r.imgCdns };
+        applySettings(s);
+        if (r.refreshed) toast(`已获取 ${(r.apiLines || []).length} 条 API 线路`);
+        else toast(r.error ? `已保留内置线路（${r.error}）` : '已使用当前线路列表');
+      } else if (spec.behavior === 'tcping') {
+        liveStatus = { ok: Boolean(r.ok) };
+        if (r.settings) applySettings(r.settings);
+        else renderStatusCard();
+        const apiText = r.bestApi ? `${r.bestApi} (${r.bestApiMs}ms)` : '未切换';
+        const cdnText = r.bestCdn ? `${r.bestCdn} (${r.bestCdnMs}ms)` : '未切换';
+        toast(`测速完成 · API ${apiText} · CDN ${cdnText}${r.loginStatus ? ` · ${r.loginStatus}` : ''}`);
+      } else {
+        if (r?.settings) applySettings(r.settings);
+        if (spec.successToast) toast(spec.successToast);
+      }
+    } catch (e) {
+      toast((spec.behavior === 'status' ? '检测失败：' : '操作失败：') + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+      renderStatusCard();
+    }
+  }
+
+  function buildActionButton(spec) {
+    const cls = spec.primary ? 'primary' : spec.danger ? 'm3-danger-btn' : '';
+    const btn = h('button', {
+      type: 'button',
+      class: cls || undefined,
+      onclick: () => void runAction(spec, btn),
+    }, spec.label);
+    actionButtons.set(spec, btn);
+    return btn;
+  }
+
+  const topActions = (ui.actions || []).length
+    ? h('div', { class: 'row' }, ...(ui.actions || []).map(buildActionButton))
+    : null;
+
+  // Build login method forms
+  const methods = Array.isArray(ui.loginMethods) ? ui.loginMethods : [];
+  let loginSection = null;
+  if (methods.length) {
+    const methodForms = methods.map((lm, idx) => {
+      const inputs = new Map();
+      const fieldEls = (lm.fields || []).map((f) => {
+        const fid = `auth_${provider.id}_${lm.id}_${f.name}`;
+        const input = h('input', {
+          id: fid,
+          name: f.name,
+          type: f.inputType || 'text',
+          required: Boolean(f.required),
+          placeholder: f.placeholder || undefined,
+          autocomplete: f.autocomplete || undefined,
+          spellcheck: f.spellcheck === false ? 'false' : undefined,
+        });
+        inputs.set(f.name, input);
+        return h('label', { for: fid }, f.label, input);
+      });
+
+      const descText = (desktopWebLogin && lm.desktopDescription) ? lm.desktopDescription : lm.description;
+      const descEl = (descText || lm.helpLink)
+        ? h('p', { class: 'muted' },
+          descText || '',
+          lm.helpLink ? h('a', { href: lm.helpLink.href, target: '_blank', rel: 'noopener noreferrer' }, lm.helpLink.label) : null)
+        : null;
+
+      const submitBtn = h('button', { class: 'primary', type: 'submit' }, lm.submitLabel || '提交');
+      const form = h('form', {
+        class: 'form',
+        id: `auth-panel-${provider.id}-${lm.id}`,
+        role: style.layout === 'tabs' ? 'tabpanel' : undefined,
+        hidden: style.layout === 'tabs' && idx !== 0,
+      },
+      ...fieldEls,
+      descEl,
+      h('div', { class: 'row' }, submitBtn));
+
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        submitBtn.disabled = true;
+        loginMsg.textContent = '提交中…';
+        loginMsg.className = '';
+        const body = {};
+        for (const [name, el] of inputs.entries()) body[name] = el.value.trim();
+        try {
+          const r = await api(lm.endpoint, { method: (lm.method || 'POST').toUpperCase(), body, withSite: false });
+          for (const el of inputs.values()) {
+            if (el.type === 'password' || lm.id === 'cookies') el.value = '';
+          }
+          liveStatus = summaryKey === 'eh' ? null : { ok: true };
+          if (r.settings) applySettings(r.settings);
+          else renderStatusCard();
+          if (r.ex) {
+            loginMsg.textContent = (lm.id === 'cookies' ? 'Cookie 已保存。' : '登录成功。')
+              + (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + (r.ex.reason || '无权限'));
+          } else {
+            loginMsg.textContent = '登录成功。';
+          }
+          toast(`${m.name || provider.id} 保存成功`);
+        } catch (e) {
+          loginMsg.textContent = '操作失败：' + e.message;
+          loginMsg.className = 'error';
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+      return { lm, form };
+    });
+
+    if (style.layout === 'tabs' && methods.length > 1) {
+      let activeIdx = 0;
+      const tabs = methods.map((lm, idx) => h('button', {
+        type: 'button',
+        role: 'tab',
+        id: `auth-tab-${provider.id}-${lm.id}`,
+        'aria-selected': String(idx === 0),
+        'aria-controls': `auth-panel-${provider.id}-${lm.id}`,
+        tabindex: idx === 0 ? 0 : -1,
+      }, lm.label));
+      const selectTab = (nextIdx) => {
+        const changed = nextIdx !== activeIdx;
+        activeIdx = nextIdx;
+        tabs.forEach((t, i) => {
+          t.setAttribute('aria-selected', String(i === nextIdx));
+          t.tabIndex = i === nextIdx ? 0 : -1;
+        });
+        methodForms.forEach(({ form }, i) => { form.hidden = i !== nextIdx; });
+        if (changed) {
+          window.fadeThroughTabPanel?.(methodForms[nextIdx].form);
+          window.animateConnectedButtonGroup?.(tabs[nextIdx].closest('.tabs'), tabs[nextIdx]);
+        }
+      };
+      tabs.forEach((t, i) => t.addEventListener('click', () => selectTab(i)));
+      const tablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, ...tabs);
+      window.wireTablist?.(tablist, tabs, selectTab);
+      const desktopBtn = (desktopWebLogin && ui.desktopLoginAction) ? buildActionButton(ui.desktopLoginAction) : null;
+      loginSection = h('div', { class: 'tab-group login-tab-group' },
+        h('div', { class: 'tab-strip-bar login-controls' }, tablist, desktopBtn),
+        h('div', { class: 'tab-surface login-tab-surface' }, ...methodForms.map((x) => x.form), loginMsg));
+    } else {
+      loginSection = h('div', {},
+        ...methodForms.map(({ lm, form }) => h('div', {},
+          h('h3', { class: 'panel-subhead' }, lm.label),
+          form)),
+        loginMsg);
+    }
+  }
+
+  // Build extra provider-owned sections (e.g. JM API lines & CDN)
+  const extraEls = (ui.extraSections || []).map((sec) => {
+    const fieldControllers = [];
+    const fieldNodes = [];
+
+    for (const f of sec.fields || []) {
+      const fid = `auth_extra_${provider.id}_${sec.id}_${f.name}`;
+      if (f.inputType === 'select') {
+        const sel = h('select', { id: fid, name: f.name });
+        const customInput = f.allowCustom
+          ? h('input', { id: `${fid}_custom`, placeholder: f.customPlaceholder || '', spellcheck: 'false' })
+          : null;
+        const customRow = customInput
+          ? h('div', { hidden: true }, h('label', { for: `${fid}_custom` }, f.customLabel || `自定义 ${f.label}`, customInput))
+          : null;
+
+        const syncSelect = () => {
+          const s = getSettings();
+          const curVal = String(readDotPath(s, f.valueSource) ?? '');
+          const staticOpts = (f.options || []).map((o) => ({ value: o.value, label: o.label }));
+          const dynRaw = f.optionsSource ? readDotPath(s, f.optionsSource) : null;
+          const dynOpts = Array.isArray(dynRaw)
+            ? dynRaw.map((item) => ({
+              value: item.domain ?? item.value ?? '',
+              label: item.label && item.domain ? `${item.label} · ${item.domain}` : (item.label || item.domain || item.value || ''),
+            }))
+            : [];
+          const allOpts = [...staticOpts, ...dynOpts];
+          const optionNodes = allOpts.map((o) => h('option', { value: o.value }, o.label));
+          if (f.allowCustom) optionNodes.push(h('option', { value: '__custom__' }, `${f.customLabel || '自定义'}…`));
+          sel.replaceChildren(...optionNodes);
+
+          const matched = allOpts.some((o) => o.value === curVal);
+          if (matched) {
+            sel.value = curVal;
+            if (customInput) { customInput.value = curVal; customRow.hidden = true; }
+          } else if (curVal && f.allowCustom) {
+            sel.value = '__custom__';
+            customInput.value = curVal;
+            customRow.hidden = false;
+          } else if (allOpts.length) {
+            sel.value = allOpts[0].value;
+            if (customInput) { customInput.value = ''; customRow.hidden = true; }
+          }
+        };
+        if (customInput) {
+          sel.addEventListener('change', () => {
+            const isCust = sel.value === '__custom__';
+            customRow.hidden = !isCust;
+          });
+        }
+        syncSelect();
+        dynamicSyncers.push(syncSelect);
+        fieldControllers.push({
+          name: f.name,
+          value: () => (f.allowCustom && sel.value === '__custom__' ? customInput.value.trim() : sel.value),
+        });
+        fieldNodes.push(h('label', { for: fid }, f.label, sel));
+        if (customRow) fieldNodes.push(customRow);
+      } else if (f.inputType === 'checkbox') {
+        const cb = h('input', { id: fid, type: 'checkbox' });
+        const syncCb = () => {
+          cb.checked = Boolean(readDotPath(getSettings(), f.valueSource));
+        };
+        syncCb();
+        dynamicSyncers.push(syncCb);
+        if (f.immediateSubmit) {
+          cb.addEventListener('change', async () => {
+            const nextVal = cb.checked;
+            cb.disabled = true;
+            try {
+              const r = await api(sec.endpoint, {
+                method: (sec.method || 'POST').toUpperCase(),
+                body: { [f.name]: nextVal },
+                withSite: false,
+              });
+              if (r.settings) applySettings(r.settings);
+              toast(`${f.label}：已${nextVal ? '开启' : '关闭'}`);
+            } catch (e) {
+              cb.checked = !nextVal;
+              toast('更新失败：' + e.message);
+            } finally {
+              cb.disabled = false;
+            }
+          });
+        }
+        fieldControllers.push({ name: f.name, value: () => cb.checked });
+        fieldNodes.push(h('label', { class: 'checkbox-label' }, cb, f.label));
+      } else {
+        const inp = h('input', {
+          id: fid, name: f.name, type: f.inputType || 'text',
+          placeholder: f.placeholder || undefined,
+          value: String(readDotPath(getSettings(), f.valueSource) ?? ''),
+        });
+        fieldControllers.push({ name: f.name, value: () => inp.value.trim() });
+        fieldNodes.push(h('label', { for: fid }, f.label, inp));
+      }
+    }
+
+    const saveBtn = h('button', { type: 'submit', class: 'primary' }, sec.submitLabel || '保存设置');
+    const secActions = (sec.actions || []).map(buildActionButton);
+    const secForm = h('form', { class: 'form' },
+      ...fieldNodes,
+      sec.description ? h('p', { class: 'muted' }, sec.description) : null,
+      h('div', { class: 'row' }, saveBtn, ...secActions));
+
+    secForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      saveBtn.disabled = true;
+      const body = {};
+      for (const c of fieldControllers) body[c.name] = c.value();
+      try {
+        const r = await api(sec.endpoint, { method: (sec.method || 'POST').toUpperCase(), body, withSite: false });
+        liveStatus = null;
+        if (r.settings) applySettings(r.settings);
+        else renderStatusCard();
+        toast(`${sec.title} 已保存`);
+      } catch (e) {
+        toast('保存失败：' + e.message);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    return h('div', {},
+      h('hr', { class: 'panel-divider' }),
+      h('h3', { class: 'panel-subhead' }, sec.title),
+      secForm);
+  });
+
+  const header = h('div', { class: 'auth-dialog-header' },
+    h('div', { class: 'auth-dialog-title-wrap' },
+      m.icon ? h('img', { class: 'auth-dialog-icon', src: m.favicon || m.icon, alt: '' }) : null,
+      h('div', {},
+        h('h2', {}, ui.title || `${m.name || provider.id} 账号设置`),
+        ui.subtitle ? h('p', { class: 'auth-dialog-sub' }, ui.subtitle) : null)),
+    h('button', { type: 'button', class: 'm3-text-btn auth-close-btn', 'aria-label': '关闭', onclick: close }, '✕'));
+
+  const bodyNodes = [header, statusCard, topActions];
+  if (ui.emptyNotice) {
+    bodyNodes.push(h('p', { class: `provider-badge ${badgeStyleClass}`, style: { display: 'inline-block', margin: '8px 0 4px' } }, auth.supported ? '账号认证' : '无需账号'));
+    bodyNodes.push(h('p', { class: 'muted' }, ui.emptyNotice));
+  }
+  if (loginSection) {
+    bodyNodes.push(h('hr', { class: 'panel-divider' }), loginSection);
+  }
+  bodyNodes.push(...extraEls);
+  bodyNodes.push(h('div', { class: 'm3-dialog-actions' },
+    h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '关闭')));
+
+  renderStatusCard();
+  dialog.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
+  dialog.append(...bodyNodes.filter(Boolean));
+  document.body.append(dialog);
+  dialog.showModal();
+  return { dialog, close, refresh: () => { renderStatusCard(); syncDynamicSections(); } };
+}
+
+function providerManagementPanel(onProvidersChanged, accountCtx) {
   const list = h('div', { class: 'provider-mgmt-list' });
   const status = h('p', { class: 'muted', role: 'status' });
   const healthBtn = h('button', { type: 'button', onclick: () => void checkHealth() }, '检测连接');
   const saveWeightsBtn = h('button', { type: 'button', class: 'primary', onclick: () => void saveWeights() }, '保存权重');
   const healthMap = new Map();
   const weightInputs = new Map();
+  let draggingId = null;
+
+  async function persistOrder(orderIds) {
+    try {
+      window.ProviderRegistry?.reorder?.(orderIds);
+      render();
+      onProvidersChanged?.();
+      await api('/providers/order', { method: 'POST', body: { order: orderIds }, withSite: false });
+      const data = await api('/providers?all=1', { withSite: false });
+      window.ProviderRegistry?.hydrate(data);
+      render();
+      onProvidersChanged?.();
+      toast('展示顺序已保存');
+    } catch (e) {
+      status.textContent = e.message;
+      toast('排序保存失败：' + e.message);
+      await refreshProviders();
+    }
+  }
 
   function render() {
     const providers = window.ProviderRegistry?.all() || [];
+    const currentSettings = accountCtx?.getSettings?.() || {};
     weightInputs.clear();
     list.replaceChildren(...providers.map((p) => {
       const m = p.metadata || {};
@@ -868,6 +1382,11 @@ function providerManagementPanel(onProvidersChanged) {
       const badgeClass = !p.enabled ? 'provider-badge is-disabled'
         : health ? (health.ok ? 'provider-badge is-ok' : 'provider-badge is-err')
           : 'provider-badge';
+
+      const loggedIn = isProviderLoggedIn(p, currentSettings);
+      const authBadge = cap.auth?.supported
+        ? h('span', { class: `provider-badge ${loggedIn ? 'is-ok' : ''}` }, loggedIn ? '已登录' : '未登录')
+        : h('span', { class: 'provider-badge' }, '无需账号');
 
       const toggle = h('input', {
         type: 'checkbox',
@@ -903,6 +1422,20 @@ function providerManagementPanel(onProvidersChanged) {
       });
       weightInputs.set(p.id, weightInput);
 
+      const accountBtn = h('button', {
+        type: 'button',
+        class: 'provider-account-btn',
+        onclick: () => openProviderAccountDialog(p, {
+          ...accountCtx,
+          onAccountChanged: () => {
+            accountCtx?.onAccountChanged?.();
+            render();
+          },
+        }),
+      },
+      h('span', { class: 'm3-icon', 'aria-hidden': 'true', style: { '--icon-url': 'url(icons/badge.svg)' } }),
+      h('span', {}, '设置账号'));
+
       const capPills = [
         cap.search?.multiTag && '多标签',
         cap.community?.comments && '评论',
@@ -911,19 +1444,73 @@ function providerManagementPanel(onProvidersChanged) {
         cap.favorites?.localOnly ? '本地收藏' : cap.favorites?.cloudSync ? '云端收藏' : null,
       ].filter(Boolean);
 
-      return h('div', { class: 'provider-mgmt-row' },
-        h('div', { class: 'provider-mgmt-info' },
-          m.icon ? h('img', { class: 'provider-mgmt-icon', src: m.favicon || m.icon, alt: '', width: 22, height: 22 }) : null,
-          h('div', { class: 'provider-mgmt-text' },
-            h('div', { class: 'provider-mgmt-head' },
-              h('strong', { 'data-no-i18n': 'true' }, m.name || p.id),
-              h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${m.shortName || p.id})`),
-              h('span', { class: badgeClass }, badgeText)),
-            h('div', { class: 'provider-cap-pills' },
-              ...capPills.map((text) => h('span', { class: 'provider-cap-pill' }, text))))),
-        h('div', { class: 'provider-mgmt-controls' },
-          h('label', { class: 'provider-weight-label' }, h('span', {}, '搜索权重'), weightInput),
-          h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用'))));
+      const dragHandle = h('span', {
+        class: 'provider-drag-handle',
+        title: '拖动调整顺序',
+        'aria-label': '拖动调整顺序',
+      }, '⋮⋮');
+
+      const row = h('div', {
+        class: 'provider-mgmt-row',
+        draggable: 'true',
+        'data-provider-id': p.id,
+      },
+      h('div', { class: 'provider-mgmt-info' },
+        dragHandle,
+        m.icon ? h('img', { class: 'provider-mgmt-icon', src: m.favicon || m.icon, alt: '', width: 22, height: 22 }) : null,
+        h('div', { class: 'provider-mgmt-text' },
+          h('div', { class: 'provider-mgmt-head' },
+            h('strong', { 'data-no-i18n': 'true' }, m.name || p.id),
+            h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${m.shortName || p.id})`),
+            h('span', { class: badgeClass }, badgeText),
+            authBadge),
+          h('div', { class: 'provider-cap-pills' },
+            ...capPills.map((text) => h('span', { class: 'provider-cap-pill' }, text))))),
+      h('div', { class: 'provider-mgmt-controls' },
+        accountBtn,
+        h('label', { class: 'provider-weight-label' }, h('span', {}, '搜索权重'), weightInput),
+        h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用'))));
+
+      row.addEventListener('dragstart', (ev) => {
+        if (ev.target && ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(ev.target.tagName)) {
+          ev.preventDefault();
+          return;
+        }
+        draggingId = p.id;
+        row.classList.add('is-dragging');
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', p.id);
+      });
+      row.addEventListener('dragover', (ev) => {
+        if (!draggingId || draggingId === p.id) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = 'move';
+        row.classList.add('is-drag-over');
+      });
+      row.addEventListener('dragleave', () => {
+        row.classList.remove('is-drag-over');
+      });
+      row.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        row.classList.remove('is-drag-over');
+        const sourceId = draggingId || ev.dataTransfer.getData('text/plain');
+        if (!sourceId || sourceId === p.id) return;
+        const ids = (window.ProviderRegistry?.all() || []).map((item) => item.id);
+        const fromIdx = ids.indexOf(sourceId);
+        const toIdx = ids.indexOf(p.id);
+        if (fromIdx < 0 || toIdx < 0) return;
+        ids.splice(fromIdx, 1);
+        ids.splice(toIdx, 0, sourceId);
+        void persistOrder(ids);
+      });
+      row.addEventListener('dragend', () => {
+        draggingId = null;
+        list.querySelectorAll('.provider-mgmt-row').forEach((el) => {
+          el.classList.remove('is-dragging', 'is-drag-over');
+        });
+      });
+
+      return row;
     }));
   }
 
@@ -982,7 +1569,7 @@ function providerManagementPanel(onProvidersChanged) {
   void refreshProviders();
   return h('section', { class: 'panel', id: 'providersSettings' },
     h('h2', {}, '来源站点管理'),
-    h('p', { class: 'muted' }, '控制已注册来源站点的启用状态、查看能力声明与实时连接状态，并配置统一搜索权重。'),
+    h('p', { class: 'muted' }, '控制已注册来源站点的启用状态、查看能力声明与实时连接状态，拖拽卡片可调整主页右上角排序，并可独立配置各站点账号。'),
     list,
     status,
     h('div', { class: 'row' }, saveWeightsBtn, healthBtn));

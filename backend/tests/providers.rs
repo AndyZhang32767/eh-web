@@ -173,6 +173,70 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
     assert_eq!(providers[1]["metadata"]["theme"]["defaultTheme"], "ex-classic");
     assert_eq!(providers[2]["capabilities"]["favorites"]["localOnly"], true);
 
+    // Every provider exposes declarative `capabilities.auth.ui` + `style`, and plugins report `2.0.0pre2`
+    for p in providers {
+        let id = p["id"].as_str().unwrap();
+        let ui = &p["capabilities"]["auth"]["ui"];
+        assert!(ui.is_object(), "missing auth.ui on {id}");
+        assert!(ui["title"].as_str().is_some_and(|s| !s.is_empty()), "empty auth.ui.title on {id}");
+        assert!(ui["style"]["layout"].as_str().is_some(), "missing auth.ui.style.layout on {id}");
+        assert!(ui["style"]["dialogWidth"].as_str().is_some(), "missing auth.ui.style.dialogWidth on {id}");
+        if matches!(id, "ht" | "jm" | "nh") {
+            assert_eq!(p["metadata"]["version"], "2.0.0pre2");
+        }
+    }
+
+    // 1b. Reorder displayed providers via POST /api/providers/order and verify /providers & /preferences
+    let ord_res: Value = client
+        .post(format!("{base}/api/providers/order"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"order": ["jm", "ex", "ht", "nh", "eh"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ord_res["ok"], true);
+    assert_eq!(ord_res["order"], json!(["jm", "ex", "ht", "nh", "eh"]));
+
+    let reordered: Value = client
+        .get(format!("{base}/api/providers?all=1"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reordered_ids: Vec<&str> = reordered["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(reordered_ids, vec!["jm", "ex", "ht", "nh", "eh"]);
+
+    let prefs: Value = client
+        .get(format!("{base}/api/preferences"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prefs["allowedSites"], json!(["jm", "ex", "ht", "nh", "eh"]));
+
+    // Restore original order for downstream assertions in this test
+    let _ = client
+        .post(format!("{base}/api/providers/order"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"order": ["eh", "ex", "ht", "jm", "nh"]}))
+        .send()
+        .await
+        .unwrap();
+
     // 2. Plugin static assets are served cleanly via /api/plugins/:id/assets/:file
     let asset = client
         .get(format!("{base}/api/plugins/nh/assets/nh.svg"))

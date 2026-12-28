@@ -91,6 +91,18 @@ window.ProviderRegistry = (() => {
     return providers;
   }
 
+  function reorder(orderIds) {
+    if (!Array.isArray(orderIds) || !orderIds.length) return providers;
+    const rank = new Map(orderIds.map((id, idx) => [id, idx]));
+    providers = [...providers].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id) : 9999;
+      const rb = rank.has(b.id) ? rank.get(b.id) : 9999;
+      return ra - rb;
+    });
+    byId = new Map(providers.map((p) => [p.id, p]));
+    return providers;
+  }
+
   function all() { return providers; }
   function enabled() { return providers.filter((p) => p.enabled !== false); }
   function ids() { return providers.map((p) => p.id); }
@@ -371,6 +383,7 @@ window.ProviderRegistry = (() => {
 
   return Object.freeze({
     hydrate,
+    reorder,
     all,
     enabled,
     ids,

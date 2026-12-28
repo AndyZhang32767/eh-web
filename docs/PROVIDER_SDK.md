@@ -329,7 +329,71 @@ globalThis.plugin = {
 
 ---
 
-## 7. 插件分发、测试与构建流程
+## 7. 账号登录配置 UI 接口 (`capabilities.auth.ui`) 与分区自排序
+
+### 7.1 `AuthUiSchema` 接口规范（含独立样式配置 `style`）
+
+每个内置 Provider（`eh` / `ex`）和代码插件（`nh` / `ht` / `jm` 及第三方插件）均在 `capabilities.auth.ui` 声明自身的账号配置界面与样式规范，点击 **管理 → 站点 → 来源站点管理** 对应卡片上的 **「设置账号」** 按钮时由前端自动渲染，无需在主程序硬编码具体站点表单：
+
+```json
+{
+  "auth": {
+    "supported": true,
+    "kind": "api_key",
+    "accountGroup": "nh",
+    "ui": {
+      "title": "Nhentai 账号设置",
+      "subtitle": "使用 nHentai 官方 API Key 登录，可同步收藏夹并提升搜索限频。",
+      "style": {
+        "layout": "stacked",
+        "dialogWidth": "md",
+        "accentColor": "#ed2553",
+        "badgeStyle": "tonal",
+        "showStatusCard": true,
+        "customClass": "auth-ui-nh"
+      },
+      "status": {
+        "summaryKey": "nh",
+        "statusEndpoint": "/admin/nh/status",
+        "loggedOutHint": "未登录 Nhentai 账号",
+        "statusTargets": [{ "value": "self", "label": "Nhentai" }]
+      },
+      "actions": [
+        { "id": "check", "label": "检测站点", "method": "GET", "endpoint": "/admin/nh/status", "behavior": "status" },
+        { "id": "logout", "label": "退出账号", "method": "POST", "endpoint": "/admin/nh/logout", "danger": true, "requireLoggedIn": true, "behavior": "logout" }
+      ],
+      "loginMethods": [
+        {
+          "id": "api_key",
+          "label": "API Key 登录",
+          "endpoint": "/providers/nh/admin/login",
+          "method": "POST",
+          "submitLabel": "登录 Nhentai",
+          "fields": [{ "name": "apiKey", "label": "API Key", "inputType": "password", "required": true }]
+        }
+      ],
+      "extraSections": []
+    }
+  }
+}
+```
+
+- `style` 字段独立控制弹窗样式与布局：
+  - `layout`：`"tabs"`（多登录方式标签页，如 EH 密码/Cookie + 桌面 Web 登录）| `"stacked"`（纵向表单，如 NH/JM）| `"card"`（无登录信息卡，如 Hitomi）。
+  - `dialogWidth`：`"sm"`（440px）| `"md"`（560px）| `"lg"`（680px）。
+  - `accentColor`：品牌强调色（作用于 `--auth-accent` 图标底色、状态卡左侧色条与徽章）。
+  - `badgeStyle`：`"tonal"` | `"outlined"` | `"filled"`。
+  - `showStatusCard`：是否展示顶部实时状态卡片；`customClass`：可选自定义样式钩子。
+- 统一管理接口：`GET/POST /api/providers/:id/admin/:action` 直接路由至对应 Provider 的 `admin_action`（POST 自动附带最新 `settings`），同时完全兼容既有 `/api/admin/{nh,jm}/*` 路由。
+
+### 7.2 展示分区自排序接口
+
+- `POST /api/providers/order`（管理员）：接受 `{ "order": ["ex", "ht", "jm", "nh", "eh"] }`，持久化至 `config.json` 的 `providers.order`，并在 `GET /api/providers` 与 `GET /api/preferences` 中按此顺序返回。
+- 前端支持在 **来源站点管理卡片** 及 **主页右上角 `.site-switch`** 直接拖拽排序；`.site-switch` 左右两端半药丸圆角动态绑定在首个/末个**可见**按钮（`.is-first` / `.is-last`），不绑定任何特定站点 ID。
+
+---
+
+## 8. 插件分发、测试与构建流程
 
 - **正式版 (`stable`)**：`https://raw.githubusercontent.com/AndyZhang32767/eh-web/main/plugin`
 - **Beta (`beta`)**：`https://raw.githubusercontent.com/AndyZhang32767/eh-web/dev-v2/plugin`

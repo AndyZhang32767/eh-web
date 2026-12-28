@@ -223,15 +223,106 @@ function go(path) {
   location.hash = '#' + path;
 }
 
+let siteSwitchDragging = null;
+let siteSwitchJustDraggedAt = 0;
+
+function orderedProviderList() {
+  const list = window.ProviderRegistry?.all() || [];
+  if (appAdmin) return list;
+  try {
+    const saved = JSON.parse(localStorage.getItem('siteOrder') || 'null');
+    if (Array.isArray(saved) && saved.length) {
+      const rank = new Map(saved.map((id, i) => [id, i]));
+      return [...list].sort((a, b) => (rank.has(a.id) ? rank.get(a.id) : 9999) - (rank.has(b.id) ? rank.get(b.id) : 9999));
+    }
+  } catch { /* ignore invalid local order */ }
+  return list;
+}
+
+function syncSiteSwitchPillEnds() {
+  document.querySelectorAll('.site-switch').forEach((group) => {
+    const buttons = [...group.querySelectorAll('button')];
+    const visible = buttons.filter((b) => !b.hidden);
+    buttons.forEach((b) => {
+      b.classList.remove('is-first', 'is-last');
+    });
+    if (visible.length) {
+      visible[0].classList.add('is-first');
+      visible[visible.length - 1].classList.add('is-last');
+    }
+  });
+}
+
+async function applySiteSwitchOrder(nextOrderIds) {
+  window.ProviderRegistry?.reorder?.(nextOrderIds);
+  allowedSites = nextOrderIds.filter((id) => allowedSites.includes(id))
+    .concat(allowedSites.filter((id) => !nextOrderIds.includes(id)));
+  renderSiteSwitch();
+  updateSiteButtons(serverDefaultSite);
+  if (appAdmin) {
+    try {
+      await api('/providers/order', { method: 'POST', body: { order: nextOrderIds }, withSite: false });
+      toast('展示顺序已保存');
+    } catch (e) {
+      toast('排序保存失败：' + e.message);
+    }
+  } else {
+    localStorage.setItem('siteOrder', JSON.stringify(nextOrderIds));
+    toast('展示顺序已保存');
+  }
+}
+
 function renderSiteSwitch() {
   const container = document.getElementById('siteSwitch');
   if (!container) return;
-  const list = window.ProviderRegistry?.all() || [];
-  container.replaceChildren(...list.map((p) => h('button', {
-    type: 'button',
-    'data-site': p.id,
-    title: p.metadata?.name || p.id,
-  }, p.metadata?.shortName || p.id.toUpperCase())));
+  const list = orderedProviderList();
+  const canDrag = list.filter((p) => allowedSites.includes(p.id)).length > 1;
+  container.replaceChildren(...list.map((p) => {
+    const btn = h('button', {
+      type: 'button',
+      'data-site': p.id,
+      title: `${p.metadata?.name || p.id}（拖拽可调整排序）`,
+      draggable: canDrag ? 'true' : 'false',
+    }, p.metadata?.shortName || p.id.toUpperCase());
+
+    btn.addEventListener('dragstart', (ev) => {
+      if (!canDrag) { ev.preventDefault(); return; }
+      siteSwitchDragging = p.id;
+      btn.classList.add('is-dragging');
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', p.id);
+    });
+    btn.addEventListener('dragover', (ev) => {
+      if (!siteSwitchDragging || siteSwitchDragging === p.id) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'move';
+      btn.classList.add('is-drag-over');
+    });
+    btn.addEventListener('dragleave', () => {
+      btn.classList.remove('is-drag-over');
+    });
+    btn.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      btn.classList.remove('is-drag-over');
+      const sourceId = siteSwitchDragging || ev.dataTransfer.getData('text/plain');
+      if (!sourceId || sourceId === p.id) return;
+      siteSwitchJustDraggedAt = Date.now();
+      const ids = orderedProviderList().map((item) => item.id);
+      const fromIdx = ids.indexOf(sourceId);
+      const toIdx = ids.indexOf(p.id);
+      if (fromIdx < 0 || toIdx < 0) return;
+      ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, sourceId);
+      void applySiteSwitchOrder(ids);
+    });
+    btn.addEventListener('dragend', () => {
+      siteSwitchDragging = null;
+      container.querySelectorAll('button').forEach((el) => el.classList.remove('is-dragging', 'is-drag-over'));
+    });
+
+    return btn;
+  }));
+  syncSiteSwitchPillEnds();
 }
 
 function updateSiteButtons(defaultSite) {
@@ -246,6 +337,7 @@ function updateSiteButtons(defaultSite) {
     b.hidden = !allowed;
     b.setAttribute('aria-pressed', String(allowed && b.dataset.site === cur));
   });
+  syncSiteSwitchPillEnds();
   const icon = meta?.icon || 'app.ico';
   const brandName = (cur === 'eh' || cur === 'ex') ? 'EH Web' : (meta?.name || 'EH Web');
   const homeLabel = meta?.nav?.home || '首页';
@@ -2264,526 +2356,9 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   }
   if (version !== routeVersion) return;
 
-  // --- account status (EH, plus installed NH / JM plugins)
-  const hasNhPlugin = Boolean(window.ProviderRegistry?.has('nh'));
-  const hasJmPlugin = Boolean(window.ProviderRegistry?.has('jm'));
-  let siteTab = currentSite() === 'jm' && hasJmPlugin ? 'jm'
-    : currentSite() === 'nh' && hasNhPlugin ? 'nh' : 'eh';
-  const tabSiteEh = h('button', {
-    type: 'button', role: 'tab', id: 'tab-site-eh',
-    'aria-selected': String(siteTab === 'eh'), 'aria-controls': 'panel-site-eh',
-    tabindex: siteTab === 'eh' ? 0 : -1,
-  }, 'E-Hentai / ExHentai');
-  const tabSiteNh = h('button', {
-    type: 'button', role: 'tab', id: 'tab-site-nh',
-    'aria-selected': String(siteTab === 'nh'), 'aria-controls': 'panel-site-nh',
-    tabindex: siteTab === 'nh' ? 0 : -1,
-  }, 'Nhentai');
-  const tabSiteJm = h('button', {
-    type: 'button', role: 'tab', id: 'tab-site-jm',
-    'aria-selected': String(siteTab === 'jm'), 'aria-controls': 'panel-site-jm',
-    tabindex: siteTab === 'jm' ? 0 : -1,
-  }, '18comic (JM)');
-
-  const statusBox = h('div', {});
-  const renderStatus = (st = siteStatus) => {
-    const cookies = settings.cookies;
-    statusBox.replaceChildren(
-      h('p', {}, cookies.ipb_member_id && cookies.ipb_pass_hash
-        ? `已登录：${settings.username || '(Cookie 导入)'}  · member_id ${cookies.ipb_member_id}`
-        : '未登录 EH 账号（未登录也可以浏览 E-Hentai 公开内容）'),
-      h('div', { class: 'status-row' }, statusLine('E-Hentai', st && st.eh), statusLine('ExHentai', st && st.ex)),
-      h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'}  · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
-  };
-  const refreshStatus = async (event) => {
-    const button = event.currentTarget;
-    const checkedSettings = settings;
-    button.disabled = true;
-    button.textContent = '检测中…';
-    try {
-      const status = await api('/admin/status', { withSite: false });
-      if (statusBox.isConnected && version === routeVersion && checkedSettings === settings) {
-        siteStatus = status;
-        renderStatus();
-      }
-    } catch (error) {
-      if (version === routeVersion && checkedSettings === settings) toast('检测失败：' + error.message);
-    } finally {
-      button.disabled = false;
-      button.textContent = '检测站点';
-    }
-  };
   const myTags = myTagsPanel(() => Boolean(settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash));
   const dictionary = dictionaryPanel(() => { gcache.clear(); void searchTokens.refresh(); myTags.reload(); });
-  const resetStatus = () => { siteStatus = null; renderStatus(); myTags.reload(); };
-
-  const accountActions = h('div', { class: 'row' },
-    h('button', { type: 'button', onclick: refreshStatus }, '检测站点'),
-    h('button', { type: 'button', onclick: async () => {
-      try {
-        const r = await api('/admin/refresh-ex', { method: 'POST', body: {}, withSite: false });
-        settings = r.settings;
-        toast(r.ex.ok ? '已获取 ExHentai 权限 (igneous)' : 'ExHentai：' + r.ex.reason);
-        resetStatus();
-      } catch (e) { toast(e.message); }
-    } }, '刷新 EX Cookie'),
-    h('button', { type: 'button', onclick: async () => {
-      if (!await m3Confirm('确定退出 EH 账号？已保存的 Cookie 会被清除。', { title: '退出 EH 账号', confirmText: '退出', danger: true })) return;
-      const r = await api('/admin/logout', { method: 'POST', body: {}, withSite: false });
-      settings = r.settings;
-      toast('已退出');
-      resetStatus();
-    } }, '退出 EH 账号'));
-
-  // --- login tabs
-  const tabPw = h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', 'aria-controls': 'panel-pw', tabindex: 0, id: 'tab-pw' }, '账号密码登录');
-  const tabCk = h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', 'aria-controls': 'panel-ck', tabindex: -1, id: 'tab-ck' }, 'Cookie 登录');
-  const loginMsg = h('p', { role: 'status' });
-  const webLogin = desktopWebLogin && h('button', { type: 'button', onclick: async (event) => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      const saved = await api('/admin/settings', { withSite: false });
-      if (appAuthed && version === routeVersion) window.ipc.postMessage('open-web-login:' + saved.proxy);
-    } catch (error) {
-      toast('无法打开 Web 登录：' + error.message);
-    } finally {
-      button.disabled = false;
-    }
-  } }, 'Web 登录');
-
-  const user = h('input', { id: 'ehUser', autocomplete: 'username', required: true });
-  const pass = h('input', { id: 'ehPass', type: 'password', autocomplete: 'current-password', required: true });
-  const pwForm = h('form', { class: 'form', id: 'panel-pw', role: 'tabpanel', 'aria-labelledby': 'tab-pw', tabindex: 0 },
-    h('label', { for: 'ehUser' }, 'E-Hentai 用户名', user),
-    h('label', { for: 'ehPass' }, '密码', pass),
-    h('p', { class: 'muted' }, desktopWebLogin
-      ? '通过 forums.e-hentai.org 登录。如遇验证码，可使用 Web 登录。'
-      : '通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。'),
-    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '登录')));
-  pwForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    loginMsg.textContent = '登录中…';
-    loginMsg.className = '';
-    try {
-      const r = await api('/admin/login', { method: 'POST', body: { username: user.value, password: pass.value }, withSite: false });
-      settings = r.settings;
-      pass.value = '';
-      loginMsg.textContent = '登录成功。' + (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + (r.ex.reason || '无权限'));
-      resetStatus();
-    } catch (e) { loginMsg.textContent = '登录失败：' + e.message; loginMsg.className = 'error'; }
-  });
-
-  const ck = {};
-  const ckFields = ['ipb_member_id', 'ipb_pass_hash', 'igneous', 'sk'].map((k) => {
-    ck[k] = h('input', { id: 'ck_' + k, autocomplete: 'off', spellcheck: 'false', required: k === 'ipb_member_id' || k === 'ipb_pass_hash' });
-    return h('label', { for: 'ck_' + k }, k + (k === 'igneous' ? '（可选，留空自动获取）' : k === 'sk' ? '（可选）' : ''), ck[k]);
-  });
-  const ckForm = h('form', { class: 'form', id: 'panel-ck', role: 'tabpanel', 'aria-labelledby': 'tab-ck', tabindex: 0, hidden: true },
-    h('p', { class: 'muted' }, '在浏览器登录 e-hentai.org 后，从开发者工具 → Application → Cookies 中复制以下值。'),
-    ...ckFields,
-    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存 Cookie')));
-  ckForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const body = {};
-    for (const [k, el] of Object.entries(ck)) body[k] = el.value.trim();
-    try {
-      const r = await saveAccountCookies(body);
-      settings = r.settings;
-      Object.values(ck).forEach((el) => { el.value = ''; });
-      loginMsg.textContent = 'Cookie 已保存。' + (r.ex ? (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + r.ex.reason) : '');
-      loginMsg.className = '';
-      resetStatus();
-    } catch (e) { loginMsg.textContent = '保存失败：' + e.message; loginMsg.className = 'error'; }
-  });
-  const selectTab = (pw) => {
-    const changed = tabPw.getAttribute('aria-selected') !== String(pw);
-    tabPw.setAttribute('aria-selected', String(pw));
-    tabCk.setAttribute('aria-selected', String(!pw));
-    tabPw.tabIndex = pw ? 0 : -1;
-    tabCk.tabIndex = pw ? -1 : 0;
-    pwForm.hidden = !pw;
-    ckForm.hidden = pw;
-    if (changed) {
-      window.fadeThroughTabPanel?.(pw ? pwForm : ckForm);
-      const activeTab = pw ? tabPw : tabCk;
-      window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
-    }
-  };
-  tabPw.addEventListener('click', () => selectTab(true));
-  tabCk.addEventListener('click', () => selectTab(false));
-
-  // --- nHentai account tab
-  const nhStatusBox = h('div', {});
-  const nhLogoutBtn = h('button', { type: 'button', disabled: !settings.nh?.loggedIn, onclick: async () => {
-    if (!await m3Confirm('确定退出 Nhentai 账号？已保存的 API Key 会被清除。', { title: '退出 Nhentai', confirmText: '退出', danger: true })) return;
-    try {
-      const r = await api('/admin/nh/logout', { method: 'POST', body: {}, withSite: false });
-      settings = r.settings;
-      nhSiteStatus = null;
-      nhLoginMsg.textContent = '';
-      nhLoginMsg.className = '';
-      renderNhStatus();
-      toast('已退出 Nhentai');
-    } catch (e) { toast(e.message); }
-  } }, '退出 Nhentai');
-  const renderNhStatus = (st = nhSiteStatus) => {
-    const nh = settings.nh || {};
-    nhLogoutBtn.disabled = !nh.loggedIn;
-    nhStatusBox.replaceChildren(
-      h('p', {}, nh.loggedIn
-        ? `已登录：${nh.username || 'Nhentai 用户'}${nh.userId ? ` · ID ${nh.userId}` : ''}`
-        : '未登录 Nhentai 账号（登录后可查看和管理 Nhentai 收藏，并提升搜索限频）'),
-      h('div', { class: 'status-row' }, statusLine('Nhentai', st)),
-      h('p', { class: 'muted' }, `API Key：${nh.apiKey || '无'}`));
-  };
-  const refreshNhStatus = async (event) => {
-    const button = event.currentTarget;
-    const checkedSettings = settings;
-    button.disabled = true;
-    button.textContent = '检测中…';
-    try {
-      const status = await api('/admin/nh/status', { withSite: false });
-      if (nhStatusBox.isConnected && version === routeVersion && checkedSettings === settings) {
-        nhSiteStatus = status;
-        renderNhStatus();
-      }
-    } catch (error) {
-      if (version === routeVersion && checkedSettings === settings) toast('检测失败：' + error.message);
-    } finally {
-      button.disabled = false;
-      button.textContent = '检测站点';
-    }
-  };
-  const nhActions = h('div', { class: 'row' },
-    h('button', { type: 'button', onclick: refreshNhStatus }, '检测站点'),
-    nhLogoutBtn);
-
-  const nhKey = h('input', { id: 'nhApiKey', type: 'password', autocomplete: 'off', spellcheck: 'false', required: true });
-  const nhLoginMsg = h('p', { role: 'status' });
-  const nhSubmitBtn = h('button', { class: 'primary', type: 'submit' }, '登录 Nhentai');
-  const nhForm = h('form', { class: 'form' },
-    h('label', { for: 'nhApiKey' }, 'API Key', nhKey),
-    h('p', { class: 'muted' }, '在 nHentai 账号设置生成 API Key 后粘贴到此处：',
-      h('a', { href: 'https://nhentai.net/user/settings#apikeys', target: '_blank', rel: 'noopener noreferrer' }, '前往 Nhentai 账号设置生成 API Key')),
-    h('div', { class: 'row' }, nhSubmitBtn));
-  nhForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    nhSubmitBtn.disabled = true;
-    nhLoginMsg.textContent = '登录中…';
-    nhLoginMsg.className = '';
-    try {
-      const r = await api('/admin/nh/login', { method: 'POST', body: { apiKey: nhKey.value.trim() }, withSite: false });
-      settings = r.settings;
-      nhKey.value = '';
-      nhSiteStatus = { ok: true };
-      renderNhStatus();
-      nhLoginMsg.textContent = '登录成功。';
-      toast('Nhentai 登录成功');
-    } catch (e) {
-      nhLoginMsg.textContent = '登录失败：' + e.message;
-      nhLoginMsg.className = 'error';
-    } finally {
-      nhSubmitBtn.disabled = false;
-    }
-  });
-
-  // --- JM account, API line & image CDN tab
-  const jmStatusBox = h('div', {});
-  const jmLogoutBtn = h('button', { type: 'button', disabled: !settings.jm?.loggedIn, onclick: async () => {
-    if (!await m3Confirm('确定退出 18comic 账号？已保存的登录会话将被清除。', { title: '退出 18comic', confirmText: '退出', danger: true })) return;
-    try {
-      const r = await api('/admin/jm/logout', { method: 'POST', body: {}, withSite: false });
-      settings = r.settings;
-      jmSiteStatus = null;
-      jmLoginMsg.textContent = '';
-      jmLoginMsg.className = '';
-      renderJmStatus();
-      toast('已退出 18comic');
-    } catch (e) { toast(e.message); }
-  } }, '退出 18comic');
-  const formatJmCdnLabel = (cdnVal, st) => {
-    if (cdnVal === 'main') return '主线路直连（不使用 CDN）';
-    if (cdnVal) return `${cdnVal}（手动指定）`;
-    return st?.imgHost ? `自动（当前：${st.imgHost}）` : '自动（服务器推荐图床）';
-  };
-  const renderJmStatus = (st = jmSiteStatus) => {
-    const jm = settings.jm || {};
-    jmLogoutBtn.disabled = !jm.loggedIn;
-    const keepInfo = jm.keepAlive || {};
-    const keepText = jm.autoKeepAlive
-      ? (keepInfo.lastMessage
-        ? `自动保活：已开启（${keepInfo.lastMessage}）`
-        : '自动保活：已开启（:10 测速选优并检活 / :40 检活 / 00:10 刷新线路）')
-      : '自动保活：未开启';
-    const credWarn = jm.autoKeepAlive && !jm.hasSavedPassword
-      ? h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据')
-      : null;
-    jmStatusBox.replaceChildren(
-      h('p', {}, jm.loggedIn
-        ? `已登录：${jm.username || '18comic 用户'}${jm.uid ? ` · UID ${jm.uid}` : ''}`
-        : '未登录 18comic 账号（登录后可同步收藏夹与云端浏览历史）'),
-      h('div', { class: 'status-row' }, statusLine('18comic 站点', st)),
-      h('p', { class: 'muted' }, `API 线路：${jm.apiDomain || 'www.cdnutc.club'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`),
-      h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnLabel(jm.imgCdn || '', st)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`),
-      h('p', { class: 'muted' }, keepText),
-      credWarn);
-  };
-  const refreshJmStatus = async (event) => {
-    const button = event.currentTarget;
-    const checkedSettings = settings;
-    button.disabled = true;
-    button.textContent = '检测中…';
-    try {
-      const status = await api('/admin/jm/status', { withSite: false });
-      if (jmStatusBox.isConnected && version === routeVersion && checkedSettings === settings) {
-        jmSiteStatus = status;
-        renderJmStatus();
-      }
-    } catch (error) {
-      if (version === routeVersion && checkedSettings === settings) toast('检测失败：' + error.message);
-    } finally {
-      button.disabled = false;
-      button.textContent = '检测站点';
-    }
-  };
-  const jmActions = h('div', { class: 'row' },
-    h('button', { type: 'button', onclick: refreshJmStatus }, '检测站点'),
-    jmLogoutBtn);
-  const jmUser = h('input', { id: 'jmUser', autocomplete: 'username', required: true });
-  const jmPass = h('input', { id: 'jmPass', type: 'password', autocomplete: 'current-password', required: true });
-  const jmLoginMsg = h('p', { role: 'status' });
-  const jmSubmitBtn = h('button', { class: 'primary', type: 'submit' }, '登录 18comic');
-  const jmForm = h('form', { class: 'form' },
-    h('label', { for: 'jmUser' }, '18comic 用户名', jmUser),
-    h('label', { for: 'jmPass' }, '密码', jmPass),
-    h('div', { class: 'row' }, jmSubmitBtn));
-  jmForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    jmSubmitBtn.disabled = true;
-    jmLoginMsg.textContent = '登录中…';
-    jmLoginMsg.className = '';
-    try {
-      const r = await api('/admin/jm/login', { method: 'POST', body: { username: jmUser.value.trim(), password: jmPass.value }, withSite: false });
-      settings = r.settings;
-      jmPass.value = '';
-      jmSiteStatus = { ok: true };
-      renderJmStatus();
-      jmLoginMsg.textContent = '登录成功，已同步收藏与历史权限。';
-      toast('18comic 登录成功');
-    } catch (e) {
-      jmLoginMsg.textContent = '登录失败：' + e.message;
-      jmLoginMsg.className = 'error';
-    } finally {
-      jmSubmitBtn.disabled = false;
-    }
-  });
-
-  const jmApiSelect = h('select', { id: 'jmApiSelect' });
-  const jmApiCustom = h('input', { id: 'jmApiCustom', placeholder: 'www.cdnutc.club', spellcheck: 'false' });
-  const jmApiCustomRow = h('div', { hidden: true }, h('label', { for: 'jmApiCustom' }, '自定义 API 域名', jmApiCustom));
-  const jmCdnSelect = h('select', { id: 'jmCdnSelect' });
-  const jmCdnCustom = h('input', { id: 'jmCdnCustom', placeholder: 'cdn-msp3.jmapiproxy3.cc', spellcheck: 'false' });
-  const jmCdnCustomRow = h('div', { hidden: true }, h('label', { for: 'jmCdnCustom' }, '自定义图片 CDN 域名', jmCdnCustom));
-
-  const syncJmLineSelectors = (apiLines, imgCdns, curApi, curCdn) => {
-    const apiList = Array.isArray(apiLines) ? apiLines : [];
-    const cdnList = Array.isArray(imgCdns) ? imgCdns : [];
-    const apiOpts = apiList.map((item) => h('option', { value: item.domain }, item.label ? `${item.label} · ${item.domain}` : item.domain));
-    apiOpts.push(h('option', { value: '__custom__' }, '自定义 API 域名…'));
-    jmApiSelect.replaceChildren(...apiOpts);
-    const hasApi = Boolean(curApi && apiList.some((x) => x.domain === curApi));
-    if (hasApi) {
-      jmApiSelect.value = curApi;
-      jmApiCustom.value = curApi;
-      jmApiCustomRow.hidden = true;
-    } else if (curApi) {
-      jmApiSelect.value = '__custom__';
-      jmApiCustom.value = curApi;
-      jmApiCustomRow.hidden = false;
-    } else if (apiList.length) {
-      jmApiSelect.value = apiList[0].domain;
-      jmApiCustom.value = '';
-      jmApiCustomRow.hidden = true;
-    }
-
-    const cdnOpts = [
-      h('option', { value: '' }, '自动（服务器推荐图床）'),
-      h('option', { value: 'main' }, '主线路直连（不使用 CDN）'),
-      ...cdnList.map((item) => h('option', { value: item.domain }, item.label ? `${item.label} · ${item.domain}` : item.domain)),
-      h('option', { value: '__custom__' }, '自定义 CDN 域名…'),
-    ];
-    jmCdnSelect.replaceChildren(...cdnOpts);
-    if (!curCdn || curCdn === 'main' || cdnList.some((x) => x.domain === curCdn)) {
-      jmCdnSelect.value = curCdn || '';
-      jmCdnCustom.value = curCdn && curCdn !== 'main' ? curCdn : '';
-      jmCdnCustomRow.hidden = true;
-    } else {
-      jmCdnSelect.value = '__custom__';
-      jmCdnCustom.value = curCdn;
-      jmCdnCustomRow.hidden = false;
-    }
-  };
-  syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
-
-  jmApiSelect.addEventListener('change', () => {
-    const isCustom = jmApiSelect.value === '__custom__';
-    jmApiCustomRow.hidden = !isCustom;
-    if (isCustom && !jmApiCustom.value) jmApiCustom.value = settings.jm?.apiDomain || '';
-  });
-  jmCdnSelect.addEventListener('change', () => {
-    const isCustom = jmCdnSelect.value === '__custom__';
-    jmCdnCustomRow.hidden = !isCustom;
-  });
-
-  const jmRefreshLinesBtn = h('button', { type: 'button' }, '刷新官方线路');
-  jmRefreshLinesBtn.addEventListener('click', async () => {
-    jmRefreshLinesBtn.disabled = true;
-    jmRefreshLinesBtn.textContent = '刷新中…';
-    try {
-      const r = await api('/admin/jm/lines?refresh=1', { withSite: false });
-      const selectedApi = jmApiSelect.value === '__custom__' ? jmApiCustom.value.trim() : jmApiSelect.value;
-      const selectedCdn = jmCdnSelect.value === '__custom__' ? jmCdnCustom.value.trim() : jmCdnSelect.value;
-      settings.jm = { ...(settings.jm || {}), apiLines: r.apiLines, imgCdns: r.imgCdns };
-      syncJmLineSelectors(r.apiLines, r.imgCdns, selectedApi, selectedCdn);
-      if (r.refreshed) toast(`已获取 ${(r.apiLines || []).length} 条 API 线路`);
-      else toast(r.error ? `已保留内置线路（${r.error}）` : '已使用当前线路列表');
-    } catch (e) {
-      toast('刷新失败：' + e.message);
-    } finally {
-      jmRefreshLinesBtn.disabled = false;
-      jmRefreshLinesBtn.textContent = '刷新官方线路';
-    }
-  });
-
-  const jmAutoKeepAlive = h('input', { id: 'jmAutoKeepAlive', type: 'checkbox', checked: Boolean(settings.jm?.autoKeepAlive) });
-  jmAutoKeepAlive.addEventListener('change', async () => {
-    const nextVal = jmAutoKeepAlive.checked;
-    jmAutoKeepAlive.disabled = true;
-    try {
-      const r = await api('/admin/jm/settings', { method: 'POST', body: { autoKeepAlive: nextVal }, withSite: false });
-      settings = r.settings;
-      jmAutoKeepAlive.checked = Boolean(settings.jm?.autoKeepAlive);
-      renderJmStatus();
-      toast(nextVal ? '已开启 18comic 自动保持连接' : '已关闭 18comic 自动保持连接');
-    } catch (e) {
-      jmAutoKeepAlive.checked = !nextVal;
-      toast('更新失败：' + e.message);
-    } finally {
-      jmAutoKeepAlive.disabled = false;
-    }
-  });
-
-  const jmTcpingBtn = h('button', { type: 'button' }, '立即测速优选');
-  jmTcpingBtn.addEventListener('click', async () => {
-    jmTcpingBtn.disabled = true;
-    jmTcpingBtn.textContent = '测速中…';
-    try {
-      const r = await api('/admin/jm/tcping', { method: 'POST', body: {}, withSite: false });
-      if (r.settings) settings = r.settings;
-      syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
-      jmSiteStatus = { ok: Boolean(r.ok) };
-      renderJmStatus();
-      const apiText = r.bestApi ? `${r.bestApi} (${r.bestApiMs}ms)` : '未切换';
-      const cdnText = r.bestCdn ? `${r.bestCdn} (${r.bestCdnMs}ms)` : '未切换';
-      toast(`测速完成 · API ${apiText} · CDN ${cdnText} · ${r.loginStatus || ''}`);
-    } catch (e) {
-      toast('测速失败：' + e.message);
-    } finally {
-      jmTcpingBtn.disabled = false;
-      jmTcpingBtn.textContent = '立即测速优选';
-    }
-  });
-
-  const jmDomainSaveBtn = h('button', { type: 'submit', class: 'primary' }, '保存线路与 CDN');
-  const jmDomainForm = h('form', { class: 'form' },
-    h('label', { for: 'jmApiSelect' }, 'API 线路', jmApiSelect),
-    jmApiCustomRow,
-    h('label', { for: 'jmCdnSelect' }, '图片 CDN', jmCdnSelect),
-    jmCdnCustomRow,
-    h('label', { class: 'checkbox-label' }, jmAutoKeepAlive, '自动保持连接'),
-    h('p', { class: 'muted' }, '开启后：每小时 :10 分 TCPing 优选节点并检活，:40 分自动检查/重登账号，每天 00:10 刷新官方线路与 CDN 列表。'),
-    h('div', { class: 'row' }, jmDomainSaveBtn, jmRefreshLinesBtn, jmTcpingBtn));
-  jmDomainForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    jmDomainSaveBtn.disabled = true;
-    const chosenApi = jmApiSelect.value === '__custom__' ? jmApiCustom.value.trim() : jmApiSelect.value;
-    const chosenCdn = jmCdnSelect.value === '__custom__' ? jmCdnCustom.value.trim() : jmCdnSelect.value;
-    try {
-      const r = await api('/admin/jm/settings', { method: 'POST', body: { apiDomain: chosenApi, imgCdn: chosenCdn, autoKeepAlive: jmAutoKeepAlive.checked }, withSite: false });
-      settings = r.settings;
-      jmAutoKeepAlive.checked = Boolean(settings.jm?.autoKeepAlive);
-      syncJmLineSelectors(settings.jm?.apiLines, settings.jm?.imgCdns, settings.jm?.apiDomain || '', settings.jm?.imgCdn || '');
-      jmSiteStatus = null;
-      renderJmStatus();
-      toast('18comic 线路与 CDN 设置已保存');
-    } catch (e) {
-      toast('保存失败：' + e.message);
-    } finally {
-      jmDomainSaveBtn.disabled = false;
-    }
-  });
-
-  const loginTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, tabPw, tabCk);
-  window.wireTablist?.(loginTablist, [tabPw, tabCk], (i) => selectTab(i === 0));
-
-  const ehPane = h('div', { id: 'panel-site-eh', role: 'tabpanel', 'aria-labelledby': 'tab-site-eh', tabindex: 0, hidden: siteTab !== 'eh' },
-    statusBox, accountActions,
-    h('hr', { class: 'panel-divider' }),
-    h('h3', { class: 'panel-subhead' }, '登录 E-Hentai / ExHentai'),
-    h('div', { class: 'tab-group login-tab-group' },
-      h('div', { class: 'tab-strip-bar login-controls' }, loginTablist, webLogin),
-      h('div', { class: 'tab-surface login-tab-surface' }, pwForm, ckForm, loginMsg)));
-  const nhPane = h('div', { id: 'panel-site-nh', role: 'tabpanel', 'aria-labelledby': 'tab-site-nh', tabindex: 0, hidden: siteTab !== 'nh' },
-    nhStatusBox, nhActions,
-    h('hr', { class: 'panel-divider' }),
-    h('h3', { class: 'panel-subhead' }, '登录 Nhentai'),
-    nhForm, nhLoginMsg);
-  const jmPane = h('div', { id: 'panel-site-jm', role: 'tabpanel', 'aria-labelledby': 'tab-site-jm', tabindex: 0, hidden: siteTab !== 'jm' },
-    jmStatusBox, jmActions,
-    h('hr', { class: 'panel-divider' }),
-    h('h3', { class: 'panel-subhead' }, '登录 18comic (JM)'),
-    jmForm, jmLoginMsg,
-    h('hr', { class: 'panel-divider' }),
-    h('h3', { class: 'panel-subhead' }, '线路与 CDN 设置'),
-    jmDomainForm);
-
-  const activeAccountEntries = [
-    { id: 'eh', tab: tabSiteEh, pane: ehPane },
-    ...(hasNhPlugin ? [{ id: 'nh', tab: tabSiteNh, pane: nhPane }] : []),
-    ...(hasJmPlugin ? [{ id: 'jm', tab: tabSiteJm, pane: jmPane }] : []),
-  ];
-
-  const selectSiteTab = (target) => {
-    const changed = siteTab !== target;
-    siteTab = target;
-    for (const entry of activeAccountEntries) {
-      const selected = entry.id === target;
-      entry.tab.setAttribute('aria-selected', String(selected));
-      entry.tab.tabIndex = selected ? 0 : -1;
-      entry.pane.hidden = !selected;
-    }
-    if (changed) {
-      const activeEntry = activeAccountEntries.find((e) => e.id === target);
-      if (activeEntry) {
-        window.fadeThroughTabPanel?.(activeEntry.pane);
-        window.animateConnectedButtonGroup?.(activeEntry.tab.closest('.tabs'), activeEntry.tab);
-      }
-    }
-  };
-  for (const entry of activeAccountEntries) {
-    entry.tab.addEventListener('click', () => selectSiteTab(entry.id));
-  }
-
-  const siteTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' },
-    ...activeAccountEntries.map((e) => e.tab));
-  window.wireTablist?.(siteTablist, activeAccountEntries.map((e) => e.tab), (i) => selectSiteTab(activeAccountEntries[i].id));
-
-  const accountPanel = h('section', { class: 'panel', id: 'accountSettings' },
-    h('h2', {}, '站点账号'),
-    h('div', { class: 'tab-group account-tab-group' },
-      h('div', { class: 'account-card-tabs tab-strip-bar' }, siteTablist),
-      h('div', { class: 'tab-surface account-tab-surface' }, ...activeAccountEntries.map((e) => e.pane))));
+  const resetStatus = () => { siteStatus = null; myTags.reload(); };
 
   // --- site settings (default site)
   const defSite = h('select', { id: 'defSite' },
@@ -2863,8 +2438,12 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
           allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
           renderSiteSwitch();
           updateSiteButtons(serverDefaultSite);
+          myTags.reload();
+        }, {
+          getSettings: () => settings,
+          setSettings: (next) => { settings = next; },
+          onAccountChanged: () => { resetStatus(); },
         }) },
-        { label: '站点账号', icon: 'badge', panel: accountPanel },
         { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
         { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
         { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
@@ -2906,6 +2485,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   ];
 
   const deepLinkMap = {
+    account: { category: 'site', panelId: 'providersSettings' },
     downloads: { category: 'network', panelId: 'downloadSettings' },
     tags: { category: 'site', panelId: 'myTagsSettings' },
     ssl: { category: 'network', panelId: 'sslSettings' },
@@ -3018,9 +2598,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       document.getElementById(targetId)?.scrollIntoView();
     }
   }
-  renderStatus();
-  if (hasNhPlugin) renderNhStatus();
-  if (hasJmPlugin) renderJmStatus();
 }
 
 // ---------- router ----------
@@ -3036,12 +2613,12 @@ async function openApp(session, beforeEnter) {
   ]);
   if (version !== routeVersion) return;
   if (providerData) window.ProviderRegistry?.hydrate(providerData);
-  renderSiteSwitch();
   appUsername = settings.username || session.username || (appAdmin ? 'admin' : '');
   const fallbackSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
     : (fallbackSites.length ? fallbackSites : ['eh', 'ex']);
+  renderSiteSwitch();
   serverDefaultSite = allowedSites.includes(settings.defaultSite) ? settings.defaultSite : allowedSites[0];
   if (state.site && !allowedSites.includes(state.site)) {
     state.site = null;
@@ -3435,6 +3012,7 @@ setInterval(checkSession, 15_000);
 document.addEventListener('visibilitychange', checkSession);
 
 document.getElementById('siteSwitch')?.addEventListener('click', async (event) => {
+  if (Date.now() - siteSwitchJustDraggedAt < 250) return;
   const b = event.target?.closest?.('button[data-site]');
   if (!b) return;
   const prev = currentSite();

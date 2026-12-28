@@ -891,11 +891,37 @@ function myTagsPanel(hasAccount) {
   let selectedSet = '';
   let requestId = 0;
   let changing = false;
-  const endpoint = () => '/tags/mine' + (selectedSet ? '?' + new URLSearchParams({ set: selectedSet }) : '');
 
-  function syncSiteMeta() {
-    const site = currentSite();
-    description.textContent = `同步到 ${site === 'ex' ? 'ExHentai' : 'E-Hentai'} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。`;
+  function resolveMyTagsSite() {
+    const cur = currentSite();
+    if (window.ProviderRegistry?.caps(cur)?.subscription?.tags) return cur;
+    for (const candidate of ['ex', 'eh']) {
+      if (allowedSites.includes(candidate) && window.ProviderRegistry?.caps(candidate)?.subscription?.tags) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  const endpoint = (targetSite) => {
+    const qs = new URLSearchParams();
+    if (targetSite) qs.set('site', targetSite);
+    if (selectedSet) qs.set('set', selectedSet);
+    const s = qs.toString();
+    return '/tags/mine' + (s ? '?' + s : '');
+  };
+
+  function syncSiteMeta(targetSite) {
+    const site = targetSite || currentSite();
+    if (!targetSite) {
+      description.textContent = '当前已启用的站点不支持站内标签管理（仅 E-Hentai / ExHentai 支持）。';
+      siteLink.hidden = true;
+      return;
+    }
+    siteLink.hidden = false;
+    const siteName = site === 'ex' ? 'ExHentai' : 'E-Hentai';
+    const note = site !== currentSite() ? `（当前浏览站点不支持站内标签管理，已自动切换为管理 ${siteName} 标签）` : '';
+    description.textContent = `同步到 ${siteName} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。${note}`;
     siteLink.href = `https://${site === 'ex' ? 'exhentai' : 'e-hentai'}.org/mytags`;
   }
 
@@ -914,9 +940,16 @@ function myTagsPanel(hasAccount) {
   }
 
   async function load() {
-    syncSiteMeta();
+    const targetSite = resolveMyTagsSite();
+    syncSiteMeta(targetSite);
     const id = ++requestId;
     message.textContent = '';
+    if (!targetSite) {
+      chooseSet.hidden = true;
+      form.hidden = true;
+      outlet.replaceChildren(h('p', { class: 'muted' }, '启用 E-Hentai 或 ExHentai 后可在此管理站点「我的标签」。'));
+      return;
+    }
     if (hasAccount && !hasAccount()) {
       chooseSet.hidden = true;
       form.hidden = true;
@@ -926,7 +959,7 @@ function myTagsPanel(hasAccount) {
     outlet.replaceChildren(loading());
     form.hidden = true;
     try {
-      const result = await api(endpoint());
+      const result = await api(endpoint(targetSite), { withSite: false });
       if (id === requestId && version === routeVersion) render(result);
     } catch (e) {
       if (id === requestId && version === routeVersion) outlet.replaceChildren(errorBox(e, load));
@@ -935,11 +968,13 @@ function myTagsPanel(hasAccount) {
 
   async function change(body) {
     if (changing) return;
+    const targetSite = resolveMyTagsSite();
+    if (!targetSite) return;
     changing = true;
     chooseSet.disabled = submit.disabled = true;
     message.textContent = '';
     try {
-      const result = await api(endpoint(), { method: 'POST', body });
+      const result = await api(endpoint(targetSite), { method: 'POST', body, withSite: false });
       if (version !== routeVersion) return;
       if (body.action === 'add') keyInput.value = '';
       render(result);
