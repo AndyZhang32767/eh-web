@@ -2,13 +2,11 @@ mod assets;
 mod auth;
 mod cache;
 mod downloads;
-mod eh;
 mod history;
-mod hitomi;
 mod images;
-mod jm;
-mod nh;
-mod parser;
+pub mod models;
+pub mod providers;
+pub mod search;
 mod shares;
 mod ssl;
 mod tags;
@@ -67,7 +65,7 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-type Query = HashMap<String, String>;
+pub type Query = HashMap<String, String>;
 fn string(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
@@ -154,7 +152,7 @@ fn width(w: Option<u64>) -> Option<u32> {
     w.filter(|w| [0, 780, 1280, 1600, 2400].contains(w))
         .map(|w| w as u32)
 }
-struct StateData {
+pub struct StateData {
     dir: PathBuf,
     config: Mutex<Arc<Value>>,
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
@@ -173,6 +171,7 @@ struct StateData {
     remote: tokio::sync::Mutex<Remote>,
     ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
+    providers: Arc<providers::ProviderManager>,
     version_warning: Mutex<Option<String>>,
     recent_errors: Mutex<VecDeque<(u64, String)>>,
     recent_warnings: Mutex<VecDeque<(u64, String)>>,
@@ -180,7 +179,7 @@ struct StateData {
     local_port: u16,
     desktop: bool,
 }
-type App = Arc<StateData>;
+pub type App = Arc<StateData>;
 impl StateData {
     // Readers share an immutable snapshot. Publish changes only after saving succeeds.
     fn config(&self) -> Arc<Value> {
@@ -264,13 +263,13 @@ fn settings(app: &App, theme: &str) -> Value {
         "loggedIn":!jm_avs.is_empty(),
         "username":c["jm"]["username"],
         "uid":c["jm"]["uid"],
-        "apiDomain":jm::api_domain(app),
-        "imgCdn":jm::img_cdn_setting(app),
+        "apiDomain":providers::jm::client::api_domain(app),
+        "imgCdn":providers::jm::client::img_cdn_setting(app),
         "autoKeepAlive":c["jm"]["autoKeepAlive"].as_bool().unwrap_or(false),
         "hasSavedPassword":!string(&c["jm"]["password"]).is_empty(),
-        "keepAlive":jm::keep_alive_info(),
-        "apiLines":jm::preset_api_lines(),
-        "imgCdns":jm::preset_img_cdns(),
+        "keepAlive":providers::jm::client::keep_alive_info(),
+        "apiLines":providers::jm::client::preset_api_lines(),
+        "imgCdns":providers::jm::client::preset_img_cdns(),
     }})
 }
 
@@ -534,25 +533,14 @@ async fn gallery_comments(
     query: &Query,
 ) -> Result<Value> {
     let page = q(query, "page").parse::<u64>().unwrap_or(1).clamp(1, 2000);
-    match site {
-        "nh" if nh::valid_gallery(gid, token) => nh::comments(app, gid, page).await,
-        "jm" if jm::valid_gallery(gid, token) => jm::comments(app, gid, page).await,
-        "ht" if hitomi::valid_gallery(gid, token) => Ok(json!({"comments":[],"more":false})),
-        _ => Err(error(400, "Invalid gallery")),
-    }
+    app.providers.comments(app, site, gid, token, page).await
 }
 
 async fn gallery_data(app: &App, site: &str, gid: &str, token: &str, page: u64) -> Result<Value> {
-    match site {
-        "nh" => nh::gallery(app, gid, token).await,
-        "jm" => jm::gallery(app, gid, token).await,
-        "ht" => hitomi::gallery(app, gid, token).await,
-        _ => {
-            let mut data = eh::gallery(app, site, gid, token, page).await?;
-            tags::translate_gallery(app, &mut data);
-            Ok(data)
-        }
-    }
+    app.providers
+        .gallery(app, site, gid, token, page)
+        .await
+        .map(models::Gallery::into_wire_value)
 }
 
 async fn handle(
@@ -595,13 +583,11 @@ async fn handle(
                         let key = theme_key(desktop_only, tls, &session.id);
                         let theme = session_theme(&parts.headers, &key, &config);
                         let lang = saved_language(&config);
-                        let site = match string(&config["defaultSite"]) {
-                            "ex" => "ex",
-                            "nh" => "nh",
-                            "jm" => "jm",
-                            "ht" => "ht",
-                            _ => "eh",
-                        };
+                        let site = app
+                            .providers
+                            .resolve_id(string(&config["defaultSite"]))
+                            .filter(|id| app.providers.is_enabled(&config, id))
+                            .unwrap_or_else(|| app.providers.enabled_ids(&config)[0]);
                         Body::from(html.replacen(
                             "<html lang=\"zh-CN\">",
                             &format!("<html lang=\"{lang}\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\" data-saved-lang=\"{lang}\">"),
@@ -706,9 +692,10 @@ async fn handle(
     let cfg = app.config();
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
     let user = session.user.as_deref();
-    let allowed_sites = user
+    let user_allowed = user
         .map(|id| users::allowed_sites(&cfg, id))
-        .unwrap_or_else(|| users::ALL_SITES.to_vec());
+        .unwrap_or_else(|| app.providers.ids().to_vec());
+    let allowed_sites = app.providers.allowed_enabled_sites(&cfg, &user_allowed);
     let default_site = {
         let configured = string(&cfg["defaultSite"]);
         if allowed_sites.contains(&configured) {
@@ -717,19 +704,14 @@ async fn handle(
             allowed_sites[0]
         }
     };
-    let explicit_site = match q(&query, "site") {
-        "ex" => Some("ex"),
-        "eh" => Some("eh"),
-        "nh" => Some("nh"),
-        "jm" => Some("jm"),
-        "ht" => Some("ht"),
-        _ => None,
-    };
+    let explicit_site = app.providers.resolve_id(q(&query, "site"));
     let site = explicit_site.unwrap_or(default_site);
     if user.is_some()
         && matches!(
             segments.as_slice(),
             ["admin" | "downloads" | "rating", ..]
+                | ["providers", "health" | "weights"]
+                | ["providers", _, "toggle"]
                 | ["tags", "mine", ..]
                 | ["tags", "dictionary", "update" | "import"]
         )
@@ -829,18 +811,88 @@ async fn handle(
                 patch["proxy"] = json!(proxy);
             }
             if body.get("defaultSite").is_some() {
-                patch["defaultSite"] = json!(match string(&body["defaultSite"]) {
-                    "ex" => "ex",
-                    "nh" => "nh",
-                    "jm" => "jm",
-                    "ht" => "ht",
-                    _ => "eh",
-                });
+                let chosen = app
+                    .providers
+                    .resolve_id(string(&body["defaultSite"]))
+                    .unwrap_or("eh");
+                patch["defaultSite"] = json!(chosen);
             }
             if patch != json!({}) {
                 app.patch(patch)?;
+                app.providers.notify_config_update(app, &app.config()).await;
             }
             settings()
+        }
+        (&Method::GET, ["providers"]) => {
+            let include_disabled = user.is_none() && q(&query, "all") == "1";
+            app.providers.describe(&cfg, &allowed_sites, include_disabled)
+        }
+        (&Method::GET, ["providers", "health"]) => {
+            json!({ "providers": app.providers.health_all(app).await })
+        }
+        (&Method::POST, ["providers", id, "toggle"]) => {
+            let enabled = body["enabled"]
+                .as_bool()
+                .ok_or_else(|| error(400, "缺少 enabled 布尔值"))?;
+            let result = app.providers.set_enabled(app, id, enabled)?;
+            app.providers.notify_config_update(app, &app.config()).await;
+            result
+        }
+        (&Method::POST, ["providers", "weights"]) => {
+            app.providers.set_weights(app, &body["weights"])?
+        }
+        (&Method::POST, ["providers", "parse-link"]) => {
+            let input = string(&body["text"]).trim();
+            if let Some(parsed) = app.providers.parse_link(input) {
+                json!({
+                    "matched": true,
+                    "link": parsed,
+                    "pasteKey": parsed.paste_key(),
+                })
+            } else {
+                json!({ "matched": false })
+            }
+        }
+        (&Method::GET, ["search", "federated"]) => {
+            let requested: Vec<String> = {
+                let raw_list = q(&query, "providers");
+                if raw_list.is_empty() {
+                    allowed_sites.iter().map(|&s| s.to_owned()).collect()
+                } else {
+                    raw_list
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| allowed_sites.contains(s))
+                        .map(ToOwned::to_owned)
+                        .collect()
+                }
+            };
+            let cursor = search::FederatedCursor::decode(q(&query, "cursor")).unwrap_or_default();
+            let timeout_ms = q(&query, "timeoutMs")
+                .parse::<u64>()
+                .unwrap_or(12_000)
+                .clamp(1_000, 30_000);
+            let dedup = q(&query, "dedup") != "0";
+            let mut sq = models::SearchQuery::from_raw(query.clone());
+            if sq.text.is_empty() {
+                sq.text = q(&query, "q").to_owned();
+            }
+            let norm = search::NormalizedQuery::from_search_query(site, &sq);
+            let resp = search::search_federated(
+                app,
+                search::FederatedRequest {
+                    query: norm,
+                    providers: requested,
+                    cursor,
+                    timeout: std::time::Duration::from_millis(timeout_ms),
+                    wrrf: search::WrrfConfig {
+                        deduplicate_titles: dedup,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+            serde_json::to_value(resp).map_err(|e| error(500, e.to_string()))?
         }
         (&Method::POST, ["admin", "username"]) => auth::set_admin_username(app, &body)?,
         (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session.id),
@@ -893,12 +945,19 @@ async fn handle(
         (&Method::POST, ["admin", "downloads"]) => downloads::settings(app, local, &body)?,
         (&Method::GET, ["reader-settings"]) => cfg["reader"].clone(),
         (&Method::GET, ["history"]) => {
+            let hist_site = q(&query, "site");
             if user.is_none()
-                && query.get("site").is_some_and(|s| s == "jm")
+                && !hist_site.is_empty()
                 && !query.contains_key("gid")
                 && !query.contains_key("token")
+                && app.providers.contains(hist_site)
             {
-                history::entries_with_jm(app, &query, jm::watch_list(app).await)
+                let cloud = app.providers.cloud_history(app, hist_site).await;
+                if !cloud.is_empty() {
+                    history::entries_with_jm(app, &query, cloud)
+                } else {
+                    history::entries(app, user, &query)?
+                }
             } else {
                 history::entries(app, user, &query)?
             }
@@ -971,58 +1030,59 @@ async fn handle(
         }
         (&Method::POST, ["downloads", "clear"]) => downloads::clear(app, None)?,
         (&Method::POST, ["downloads", id]) => downloads::change(app, id, string(&body["action"]))?,
-        (&Method::GET, ["admin", "status"]) => eh::status(app).await,
+        (&Method::GET, ["admin", "status"]) => providers::eh::client::status(app).await,
         (&Method::POST, ["admin", "login"]) => {
             let (username, password) = (string(&body["username"]), string(&body["password"]));
             if username.is_empty() || password.is_empty() {
                 return Err(error(400, "Username and password required"));
             }
-            let member = eh::login(app, username, password).await?;
-            json!({"ok":true,"memberId":member,"ex":eh::refresh(app).await,"settings":settings()})
+            let member = providers::eh::client::login(app, username, password).await?;
+            json!({"ok":true,"memberId":member,"ex":providers::eh::client::refresh(app).await,"settings":settings()})
         }
         (&Method::POST, ["admin", "cookies"]) => {
-            eh::set_cookies(app, &body)?;
+            providers::eh::client::set_cookies(app, &body)?;
             let ex = if string(&body["igneous"]).is_empty() {
-                eh::refresh(app).await
+                providers::eh::client::refresh(app).await
             } else {
                 Value::Null
             };
             json!({"ok":true,"ex":ex,"settings":settings()})
         }
         (&Method::POST, ["admin", "refresh-ex"]) => {
-            json!({"ok":true,"ex":eh::refresh(app).await,"settings":settings()})
+            json!({"ok":true,"ex":providers::eh::client::refresh(app).await,"settings":settings()})
         }
         (&Method::POST, ["admin", "logout"]) => {
             app.patch(json!({"cookies":cookies(),"username":""}))?;
             json!({"ok":true,"settings":settings()})
         }
-        (&Method::GET, ["admin", "nh", "status"]) => nh::status(app).await,
+        (&Method::GET, ["admin", "nh", "status"]) => providers::nh::client::status(app).await,
         (&Method::POST, ["admin", "nh", "login"]) => {
-            nh::login(app, string(&body["apiKey"])).await?;
+            providers::nh::client::login(app, string(&body["apiKey"])).await?;
             json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "nh", "logout"]) => {
-            nh::logout(app)?;
+            providers::nh::client::logout(app)?;
             json!({"ok":true,"settings":settings()})
         }
-        (&Method::GET, ["admin", "jm", "status"]) => jm::status(app).await,
+        (&Method::GET, ["admin", "jm", "status"]) => providers::jm::client::status(app).await,
         (&Method::GET, ["admin", "jm", "lines"]) => {
-            jm::lines(app, q(&query, "refresh") == "1").await
+            providers::jm::client::lines(app, q(&query, "refresh") == "1").await
         }
         (&Method::POST, ["admin", "jm", "login"]) => {
-            jm::login(app, string(&body["username"]), string(&body["password"])).await?;
+            providers::jm::client::login(app, string(&body["username"]), string(&body["password"]))
+                .await?;
             json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "logout"]) => {
-            jm::logout(app)?;
+            providers::jm::client::logout(app)?;
             json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "settings"]) => {
-            jm::save_settings(app, &body)?;
+            providers::jm::client::save_settings(app, &body)?;
             json!({"ok":true,"settings":settings()})
         }
         (&Method::POST, ["admin", "jm", "tcping"]) => {
-            let mut result = jm::run_tcping_now(app).await;
+            let mut result = providers::jm::client::run_tcping_now(app).await;
             result["settings"] = settings();
             result
         }
@@ -1030,53 +1090,38 @@ async fn handle(
             let mut data = if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
                 users::favorites(app, id, site)?
             } else if user.is_some()
-                && matches!(site, "eh" | "ex")
                 && q(&query, "type") == "watched"
+                && app
+                    .providers
+                    .capabilities(site)
+                    .is_some_and(|c| c.subscription.admin_only)
             {
                 return Err(error(403, "仅管理员可查看站点订阅"));
-            } else if site == "nh" {
-                nh::list(app, query).await?
-            } else if site == "jm" {
-                jm::list(app, query).await?
-            } else if site == "ht" {
-                hitomi::list(app, query).await?
             } else {
-                eh::list(app, site, query).await?
+                let sq = models::SearchQuery::from_raw(query);
+                app.providers.search(app, site, &sq).await?.to_wire_value()
             };
             if user.is_none() {
                 downloads::annotate_list(app, &mut data);
             }
             data
         }
-        (&Method::GET, ["random"]) => {
-            if site == "nh" {
-                nh::random(app).await?
-            } else {
-                return Err(error(400, "仅 Nhentai 支持随机画廊"));
-            }
-        }
+        (&Method::GET, ["random"]) => app.providers.random(app, site).await?,
         (&Method::GET, ["preview", gid]) => {
-            let card = match site {
-                "nh" => nh::preview(app, gid).await?,
-                "jm" => jm::preview(app, gid, q(&query, "photo") == "1").await?,
-                "ht" => hitomi::preview(app, gid).await?,
-                _ => {
-                    let token = q(&query, "token");
-                    let g = eh::gallery(app, site, gid, token, 0).await?;
-                    json!({
-                        "gid": gid, "token": token, "title": g["title"], "titleJpn": g["titleJpn"],
-                        "thumb": g["cover"], "category": g["category"], "pages": g["pages"],
-                        "uploader": g["uploader"], "rating": g["rating"],
-                    })
-                }
-            };
+            let card = app
+                .providers
+                .preview(app, site, gid, &query)
+                .await?
+                .to_wire_value();
             let mut list = json!({"galleries": [card]});
             if user.is_none() {
                 downloads::annotate_list(app, &mut list);
             }
             list["galleries"][0].take()
         }
-        (&Method::POST, ["rating", gid, token]) => eh::rate(app, site, gid, token, &body).await?,
+        (&Method::POST, ["rating", gid, token]) => {
+            app.providers.rate(app, site, gid, token, &body).await?
+        }
         (&Method::GET, ["comments", gid, token]) => {
             gallery_comments(app, site, gid, token, &query).await?
         }
@@ -1104,57 +1149,40 @@ async fn handle(
             )
             .await
         }
-        (&Method::GET, ["tags", "mine"]) => eh::my_tags(app, site, q(&query, "set"), None).await?,
-        (&Method::POST, ["tags", "mine"]) => {
-            eh::my_tags(app, site, q(&query, "set"), Some(&body)).await?
-        }
-        (&Method::GET, ["page", gid, token, page]) => {
-            if site == "nh" {
-                nh::page(app, gid, token, page).await?
-            } else if site == "jm" {
-                jm::page(app, gid, token, page).await?
-            } else if site == "ht" {
-                hitomi::page(app, gid, token, page).await?
-            } else {
-                eh::page(
-                    app,
-                    site,
-                    gid,
-                    token,
-                    page,
-                    q(&query, "nl"),
-                    width(q(&query, "width").parse().ok()).unwrap_or(0),
-                )
+        (&Method::GET, ["tags", "mine"]) => {
+            app.providers
+                .my_tags(app, site, q(&query, "set"), None)
                 .await?
-            }
         }
+        (&Method::POST, ["tags", "mine"]) => {
+            app.providers
+                .my_tags(app, site, q(&query, "set"), Some(&body))
+                .await?
+        }
+        (&Method::GET, ["page", gid, token, page]) => app
+            .providers
+            .page(app, site, gid, token, page, &query)
+            .await?
+            .into_wire_value(),
         (&Method::GET, ["favorite", gid, token]) => {
             if let Some(id) = user {
                 json!({"favorited":users::is_favorite(app, id, site, gid, token)?})
-            } else if site == "nh" {
-                nh::favorite(app, gid, token, None).await?
-            } else if site == "jm" {
-                jm::favorite(app, gid, token, None).await?
-            } else if site == "ht" {
-                hitomi::favorite(app, gid, token, None).await?
             } else {
-                eh::favorite(app, site, gid, token, None).await?
+                app.providers.favorite(app, site, gid, token, None).await?
             }
         }
         (&Method::POST, ["favorite", gid, token]) => {
             if let Some(id) = user {
                 users::favorite(app, id, site, gid, token, &body).await?
-            } else if site == "nh" {
-                nh::favorite(app, gid, token, Some(&body)).await?
-            } else if site == "jm" {
-                jm::favorite(app, gid, token, Some(&body)).await?
-            } else if site == "ht" {
-                hitomi::favorite(app, gid, token, Some(&body)).await?
             } else {
-                eh::favorite(app, site, gid, token, Some(&body)).await?
+                app.providers
+                    .favorite(app, site, gid, token, Some(&body))
+                    .await?
             }
         }
-        (&Method::GET, ["img"]) => return eh::image_response(app, &query).await,
+        (&Method::GET, ["img"]) => {
+            return providers::eh::client::image_response(app, &query).await;
+        }
         _ => return Err(error(404, "Not found")),
     };
     let mut res = response(data);
@@ -1292,13 +1320,11 @@ impl DesktopControl {
             "version": env!("CARGO_PKG_VERSION"),
             "language": saved_language(&cfg),
             "theme": saved_theme(&cfg),
-            "site": match string(&cfg["defaultSite"]) {
-                "ex" => "ex",
-                "nh" => "nh",
-                "jm" => "jm",
-                "ht" => "ht",
-                _ => "eh",
-            },
+            "site": self
+                .app
+                .providers
+                .resolve_id(string(&cfg["defaultSite"]))
+                .unwrap_or("eh"),
             "status": {
                 "state": state,
                 "localPort": self.app.local_port,
@@ -1346,13 +1372,14 @@ fn config_with_defaults(saved: Value) -> Value {
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
         "nh":{"apiKey":"","username":"","userId":null},
-        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
+        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false},
+        "providers":{"enabled":{},"weights":{}}});
     cfg["sslAccess"] = ssl::defaults();
     if let Value::Object(fields) = saved {
         for (key, value) in fields {
             match key.as_str() {
                 "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
-                | "reader" | "cache" => {
+                | "reader" | "cache" | "providers" => {
                     merge(&mut cfg[key], value);
                 }
                 _ => cfg[key] = value,
@@ -1386,9 +1413,10 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     let history = history::load(&data_dir)?;
-    let hitomi_favorites = hitomi::load_favorites(&data_dir)?;
+    let hitomi_favorites = providers::hitomi::client::load_favorites(&data_dir)?;
     let search_history = history::load_search(&data_dir)?;
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
+    let providers = Arc::new(providers::build_default_registry());
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(Arc::new(cfg)),
@@ -1408,6 +1436,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         remote: tokio::sync::Mutex::new(Remote::default()),
         ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
+        providers,
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
         recent_warnings: Mutex::default(),
@@ -1415,6 +1444,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         local_port: address.port(),
         desktop,
     });
+    app.providers.init_all(&app).await;
     let latest_path = app.dir.join("latest.json");
     let app_version = env!("CARGO_PKG_VERSION");
     let sha_scanner = if !latest_path.is_file() {
@@ -1442,7 +1472,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     }
     ssl::start(&app).await;
     let worker = tokio::spawn(downloads::worker(app.clone()));
-    let jm_keeper = tokio::spawn(jm::keep_alive_worker(app.clone()));
+    let provider_tasks = app.providers.spawn_background_tasks(&app);
     let result = axum::serve(
         listener,
         router(&app, false, false, None).into_make_service_with_connect_info::<SocketAddr>(),
@@ -1450,10 +1480,13 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     .with_graceful_shutdown(shutdown)
     .await;
     worker.abort();
-    jm_keeper.abort();
+    for task in provider_tasks {
+        task.abort();
+    }
     if let Some(task) = sha_scanner {
         task.abort();
     }
+    app.providers.shutdown_all(&app).await;
     *app.remote.lock().await = Remote::default();
     *app.ssl.lock().await = ssl::Ssl::default();
     Ok(result?)
@@ -1552,6 +1585,7 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
+            providers: Arc::new(providers::build_default_registry()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

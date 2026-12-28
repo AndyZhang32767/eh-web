@@ -133,23 +133,16 @@ fn key(entry: &Value) -> (&str, &str, &str) {
     )
 }
 
-fn valid_key(entry: &Value) -> Result<(&str, &str, &str)> {
+fn valid_key<'a>(app: &App, entry: &'a Value) -> Result<(&'a str, &'a str, &'a str)> {
     let (site, gid, token) = key(entry);
-    let ok = match site {
-        "eh" | "ex" => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
-        "nh" => nh::valid_gallery(gid, token),
-        "jm" => jm::valid_gallery(gid, token),
-        "ht" => hitomi::valid_gallery(gid, token),
-        _ => false,
-    };
-    if !ok {
+    if !app.providers.valid_gallery(site, gid, token) {
         return Err(error(400, "阅读历史标识无效"));
     }
     Ok((site, gid, token))
 }
 
 pub(super) fn remove(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
-    let entry_key = valid_key(body)?;
+    let entry_key = valid_key(app, body)?;
     update(app, user, |history| {
         history["entries"]
             .as_array_mut()
@@ -159,8 +152,8 @@ pub(super) fn remove(app: &App, user: Option<&str>, body: &Value) -> Result<Valu
     Ok(json!({"ok":true}))
 }
 
-fn record(raw: &Value) -> Result<Value> {
-    let (site, gid, token) = valid_key(raw)?;
+fn record(app: &App, raw: &Value) -> Result<Value> {
+    let (site, gid, token) = valid_key(app, raw)?;
     let invalid = || error(400, "阅读历史记录无效");
     let page = raw["page"].as_u64().ok_or_else(invalid)?;
     let total = raw["total"].as_u64().ok_or_else(invalid)?;
@@ -183,7 +176,7 @@ pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value
         .as_array()
         .filter(|entries| entries.len() <= 20)
         .ok_or_else(|| error(400, "单次最多写入 20 条阅读历史"))?;
-    let records: Vec<_> = records.iter().map(record).collect::<Result<_>>()?;
+    let records: Vec<_> = records.iter().map(|r| record(app, r)).collect::<Result<_>>()?;
     update(app, user, |history| {
         if limit(history) == 0 {
             return;
@@ -203,16 +196,7 @@ pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value
     Ok(json!({"ok":true}))
 }
 
-// ---------- search history (EH/EX, NH, JM separate) ----------
-
-fn search_bucket(site: &str) -> &'static str {
-    match site {
-        "nh" => "nh",
-        "jm" => "jm",
-        "ht" => "ht",
-        _ => "eh",
-    }
-}
+// ---------- search history (per-provider bucket) ----------
 
 fn search_limit(search: &Value) -> usize {
     search["limit"]
@@ -242,14 +226,15 @@ pub(super) fn load_search(dir: &Path) -> Result<Value> {
 }
 
 fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let buckets = app.providers.search_buckets();
     let apply = |next: &mut Value| {
         change(next);
         let limit = search_limit(next);
-        for bucket in ["eh", "nh", "jm", "ht"] {
-            if !next[bucket].is_array() {
-                next[bucket] = json!([]);
+        for bucket in &buckets {
+            if !next[bucket.as_str()].is_array() {
+                next[bucket.as_str()] = json!([]);
             }
-            next[bucket].as_array_mut().unwrap().truncate(limit);
+            next[bucket.as_str()].as_array_mut().unwrap().truncate(limit);
         }
         Ok(())
     };
@@ -267,13 +252,17 @@ fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value))
 }
 
 pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Result<Value> {
-    let bucket = search_bucket(site);
+    let bucket = app.providers.search_bucket(site);
+    let syntax_jm = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.search.syntax_mode == "jm");
     let items: Vec<(String, u64)> = {
         let search = match user {
             Some(id) => users::read_record(app, id, "search", json!({}))?,
             None => app.search_history.lock().unwrap().clone(),
         };
-        search[bucket]
+        search[bucket.as_str()]
             .as_array()
             .into_iter()
             .flatten()
@@ -293,7 +282,7 @@ pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Resul
             .map(|(query, time)| {
                 let labels = if query.starts_with("#/paste/") {
                     json!([])
-                } else if bucket == "jm" {
+                } else if syntax_jm {
                     tags::jm_history_labels(&query)
                 } else {
                     tags::history_labels(app, &query)
@@ -316,8 +305,12 @@ pub(super) fn store_search(
     if raw.is_empty() || raw.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
     }
-    let bucket = search_bucket(site);
-    let resolved = if paste || bucket == "jm" {
+    let bucket = app.providers.search_bucket(site);
+    let syntax_jm = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.search.syntax_mode == "jm");
+    let resolved = if paste || syntax_jm {
         raw
     } else {
         tags::resolve_local(app, &raw).trim().to_owned()
@@ -327,7 +320,10 @@ pub(super) fn store_search(
     }
     let stamp = now();
     update_search(app, user, |search| {
-        let arr = search[bucket].as_array_mut().unwrap();
+        if !search[bucket.as_str()].is_array() {
+            search[bucket.as_str()] = json!([]);
+        }
+        let arr = search[bucket.as_str()].as_array_mut().unwrap();
         arr.retain(|entry| !string(&entry["query"]).eq_ignore_ascii_case(&resolved));
         arr.insert(0, json!({"query":resolved,"time":stamp}));
     })?;
@@ -344,9 +340,9 @@ pub(super) fn remove_search(
     if query.is_empty() {
         return Err(error(400, "搜索关键词无效"));
     }
-    let bucket = search_bucket(site);
+    let bucket = app.providers.search_bucket(site);
     update_search(app, user, |search| {
-        if let Some(arr) = search[bucket].as_array_mut() {
+        if let Some(arr) = search[bucket.as_str()].as_array_mut() {
             arr.retain(|entry| string(&entry["query"]) != query);
         }
     })?;
@@ -354,11 +350,11 @@ pub(super) fn remove_search(
 }
 
 pub(super) fn clear_search(app: &App, user: Option<&str>) -> Result<Value> {
+    let buckets = app.providers.search_buckets();
     update_search(app, user, |search| {
-        search["eh"] = json!([]);
-        search["nh"] = json!([]);
-        search["jm"] = json!([]);
-        search["ht"] = json!([]);
+        for bucket in &buckets {
+            search[bucket.as_str()] = json!([]);
+        }
     })?;
     Ok(json!({"ok":true}))
 }
@@ -369,11 +365,12 @@ mod tests {
 
     #[test]
     fn search_buckets_separate_eh_ex_nh_jm_and_ht() {
-        assert_eq!(search_bucket("eh"), "eh");
-        assert_eq!(search_bucket("ex"), "eh");
-        assert_eq!(search_bucket("nh"), "nh");
-        assert_eq!(search_bucket("jm"), "jm");
-        assert_eq!(search_bucket("ht"), "ht");
+        let mgr = providers::build_default_registry();
+        assert_eq!(mgr.search_bucket("eh"), "eh");
+        assert_eq!(mgr.search_bucket("ex"), "eh");
+        assert_eq!(mgr.search_bucket("nh"), "nh");
+        assert_eq!(mgr.search_bucket("jm"), "jm");
+        assert_eq!(mgr.search_bucket("ht"), "ht");
     }
 
     #[test]

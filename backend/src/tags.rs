@@ -427,7 +427,7 @@ async fn download_locked(app: &App) -> Result<Value> {
         else {
             continue;
         };
-        let Ok(bytes) = eh::bounded(reply, LIMIT).await else {
+        let Ok(bytes) = providers::eh::client::bounded(reply, LIMIT).await else {
             continue;
         };
         if let Ok(raw) = serde_json::from_slice(&bytes) {

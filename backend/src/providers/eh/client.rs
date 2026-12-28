@@ -1,4 +1,5 @@
-use super::*;
+use crate::*;
+use super::parser;
 use reqwest::{RequestBuilder, Response as Upstream};
 use std::{collections::HashSet, time::Duration};
 
@@ -16,7 +17,7 @@ fn url(s: &str) -> Result<Url> {
 fn join(base: &Url, path: &str) -> Result<Url> {
     base.join(path).map_err(|e| error(502, e.to_string()))
 }
-pub(super) fn domain(host: &str, root: &str) -> bool {
+pub(crate) fn domain(host: &str, root: &str) -> bool {
     host == root || host.strip_suffix(root).is_some_and(|s| s.ends_with('.'))
 }
 fn cookie_host(u: &Url) -> bool {
@@ -141,7 +142,7 @@ async fn html(app: &App, u: Url, site: &str, jar: Query) -> Result<String> {
     check_html(&body, site)?;
     Ok(body)
 }
-pub(super) fn set_cookies(app: &App, body: &Value) -> Result<()> {
+pub(crate) fn set_cookies(app: &App, body: &Value) -> Result<()> {
     let mut value = cookies();
     for k in ["ipb_member_id", "ipb_pass_hash", "igneous", "sk"] {
         let v = string(&body[k]).trim();
@@ -161,7 +162,7 @@ pub(super) fn set_cookies(app: &App, body: &Value) -> Result<()> {
         Ok(())
     })
 }
-pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<String> {
+pub(crate) async fn login(app: &App, username: &str, password: &str) -> Result<String> {
     let reply = request(app, Method::POST, url(LOGIN)?, None)?
         .header(
             header::REFERER,
@@ -205,7 +206,7 @@ pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<S
     app.patch(json!({"cookies":{"ipb_member_id":member,"ipb_pass_hash":pass,"igneous":"","sk":""},"username":username}))?;
     Ok(member.to_owned())
 }
-pub(super) async fn refresh(app: &App) -> Value {
+pub(crate) async fn refresh(app: &App) -> Value {
     let member = app.config()["cookies"]["ipb_member_id"].clone();
     if string(&member).is_empty() {
         return json!({"ok":false,"reason":"not logged in"});
@@ -246,7 +247,7 @@ pub(super) async fn refresh(app: &App) -> Value {
         Err(e) => json!({"ok":false,"reason":e.1}),
     }
 }
-pub(super) async fn status(app: &App) -> Value {
+pub(crate) async fn status(app: &App) -> Value {
     async fn probe(app: &App, site: &str) -> Result<Value> {
         let timeout = Duration::from_secs(45);
         let (reply, _) = follow(app, url(base(site))?, Query::new(), timeout).await?;
@@ -268,7 +269,7 @@ pub(super) async fn status(app: &App) -> Value {
     json!({"loggedIn":!member.is_empty() && !string(&cfg["cookies"]["ipb_pass_hash"]).is_empty(),"username":cfg["username"],
         "memberId":(!member.is_empty()).then_some(member),"eh":info(eh),"ex":info(ex),"hasIgneous":!string(&cfg["cookies"]["igneous"]).is_empty()})
 }
-pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(crate) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^\d+$", gid) && matches(r"^[0-9a-f]{10}$", token)
 }
 fn list_url(site: &str, query: &Query) -> Result<Url> {
@@ -370,7 +371,7 @@ fn list_url(site: &str, query: &Query) -> Result<Url> {
     }
     Ok(u)
 }
-pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Value> {
+pub(crate) async fn list(app: &App, site: &str, mut query: Query) -> Result<Value> {
     let page = |key| -> Result<Option<u32>> {
         let value = q(&query, key);
         if value.is_empty() {
@@ -448,7 +449,7 @@ pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Valu
     );
     Ok(fields)
 }
-pub(super) async fn gallery(
+pub(crate) async fn gallery(
     app: &App,
     site: &str,
     gid: &str,
@@ -468,7 +469,7 @@ pub(super) async fn gallery(
         .await?,
     )
 }
-pub(super) async fn rate(
+pub(crate) async fn rate(
     app: &App,
     site: &str,
     gid: &str,
@@ -512,7 +513,7 @@ pub(super) async fn rate(
     Ok(json!({"rating":data["rating_avg"],"ratingCount":data["rating_cnt"]}))
 }
 
-pub(super) async fn page(
+pub(crate) async fn page(
     app: &App,
     site: &str,
     gid: &str,
@@ -539,7 +540,7 @@ pub(super) async fn page(
     data["referer"] = json!(referer.as_str());
     Ok(data)
 }
-pub(super) async fn favorite(
+pub(crate) async fn favorite(
     app: &App,
     site: &str,
     gid: &str,
@@ -583,7 +584,7 @@ pub(super) async fn favorite(
     }
     Ok(json!({"ok":true}))
 }
-pub(super) async fn my_tags(
+pub(crate) async fn my_tags(
     app: &App,
     site: &str,
     set: &str,
@@ -749,11 +750,10 @@ fn allowed_image_for(app: &App, u: &Url) -> bool {
     }
     matches!(
         u.host(),
-        Some(url::Host::Domain(host))
-            if jm::allowed_image_host(app, host) || hitomi::allowed_image_host(host)
+        Some(url::Host::Domain(host)) if app.providers.is_allowed_image_host(app, host)
     )
 }
-pub(super) async fn image(
+pub(crate) async fn image(
     app: &App,
     source: &str,
     referer: Option<&str>,
@@ -765,42 +765,16 @@ pub(super) async fn image(
         if !allowed_image_for(app, &target) {
             return Err(error(400, "Image host not allowed"));
         }
-        let is_jm = target
-            .host_str()
-            .is_some_and(|host| jm::allowed_image_host(app, host));
-        let jm_ref;
-        let default = if is_jm {
-            jm_ref = jm::referer_for(app);
-            jm_ref.as_str()
-        } else if target
-            .host_str()
-            .is_some_and(hitomi::allowed_image_host)
-        {
-            hitomi::REFERER
-        } else if target
-            .host_str()
-            .is_some_and(|host| domain(host, "nhentai.net"))
-        {
-            nh::REFERER
-        } else if target
-            .host_str()
-            .is_some_and(|host| domain(host, "exhentai.org"))
-        {
-            "https://exhentai.org/"
-        } else {
-            "https://e-hentai.org/"
-        };
+        let spec = app.providers.image_fetch_spec(app, &target);
+        let default_ref = spec.referer.as_deref().unwrap_or("https://e-hentai.org/");
         let mut req = request(app, Method::GET, target.clone(), Some(&Query::new()))?
-            .header(header::REFERER, referer.unwrap_or(default))
+            .header(header::REFERER, referer.unwrap_or(default_ref))
             .timeout(Duration::from_secs(seconds));
-        if is_jm {
-            req = req
-                .header(header::USER_AGENT, jm::user_agent())
-                .header("X-Requested-With", "com.JMComic3.app")
-                .header(
-                    header::ACCEPT,
-                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                );
+        if let Some(ua) = spec.user_agent {
+            req = req.header(header::USER_AGENT, ua);
+        }
+        for (k, v) in spec.extra_headers {
+            req = req.header(k.as_str(), v);
         }
         let reply = req.send().await?;
         if let Some(loc) = location(&reply) {
@@ -811,7 +785,7 @@ pub(super) async fn image(
     }
     Err(error(502, "Too many image redirects"))
 }
-pub(super) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>> {
     if reply.content_length().is_some_and(|n| n > limit as u64) {
         return Err(error(502, "文件超过允许的大小"));
     }
@@ -824,7 +798,7 @@ pub(super) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>
     }
     Ok(bytes)
 }
-pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response> {
+pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response> {
     let headers = [
         (header::CACHE_CONTROL, "private, max-age=86400"),
         (header::CONTENT_SECURITY_POLICY, "sandbox"),
@@ -892,7 +866,7 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
     let jm_img = q(query, "jm_img");
     let jm_sid: u64 = q(query, "jm_sid").parse().unwrap_or(0);
     let descramble = if jm_aid > 0 && !jm_img.is_empty() {
-        jm::scramble_num(jm_aid, jm_img, jm_sid)
+        crate::providers::jm::client::scramble_num(jm_aid, jm_img, jm_sid)
     } else {
         0
     };

@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashSet;
 

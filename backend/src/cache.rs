@@ -928,6 +928,7 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache),
+            providers: Arc::new(providers::build_default_registry()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

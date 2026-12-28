@@ -2,7 +2,7 @@
 //! `gg.js` dynamic image routing, and CDN B-Tree keyword search index.
 //!
 //! Favorites and reading history are stored locally because Hitomi.la has no user accounts.
-use super::*;
+use crate::*;
 use futures_util::{StreamExt, future::try_join_all, stream};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use std::{
 
 const LTN_BASE: &str = "https://ltn.gold-usergeneratedcontent.net";
 const CDN_DOMAIN: &str = "gold-usergeneratedcontent.net";
-pub(super) const REFERER: &str = "https://hitomi.la/";
+pub(crate) const REFERER: &str = "https://hitomi.la/";
 const PAGE_SIZE: usize = 25;
 const GG_TTL: Duration = Duration::from_secs(1800);
 const NOZOMI_TTL: Duration = Duration::from_secs(300);
@@ -64,7 +64,7 @@ impl SortMode {
     }
 }
 
-pub(super) const TYPES: [&str; 6] = [
+pub(crate) const TYPES: [&str; 6] = [
     "doujinshi",
     "manga",
     "artistcg",
@@ -81,11 +81,11 @@ const LANGUAGES: [(&str, &str, &str); 5] = [
     ("all", "all", "全部"),
 ];
 
-pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(crate) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^[1-9]\d{0,9}$", gid) && (token.is_empty() || token == gid)
 }
 
-pub(super) fn allowed_image_host(host: &str) -> bool {
+pub(crate) fn allowed_image_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     host == CDN_DOMAIN || host.ends_with(&format!(".{CDN_DOMAIN}"))
 }
@@ -1175,7 +1175,7 @@ fn union_desc(lists: &[&[u32]]) -> Vec<u32> {
 
 // ---------- Local admin favorites cache (hitomi_favorites.json) ----------
 
-pub(super) fn load_favorites(dir: &Path) -> Result<Value> {
+pub(crate) fn load_favorites(dir: &Path) -> Result<Value> {
     let path = dir.join("hitomi_favorites.json");
     let data = read(&path, json!([]))?;
     if data.is_array() {
@@ -1195,7 +1195,7 @@ fn admin_is_favorite(app: &App, gid: &str) -> bool {
         .any(|item| string(&item["gid"]) == gid)
 }
 
-pub(super) async fn favorite(
+pub(crate) async fn favorite(
     app: &App,
     gid: &str,
     token: &str,
@@ -1276,7 +1276,18 @@ fn list_admin_favorites(app: &App, query: &Query, page: usize) -> Value {
 
 // ---------- Public endpoints ----------
 
-pub(super) async fn preview(app: &App, gid: &str) -> Result<Value> {
+pub(crate) async fn health_probe(app: &App) -> Result<String> {
+    let state = gg(app, false).await?;
+    let (ids, total) = fetch_nozomi_range(app, "index-all.nozomi", 1)
+        .await?
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(error(502, "Hitomi.la 索引返回为空"));
+    }
+    Ok(format!("CDN 正常（共 {} 部，路由 {}）", total, state.b.trim_end_matches('/')))
+}
+
+pub(crate) async fn preview(app: &App, gid: &str) -> Result<Value> {
     if !matches(r"^[1-9]\d{0,9}$", gid) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -1295,7 +1306,7 @@ fn empty_list_response(page: usize) -> Value {
     })
 }
 
-pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
+pub(crate) async fn list(app: &App, query: Query) -> Result<Value> {
     let kind = q(&query, "type");
     if kind == "watched" {
         return Err(error(400, "Hitomi.la 不支持订阅"));
@@ -1674,7 +1685,7 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
     }))
 }
 
-pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
+pub(crate) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
     if !valid_gallery(gid, token) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -1827,7 +1838,7 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
     Ok(data)
 }
 
-pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
+pub(crate) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
     if !valid_gallery(gid, token) {
         return Err(error(400, "Invalid gallery id"));
     }

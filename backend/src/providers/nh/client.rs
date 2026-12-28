@@ -2,7 +2,7 @@
 //!
 //! The frontend keeps using E-Hentai search syntax so confirmed tags still render as
 //! chips; queries are converted to nhentai syntax here, right before the request.
-use super::*;
+use crate::*;
 use std::{
     collections::HashSet,
     sync::OnceLock,
@@ -15,7 +15,7 @@ const AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/AndyZhang32767/eh-web)"
 );
-pub(super) const REFERER: &str = "https://nhentai.net/";
+pub(crate) const REFERER: &str = "https://nhentai.net/";
 const IMAGE_SERVERS: [&str; 4] = [
     "https://i1.nhentai.net",
     "https://i2.nhentai.net",
@@ -40,7 +40,7 @@ const LANGUAGE_IDS: [(u64, &str); 3] = [(29963, "cn"), (12227, "us"), (6346, "jp
 const CACHE_TTL: Duration = Duration::from_secs(600);
 const CACHE_SIZE: usize = 64;
 
-pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(crate) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^[1-9]\d{0,9}$", gid) && matches(r"^\d{1,16}$", token)
 }
 
@@ -111,7 +111,7 @@ async fn get(app: &App, path: &str, query: &[(&str, String)]) -> Result<Value> {
     request_json(app, Method::GET, path, query, None).await
 }
 
-pub(super) async fn login(app: &App, key: &str) -> Result<Value> {
+pub(crate) async fn login(app: &App, key: &str) -> Result<Value> {
     let key = key.trim();
     if key.is_empty()
         || key.len() > 256
@@ -129,11 +129,11 @@ pub(super) async fn login(app: &App, key: &str) -> Result<Value> {
     Ok(json!({"username":username,"userId":user_id}))
 }
 
-pub(super) fn logout(app: &App) -> Result<()> {
+pub(crate) fn logout(app: &App) -> Result<()> {
     app.patch(json!({"nh":{"apiKey":"","username":"","userId":Value::Null}}))
 }
 
-pub(super) async fn status(app: &App) -> Value {
+pub(crate) async fn status(app: &App) -> Value {
     let probe = async {
         if !api_key(app).is_empty() {
             get(app, "/user", &[]).await.map(|_| ())
@@ -148,7 +148,7 @@ pub(super) async fn status(app: &App) -> Value {
     }
 }
 
-pub(super) async fn random(app: &App) -> Result<Value> {
+pub(crate) async fn random(app: &App) -> Result<Value> {
     let data = get(app, "/galleries/random", &[]).await?;
     let id = data["id"]
         .as_u64()
@@ -226,7 +226,7 @@ fn quote(negate: &str, namespace: Option<&str>, value: &str) -> String {
     }
 }
 
-pub(super) fn convert_query(s: &str) -> String {
+pub(crate) fn convert_query(s: &str) -> String {
     token_regex()
         .find_iter(s)
         .filter_map(|term| convert_term(term.as_str()))
@@ -259,7 +259,7 @@ fn country_terms(codes: &str) -> Result<Vec<String>> {
     })
 }
 
-pub(super) async fn preview(app: &App, gid: &str) -> Result<Value> {
+pub(crate) async fn preview(app: &App, gid: &str) -> Result<Value> {
     if !matches(r"^[1-9]\d{0,9}$", gid) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -312,7 +312,7 @@ fn page_number(query: &Query, key: &str) -> Result<Option<u32>> {
     Ok(value.parse().ok())
 }
 
-pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
+pub(crate) async fn list(app: &App, query: Query) -> Result<Value> {
     let kind = q(&query, "type");
     if kind == "watched" {
         return Err(error(400, "Nhentai 不支持订阅，请使用随机或切换到 EH/EX"));
@@ -486,7 +486,7 @@ fn comment_page(data: &Value, page: u64) -> Result<Value> {
     Ok(json!({"comments":comments,"more":page < data["num_pages"].as_u64().unwrap_or(1)}))
 }
 
-pub(super) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
+pub(crate) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
     let data = get(
         app,
         &format!("/galleries/{gid}/comments"),
@@ -507,7 +507,7 @@ fn parses_gallery_comments() {
     assert_eq!(comment_page(&data, 2).unwrap()["more"], false);
 }
 
-pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
+pub(crate) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
     let raw = checked(app, gid, token).await?;
     let id = raw["id"].as_u64().unwrap_or_default();
     let mut category = String::new();
@@ -583,7 +583,7 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
     Ok(data)
 }
 
-pub(super) async fn favorite(
+pub(crate) async fn favorite(
     app: &App,
     gid: &str,
     token: &str,
@@ -612,7 +612,7 @@ pub(super) async fn favorite(
     }))
 }
 
-pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
+pub(crate) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
     if !matches(r"^[1-9]\d{0,6}$", page) {
         return Err(error(400, "Invalid page id"));
     }

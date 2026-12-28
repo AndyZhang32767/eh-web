@@ -41,13 +41,7 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
         string(&body["gid"]),
         string(&body["token"]),
     );
-    let valid = match site {
-        "eh" | "ex" => eh::valid_gallery(gid, token),
-        "nh" => nh::valid_gallery(gid, token),
-        "jm" => jm::valid_gallery(gid, token),
-        "ht" => hitomi::valid_gallery(gid, token),
-        _ => false,
-    };
+    let valid = app.providers.valid_gallery(site, gid, token);
     if !valid || gid.len() > 16 {
         return Err(error(400, "画廊信息无效"));
     }
@@ -205,7 +199,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
         image_mac(secret, id, query)
             .verify_slice(&sig)
             .map_err(|_| missing())?;
-        let mut response = eh::image_response(
+        let mut response = providers::eh::client::image_response(
             app,
             &url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
@@ -233,7 +227,11 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
     let chapter = q(&query, "chapter");
     // Only chapter IDs advertised by the shared album can be opened.
     let mut data = gallery_data(app, site, gid, token, detail_page).await?;
-    if site == "jm" && !chapter.is_empty() && data["activeChapter"] != chapter {
+    let has_chapters = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.reader.chapters);
+    if has_chapters && !chapter.is_empty() && data["activeChapter"] != chapter {
         if !data["chapters"]
             .as_array()
             .into_iter()
@@ -270,12 +268,19 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
                 .find(|thumb| thumb["page"] == page)
                 .ok_or_else(missing)?;
             let page = page.to_string();
-            let info = match site {
-                "jm" => jm::page(app, gid, string(&data["activeChapter"]), &page).await?,
-                "nh" => nh::page(app, gid, token, &page).await?,
-                "ht" => hitomi::page(app, gid, token, &page).await?,
-                _ => eh::page(app, site, gid, string(&thumb["ptoken"]), &page, "", 0).await?,
+            let page_token = if has_chapters {
+                string(&data["activeChapter"])
+            } else if app.providers.token_bound_to_gid(site) {
+                token
+            } else {
+                let pt = string(&thumb["ptoken"]);
+                if pt.is_empty() { token } else { pt }
             };
+            let info = app
+                .providers
+                .page(app, site, gid, page_token, &page, &Query::new())
+                .await?
+                .into_wire_value();
             json!({"src":image_url(secret, id, &info["src"]),
                 "first":data["thumbs"][0]["page"],
                 "last":data["thumbs"].as_array().and_then(|thumbs| thumbs.last()).map(|thumb| &thumb["page"])})

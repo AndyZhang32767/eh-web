@@ -4,7 +4,7 @@
 //! signing headers, payload decryption, media paths, and scramble segmentation
 //! to `jcon.lib`.
 
-use super::*;
+use crate::*;
 use futures_util::{StreamExt, stream};
 use std::{
     collections::HashSet,
@@ -79,11 +79,11 @@ mod ffi {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    pub(super) fn default_api_domain() -> String {
+    pub(crate) fn default_api_domain() -> String {
         read_buf(128, |p, c| unsafe { jcon_default_api_domain(p, c) })
     }
 
-    pub(super) fn api_domains() -> Vec<String> {
+    pub(crate) fn api_domains() -> Vec<String> {
         let count = unsafe { jcon_api_domain_count() };
         (0..count)
             .map(|idx| read_buf(128, |p, c| unsafe { jcon_api_domain_at(idx, p, c) }))
@@ -91,7 +91,7 @@ mod ffi {
             .collect()
     }
 
-    pub(super) fn img_cdn_domains() -> Vec<String> {
+    pub(crate) fn img_cdn_domains() -> Vec<String> {
         let count = unsafe { jcon_img_cdn_count() };
         (0..count)
             .map(|idx| read_buf(128, |p, c| unsafe { jcon_img_cdn_at(idx, p, c) }))
@@ -99,7 +99,7 @@ mod ffi {
             .collect()
     }
 
-    pub(super) fn domain_server_urls() -> Vec<String> {
+    pub(crate) fn domain_server_urls() -> Vec<String> {
         let count = unsafe { jcon_domain_server_count() };
         (0..count)
             .map(|idx| read_buf(256, |p, c| unsafe { jcon_domain_server_at(idx, p, c) }))
@@ -107,19 +107,19 @@ mod ffi {
             .collect()
     }
 
-    pub(super) fn user_agent() -> String {
+    pub(crate) fn user_agent() -> String {
         read_buf(256, |p, c| unsafe { jcon_user_agent(p, c) })
     }
 
-    pub(super) fn default_scramble_id() -> u64 {
+    pub(crate) fn default_scramble_id() -> u64 {
         unsafe { jcon_default_scramble_id() }
     }
 
-    pub(super) fn endpoint(kind: u32) -> String {
+    pub(crate) fn endpoint(kind: u32) -> String {
         read_buf(64, |p, c| unsafe { jcon_endpoint_path(kind, p, c) })
     }
 
-    pub(super) fn headers_with_ver(
+    pub(crate) fn headers_with_ver(
         ts: u64,
         ver: Option<&str>,
         use_content_secret: bool,
@@ -151,7 +151,7 @@ mod ffi {
         Ok((token_str, param_str))
     }
 
-    pub(super) fn decrypt(ts: u64, b64: &str) -> Result<Value> {
+    pub(crate) fn decrypt(ts: u64, b64: &str) -> Result<Value> {
         let mut out = vec![0u8; b64.len().max(16)];
         let n = unsafe { jcon_decrypt_data(ts, b64.as_ptr(), b64.len(), out.as_mut_ptr(), out.len()) };
         if n < 0 {
@@ -162,7 +162,7 @@ mod ffi {
             .map_err(|e| error(502, format!("18comic 返回了无法识别的 JSON：{e}")))
     }
 
-    pub(super) fn decrypt_domain_server(raw: &str) -> Result<Value> {
+    pub(crate) fn decrypt_domain_server(raw: &str) -> Result<Value> {
         let mut out = vec![0u8; raw.len().max(16)];
         let n = unsafe {
             jcon_decrypt_domain_server(raw.as_ptr(), raw.len(), out.as_mut_ptr(), out.len())
@@ -175,13 +175,13 @@ mod ffi {
             .map_err(|e| error(502, format!("18comic 线路服务器 JSON 无效：{e}")))
     }
 
-    pub(super) fn media_path(kind: u32, id: u64, name: &str) -> String {
+    pub(crate) fn media_path(kind: u32, id: u64, name: &str) -> String {
         read_buf(256, |p, c| unsafe {
             jcon_media_path(kind, id, name.as_ptr(), name.len(), p, c)
         })
     }
 
-    pub(super) fn scramble(photo_id: u64, filename: &str, scramble_id: u64) -> u32 {
+    pub(crate) fn scramble(photo_id: u64, filename: &str, scramble_id: u64) -> u32 {
         unsafe { jcon_scramble_num(photo_id, filename.as_ptr(), filename.len(), scramble_id) }
     }
 }
@@ -252,15 +252,15 @@ fn jm_client(app: &App) -> Result<reqwest::Client> {
     Ok(client)
 }
 
-pub(super) fn user_agent() -> String {
+pub(crate) fn user_agent() -> String {
     ffi::user_agent()
 }
 
-pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(crate) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^[1-9]\d{0,9}$", gid) && matches(r"^[1-9]\d{0,9}$", token)
 }
 
-pub(super) fn scramble_num(photo_id: u64, filename: &str, scramble_id: u64) -> u32 {
+pub(crate) fn scramble_num(photo_id: u64, filename: &str, scramble_id: u64) -> u32 {
     ffi::scramble(photo_id, filename, scramble_id)
 }
 
@@ -300,7 +300,7 @@ fn normalize_img_cdn(raw: &str) -> Option<String> {
     normalize_domain(trimmed)
 }
 
-pub(super) fn api_domain(app: &App) -> String {
+pub(crate) fn api_domain(app: &App) -> String {
     let cfg = app.config();
     let configured = string(&cfg["jm"]["apiDomain"]).trim();
     if let Some(host) = normalize_domain(configured)
@@ -312,7 +312,7 @@ pub(super) fn api_domain(app: &App) -> String {
     ffi::default_api_domain()
 }
 
-pub(super) fn img_cdn_setting(app: &App) -> String {
+pub(crate) fn img_cdn_setting(app: &App) -> String {
     let cfg = app.config();
     normalize_img_cdn(string(&cfg["jm"]["imgCdn"])).unwrap_or_default()
 }
@@ -325,7 +325,7 @@ fn effective_img_host(app: &App, setting_img_host: &str) -> String {
     }
 }
 
-pub(super) fn referer_for(app: &App) -> String {
+pub(crate) fn referer_for(app: &App) -> String {
     format!("https://{}/", api_domain(app))
 }
 
@@ -347,29 +347,29 @@ fn normalize_host_url(raw: &str) -> Option<String> {
     Some(format!("{}://{host}", parsed.scheme()))
 }
 
-pub(super) fn allowed_image_host(app: &App, host: &str) -> bool {
+pub(crate) fn allowed_image_host(app: &App, host: &str) -> bool {
     let domain_host = api_domain(app);
-    if eh::domain(host, &domain_host) {
+    if crate::providers::eh::client::domain(host, &domain_host) {
         return true;
     }
     let img_cdn = img_cdn_setting(app);
-    if !img_cdn.is_empty() && img_cdn != "main" && eh::domain(host, &img_cdn) {
+    if !img_cdn.is_empty() && img_cdn != "main" && crate::providers::eh::client::domain(host, &img_cdn) {
         return true;
     }
     let cached = setting_cache().lock().unwrap().clone();
     if let Some(entry) = cached
         && let Ok(parsed) = Url::parse(&entry.img_host)
         && let Some(img_domain) = parsed.host_str()
-        && eh::domain(host, img_domain)
+        && crate::providers::eh::client::domain(host, img_domain)
     {
         return true;
     }
     ffi::img_cdn_domains()
         .iter()
-        .any(|cdn| eh::domain(host, cdn))
+        .any(|cdn| crate::providers::eh::client::domain(host, cdn))
 }
 
-pub(super) fn preset_api_lines() -> Vec<Value> {
+pub(crate) fn preset_api_lines() -> Vec<Value> {
     let live = LIVE_LINES
         .get_or_init(Default::default)
         .lock()
@@ -395,7 +395,7 @@ pub(super) fn preset_api_lines() -> Vec<Value> {
     items
 }
 
-pub(super) fn preset_img_cdns() -> Vec<Value> {
+pub(crate) fn preset_img_cdns() -> Vec<Value> {
     ffi::img_cdn_domains()
         .into_iter()
         .enumerate()
@@ -450,7 +450,7 @@ fn parse_live_lines(payload: &Value) -> Vec<(String, String)> {
     out
 }
 
-pub(super) async fn lines(app: &App, refresh: bool) -> Value {
+pub(crate) async fn lines(app: &App, refresh: bool) -> Value {
     let mut refreshed = false;
     let mut fetch_error: Option<String> = None;
     let cache = LIVE_LINES.get_or_init(Default::default);
@@ -776,7 +776,7 @@ async fn ensure_setting(app: &App) -> Result<SettingCache> {
     Ok(entry)
 }
 
-pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<Value> {
+pub(crate) async fn login(app: &App, username: &str, password: &str) -> Result<Value> {
     let username = username.trim();
     if username.is_empty() || password.is_empty() {
         return Err(error(400, "请输入 18comic 账号和密码"));
@@ -837,7 +837,7 @@ pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<V
     Ok(json!({"username": display_name, "uid": uid}))
 }
 
-pub(super) fn logout(app: &App) -> Result<()> {
+pub(crate) fn logout(app: &App) -> Result<()> {
     let domain = string(&app.config()["jm"]["apiDomain"]).trim().to_owned();
     let img_cdn = img_cdn_setting(app);
     let auto_keep_alive = app.config()["jm"]["autoKeepAlive"].as_bool().unwrap_or(false);
@@ -855,7 +855,7 @@ pub(super) fn logout(app: &App) -> Result<()> {
     }))
 }
 
-pub(super) fn save_settings(app: &App, body: &Value) -> Result<Value> {
+pub(crate) fn save_settings(app: &App, body: &Value) -> Result<Value> {
     let mut jm = app.config()["jm"].clone();
     if !jm.is_object() {
         jm = json!({"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false});
@@ -908,7 +908,7 @@ fn keep_alive_state() -> &'static Mutex<KeepAliveState> {
     KEEP_ALIVE_STATE.get_or_init(Default::default)
 }
 
-pub(super) fn keep_alive_info() -> Value {
+pub(crate) fn keep_alive_info() -> Value {
     let s = keep_alive_state().lock().unwrap().clone();
     json!({
         "lastCheckAt": s.last_check_at,
@@ -1203,7 +1203,7 @@ async fn check_and_relogin(app: &App) -> Result<String> {
     Ok(msg)
 }
 
-pub(super) async fn run_tcping_now(app: &App) -> Value {
+pub(crate) async fn run_tcping_now(app: &App) -> Value {
     let (best_api, best_api_ms, best_cdn, best_cdn_ms) = tcping_and_select_best(app).await;
     let login_res = check_and_relogin(app).await;
     let login_msg = match &login_res {
@@ -1225,7 +1225,7 @@ pub(super) async fn run_tcping_now(app: &App) -> Value {
     })
 }
 
-pub(super) async fn keep_alive_worker(app: App) {
+pub(crate) async fn keep_alive_worker(app: App) {
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_slot: Option<(u16, u16, u16, u16, u16)> = None;
@@ -1289,7 +1289,7 @@ pub(super) async fn keep_alive_worker(app: App) {
     }
 }
 
-pub(super) async fn status(app: &App) -> Value {
+pub(crate) async fn status(app: &App) -> Value {
     let probe = async {
         *setting_cache().lock().unwrap() = None;
         let setting = ensure_setting(app).await?;
@@ -1334,7 +1334,7 @@ fn album_cover_url(img_host: &str, gid: &str, thumb_raw: &str) -> String {
     }
 }
 
-pub(super) async fn preview(app: &App, gid: &str, photo: bool) -> Result<Value> {
+pub(crate) async fn preview(app: &App, gid: &str, photo: bool) -> Result<Value> {
     if !valid_gallery(gid, gid) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -1425,7 +1425,7 @@ fn is_hidden_promote_section(title: &str) -> bool {
         || ((t.contains("連載更新") || t.contains("连载更新")) && t.contains("右滑看更多"))
 }
 
-pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
+pub(crate) async fn list(app: &App, query: Query) -> Result<Value> {
     let setting = ensure_setting(app).await?;
     let img_host = effective_img_host(app, &setting.img_host);
     let page = ["next", "prev"]
@@ -1783,7 +1783,7 @@ fn forum_comment(row: &Value) -> Value {
     json!({"head":name,"score":string(&row["addtime"]),"text":text.trim(),"replies":replies})
 }
 
-pub(super) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
+pub(crate) async fn comments(app: &App, gid: &str, page: u64) -> Result<Value> {
     let data = get_api(
         app,
         EP_FORUM,
@@ -1919,7 +1919,7 @@ fn chapter_images(chapter: &Value) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
-pub(super) async fn chapter_page_count(app: &App, chapter_id: &str) -> Result<u64> {
+pub(crate) async fn chapter_page_count(app: &App, chapter_id: &str) -> Result<u64> {
     Ok(chapter_images(&raw_chapter(app, chapter_id).await?).count() as u64)
 }
 
@@ -1939,7 +1939,7 @@ fn native_image_proxy(raw_url: &str) -> String {
     format!("/api/img?u={}", percent_encode(raw_url))
 }
 
-pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
+pub(crate) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> {
     if !valid_gallery(gid, token) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -2081,7 +2081,7 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
     }))
 }
 
-pub(super) async fn favorite(
+pub(crate) async fn favorite(
     app: &App,
     gid: &str,
     token: &str,
@@ -2109,7 +2109,7 @@ pub(super) async fn favorite(
     Ok(json!({ "ok": true, "favorited": want }))
 }
 
-pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
+pub(crate) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Result<Value> {
     if !valid_gallery(gid, token) {
         return Err(error(400, "Invalid gallery id"));
     }
@@ -2144,7 +2144,7 @@ pub(super) async fn page(app: &App, gid: &str, token: &str, page: &str) -> Resul
     }))
 }
 
-pub(super) async fn watch_list(app: &App) -> Vec<Value> {
+pub(crate) async fn watch_list(app: &App) -> Vec<Value> {
     if avs_cookie(app).is_empty() {
         return Vec::new();
     }

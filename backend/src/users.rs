@@ -2,10 +2,14 @@ use super::*;
 
 pub(super) const ALL_SITES: [&str; 5] = ["eh", "ex", "nh", "jm", "ht"];
 
-fn normalize_sites(value: Option<&Value>, allow_missing: bool) -> Result<Vec<&'static str>> {
+fn normalize_sites_with(
+    valid_sites: &[&'static str],
+    value: Option<&Value>,
+    allow_missing: bool,
+) -> Result<Vec<&'static str>> {
     let Some(raw) = value else {
         return if allow_missing {
-            Ok(ALL_SITES.to_vec())
+            Ok(valid_sites.to_vec())
         } else {
             Err(error(400, "请至少选择一个可见分组"))
         };
@@ -18,11 +22,11 @@ fn normalize_sites(value: Option<&Value>, allow_missing: bool) -> Result<Vec<&'s
         let Some(site) = item.as_str() else {
             return Err(error(400, "可见分组包含无效站点"));
         };
-        if !ALL_SITES.contains(&site) {
+        if !valid_sites.contains(&site) {
             return Err(error(400, "可见分组包含无效站点"));
         }
     }
-    for &site in &ALL_SITES {
+    for &site in valid_sites {
         if arr.iter().any(|v| v.as_str() == Some(site)) {
             selected.push(site);
         }
@@ -35,7 +39,7 @@ fn normalize_sites(value: Option<&Value>, allow_missing: bool) -> Result<Vec<&'s
 
 pub(super) fn allowed_sites(cfg: &Value, id: &str) -> Vec<&'static str> {
     let raw = cfg["users"][id].get("sites");
-    normalize_sites(raw, true).unwrap_or_else(|_| ALL_SITES.to_vec())
+    normalize_sites_with(&ALL_SITES, raw, true).unwrap_or_else(|_| ALL_SITES.to_vec())
 }
 
 fn directory(app: &App, id: &str) -> Result<PathBuf> {
@@ -65,7 +69,7 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
     if auth::username_taken(&app.config(), remark, None) {
         return Err(error(409, "此用户名已被使用"));
     }
-    let sites = normalize_sites(body.get("sites"), true)?;
+    let sites = normalize_sites_with(app.providers.ids(), body.get("sites"), true)?;
     let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let dir = directory(app, &id)?;
@@ -110,7 +114,7 @@ pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> R
             return Ok(json!({"ok":true,"username":name,"remark":name}));
         }
         "sites" => {
-            let sites = normalize_sites(body.get("sites"), false)?;
+            let sites = normalize_sites_with(app.providers.ids(), body.get("sites"), false)?;
             app.update(|cfg| {
                 exists(cfg, id)?;
                 cfg["users"][id]["sites"] = json!(sites);
@@ -211,8 +215,10 @@ pub(super) fn favorites(app: &App, user: &str, site: &str) -> Result<Value> {
         .filter(|item| item["site"] == site).collect::<Vec<_>>()}))
 }
 
-fn favorite_matches(item: &Value, site: &str, gid: &str, token: &str) -> bool {
-    item["site"] == site && item["gid"] == gid && (matches!(site, "jm" | "ht") || item["token"] == token)
+fn favorite_matches(app: &App, item: &Value, site: &str, gid: &str, token: &str) -> bool {
+    item["site"] == site
+        && item["gid"] == gid
+        && (app.providers.token_bound_to_gid(site) || item["token"] == token)
 }
 
 pub(super) fn is_favorite(
@@ -226,7 +232,7 @@ pub(super) fn is_favorite(
         .as_array()
         .into_iter()
         .flatten()
-        .any(|item| favorite_matches(item, site, gid, token)))
+        .any(|item| favorite_matches(app, item, site, gid, token)))
 }
 
 pub(super) async fn favorite(
@@ -237,13 +243,7 @@ pub(super) async fn favorite(
     token: &str,
     body: &Value,
 ) -> Result<Value> {
-    let valid = match site {
-        "nh" => nh::valid_gallery(gid, token),
-        "jm" => jm::valid_gallery(gid, token),
-        "ht" => hitomi::valid_gallery(gid, token),
-        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
-    };
-    if !valid {
+    if !app.providers.valid_gallery(site, gid, token) {
         return Err(error(400, "画廊编号无效"));
     }
     let want = body["favorited"]
@@ -254,8 +254,13 @@ pub(super) async fn favorite(
     }
     let item = if want {
         let g = gallery_data(app, site, gid, token, 0).await?;
+        let stored_token = if app.providers.token_bound_to_gid(site) {
+            gid
+        } else {
+            token
+        };
         Some(
-            json!({"site":site,"gid":gid,"token":if matches!(site, "jm" | "ht") {gid} else {token},
+            json!({"site":site,"gid":gid,"token":stored_token,
             "title":g["title"],"titleJpn":g["titleJpn"],"thumb":g["cover"],"category":g["category"],
             "pages":g["pages"],"rating":g["rating"],"uploader":g["uploader"]}),
         )
@@ -266,7 +271,7 @@ pub(super) async fn favorite(
         let items = items
             .as_array_mut()
             .ok_or_else(|| error(500, "无法读取收藏夹"))?;
-        items.retain(|item| !favorite_matches(item, site, gid, token));
+        items.retain(|item| !favorite_matches(app, item, site, gid, token));
         if let Some(item) = item {
             items.insert(0, item);
         }

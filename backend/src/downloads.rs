@@ -149,16 +149,13 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(409, "请先在电脑端的「管理 → 下载设置」选择下载位置"));
     }
     let (gid, token) = (string(&body["gid"]), string(&body["token"]));
-    let valid = match site {
-        "nh" => nh::valid_gallery(gid, token),
-        "jm" => jm::valid_gallery(gid, token),
-        "ht" => hitomi::valid_gallery(gid, token),
-        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token),
-    };
-    if !valid {
+    if !app.providers.valid_gallery(site, gid, token) {
         return Err(error(400, "画廊编号无效"));
     }
-    let jm_album = site == "jm";
+    let jm_album = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.download.multi_chapter);
     let overwrite = body["overwrite"] == true;
     let row = edit(app, |jobs| {
         if let Some(row) = jobs.iter_mut().find(|j| {
@@ -547,44 +544,35 @@ async fn fetch_page(
         }
         let mut phase = "画廊页面";
         let result = async {
-            let info = if site == "nh" {
-                nh::page(app, gid, token, &page.to_string()).await?
-            } else if site == "jm" {
-                jm::page(app, gid, token, &page.to_string()).await?
-            } else if site == "ht" {
-                hitomi::page(app, gid, token, &page.to_string()).await?
-            } else {
-                eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
-            };
+            let mut page_query = Query::new();
+            if !skip.is_empty() {
+                page_query.insert("nl".into(), skip.clone());
+            }
+            if width > 0 {
+                page_query.insert("width".into(), width.to_string());
+            }
+            let page_info = app
+                .providers
+                .page(app, site, gid, token, &page.to_string(), &page_query)
+                .await?;
             if !active(app, id) {
                 return Ok(None);
             }
-            let key = string(&info["nl"]);
+            let key = page_info.reload_token.as_deref().unwrap_or_default();
             skip = if !key.is_empty() && tried.insert(key.to_owned()) {
                 key.to_owned()
             } else {
                 String::new()
             };
             phase = "图片节点";
-            let src = if site == "jm" {
-                string(&info["rawUrl"])
-            } else {
-                string(&info["src"])
-            };
+            let src = page_info.download_url();
             if matches(r"(?i)(?:^|[/-])509\.(?:gif|png|jpe?g)(?:\?|$)", src) {
                 return Err(error(509, "站点图片配额不足"));
             }
-            let reply = eh::image(app, src, info["referer"].as_str(), 30).await?;
+            let reply = providers::eh::client::image(app, src, page_info.referer.as_deref(), 30).await?;
             let root = Path::new(string(&job["root"]));
             let folder = owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
-            let descramble = if site == "jm" {
-                let aid = info["jm"]["aid"].as_u64().unwrap_or(0);
-                let img = string(&info["jm"]["img"]);
-                let sid = info["jm"]["sid"].as_u64().unwrap_or(0);
-                jm::scramble_num(aid, img, sid)
-            } else {
-                0
-            };
+            let descramble = page_info.descramble_segments;
             images::stage_with_descramble(app, reply, width, descramble, &folder)
                 .await
                 .map(Some)
@@ -680,22 +668,22 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     if canonical(root).ok().as_deref() != Some(root) || !root.is_dir() {
         return Err(error(409, "下载位置已变更，请恢复原目录"));
     }
-    let gallery = if site == "nh" {
-        nh::gallery(app, gid, token).await?
-    } else if site == "jm" {
-        jm::gallery(app, gid, token).await?
-    } else if site == "ht" {
-        hitomi::gallery(app, gid, token).await?
-    } else {
-        eh::gallery(app, site, gid, token, 0).await?
-    };
+    let gallery = app
+        .providers
+        .gallery(app, site, gid, token, 0)
+        .await?
+        .into_wire_value();
     if !active(app, id) {
         return Ok(());
     }
+    let multi_chapter = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.download.multi_chapter);
     let title = string(&gallery["title"]);
     let jm_chapters = gallery["chapters"]
         .as_array()
-        .filter(|chapters| site == "jm" && chapters.len() > 1);
+        .filter(|chapters| multi_chapter && chapters.len() > 1);
     let active_chapter = string(&gallery["activeChapter"]);
     let gallery_pages = gallery["pages"].as_u64().unwrap_or(0);
     let mut chapter_pages = Vec::new();
@@ -707,7 +695,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
                 let pages = if token == active_chapter && gallery_pages > 0 {
                     Ok(gallery_pages)
                 } else {
-                    jm::chapter_page_count(app, token).await
+                    app.providers.chapter_page_count(app, site, token).await
                 };
                 match pages {
                     Ok(pages) if pages > 0 => Ok(pages),
@@ -794,7 +782,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             })?;
         }
     } else {
-        let single_cache_ch = if site == "jm" {
+        let single_cache_ch = if multi_chapter {
             let first = gallery["chapters"].as_array().and_then(|arr| arr.first());
             let name = first.map(|c| string(&c["name"]).trim()).unwrap_or("");
             if !name.is_empty() {
@@ -916,7 +904,11 @@ async fn download_pages(
             }
             while !tokens.contains_key(page) && index + 1 < details {
                 index += 1;
-                let result = eh::gallery(app, site, gid, token, index).await?;
+                let result = app
+                    .providers
+                    .gallery(app, site, gid, token, index)
+                    .await?
+                    .into_wire_value();
                 if !active(app, id) {
                     return Ok(());
                 }
@@ -1279,7 +1271,7 @@ pub(super) async fn verify(
             let match_identity = |j: &Value| {
                 j["site"] == site
                     && j["gid"] == gid
-                    && (site == "jm" || token.is_empty() || j["token"] == token)
+                    && (app.providers.token_bound_to_gid(site) || token.is_empty() || j["token"] == token)
             };
             let match_title = |j: &Value| job_matches_title(j, title);
             jobs.iter()
@@ -2054,6 +2046,7 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(image_cache),
+            providers: Arc::new(providers::build_default_registry()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),
@@ -2165,6 +2158,7 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(data_dir.path(), cache::DEFAULT_MAX_MB)),
+            providers: Arc::new(providers::build_default_registry()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),
