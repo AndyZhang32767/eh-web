@@ -3,7 +3,7 @@
 //!
 //! Favorites and reading history are stored locally because Hitomi.la has no user accounts.
 use super::*;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, future::try_join_all, stream};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +21,7 @@ const NOZOMI_TTL: Duration = Duration::from_secs(300);
 const GALLERY_TTL: Duration = Duration::from_secs(600);
 const VERSION_TTL: Duration = Duration::from_secs(600);
 const MAX_GALLERY_CACHE: usize = 256;
-const MAX_NOZOMI_CACHE: usize = 64;
+const MAX_NOZOMI_CACHE: usize = 128;
 const BTREE_NODE_SIZE: usize = 464;
 const BTREE_B: usize = 16;
 
@@ -37,6 +37,32 @@ const PATH_ENCODE: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'}');
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortMode {
+    DateAdded,
+    DatePublished,
+    Popular(&'static str),
+}
+
+impl SortMode {
+    fn all_path(self, lang: &str) -> String {
+        match self {
+            SortMode::DateAdded => format!("index-{lang}.nozomi"),
+            SortMode::DatePublished => format!("date/published-{lang}.nozomi"),
+            SortMode::Popular(period) => format!("popular/{period}-{lang}.nozomi"),
+        }
+    }
+
+    fn area_path(self, area: &str, tag: &str, lang: &str) -> String {
+        let enc = encode_segment(tag);
+        match self {
+            SortMode::DateAdded => format!("{area}/{enc}-{lang}.nozomi"),
+            SortMode::DatePublished => format!("{area}/date/published/{enc}-{lang}.nozomi"),
+            SortMode::Popular(period) => format!("{area}/popular/{period}/{enc}-{lang}.nozomi"),
+        }
+    }
+}
 
 pub(super) const TYPES: [&str; 6] = [
     "doujinshi",
@@ -187,7 +213,12 @@ async fn fetch_bytes(app: &App, url: &str, range: Option<(u64, u64)>) -> Result<
         .get(url)
         .header(header::REFERER, REFERER);
     if let Some((start, end)) = range {
-        req = req.header(header::RANGE, format!("bytes={start}-{end}"));
+        // Force identity encoding on Range requests: Hitomi's `/n/` nginx serves
+        // pre-compressed `.gz` files when `Accept-Encoding: gzip` is sent, which
+        // would slice compressed bytes instead of raw 4-byte gallery IDs.
+        req = req
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes={start}-{end}"));
     }
     let reply = req.send().await?;
     let status = reply.status();
@@ -208,17 +239,31 @@ fn decode_u32_be(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn encode_segment(raw: &str) -> String {
-    utf8_percent_encode(raw.trim().to_ascii_lowercase().as_str(), PATH_ENCODE).to_string()
+fn sanitize_nozomi_tag(raw: &str) -> String {
+    raw.replace(['/', '#'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
-async fn fetch_nozomi_range(app: &App, path: &str, page: usize) -> Result<(Vec<u32>, usize)> {
+fn encode_segment(raw: &str) -> String {
+    utf8_percent_encode(sanitize_nozomi_tag(raw).as_str(), PATH_ENCODE).to_string()
+}
+
+/// Fetches a single page directly from `/n/{path}` via HTTP `Range` (~100 bytes).
+/// Returns `Ok(None)` when the `.nozomi` file does not exist (HTTP 404) so callers
+/// can try fallback tag namespaces.
+async fn fetch_nozomi_range(app: &App, path: &str, page: usize) -> Result<Option<(Vec<u32>, usize)>> {
     let start = ((page.saturating_sub(1)) * PAGE_SIZE * 4) as u64;
     let end = start + (PAGE_SIZE * 4) as u64 - 1;
-    let url = format!("{LTN_BASE}/{path}");
+    let url = format!("{LTN_BASE}/n/{path}");
     let (status, total_bytes, bytes) = fetch_bytes(app, &url, Some((start, end))).await?;
-    if status == StatusCode::NOT_FOUND || status == StatusCode::RANGE_NOT_SATISFIABLE {
-        return Ok((Vec::new(), 0));
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok(Some((Vec::new(), 0)));
     }
     if !status.is_success() {
         return Err(error(
@@ -230,29 +275,31 @@ async fn fetch_nozomi_range(app: &App, path: &str, page: usize) -> Result<(Vec<u
     let total = total_bytes
         .map(|b| (b / 4) as usize)
         .unwrap_or_else(|| (page.saturating_sub(1)) * PAGE_SIZE + ids.len());
-    Ok((ids, total))
+    Ok(Some((ids, total)))
 }
 
-async fn fetch_nozomi_all(app: &App, path: &str) -> Result<Vec<u32>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Arc<Vec<u32>>)>>> = OnceLock::new();
+/// Downloads a full compressed `/n/{path}` `.nozomi` file (gzip/brotli over the wire)
+/// and caches the decoded `Arc<Vec<u32>>`. Returns `Ok(None)` on HTTP 404.
+async fn fetch_nozomi_all(app: &App, path: &str) -> Result<Option<Arc<Vec<u32>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<Arc<Vec<u32>>>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((ts, ids)) = cache.lock().unwrap().get(path)
+    if let Some((ts, entry)) = cache.lock().unwrap().get(path)
         && ts.elapsed() < NOZOMI_TTL
     {
-        return Ok((**ids).clone());
+        return Ok(entry.clone());
     }
-    let url = format!("{LTN_BASE}/{path}");
+    let url = format!("{LTN_BASE}/n/{path}");
     let (status, _, bytes) = fetch_bytes(app, &url, None).await?;
-    if status == StatusCode::NOT_FOUND {
-        return Ok(Vec::new());
-    }
-    if !status.is_success() {
+    let value = if status == StatusCode::NOT_FOUND {
+        None
+    } else if status.is_success() {
+        Some(Arc::new(decode_u32_be(&bytes)))
+    } else {
         return Err(error(
             status.as_u16(),
             format!("Hitomi 标签索引请求失败：HTTP {status}"),
         ));
-    }
-    let ids = decode_u32_be(&bytes);
+    };
     let mut guard = cache.lock().unwrap();
     if guard.len() >= MAX_NOZOMI_CACHE {
         guard.retain(|_, (ts, _)| ts.elapsed() < NOZOMI_TTL);
@@ -260,8 +307,8 @@ async fn fetch_nozomi_all(app: &App, path: &str) -> Result<Vec<u32>> {
             guard.clear();
         }
     }
-    guard.insert(path.to_owned(), (Instant::now(), Arc::new(ids.clone())));
-    Ok(ids)
+    guard.insert(path.to_owned(), (Instant::now(), value.clone()));
+    Ok(value)
 }
 
 // ---------- CDN B-Tree keyword search index ----------
@@ -595,44 +642,53 @@ async fn fetch_cards(app: &App, ids: &[u32], router: &GgState) -> Vec<Value> {
     results.into_iter().filter_map(|(_, card)| card).collect()
 }
 
-// ---------- Query parsing & multi-tag intersection ----------
+// ---------- Query parsing & multi-tag `.nozomi` algebra ----------
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SearchTerm {
-    Nozomi(String),
+    /// Specific Hitomi `.nozomi` area & tag, plus optional fallback tags tried on 404.
+    Area {
+        area: &'static str,
+        tag: String,
+        fallbacks: Vec<String>,
+    },
+    /// Untyped tag: tries `tag/{name}-{lang}.nozomi`, falls back to `female:` ∪ `male:`.
     UntypedTag(String),
+    /// Normalized Hitomi language name (e.g. "chinese", "japanese").
+    Language(String),
+    /// Free-text B-Tree keyword.
     Keyword(String),
 }
 
-#[derive(Debug)]
+impl SearchTerm {
+    fn is_nozomi_indexed(&self) -> bool {
+        matches!(self, SearchTerm::Area { .. } | SearchTerm::UntypedTag(_))
+    }
+}
+
+#[derive(Debug, Default)]
 struct ParsedQuery {
     positive: Vec<SearchTerm>,
+    or_groups: Vec<Vec<SearchTerm>>,
     negative: Vec<SearchTerm>,
 }
 
-fn nozomi_path_for(ns: &str, value: &str) -> Option<String> {
-    let val = value.trim().to_ascii_lowercase();
-    if val.is_empty() {
-        return None;
-    }
-    let enc = encode_segment(&val);
-    match ns {
-        "female" => Some(format!("tag/female:{enc}-all.nozomi")),
-        "male" => Some(format!("tag/male:{enc}-all.nozomi")),
-        "tag" | "tags" | "other" | "mixed" | "cosplayer" | "location" => {
-            Some(format!("tag/{enc}-all.nozomi"))
-        }
-        "artist" => Some(format!("artist/{enc}-all.nozomi")),
-        "group" => Some(format!("group/{enc}-all.nozomi")),
-        "parody" | "series" => Some(format!("series/{enc}-all.nozomi")),
-        "character" => Some(format!("character/{enc}-all.nozomi")),
-        "type" | "category" => {
-            let t = normalize_type(&val)?;
-            Some(format!("type/{t}-all.nozomi"))
-        }
-        "language" => Some(format!("index-{enc}.nozomi")),
-        _ => None,
-    }
+fn normalize_lang(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches('$')
+        .replace('"', "")
+        .to_ascii_lowercase();
+    let mapped = match cleaned.as_str() {
+        "" | "all" => "all",
+        "chinese" | "cn" | "zh" | "zh-cn" | "zh-tw" | "中文" | "汉语" | "漢語" | "华语" | "華語" => "chinese",
+        "japanese" | "jp" | "ja" | "日语" | "日語" | "日文" | "日本語" => "japanese",
+        "english" | "us" | "en" | "英语" | "英語" | "英文" => "english",
+        "korean" | "kr" | "ko" | "韩语" | "韓語" | "韩文" => "korean",
+        other if matches(r"^[a-z][a-z ]{1,23}$", other) => return Some(other.to_owned()),
+        _ => return None,
+    };
+    Some(mapped.to_owned())
 }
 
 fn normalize_type(raw: &str) -> Option<&'static str> {
@@ -652,108 +708,441 @@ fn normalize_type(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn build_search_term(ns: &str, raw_val: &str) -> Option<SearchTerm> {
+    let trimmed = raw_val
+        .replace('"', "")
+        .trim()
+        .trim_end_matches('$')
+        .trim()
+        .to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_underscore = trimmed.contains('_');
+    let spaced = sanitize_nozomi_tag(&trimmed.replace('_', " "));
+    let literal = sanitize_nozomi_tag(&trimmed);
+    if spaced.is_empty() {
+        return None;
+    }
+
+    match ns {
+        "language" => {
+            let lang = normalize_lang(&spaced)?;
+            (lang != "all").then_some(SearchTerm::Language(lang))
+        }
+        "female" => {
+            let mut fallbacks = Vec::new();
+            if has_underscore && literal != spaced {
+                fallbacks.push(format!("female:{literal}"));
+            }
+            // Some tags classified as `female:` in EH dictionary are untyped on Hitomi.
+            fallbacks.push(spaced.clone());
+            Some(SearchTerm::Area {
+                area: "tag",
+                tag: format!("female:{spaced}"),
+                fallbacks,
+            })
+        }
+        "male" => {
+            let mut fallbacks = Vec::new();
+            if has_underscore && literal != spaced {
+                fallbacks.push(format!("male:{literal}"));
+            }
+            fallbacks.push(spaced.clone());
+            Some(SearchTerm::Area {
+                area: "tag",
+                tag: format!("male:{spaced}"),
+                fallbacks,
+            })
+        }
+        "tag" | "tags" | "other" | "mixed" | "cosplayer" | "location" => {
+            Some(SearchTerm::UntypedTag(spaced))
+        }
+        "artist" => Some(SearchTerm::Area {
+            area: "artist",
+            tag: spaced.clone(),
+            fallbacks: if has_underscore && literal != spaced {
+                vec![literal]
+            } else {
+                Vec::new()
+            },
+        }),
+        "group" => Some(SearchTerm::Area {
+            area: "group",
+            tag: spaced.clone(),
+            fallbacks: if has_underscore && literal != spaced {
+                vec![literal]
+            } else {
+                Vec::new()
+            },
+        }),
+        "parody" | "series" => Some(SearchTerm::Area {
+            area: "series",
+            tag: spaced.clone(),
+            fallbacks: if has_underscore && literal != spaced {
+                vec![literal]
+            } else {
+                Vec::new()
+            },
+        }),
+        "character" => Some(SearchTerm::Area {
+            area: "character",
+            tag: spaced.clone(),
+            fallbacks: if has_underscore && literal != spaced {
+                vec![literal]
+            } else {
+                Vec::new()
+            },
+        }),
+        "type" | "category" => {
+            let t = normalize_type(&spaced)?;
+            Some(SearchTerm::Area {
+                area: "type",
+                tag: t.to_owned(),
+                fallbacks: Vec::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_single_token(raw_term: &str) -> Option<(bool, bool, SearchTerm)> {
+    let mut rest = raw_term;
+    let mut is_or = false;
+    let mut negate = false;
+    loop {
+        if let Some(r) = rest.strip_prefix('~') {
+            is_or = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('-') {
+            negate = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('+') {
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+    let split = match bare.split_once(':') {
+        Some((ns, val)) if !ns.is_empty() && !ns.contains('"') => {
+            Some((ns.to_ascii_lowercase(), val))
+        }
+        _ => None,
+    };
+
+    let term = match split {
+        Some((ns, val)) => {
+            let mapped_ns = match ns.as_str() {
+                "type" | "category" | "series" | "tag" | "tags" => Some(ns.as_str()),
+                "title" => None,
+                "uploader" | "comment" | "favnote" | "gid" | "reclass" => return None,
+                other => tags::namespace(other),
+            };
+            match mapped_ns {
+                Some(canonical) => build_search_term(canonical, val)?,
+                None => {
+                    let kw = bare.replace('"', "").trim().to_owned();
+                    if kw.is_empty() {
+                        return None;
+                    }
+                    SearchTerm::Keyword(kw)
+                }
+            }
+        }
+        None => {
+            let clean = bare
+                .replace('"', "")
+                .trim()
+                .trim_end_matches('$')
+                .trim()
+                .to_owned();
+            if clean.is_empty() {
+                return None;
+            }
+            SearchTerm::Keyword(clean)
+        }
+    };
+    Some((is_or, negate, term))
+}
+
 fn parse_query(resolved: &str) -> ParsedQuery {
+    let raw_tokens: Vec<&str> = token_regex()
+        .find_iter(resolved)
+        .map(|m| m.as_str())
+        .collect();
+
     let mut positive = Vec::new();
     let mut negative = Vec::new();
+    let mut or_groups: Vec<Vec<SearchTerm>> = Vec::new();
+    let mut tilde_langs: Vec<SearchTerm> = Vec::new();
+    let mut tilde_other: Vec<SearchTerm> = Vec::new();
 
-    for found in token_regex().find_iter(resolved) {
-        let raw_term = found.as_str();
-        let rest = raw_term.trim_start_matches('~');
-        let (negate, rest) = rest
-            .strip_prefix('-')
-            .map_or((false, rest), |r| (true, r.trim_start_matches('~')));
-        let bare = rest.strip_prefix("weak:").unwrap_or(rest);
-        let split = match bare.split_once(':') {
-            Some((ns, val)) if !ns.is_empty() && !ns.contains('"') => {
-                Some((ns.to_ascii_lowercase(), val))
-            }
-            _ => None,
-        };
-
-        let term = match split {
-            Some((ns, val)) => {
-                let clean = val.replace('"', "").trim().trim_end_matches('$').trim().to_owned();
-                if clean.is_empty() {
-                    continue;
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        if raw_tokens[i].eq_ignore_ascii_case("or") {
+            i += 1;
+            continue;
+        }
+        // Check for explicit `A OR B (OR C ...)` chain.
+        if i + 2 < raw_tokens.len() && raw_tokens[i + 1].eq_ignore_ascii_case("or") {
+            let mut group = Vec::new();
+            loop {
+                if let Some((_, false, term)) = parse_single_token(raw_tokens[i])
+                    && !group.contains(&term)
+                {
+                    group.push(term);
                 }
-                let mapped_ns = match ns.as_str() {
-                    "type" | "category" | "series" | "tag" | "tags" => Some(ns.as_str()),
-                    "title" => None,
-                    "uploader" | "comment" | "favnote" | "gid" | "reclass" => continue,
-                    other => tags::namespace(other),
+                if i + 2 < raw_tokens.len() && raw_tokens[i + 1].eq_ignore_ascii_case("or") {
+                    i += 2;
+                } else {
+                    i += 1;
+                    break;
+                }
+            }
+            if group.len() == 1 {
+                positive.push(group.remove(0));
+            } else if group.len() > 1 {
+                or_groups.push(group);
+            }
+            continue;
+        }
+
+        if let Some((is_or, negate, term)) = parse_single_token(raw_tokens[i]) {
+            if negate {
+                if !negative.contains(&term) {
+                    negative.push(term);
+                }
+            } else if is_or {
+                let target = if matches!(term, SearchTerm::Language(_)) {
+                    &mut tilde_langs
+                } else {
+                    &mut tilde_other
                 };
-                match mapped_ns {
-                    Some("tag" | "tags" | "other" | "mixed" | "cosplayer" | "location") => {
-                        SearchTerm::UntypedTag(clean.to_ascii_lowercase())
-                    }
-                    Some(canonical) => match nozomi_path_for(canonical, &clean) {
-                        Some(path) => SearchTerm::Nozomi(path),
-                        None => continue,
-                    },
-                    None => {
-                        let kw = bare.replace('"', "").trim().to_owned();
-                        if kw.is_empty() {
-                            continue;
-                        }
-                        SearchTerm::Keyword(kw)
-                    }
+                if !target.contains(&term) {
+                    target.push(term);
                 }
+            } else if !positive.contains(&term) {
+                positive.push(term);
             }
-            None => {
-                let clean = bare.replace('"', "").trim().trim_end_matches('$').trim().to_owned();
-                if clean.is_empty() {
-                    continue;
-                }
-                SearchTerm::Keyword(clean)
-            }
-        };
+        }
+        i += 1;
+    }
 
-        if negate {
-            negative.push(term);
-        } else {
-            positive.push(term);
+    for mut group in [tilde_langs, tilde_other] {
+        if group.len() == 1 {
+            let t = group.remove(0);
+            if !positive.contains(&t) {
+                positive.push(t);
+            }
+        } else if group.len() > 1 {
+            or_groups.push(group);
         }
     }
 
-    ParsedQuery { positive, negative }
+    ParsedQuery {
+        positive,
+        or_groups,
+        negative,
+    }
 }
 
-async fn resolve_term_ids(app: &App, term: &SearchTerm) -> Result<Vec<u32>> {
-    match term {
-        SearchTerm::Nozomi(path) => fetch_nozomi_all(app, path).await,
-        SearchTerm::UntypedTag(name) => {
-            let enc = encode_segment(name);
-            let plain = fetch_nozomi_all(app, &format!("tag/{enc}-all.nozomi")).await?;
-            if !plain.is_empty() {
-                return Ok(plain);
+/// Expands any remaining bare Chinese keywords (that weren't uniquely resolved by
+/// `tags::resolve`, e.g. tags existing in both `female:` and `male:`) into exact
+/// Hitomi `.nozomi` tag candidates.
+async fn expand_chinese_keywords(app: &App, parsed: &mut ParsedQuery) {
+    let mut next_positive = Vec::with_capacity(parsed.positive.len());
+    for term in parsed.positive.drain(..) {
+        if let SearchTerm::Keyword(ref kw) = term {
+            let keys = tags::resolve_hitomi_candidates(app, kw).await;
+            let mapped: Vec<SearchTerm> = keys
+                .iter()
+                .filter_map(|k| {
+                    let (ns, val) = k.split_once(':')?;
+                    build_search_term(ns, val)
+                })
+                .collect();
+            if mapped.len() == 1 {
+                next_positive.push(mapped.into_iter().next().unwrap());
+                continue;
+            } else if mapped.len() > 1 {
+                parsed.or_groups.push(mapped);
+                continue;
             }
-            // Many Hitomi tags live under female: or male: (e.g. converted from nHentai tag:).
-            let female_path = format!("tag/female:{enc}-all.nozomi");
-            let male_path = format!("tag/male:{enc}-all.nozomi");
+        }
+        next_positive.push(term);
+    }
+    parsed.positive = next_positive;
+
+    let mut next_negative = Vec::with_capacity(parsed.negative.len());
+    for term in parsed.negative.drain(..) {
+        if let SearchTerm::Keyword(ref kw) = term {
+            let keys = tags::resolve_hitomi_candidates(app, kw).await;
+            let mapped: Vec<SearchTerm> = keys
+                .iter()
+                .filter_map(|k| {
+                    let (ns, val) = k.split_once(':')?;
+                    build_search_term(ns, val)
+                })
+                .collect();
+            if !mapped.is_empty() {
+                for m in mapped {
+                    if !next_negative.contains(&m) {
+                        next_negative.push(m);
+                    }
+                }
+                continue;
+            }
+        }
+        next_negative.push(term);
+    }
+    parsed.negative = next_negative;
+
+    for group in &mut parsed.or_groups {
+        let mut expanded = Vec::with_capacity(group.len());
+        for term in group.drain(..) {
+            if let SearchTerm::Keyword(ref kw) = term {
+                let keys = tags::resolve_hitomi_candidates(app, kw).await;
+                let mapped: Vec<SearchTerm> = keys
+                    .iter()
+                    .filter_map(|k| {
+                        let (ns, val) = k.split_once(':')?;
+                        build_search_term(ns, val)
+                    })
+                    .collect();
+                if !mapped.is_empty() {
+                    for m in mapped {
+                        if !expanded.contains(&m) {
+                            expanded.push(m);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !expanded.contains(&term) {
+                expanded.push(term);
+            }
+        }
+        *group = expanded;
+    }
+}
+
+/// Tries to satisfy a single `.nozomi` term directly with a ~100-byte HTTP Range request.
+/// Returns `Ok(Some((ids, total)))` on success, or `Ok(None)` if this term requires
+/// full-list resolution (e.g. untyped tag needing `female:` ∪ `male:` union, or B-Tree keyword).
+async fn try_range_term(
+    app: &App,
+    term: &SearchTerm,
+    lang: &str,
+    sort_mode: SortMode,
+    page: usize,
+) -> Result<Option<(Vec<u32>, usize)>> {
+    match term {
+        SearchTerm::Area {
+            area,
+            tag,
+            fallbacks,
+        } => {
+            if let Some(res) =
+                fetch_nozomi_range(app, &sort_mode.area_path(area, tag, lang), page).await?
+            {
+                return Ok(Some(res));
+            }
+            for fb in fallbacks {
+                if let Some(res) =
+                    fetch_nozomi_range(app, &sort_mode.area_path(area, fb, lang), page).await?
+                {
+                    return Ok(Some(res));
+                }
+            }
+            Ok(Some((Vec::new(), 0)))
+        }
+        SearchTerm::UntypedTag(name) => {
+            // Fast path: if `n/tag/{sort}{name}-{lang}.nozomi` exists directly, serve via Range!
+            if let Some(res) =
+                fetch_nozomi_range(app, &sort_mode.area_path("tag", name, lang), page).await?
+            {
+                return Ok(Some(res));
+            }
+            // Otherwise fall back to Tier 2 (`female:{name}` ∪ `male:{name}`).
+            Ok(None)
+        }
+        SearchTerm::Language(l) => {
+            let res = fetch_nozomi_range(app, &sort_mode.all_path(l), page).await?;
+            Ok(Some(res.unwrap_or_default()))
+        }
+        SearchTerm::Keyword(_) => Ok(None),
+    }
+}
+
+async fn resolve_term_ids(
+    app: &App,
+    term: &SearchTerm,
+    lang: &str,
+    sort_mode: SortMode,
+) -> Result<(Vec<u32>, bool)> {
+    // Returns (ids, is_exact_sort_ordered)
+    match term {
+        SearchTerm::Area {
+            area,
+            tag,
+            fallbacks,
+        } => {
+            if let Some(ids) = fetch_nozomi_all(app, &sort_mode.area_path(area, tag, lang)).await? {
+                return Ok(((*ids).clone(), true));
+            }
+            for fb in fallbacks {
+                if let Some(ids) = fetch_nozomi_all(app, &sort_mode.area_path(area, fb, lang)).await?
+                {
+                    return Ok(((*ids).clone(), true));
+                }
+            }
+            Ok((Vec::new(), true))
+        }
+        SearchTerm::UntypedTag(name) => {
+            if let Some(plain) =
+                fetch_nozomi_all(app, &sort_mode.area_path("tag", name, lang)).await?
+            {
+                return Ok(((*plain).clone(), true));
+            }
+            let female_path = sort_mode.area_path("tag", &format!("female:{name}"), lang);
+            let male_path = sort_mode.area_path("tag", &format!("male:{name}"), lang);
             let (f, m) = tokio::try_join!(
                 fetch_nozomi_all(app, &female_path),
                 fetch_nozomi_all(app, &male_path),
             )?;
-            Ok(union_desc(&[f, m]))
-        }
-        SearchTerm::Keyword(kw) => {
-            // Split multi-word phrases into individual B-Tree word lookups and intersect them.
-            let words: Vec<&str> = kw.split_whitespace().filter(|w| !w.is_empty()).collect();
-            if words.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut acc: Option<Vec<u32>> = None;
-            for word in words {
-                let ids = search_btree_keyword(app, word).await?;
-                acc = Some(match acc {
-                    None => ids,
-                    Some(prev) => intersect_preserving_order(&prev, &ids),
-                });
-                if acc.as_ref().is_some_and(Vec::is_empty) {
-                    break;
+            match (f, m) {
+                (Some(f), None) => Ok(((*f).clone(), true)),
+                (None, Some(m)) => Ok(((*m).clone(), true)),
+                (None, None) => Ok((Vec::new(), true)),
+                (Some(f), Some(m)) => {
+                    let merged = union_desc(&[&f, &m]);
+                    Ok((merged, sort_mode == SortMode::DateAdded))
                 }
             }
-            Ok(acc.unwrap_or_default())
+        }
+        SearchTerm::Language(l) => {
+            let ids = fetch_nozomi_all(app, &sort_mode.all_path(l))
+                .await?
+                .map(|a| (*a).clone())
+                .unwrap_or_default();
+            Ok((ids, true))
+        }
+        SearchTerm::Keyword(kw) => {
+            let words: Vec<&str> = kw.split_whitespace().filter(|w| !w.is_empty()).collect();
+            if words.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let lists = try_join_all(words.into_iter().map(|w| search_btree_keyword(app, w))).await?;
+            let mut iter = lists.into_iter();
+            let mut acc = iter.next().unwrap_or_default();
+            for next in iter {
+                if acc.is_empty() {
+                    break;
+                }
+                acc = intersect_preserving_order(&acc, &next);
+            }
+            Ok((acc, false))
         }
     }
 }
@@ -774,7 +1163,7 @@ fn subtract_ids(base: &[u32], excluded: &[u32]) -> Vec<u32> {
     base.iter().copied().filter(|id| !set.contains(id)).collect()
 }
 
-fn union_desc(lists: &[Vec<u32>]) -> Vec<u32> {
+fn union_desc(lists: &[&[u32]]) -> Vec<u32> {
     let mut set = HashSet::new();
     for list in lists {
         set.extend(list.iter().copied());
@@ -896,6 +1285,16 @@ pub(super) async fn preview(app: &App, gid: &str) -> Result<Value> {
     build_card(&raw, &router).ok_or_else(|| error(502, "Invalid Hitomi gallery"))
 }
 
+fn empty_list_response(page: usize) -> Value {
+    json!({
+        "galleries": [],
+        "next": null,
+        "prev": (page > 1).then(|| (page - 1).to_string()),
+        "favCats": [],
+        "notice": "没有找到匹配的画廊",
+    })
+}
+
 pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
     let kind = q(&query, "type");
     if kind == "watched" {
@@ -911,29 +1310,27 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
         return Ok(list_admin_favorites(app, &query, page));
     }
 
-    let raw_lang = q(&query, "lang").to_ascii_lowercase();
-    let lang = match raw_lang.as_str() {
-        "" | "all" => "all",
-        "chinese" | "cn" => "chinese",
-        "japanese" | "jp" => "japanese",
-        "english" | "us" => "english",
-        "korean" | "kr" => "korean",
-        other if matches(r"^[a-z]{2,24}$", other) => other,
-        _ => return Err(error(400, "语言筛选无效")),
+    let raw_lang = q(&query, "lang");
+    let query_lang = if raw_lang.trim().is_empty() {
+        "all".to_owned()
+    } else {
+        normalize_lang(raw_lang).ok_or_else(|| error(400, "语言筛选无效"))?
     };
 
-    let period = match q(&query, "sort") {
-        "popular-today" => Some("today"),
-        "popular-week" => Some("week"),
-        "popular-month" => Some("month"),
-        "popular-year" => Some("year"),
-        "" | "date" => None,
+    let sort_mode = match q(&query, "sort") {
+        "popular-today" => SortMode::Popular("today"),
+        "popular-week" => SortMode::Popular("week"),
+        "popular-month" => SortMode::Popular("month"),
+        "popular-year" => SortMode::Popular("year"),
+        "date-published" => SortMode::DatePublished,
+        "" | "date" => {
+            if kind == "popular" {
+                SortMode::Popular("week")
+            } else {
+                SortMode::DateAdded
+            }
+        }
         _ => return Err(error(400, "排序参数无效")),
-    };
-    let effective_period = if kind == "popular" {
-        Some(period.unwrap_or("week"))
-    } else {
-        period
     };
 
     let selected_types: Vec<&'static str> = {
@@ -985,80 +1382,261 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
     } else {
         tags::resolve(app, &combined_raw).await
     };
-    let parsed = parse_query(&resolved);
+    let mut parsed = parse_query(&resolved);
+    expand_chinese_keywords(app, &mut parsed).await;
+
+    // --- Unify & deduplicate language constraints from both `lang` param and `language:` query terms ---
+    let mut and_langs: Vec<String> = Vec::new();
+    if query_lang != "all" {
+        and_langs.push(query_lang);
+    }
+    parsed.positive.retain(|t| {
+        if let SearchTerm::Language(l) = t {
+            if l != "all" && !and_langs.contains(l) {
+                and_langs.push(l.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    let mut neg_langs: Vec<String> = Vec::new();
+    parsed.negative.retain(|t| {
+        if let SearchTerm::Language(l) = t {
+            if l != "all" && !neg_langs.contains(l) {
+                neg_langs.push(l.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+
+    // Extract any pure-language OR groups so single-language OR simplifies cleanly into `effective_lang`.
+    let mut lang_or_groups: Vec<Vec<String>> = Vec::new();
+    let mut other_or_groups: Vec<Vec<SearchTerm>> = Vec::new();
+    for group in parsed.or_groups.drain(..) {
+        if !group.is_empty() && group.iter().all(|t| matches!(t, SearchTerm::Language(_))) {
+            let langs: Vec<String> = group
+                .into_iter()
+                .filter_map(|t| match t {
+                    SearchTerm::Language(l) if !neg_langs.contains(&l) => Some(l),
+                    _ => None,
+                })
+                .collect();
+            if langs.is_empty() {
+                return Ok(empty_list_response(page));
+            }
+            lang_or_groups.push(langs);
+        } else if !group.is_empty() {
+            other_or_groups.push(group);
+        }
+    }
+    parsed.or_groups = other_or_groups;
+
+    // Two distinct ANDed languages are mutually exclusive on Hitomi (each gallery has one language).
+    if and_langs.len() > 1 {
+        return Ok(empty_list_response(page));
+    }
+    let mut effective_lang = and_langs.into_iter().next().unwrap_or_else(|| "all".to_owned());
+
+    // Reconcile pure-language OR groups with `effective_lang`.
+    for langs in lang_or_groups {
+        if effective_lang != "all" {
+            if !langs.contains(&effective_lang) {
+                return Ok(empty_list_response(page));
+            }
+            // Already satisfied by `effective_lang` (deduplicated!).
+        } else if langs.len() == 1 {
+            effective_lang = langs.into_iter().next().unwrap();
+        } else {
+            parsed
+                .or_groups
+                .push(langs.into_iter().map(SearchTerm::Language).collect());
+        }
+    }
+
+    if effective_lang != "all" {
+        if neg_langs.contains(&effective_lang) {
+            return Ok(empty_list_response(page));
+        }
+        // Selecting one specific language already excludes every other language.
+        neg_langs.clear();
+    } else {
+        for l in neg_langs {
+            parsed.negative.push(SearchTerm::Language(l));
+        }
+    }
+
+    // Fold `types` filter into `.nozomi` terms so single-type queries also hit the Range fast path!
+    if selected_types.len() == 1 {
+        let term = SearchTerm::Area {
+            area: "type",
+            tag: selected_types[0].to_owned(),
+            fallbacks: Vec::new(),
+        };
+        if !parsed.positive.contains(&term) {
+            parsed.positive.push(term);
+        }
+    } else if selected_types.len() > 1 {
+        let group: Vec<SearchTerm> = selected_types
+            .iter()
+            .map(|&t| SearchTerm::Area {
+                area: "type",
+                tag: t.to_owned(),
+                fallbacks: Vec::new(),
+            })
+            .collect();
+        parsed.or_groups.push(group);
+    }
+
     let router = gg(app, false).await?;
 
-    let simple_nozomi = parsed.positive.is_empty()
+    // --- Tier 1 Fast Path: Direct HTTP Range Pagination (~100 bytes over the wire!) ---
+    let can_use_range = min_pages.is_none()
+        && max_pages.is_none()
         && parsed.negative.is_empty()
-        && selected_types.is_empty()
-        && min_pages.is_none()
-        && max_pages.is_none();
+        && parsed.or_groups.is_empty()
+        && parsed.positive.len() <= 1;
 
-    if simple_nozomi {
-        let path = match effective_period {
-            Some(p) => format!("popular/{p}-{lang}.nozomi"),
-            None => format!("index-{lang}.nozomi"),
+    if can_use_range {
+        let range_hit = if parsed.positive.is_empty() {
+            Some(
+                fetch_nozomi_range(app, &sort_mode.all_path(&effective_lang), page)
+                    .await?
+                    .unwrap_or_default(),
+            )
+        } else {
+            try_range_term(app, &parsed.positive[0], &effective_lang, sort_mode, page).await?
         };
-        let (ids, total) = fetch_nozomi_range(app, &path, page).await?;
-        let galleries = fetch_cards(app, &ids, &router).await;
-        let has_next = page * PAGE_SIZE < total;
-        return Ok(json!({
-            "galleries": galleries,
-            "next": has_next.then(|| (page + 1).to_string()),
-            "prev": (page > 1).then(|| (page - 1).to_string()),
-            "favCats": [],
-            "notice": if galleries.is_empty() { Some("没有找到匹配的画廊") } else { None },
-        }));
+        if let Some((ids, total)) = range_hit {
+            let galleries = fetch_cards(app, &ids, &router).await;
+            let has_next = page * PAGE_SIZE < total;
+            return Ok(json!({
+                "galleries": galleries,
+                "next": has_next.then(|| (page + 1).to_string()),
+                "prev": (page > 1).then(|| (page - 1).to_string()),
+                "favCats": [],
+                "notice": if galleries.is_empty() { Some("没有找到匹配的画廊") } else { None },
+            }));
+        }
     }
 
-    // Build base ID list & intersect all positive constraints + type union + language + popularity order.
-    let mut base: Option<Vec<u32>> = None;
+    // --- Tier 2: Concurrent compressed `/n/` `.nozomi` & B-Tree set intersection ---
+    // Put `.nozomi`-indexed terms before B-Tree keywords so the primary list comes directly
+    // from a language-scoped, sort-ordered `.nozomi` file (zero wasted index downloads).
+    parsed
+        .positive
+        .sort_by_key(|t| usize::from(!t.is_nozomi_indexed()));
 
-    if let Some(p) = effective_period {
-        base = Some(fetch_nozomi_all(app, &format!("popular/{p}-{lang}.nozomi")).await?);
-    } else if lang != "all" {
-        base = Some(fetch_nozomi_all(app, &format!("index-{lang}.nozomi")).await?);
-    }
+    let use_first_positive_as_base = parsed
+        .positive
+        .first()
+        .is_some_and(SearchTerm::is_nozomi_indexed);
+    let keywords_only_default_order = !parsed.positive.is_empty()
+        && !use_first_positive_as_base
+        && parsed.or_groups.is_empty()
+        && effective_lang == "all"
+        && sort_mode == SortMode::DateAdded;
 
-    if !selected_types.is_empty() {
-        let mut type_lists = Vec::with_capacity(selected_types.len());
-        for t in &selected_types {
-            let path = if lang != "all" && effective_period.is_none() && base.is_none() {
-                format!("type/{t}-{lang}.nozomi")
+    let need_global_order_base = !use_first_positive_as_base && !keywords_only_default_order;
+
+    let (global_base, positive_results, or_results, negative_results) = tokio::try_join!(
+        async {
+            if need_global_order_base {
+                let ids = fetch_nozomi_all(app, &sort_mode.all_path(&effective_lang))
+                    .await?
+                    .map(|a| (*a).clone())
+                    .unwrap_or_default();
+                Ok::<Option<Vec<u32>>, Error>(Some(ids))
             } else {
-                format!("type/{t}-all.nozomi")
-            };
-            type_lists.push(fetch_nozomi_all(app, &path).await?);
+                Ok(None)
+            }
+        },
+        async {
+            let futs = parsed.positive.iter().enumerate().map(|(idx, term)| {
+                let term_sort = if idx == 0 && use_first_positive_as_base {
+                    sort_mode
+                } else {
+                    SortMode::DateAdded
+                };
+                resolve_term_ids(app, term, &effective_lang, term_sort)
+            });
+            try_join_all(futs).await
+        },
+        async {
+            let group_futs = parsed.or_groups.iter().map(|group| async {
+                let member_futs = group
+                    .iter()
+                    .map(|term| resolve_term_ids(app, term, &effective_lang, SortMode::DateAdded));
+                let lists = try_join_all(member_futs).await?;
+                let refs: Vec<&[u32]> = lists.iter().map(|(v, _)| v.as_slice()).collect();
+                Ok::<Vec<u32>, Error>(union_desc(&refs))
+            });
+            try_join_all(group_futs).await
+        },
+        async {
+            let futs = parsed
+                .negative
+                .iter()
+                .map(|term| resolve_term_ids(app, term, &effective_lang, SortMode::DateAdded));
+            try_join_all(futs).await
         }
-        let type_union = union_desc(&type_lists);
-        base = Some(match base {
-            None => type_union,
-            Some(prev) => intersect_preserving_order(&prev, &type_union),
-        });
-    }
+    )?;
 
-    for term in &parsed.positive {
-        let ids = resolve_term_ids(app, term).await?;
-        base = Some(match base {
-            None => ids,
-            Some(prev) => intersect_preserving_order(&prev, &ids),
-        });
-        if base.as_ref().is_some_and(Vec::is_empty) {
-            break;
+    // Assemble ordered base list.
+    let mut matched = if let Some(base) = global_base {
+        let mut acc = base;
+        for (ids, _) in positive_results {
+            acc = intersect_preserving_order(&acc, &ids);
+            if acc.is_empty() {
+                break;
+            }
         }
-    }
-
-    // If only negative terms / page filters were supplied, start from index-{lang}.nozomi
-    let mut matched = match base {
-        Some(ids) => ids,
-        None => fetch_nozomi_all(app, &format!("index-{lang}.nozomi")).await?,
+        acc
+    } else if use_first_positive_as_base {
+        let mut iter = positive_results.into_iter();
+        let (mut acc, is_exact_order) = iter.next().unwrap_or((Vec::new(), true));
+        for (ids, _) in iter {
+            acc = intersect_preserving_order(&acc, &ids);
+            if acc.is_empty() {
+                break;
+            }
+        }
+        // If primary was an UntypedTag that merged `female:` + `male:` under a non-DateAdded sort,
+        // re-order against the global sort `.nozomi` so popularity / publish-date order is exact.
+        if !is_exact_order && !acc.is_empty() && sort_mode != SortMode::DateAdded {
+            if let Some(order_base) =
+                fetch_nozomi_all(app, &sort_mode.all_path(&effective_lang)).await?
+            {
+                acc = intersect_preserving_order(&order_base, &acc);
+            }
+        }
+        acc
+    } else {
+        // Keywords-only with `lang == "all"` and `sort == DateAdded`: B-Tree lists are already ID-desc.
+        let mut iter = positive_results.into_iter();
+        let mut acc = iter.next().map(|(v, _)| v).unwrap_or_default();
+        for (ids, _) in iter {
+            acc = intersect_preserving_order(&acc, &ids);
+            if acc.is_empty() {
+                break;
+            }
+        }
+        acc
     };
 
-    for term in &parsed.negative {
+    for or_ids in or_results {
         if matched.is_empty() {
             break;
         }
-        let excluded = resolve_term_ids(app, term).await?;
+        matched = intersect_preserving_order(&matched, &or_ids);
+    }
+
+    for (excluded, _) in negative_results {
+        if matched.is_empty() {
+            break;
+        }
         matched = subtract_ids(&matched, &excluded);
     }
 
@@ -1073,7 +1651,6 @@ pub(super) async fn list(app: &App, query: Query) -> Result<Value> {
         let cards = fetch_cards(app, slice, &router).await;
         (cards, start + PAGE_SIZE < total)
     } else {
-        // Scan up to 100 candidates from the page offset when page count filter is active.
         let end = (start + PAGE_SIZE * 4).min(total);
         let slice = if start < end { &matched[start..end] } else { &[] };
         let cards: Vec<Value> = fetch_cards(app, slice, &router)
@@ -1146,8 +1723,15 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
     }
     for row in raw["tags"].as_array().into_iter().flatten() {
         let name = string(&row["tag"]);
-        let is_female = row["female"].as_u64() == Some(1) || row["female"].as_str() == Some("1");
-        let is_male = row["male"].as_u64() == Some(1) || row["male"].as_str() == Some("1");
+        let url_lower = string(&row["url"]).to_ascii_lowercase();
+        let is_female = row["female"].as_u64() == Some(1)
+            || row["female"].as_str() == Some("1")
+            || url_lower.starts_with("/tag/female:")
+            || url_lower.starts_with("/tag/female%3a");
+        let is_male = row["male"].as_u64() == Some(1)
+            || row["male"].as_str() == Some("1")
+            || url_lower.starts_with("/tag/male:")
+            || url_lower.starts_with("/tag/male%3a");
         let ns = if is_female {
             "female"
         } else if is_male {
@@ -1172,6 +1756,18 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
             let hash = string(&f["hash"]);
             let url = router.thumb_url(hash, true)?;
             let number = (idx + 1) as u64;
+            let raw_w = f["width"].as_f64().unwrap_or(100.0).max(1.0);
+            let raw_h = f["height"].as_f64().unwrap_or(142.0).max(1.0);
+            // Match Hitomi's `webpsmalltn` bounding box (max side 300px, webtoons capped)
+            // and flag `fit: true` so the frontend renders a crisp `<img>` instead of CSS sprite crop.
+            let eff_h = if raw_h / raw_w >= 3.0 {
+                (205.0 / 150.0) * raw_w
+            } else {
+                raw_h
+            };
+            let scale = (100.0 / raw_w).min(142.0 / eff_h);
+            let disp_w = (raw_w * scale).round().max(1.0) as u64;
+            let disp_h = (eff_h * scale).round().max(1.0) as u64;
             Some(json!({
                 "page": number,
                 "ptoken": gid,
@@ -1180,8 +1776,9 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
                     "url": url,
                     "x": 0,
                     "y": 0,
-                    "w": f["width"],
-                    "h": f["height"],
+                    "w": disp_w,
+                    "h": disp_h,
+                    "fit": true,
                 }
             }))
         })
@@ -1189,7 +1786,6 @@ pub(super) async fn gallery(app: &App, gid: &str, token: &str) -> Result<Value> 
 
     let category = display_category(string(&raw["type"]));
     let mut info = serde_json::Map::new();
-    info.insert("分类".into(), json!(category));
     if !lang.is_empty() {
         info.insert("语言".into(), json!(lang_label(lang)));
     }
@@ -1302,26 +1898,90 @@ mod tests {
     }
 
     #[test]
-    fn parses_multi_tag_and_exclusion_queries() {
-        let parsed = parse_query(r#"female:"big breasts"$ -male:yaoi$ type:doujinshi artist:test_author re:zero"#);
-        assert_eq!(parsed.positive.len(), 4);
+    fn parses_multi_tag_or_language_and_exclusion_queries() {
+        let parsed = parse_query(
+            r#"female:"big breasts"$ -male:yaoi$ type:doujinshi artist:test_author language:chinese$ re:zero"#,
+        );
+        assert_eq!(parsed.positive.len(), 5);
         assert_eq!(parsed.negative.len(), 1);
         assert_eq!(
             parsed.positive[0],
-            SearchTerm::Nozomi("tag/female:big%20breasts-all.nozomi".into())
+            SearchTerm::Area {
+                area: "tag",
+                tag: "female:big breasts".into(),
+                fallbacks: vec!["big breasts".into()],
+            }
         );
         assert_eq!(
             parsed.positive[1],
-            SearchTerm::Nozomi("type/doujinshi-all.nozomi".into())
+            SearchTerm::Area {
+                area: "type",
+                tag: "doujinshi".into(),
+                fallbacks: vec![],
+            }
         );
         assert_eq!(
             parsed.positive[2],
-            SearchTerm::Nozomi("artist/test_author-all.nozomi".into())
+            SearchTerm::Area {
+                area: "artist",
+                tag: "test author".into(),
+                fallbacks: vec!["test_author".into()],
+            }
         );
-        assert_eq!(parsed.positive[3], SearchTerm::Keyword("re:zero".into()));
+        assert_eq!(parsed.positive[3], SearchTerm::Language("chinese".into()));
+        assert_eq!(parsed.positive[4], SearchTerm::Keyword("re:zero".into()));
         assert_eq!(
             parsed.negative[0],
-            SearchTerm::Nozomi("tag/male:yaoi-all.nozomi".into())
+            SearchTerm::Area {
+                area: "tag",
+                tag: "male:yaoi".into(),
+                fallbacks: vec!["yaoi".into()],
+            }
+        );
+
+        let or_parsed = parse_query(r#"~language:chinese$ ~language:japanese$ female:yuri OR female:big_breasts"#);
+        assert_eq!(or_parsed.positive.len(), 0);
+        assert_eq!(or_parsed.or_groups.len(), 2);
+        assert_eq!(
+            or_parsed.or_groups[0],
+            vec![
+                SearchTerm::Area {
+                    area: "tag",
+                    tag: "female:yuri".into(),
+                    fallbacks: vec!["yuri".into()],
+                },
+                SearchTerm::Area {
+                    area: "tag",
+                    tag: "female:big breasts".into(),
+                    fallbacks: vec!["female:big_breasts".into(), "big breasts".into()],
+                },
+            ]
+        );
+        assert_eq!(
+            or_parsed.or_groups[1],
+            vec![
+                SearchTerm::Language("chinese".into()),
+                SearchTerm::Language("japanese".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_language_and_sort_scoped_nozomi_paths() {
+        assert_eq!(SortMode::DateAdded.all_path("chinese"), "index-chinese.nozomi");
+        assert_eq!(SortMode::DatePublished.all_path("chinese"), "date/published-chinese.nozomi");
+        assert_eq!(SortMode::Popular("week").all_path("chinese"), "popular/week-chinese.nozomi");
+        assert_eq!(
+            SortMode::DateAdded.area_path("tag", "female:big breasts", "chinese"),
+            "tag/female:big%20breasts-chinese.nozomi"
+        );
+        assert_eq!(
+            SortMode::Popular("week").area_path("tag", "female:big breasts", "chinese"),
+            "tag/popular/week/female:big%20breasts-chinese.nozomi"
+        );
+        assert_eq!(
+            SortMode::DatePublished.area_path("type", "doujinshi", "all"),
+            "type/date/published/doujinshi-all.nozomi"
         );
     }
 
