@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0-pre1';
+const VERSION = '2.0.0pre2';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -919,6 +919,125 @@ globalThis.plugin = {
         auth: {
           supported: true, required: false, kind: 'username_password', accountGroup: 'jm',
           supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
+          ui: {
+            title: '18comic (JM) 账号与线路设置',
+            subtitle: '登录后可同步收藏夹与云端浏览历史，并可自定义分流节点、图片 CDN 与自动保活。',
+            style: {
+              layout: 'stacked',
+              dialogWidth: 'lg',
+              accentColor: '#f59e0b',
+              badgeStyle: 'tonal',
+              showStatusCard: true,
+              customClass: 'auth-ui-jm',
+            },
+            status: {
+              summaryKey: 'jm',
+              statusEndpoint: '/admin/jm/status',
+              loggedOutHint: '未登录 18comic 账号（登录后可同步收藏夹与云端浏览历史）',
+              statusTargets: [{ value: 'self', label: '18comic 站点' }],
+            },
+            actions: [
+              {
+                id: 'check', label: '检测站点', method: 'GET', endpoint: '/admin/jm/status',
+                busyLabel: '检测中…', behavior: 'status',
+              },
+              {
+                id: 'logout', label: '退出 18comic', method: 'POST', endpoint: '/admin/jm/logout',
+                danger: true, requireLoggedIn: true,
+                confirmTitle: '退出 18comic',
+                confirmMessage: '确定退出 18comic 账号？已保存的登录会话将被清除。',
+                confirmText: '退出',
+                successToast: '已退出 18comic',
+                behavior: 'logout',
+              },
+            ],
+            loginMethods: [
+              {
+                id: 'password',
+                label: '登录 18comic (JM)',
+                endpoint: '/admin/jm/login',
+                method: 'POST',
+                submitLabel: '登录 18comic',
+                fields: [
+                  {
+                    name: 'username',
+                    label: '18comic 用户名',
+                    inputType: 'text',
+                    required: true,
+                    autocomplete: 'username',
+                  },
+                  {
+                    name: 'password',
+                    label: '密码',
+                    inputType: 'password',
+                    required: true,
+                    autocomplete: 'current-password',
+                  },
+                ],
+              },
+            ],
+            extraSections: [
+              {
+                id: 'lines',
+                title: '线路与 CDN 设置',
+                description: '开启自动保活后：每小时 :10 分 TCPing 优选节点并检活，:40 分自动检查/重登账号，每天 00:10 刷新官方线路与 CDN 列表。',
+                endpoint: '/admin/jm/settings',
+                method: 'POST',
+                submitLabel: '保存线路与 CDN',
+                fields: [
+                  {
+                    name: 'apiDomain',
+                    label: 'API 线路',
+                    inputType: 'select',
+                    optionsSource: 'jm.apiLines',
+                    valueSource: 'jm.apiDomain',
+                    allowCustom: true,
+                    customLabel: '自定义 API 域名',
+                    customPlaceholder: 'www.cdnutc.club',
+                  },
+                  {
+                    name: 'imgCdn',
+                    label: '图片 CDN',
+                    inputType: 'select',
+                    options: [
+                      { value: '', label: '自动（服务器推荐图床）' },
+                      { value: 'main', label: '主线路直连（不使用 CDN）' },
+                    ],
+                    optionsSource: 'jm.imgCdns',
+                    valueSource: 'jm.imgCdn',
+                    allowCustom: true,
+                    customLabel: '自定义图片 CDN 域名',
+                    customPlaceholder: 'cdn-msp3.jmapiproxy3.cc',
+                  },
+                  {
+                    name: 'autoKeepAlive',
+                    label: '自动保持连接',
+                    inputType: 'checkbox',
+                    valueSource: 'jm.autoKeepAlive',
+                    immediateSubmit: true,
+                  },
+                ],
+                actions: [
+                  {
+                    id: 'refresh-lines',
+                    label: '刷新官方线路',
+                    method: 'GET',
+                    endpoint: '/admin/jm/lines?refresh=1',
+                    busyLabel: '刷新中…',
+                    behavior: 'refresh_lines',
+                  },
+                  {
+                    id: 'tcping',
+                    label: '立即测速优选',
+                    method: 'POST',
+                    endpoint: '/admin/jm/tcping',
+                    busyLabel: '测速中…',
+                    behavior: 'tcping',
+                  },
+                ],
+              },
+            ],
+          },
         },
         network: { supportsProxy: true, supportsNodes: true, defaultTimeoutSecs: 30, maxRetries: 2 },
         reader: { chapters: true, resolutions: false, reloadToken: false, descrambledImages: true },

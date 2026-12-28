@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0-pre1';
+const VERSION = '2.0.0pre2';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -789,7 +789,37 @@ globalThis.plugin = {
             },
           },
         },
-        auth: { supported: false, required: false, kind: 'none', supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false },
+        auth: {
+          supported: false, required: false, kind: 'none',
+          supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
+          ui: {
+            title: 'Hitomi.la 站点设置',
+            subtitle: 'Hitomi.la 无需远程账号登录，所有收藏与浏览历史均保存在本地服务端。',
+            emptyNotice: 'Hitomi.la 通过静态 CDN 与压缩 .nozomi 索引提供匿名浏览与多标签交集搜索，无需配置账号凭证。',
+            style: {
+              layout: 'card',
+              dialogWidth: 'sm',
+              accentColor: '#3b82f6',
+              badgeStyle: 'outlined',
+              showStatusCard: true,
+              customClass: 'auth-ui-ht',
+            },
+            status: {
+              summaryKey: 'ht',
+              statusEndpoint: '/providers/ht/admin/status',
+              loggedOutHint: '匿名访问模式（本地收藏与历史无需登录）',
+              statusTargets: [{ value: 'self', label: 'Hitomi.la CDN' }],
+            },
+            actions: [
+              {
+                id: 'check', label: '检测站点', method: 'GET', endpoint: '/providers/ht/admin/status',
+                busyLabel: '检测中…', behavior: 'status',
+              },
+            ],
+            loginMethods: [],
+            extraSections: [],
+          },
+        },
         network: { supportsProxy: true, supportsNodes: false, defaultTimeoutSecs: 30, maxRetries: 2 },
         reader: { chapters: false, resolutions: false, reloadToken: false, descrambledImages: false },
         favorites: { supported: true, cloudSync: false, categories: false, localOnly: true },
@@ -850,6 +880,11 @@ globalThis.plugin = {
         } catch (e) {
           return { ok: false, message: e.message || '连接失败' };
         }
+      }
+      case 'admin_action': {
+        const action = String(params.action || '');
+        if (action === 'status') return this.invoke({ method: 'health', params: {} });
+        throw httpError(404, 'Not found');
       }
       default:
         throw httpError(400, `Unsupported plugin method: ${method}`);

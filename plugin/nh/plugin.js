@@ -7,7 +7,7 @@
  * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
  */
 
-const VERSION = '2.0.0-pre1';
+const VERSION = '2.0.0pre2';
 const API_BASE = 'https://nhentai.net/api/v2';
 const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
 const REFERER = 'https://nhentai.net/';
@@ -604,6 +604,64 @@ globalThis.plugin = {
         auth: {
           supported: true, required: false, kind: 'api_key', accountGroup: 'nh',
           supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
+          ui: {
+            title: 'Nhentai 账号设置',
+            subtitle: '使用 nHentai 官方 API Key 登录，可同步收藏夹并提升搜索限频。',
+            style: {
+              layout: 'stacked',
+              dialogWidth: 'md',
+              accentColor: '#ed2553',
+              badgeStyle: 'tonal',
+              showStatusCard: true,
+              customClass: 'auth-ui-nh',
+            },
+            status: {
+              summaryKey: 'nh',
+              statusEndpoint: '/admin/nh/status',
+              loggedOutHint: '未登录 Nhentai 账号（登录后可查看和管理 Nhentai 收藏，并提升搜索限频）',
+              statusTargets: [{ value: 'self', label: 'Nhentai' }],
+            },
+            actions: [
+              {
+                id: 'check', label: '检测站点', method: 'GET', endpoint: '/admin/nh/status',
+                busyLabel: '检测中…', behavior: 'status',
+              },
+              {
+                id: 'logout', label: '退出 Nhentai', method: 'POST', endpoint: '/admin/nh/logout',
+                danger: true, requireLoggedIn: true,
+                confirmTitle: '退出 Nhentai',
+                confirmMessage: '确定退出 Nhentai 账号？已保存的 API Key 会被清除。',
+                confirmText: '退出',
+                successToast: '已退出 Nhentai',
+                behavior: 'logout',
+              },
+            ],
+            loginMethods: [
+              {
+                id: 'api_key',
+                label: 'API Key 登录',
+                endpoint: '/admin/nh/login',
+                method: 'POST',
+                submitLabel: '登录 Nhentai',
+                description: '在 nHentai 账号设置生成 API Key 后粘贴到此处：',
+                helpLink: {
+                  label: '前往 Nhentai 账号设置生成 API Key',
+                  href: 'https://nhentai.net/user/settings#apikeys',
+                },
+                fields: [
+                  {
+                    name: 'apiKey',
+                    label: 'API Key',
+                    inputType: 'password',
+                    required: true,
+                    autocomplete: 'off',
+                    spellcheck: false,
+                  },
+                ],
+              },
+            ],
+            extraSections: [],
+          },
         },
         network: { supportsProxy: true, supportsNodes: false, defaultTimeoutSecs: 30, maxRetries: 2 },
         reader: { chapters: false, resolutions: false, reloadToken: false, descrambledImages: false },
