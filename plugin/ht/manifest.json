@@ -2,13 +2,13 @@
     "id":  "ht",
     "shortName":  "HT",
     "name":  "Hitomi.la",
-    "version":  "1.5.0",
+    "version":  "2.0.0-pre1",
     "abiVersion":  1,
-    "minAppVersion":  "1.5.0",
+    "minAppVersion":  "2.0.0-pre1",
     "description":  "Hitomi.la 来源插件，支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
     "binary":  "bin/windows-x64/ht.dll",
-    "sha256":  "15569295a758032e03333df31da248c7a3850106b14e30c86619f5d80c05158d",
+    "sha256":  "d342e16fc04f8fc7d9dae5aa28d4d2974d63a1531bc7979990c4063d75a92fc1",
     "size":  4463616,
     "assets":  [
                    "assets/hitomi-icon.png"

@@ -2,13 +2,13 @@
     "id":  "jm",
     "shortName":  "JM",
     "name":  "18comic (JM)",
-    "version":  "1.5.0",
+    "version":  "2.0.0-pre1",
     "abiVersion":  1,
-    "minAppVersion":  "1.5.0",
+    "minAppVersion":  "2.0.0-pre1",
     "description":  "18comic / JMComic 来源插件，内置分流节点测速、多章节阅读下载、反混淆拼图与账号收藏/历史同步。",
     "icon":  "assets/jm-icon.jpg",
     "binary":  "bin/windows-x64/jm.dll",
-    "sha256":  "6ea74e0061d302569e396c9c6997de31c00be2e1e035632e8ab5748491964d33",
+    "sha256":  "68b176958b5492237159b4d9b8fe26383c51d723ff1876fc6d978c2c614d240a",
     "size":  5254144,
     "assets":  [
                    "assets/jm-icon.jpg"
