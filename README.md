@@ -14,7 +14,7 @@
   <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下载 Windows x64 版</a></strong><br>
 </p>
 
-EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、nHentai 和 JMComic。
+EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责连接来源站点并提供网页界面，其他设备用浏览器访问。支持 E-Hentai、ExHentai、NHentai、JMComic 和 Hitomi 。
 
 1. **下载并启动。** 从 [GitHub Releases 下载 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest)，在 Windows 上双击运行。
 2. 根据启动引导完成设置
