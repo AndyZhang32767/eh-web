@@ -41,6 +41,7 @@ window.ProviderRegistry = (() => {
           languages: [], sorts: [], splitPopularSort: false, popularRanges: [],
           minRating: true, pageRange: true, filtersOnPopular: false, searchGuide: true,
           panelTitle: '分类与筛选',
+          tagSearch: { type: 'specified', source: 'eh' },
           extraFlags: [
             { value: 'torrents', label: '仅有种子的画廊' },
             { value: 'expunged', label: '仅已撤下的画廊' },

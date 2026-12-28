@@ -756,33 +756,66 @@ function viewAbout() {
 
 function dictionaryPanel(onChange) {
   const status = h('p', { class: 'muted', role: 'status' }, '正在检查词库…');
+  const metaLine = h('p', { class: 'muted', hidden: true });
   const error = h('p', { class: 'error', role: 'alert' });
   const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': '导入词库 JSON', hidden: true });
   const sourceSelect = h('select', { id: 'tagSourceSelect', 'aria-label': '词库来源' },
-    h('option', { value: 'ehpanda' }, 'EhPanda-Team（自动匹配语言）'),
-    h('option', { value: 'ehtag' }, 'EhTagTranslation/Database'));
-  const sourceLink = h('a', { href: 'https://github.com/EhPanda-Team/ehpanda-tag-database', target: '_blank', rel: 'noopener noreferrer' }, 'EhPanda-Team 数据来源');
-  const download = h('button', { type: 'button' }, '下载／更新词库');
+    h('option', { value: 'utd' }, 'UTD 统一词库（默认 · 多语言跨站）'),
+    h('option', { value: 'ehpanda' }, 'EhPanda-Team（兼容旧版）'),
+    h('option', { value: 'ehtag' }, 'EhTagTranslation/Database（兼容旧版）'));
+  const sourceLink = h('a', { href: 'https://github.com/AndyZhang32767/utd', target: '_blank', rel: 'noopener noreferrer' }, 'UTD 词库项目');
+  const download = h('button', { type: 'button', class: 'primary' }, '下载／更新词库');
+  const checkBtn = h('button', { type: 'button' }, '检查更新');
   const upload = h('button', { type: 'button', onclick: () => file.click() }, '导入 JSON');
   const syncSourceLink = (source) => {
-    const isEhTag = source === 'ehtag';
-    sourceSelect.value = isEhTag ? 'ehtag' : 'ehpanda';
-    sourceLink.href = isEhTag
-      ? 'https://github.com/EhTagTranslation/Database'
-      : 'https://github.com/EhPanda-Team/ehpanda-tag-database';
-    sourceLink.textContent = isEhTag ? 'EhTagTranslation 数据来源' : 'EhPanda-Team 数据来源';
+    const src = source === 'ehtag' ? 'ehtag' : source === 'ehpanda' ? 'ehpanda' : 'utd';
+    sourceSelect.value = src;
+    checkBtn.hidden = src !== 'utd';
+    upload.hidden = src === 'utd';
+    if (src === 'utd') {
+      sourceLink.href = 'https://github.com/AndyZhang32767/utd';
+      sourceLink.textContent = 'UTD 词库项目';
+    } else if (src === 'ehtag') {
+      sourceLink.href = 'https://github.com/EhTagTranslation/Database';
+      sourceLink.textContent = 'EhTagTranslation 数据来源';
+    } else {
+      sourceLink.href = 'https://github.com/EhPanda-Team/ehpanda-tag-database';
+      sourceLink.textContent = 'EhPanda-Team 数据来源';
+    }
   };
-  const display = ({ count, revision, source }) => {
+  const display = (data) => {
+    const { count, revision, source, version, updatedAt, jmTerms, sha256, fallbackCount } = data || {};
     if (source) syncSourceLink(source);
-    status.textContent = count ? `已加载 ${count.toLocaleString('zh-CN')} 个标签${revision ? ` · ${revision.slice(0, 8)}` : ''}` : '尚未加载词库，可下载或导入词库 JSON。';
+    if (source === 'utd') {
+      if (count) {
+        const verText = version ? `v${String(version).replace(/^v/i, '')}` : '';
+        const jmText = jmTerms ? ` · JM 词条 ${Number(jmTerms).toLocaleString('zh-CN')}` : '';
+        status.textContent = `UTD ${verText} · 已加载 ${Number(count).toLocaleString('zh-CN')} 个概念${jmText}`;
+        const details = [];
+        if (updatedAt) details.push(`更新时间：${new Date(updatedAt).toLocaleString()}`);
+        if (sha256) details.push(`SHA256：${String(sha256).slice(0, 12)}`);
+        metaLine.textContent = details.join(' · ');
+        metaLine.hidden = !details.length;
+      } else {
+        status.textContent = fallbackCount
+          ? `尚未下载 UTD 词库（当前回退使用旧版 ${Number(fallbackCount).toLocaleString('zh-CN')} 条标签），点击「下载／更新词库」获取最新 UTD。`
+          : '尚未下载 UTD 统一词库，点击「下载／更新词库」自动从 GitHub Releases 下载。';
+        metaLine.hidden = true;
+      }
+      return;
+    }
+    metaLine.hidden = true;
+    status.textContent = count
+      ? `已加载 ${Number(count).toLocaleString('zh-CN')} 个标签${revision ? ` · ${String(revision).slice(0, 8)}` : ''}`
+      : '尚未加载词库，可下载或导入词库 JSON。';
   };
   const update = async (request) => {
-    download.disabled = upload.disabled = sourceSelect.disabled = true;
+    download.disabled = checkBtn.disabled = upload.disabled = sourceSelect.disabled = true;
     error.textContent = '';
     status.textContent = '正在更新词库…';
     try { display(await request()); onChange(); }
     catch (e) { status.textContent = ''; error.textContent = `词库更新失败：${e.message}`; }
-    finally { download.disabled = upload.disabled = sourceSelect.disabled = false; file.value = ''; }
+    finally { download.disabled = checkBtn.disabled = upload.disabled = sourceSelect.disabled = false; file.value = ''; }
   };
   sourceSelect.addEventListener('change', () => {
     const next = sourceSelect.value;
@@ -793,6 +826,22 @@ function dictionaryPanel(onChange) {
     });
   });
   download.addEventListener('click', () => update(() => api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false })));
+  checkBtn.addEventListener('click', async () => {
+    checkBtn.disabled = true;
+    error.textContent = '';
+    try {
+      const info = await api('/tags/utd/check', { withSite: false });
+      if (info.updateAvailable) {
+        toast(`发现新版本 UTD v${info.remoteVersion}（共 ${Number(info.remoteConcepts || 0).toLocaleString('zh-CN')} 个概念）`);
+      } else {
+        toast(`当前 UTD v${info.localVersion || info.remoteVersion} 已是最新版本`);
+      }
+    } catch (e) {
+      error.textContent = `检查更新失败：${e.message}`;
+    } finally {
+      checkBtn.disabled = false;
+    }
+  });
   file.addEventListener('change', () => {
     const selected = file.files[0];
     if (!selected) return;
@@ -814,9 +863,9 @@ function dictionaryPanel(onChange) {
   };
   window.addEventListener('eh:tag-dictionary-updated', onSynced);
   api('/tags/dictionary', { withSite: false }).then(display, (e) => { status.textContent = e.message; });
-  const panel = h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '标签词库'), status, error,
+  const panel = h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '标签词库'), status, metaLine, error,
     h('div', { class: 'form' }, h('label', { for: 'tagSourceSelect' }, '词库来源', sourceSelect)),
-    h('div', { class: 'row tag-actions' }, download, upload, file, sourceLink));
+    h('div', { class: 'row tag-actions' }, download, checkBtn, upload, file, sourceLink));
   return panel;
 }
 
