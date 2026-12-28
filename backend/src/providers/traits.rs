@@ -30,11 +30,16 @@ impl ProviderContext {
     }
 }
 
-/// Unified Provider interface that every comic/gallery source implements.
+/// Unified Provider interface that every built-in or dynamically loaded source implements.
 pub trait Provider: Send + Sync {
     // --- Metadata & Capabilities ---
 
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
+
+    /// Returns true for built-in core providers (EH/EX), false for dynamic runtime plugins.
+    fn is_builtin(&self) -> bool {
+        true
+    }
 
     fn metadata(&self) -> ProviderMetadata;
 
@@ -115,7 +120,7 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<GallerySummary>>;
 
     fn random<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Value>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "随机画廊").into()) })
     }
 
@@ -143,7 +148,7 @@ pub trait Provider: Send + Sync {
         _ctx: &'a ProviderContext,
         _chapter_id: &'a str,
     ) -> BoxFuture<'a, Result<u64>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "多章节页数查询").into()) })
     }
 
@@ -156,7 +161,7 @@ pub trait Provider: Send + Sync {
         _token: &'a str,
         _page: u64,
     ) -> BoxFuture<'a, Result<Value>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "评论").into()) })
     }
 
@@ -167,7 +172,7 @@ pub trait Provider: Send + Sync {
         _token: &'a str,
         _body: Option<&'a Value>,
     ) -> BoxFuture<'a, Result<Value>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "收藏").into()) })
     }
 
@@ -178,7 +183,7 @@ pub trait Provider: Send + Sync {
         _token: &'a str,
         _body: &'a Value,
     ) -> BoxFuture<'a, Result<Value>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "评分").into()) })
     }
 
@@ -188,11 +193,40 @@ pub trait Provider: Send + Sync {
         _set: &'a str,
         _body: Option<&'a Value>,
     ) -> BoxFuture<'a, Result<Value>> {
-        let id = self.id();
+        let id = self.id().to_owned();
         Box::pin(async move { Err(ProviderError::unsupported(id, "站点标签管理").into()) })
     }
 
     fn cloud_history<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, Vec<Value>> {
         Box::pin(async { Vec::new() })
+    }
+
+    // --- Plugin-Extensible Admin, Settings, Image Descramble & Background Tick ---
+
+    /// Handles provider-specific admin operations (e.g. `/api/admin/{id}/{action}`).
+    fn admin_action<'a>(
+        &'a self,
+        _ctx: &'a ProviderContext,
+        _action: &'a str,
+        _query: &'a Query,
+        _body: &'a Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let id = self.id().to_owned();
+        Box::pin(async move { Err(ProviderError::unsupported(id, "管理操作").into()) })
+    }
+
+    /// Returns a masked settings summary object injected into `GET /api/admin/settings` under `settings[id]`.
+    fn settings_summary<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async { None })
+    }
+
+    /// Computes image descramble segments for `/api/img` query parameters if applicable.
+    fn descramble_segments(&self, _ctx: &ProviderContext, _query: &Query) -> u32 {
+        0
+    }
+
+    /// Optional periodic background maintenance tick (e.g. node keep-alive / session refresh).
+    fn tick<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 }

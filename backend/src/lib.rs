@@ -5,6 +5,7 @@ mod downloads;
 mod history;
 mod images;
 pub mod models;
+pub mod plugins;
 pub mod providers;
 pub mod search;
 mod shares;
@@ -160,7 +161,6 @@ pub struct StateData {
     client: Mutex<Option<(String, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
     history: Mutex<Value>,
-    hitomi_favorites: Mutex<Value>,
     search_history: Mutex<Value>,
     user_records: Mutex<()>,
     queue: tokio::sync::Notify,
@@ -172,6 +172,7 @@ pub struct StateData {
     ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
     providers: Arc<providers::ProviderManager>,
+    plugins: Arc<plugins::PluginManager>,
     version_warning: Mutex<Option<String>>,
     recent_errors: Mutex<VecDeque<(u64, String)>>,
     recent_warnings: Mutex<VecDeque<(u64, String)>>,
@@ -240,7 +241,7 @@ impl StateData {
         Ok(client)
     }
 }
-fn settings(app: &App, theme: &str) -> Value {
+async fn settings(app: &App, theme: &str) -> Value {
     let c = app.config();
     let mask_value = |raw: &str| {
         let v: Vec<_> = raw.chars().collect();
@@ -254,23 +255,29 @@ fn settings(app: &App, theme: &str) -> Value {
         )
     };
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
-    let nh_key = string(&c["nh"]["apiKey"]);
-    let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":theme,"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"adminUsername":auth::admin_username(&c),"username":c["username"],"cookies":{
-    "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
-    "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
-    "jm":{
-        "loggedIn":!jm_avs.is_empty(),
-        "username":c["jm"]["username"],
-        "uid":c["jm"]["uid"],
-        "apiDomain":providers::jm::client::api_domain(app),
-        "imgCdn":providers::jm::client::img_cdn_setting(app),
-        "autoKeepAlive":c["jm"]["autoKeepAlive"].as_bool().unwrap_or(false),
-        "hasSavedPassword":!string(&c["jm"]["password"]).is_empty(),
-        "keepAlive":providers::jm::client::keep_alive_info(),
-        "apiLines":providers::jm::client::preset_api_lines(),
-        "imgCdns":providers::jm::client::preset_img_cdns(),
-    }})
+    let mut out = json!({
+        "proxy": c["proxy"],
+        "defaultSite": c["defaultSite"],
+        "theme": theme,
+        "language": saved_language(&c),
+        "tagSource": saved_tag_source(&c),
+        "closeAction": saved_close_action(&c),
+        "pluginChannel": plugins::PluginManager::saved_channel(&c),
+        "pluginDir": app.plugins.dir().to_string_lossy(),
+        "desktop": app.desktop,
+        "adminUsername": auth::admin_username(&c),
+        "username": c["username"],
+        "cookies": {
+            "ipb_member_id": c["cookies"]["ipb_member_id"],
+            "ipb_pass_hash": mask("ipb_pass_hash"),
+            "igneous": mask("igneous"),
+            "sk": mask("sk"),
+        },
+    });
+    for (id, summary) in app.providers.settings_summaries(app).await {
+        out[id] = summary;
+    }
+    out
 }
 
 fn valid_theme(theme: &str) -> bool {
@@ -587,7 +594,7 @@ async fn handle(
                             .providers
                             .resolve_id(string(&config["defaultSite"]))
                             .filter(|id| app.providers.is_enabled(&config, id))
-                            .unwrap_or_else(|| app.providers.enabled_ids(&config)[0]);
+                            .unwrap_or_else(|| app.providers.enabled_ids(&config)[0].clone());
                         Body::from(html.replacen(
                             "<html lang=\"zh-CN\">",
                             &format!("<html lang=\"{lang}\" data-saved-theme=\"{theme}\" data-default-site=\"{site}\" data-saved-lang=\"{lang}\">"),
@@ -642,6 +649,12 @@ async fn handle(
             .collect();
     let method = &parts.method;
     let headers = &parts.headers;
+    if *method == Method::GET && path.starts_with("/api/plugins/") {
+        let segs: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
+        if let ["plugins", id, "assets", file] = segs.as_slice() {
+            return app.plugins.serve_asset(id, file);
+        }
+    }
     let body = if method == Method::GET {
         Value::Null
     } else {
@@ -692,20 +705,22 @@ async fn handle(
     let cfg = app.config();
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
     let user = session.user.as_deref();
+    let registered_ids = app.providers.ids();
     let user_allowed = user
-        .map(|id| users::allowed_sites(&cfg, id))
-        .unwrap_or_else(|| app.providers.ids().to_vec());
+        .map(|id| users::allowed_sites(&cfg, id, &registered_ids))
+        .unwrap_or_else(|| registered_ids.clone());
     let allowed_sites = app.providers.allowed_enabled_sites(&cfg, &user_allowed);
     let default_site = {
         let configured = string(&cfg["defaultSite"]);
-        if allowed_sites.contains(&configured) {
-            configured
+        if allowed_sites.iter().any(|s| s == configured) {
+            configured.to_owned()
         } else {
-            allowed_sites[0]
+            allowed_sites[0].clone()
         }
     };
     let explicit_site = app.providers.resolve_id(q(&query, "site"));
-    let site = explicit_site.unwrap_or(default_site);
+    let site_owned = explicit_site.unwrap_or_else(|| default_site.clone());
+    let site = site_owned.as_str();
     if user.is_some()
         && matches!(
             segments.as_slice(),
@@ -719,7 +734,7 @@ async fn handle(
         return Err(error(403, "仅管理员可使用此功能"));
     }
     if user.is_some()
-        && !allowed_sites.contains(&site)
+        && !allowed_sites.iter().any(|s| s == site)
         && matches!(
             segments.as_slice(),
             ["list"]
@@ -743,20 +758,20 @@ async fn handle(
         return Err(error(400, "Invalid theme"));
     }
     let selected_theme = selected_theme.map(str::to_owned);
-    let current_theme = || {
-        selected_theme.as_deref().unwrap_or_else(|| {
+    let current_theme_val = selected_theme
+        .as_deref()
+        .unwrap_or_else(|| {
             session_theme(headers, &theme_key(desktop_only, tls, &session.id), &cfg)
         })
-    };
-    let settings = || settings(app, current_theme());
+        .to_owned();
     let data = match (method, segments.as_slice()) {
         (&Method::POST, ["session", "username"]) => {
             auth::set_current_username(app, user, &body)?
         }
-        (&Method::POST, ["preferences"]) => json!({"theme":current_theme()}),
+        (&Method::POST, ["preferences"]) => json!({"theme": current_theme_val}),
         (&Method::GET, ["preferences"]) => {
             let mut prefs = json!({
-                "theme": current_theme(),
+                "theme": current_theme_val,
                 "defaultSite": default_site,
                 "allowedSites": allowed_sites,
                 "language": saved_language(&cfg),
@@ -767,12 +782,12 @@ async fn handle(
             }
             prefs
         }
-        (&Method::GET, ["admin", "users"]) => users::list(&cfg),
+        (&Method::GET, ["admin", "users"]) => users::list(&cfg, &registered_ids),
         (&Method::POST, ["admin", "users"]) => users::create(app, &body).await?,
         (&Method::POST, ["admin", "users", id, action]) => {
             users::manage(app, id, action, &body).await?
         }
-        (&Method::GET, ["admin", "settings"]) => settings(),
+        (&Method::GET, ["admin", "settings"]) => settings(app, &current_theme_val).await,
         (&Method::POST, ["admin", "settings"]) => {
             let mut patch = json!({});
             if let Some(step) = body.get("setupStep") {
@@ -814,15 +829,57 @@ async fn handle(
                 let chosen = app
                     .providers
                     .resolve_id(string(&body["defaultSite"]))
-                    .unwrap_or("eh");
+                    .unwrap_or_else(|| "eh".to_owned());
                 patch["defaultSite"] = json!(chosen);
+            }
+            if let Some(ch) = body.get("pluginChannel") {
+                let ch = string(ch);
+                if !plugins::PluginManager::valid_channel(ch) {
+                    return Err(error(400, "插件频道设置无效"));
+                }
+                patch["pluginChannel"] = json!(ch);
             }
             if patch != json!({}) {
                 app.patch(patch)?;
                 app.providers.notify_config_update(app, &app.config()).await;
             }
-            settings()
+            settings(app, &current_theme_val).await
         }
+        (&Method::GET, ["admin", "plugins"]) => {
+            let ch = q(&query, "channel");
+            let fetch_remote = q(&query, "fetch") != "0" && q(&query, "remote") != "0";
+            app.plugins
+                .status(app, (!ch.is_empty()).then_some(ch), fetch_remote)
+                .await
+        }
+        (&Method::POST, ["admin", "plugins", "channel"]) => {
+            let ch = string(&body["channel"]);
+            if !plugins::PluginManager::valid_channel(ch) {
+                return Err(error(400, "无效的插件频道"));
+            }
+            app.patch(json!({ "pluginChannel": ch }))?;
+            json!({
+                "ok": true,
+                "channel": ch,
+                "branch": plugins::PluginManager::channel_branch(ch),
+                "sourceUrl": plugins::PluginManager::channel_base_url(ch),
+            })
+        }
+        (&Method::POST, ["admin", "plugins", "install"]) => {
+            let id = string(&body["id"]).trim();
+            let ch_raw = string(&body["channel"]);
+            let ch = if ch_raw.is_empty() {
+                plugins::PluginManager::saved_channel(&cfg)
+            } else {
+                ch_raw
+            };
+            app.plugins.install(app, id, ch).await?
+        }
+        (&Method::POST, ["admin", "plugins", "uninstall"]) => {
+            let id = string(&body["id"]).trim();
+            app.plugins.uninstall(app, id).await?
+        }
+        (&Method::POST, ["admin", "plugins", "rescan"]) => app.plugins.rescan(app),
         (&Method::GET, ["providers"]) => {
             let include_disabled = user.is_none() && q(&query, "all") == "1";
             app.providers.describe(&cfg, &allowed_sites, include_disabled)
@@ -857,12 +914,12 @@ async fn handle(
             let requested: Vec<String> = {
                 let raw_list = q(&query, "providers");
                 if raw_list.is_empty() {
-                    allowed_sites.iter().map(|&s| s.to_owned()).collect()
+                    allowed_sites.clone()
                 } else {
                     raw_list
                         .split(',')
                         .map(str::trim)
-                        .filter(|s| allowed_sites.contains(s))
+                        .filter(|s| allowed_sites.iter().any(|a| a == s))
                         .map(ToOwned::to_owned)
                         .collect()
                 }
@@ -964,10 +1021,29 @@ async fn handle(
         }
         (&Method::POST, ["history"]) => history::store(app, user, &body)?,
         (&Method::POST, ["history", "remove"]) => history::remove(app, user, &body)?,
-        (&Method::GET, ["search-history"]) => history::search_entries(app, user, site)?,
-        (&Method::POST, ["search-history"]) => history::store_search(app, user, site, &body)?,
+        (&Method::GET, ["search-history"]) => {
+            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
+                q(&query, "site")
+            } else {
+                site
+            };
+            history::search_entries(app, user, bucket_site)?
+        }
+        (&Method::POST, ["search-history"]) => {
+            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
+                q(&query, "site")
+            } else {
+                site
+            };
+            history::store_search(app, user, bucket_site, &body)?
+        }
         (&Method::POST, ["search-history", "remove"]) => {
-            history::remove_search(app, user, site, &body)?
+            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
+                q(&query, "site")
+            } else {
+                site
+            };
+            history::remove_search(app, user, bucket_site, &body)?
         }
         (&Method::POST, ["search-history", "clear"]) => history::clear_search(app, user)?,
         (&Method::GET, ["admin", "history-settings"]) => history::settings(app),
@@ -1037,7 +1113,7 @@ async fn handle(
                 return Err(error(400, "Username and password required"));
             }
             let member = providers::eh::client::login(app, username, password).await?;
-            json!({"ok":true,"memberId":member,"ex":providers::eh::client::refresh(app).await,"settings":settings()})
+            json!({"ok":true,"memberId":member,"ex":providers::eh::client::refresh(app).await,"settings":settings(app, &current_theme_val).await})
         }
         (&Method::POST, ["admin", "cookies"]) => {
             providers::eh::client::set_cookies(app, &body)?;
@@ -1046,44 +1122,32 @@ async fn handle(
             } else {
                 Value::Null
             };
-            json!({"ok":true,"ex":ex,"settings":settings()})
+            json!({"ok":true,"ex":ex,"settings":settings(app, &current_theme_val).await})
         }
         (&Method::POST, ["admin", "refresh-ex"]) => {
-            json!({"ok":true,"ex":providers::eh::client::refresh(app).await,"settings":settings()})
+            json!({"ok":true,"ex":providers::eh::client::refresh(app).await,"settings":settings(app, &current_theme_val).await})
         }
         (&Method::POST, ["admin", "logout"]) => {
             app.patch(json!({"cookies":cookies(),"username":""}))?;
-            json!({"ok":true,"settings":settings()})
+            json!({"ok":true,"settings":settings(app, &current_theme_val).await})
         }
-        (&Method::GET, ["admin", "nh", "status"]) => providers::nh::client::status(app).await,
-        (&Method::POST, ["admin", "nh", "login"]) => {
-            providers::nh::client::login(app, string(&body["apiKey"])).await?;
-            json!({"ok":true,"settings":settings()})
+        (&Method::GET, ["admin", plugin_id, action])
+            if app.providers.get(plugin_id).is_some_and(|p| !p.is_builtin()) =>
+        {
+            app.providers
+                .admin_action(app, plugin_id, action, &query, &body)
+                .await?
         }
-        (&Method::POST, ["admin", "nh", "logout"]) => {
-            providers::nh::client::logout(app)?;
-            json!({"ok":true,"settings":settings()})
-        }
-        (&Method::GET, ["admin", "jm", "status"]) => providers::jm::client::status(app).await,
-        (&Method::GET, ["admin", "jm", "lines"]) => {
-            providers::jm::client::lines(app, q(&query, "refresh") == "1").await
-        }
-        (&Method::POST, ["admin", "jm", "login"]) => {
-            providers::jm::client::login(app, string(&body["username"]), string(&body["password"]))
+        (&Method::POST, ["admin", plugin_id, action])
+            if app.providers.get(plugin_id).is_some_and(|p| !p.is_builtin()) =>
+        {
+            let mut result = app
+                .providers
+                .admin_action(app, plugin_id, action, &query, &body)
                 .await?;
-            json!({"ok":true,"settings":settings()})
-        }
-        (&Method::POST, ["admin", "jm", "logout"]) => {
-            providers::jm::client::logout(app)?;
-            json!({"ok":true,"settings":settings()})
-        }
-        (&Method::POST, ["admin", "jm", "settings"]) => {
-            providers::jm::client::save_settings(app, &body)?;
-            json!({"ok":true,"settings":settings()})
-        }
-        (&Method::POST, ["admin", "jm", "tcping"]) => {
-            let mut result = providers::jm::client::run_tcping_now(app).await;
-            result["settings"] = settings();
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("settings".into(), settings(app, &current_theme_val).await);
+            }
             result
         }
         (&Method::GET, ["list"]) => {
@@ -1324,7 +1388,7 @@ impl DesktopControl {
                 .app
                 .providers
                 .resolve_id(string(&cfg["defaultSite"]))
-                .unwrap_or("eh"),
+                .unwrap_or_else(|| "eh".to_owned()),
             "status": {
                 "state": state,
                 "localPort": self.app.local_port,
@@ -1353,7 +1417,37 @@ pub async fn serve<F: std::future::Future<Output = ()> + Send + 'static>(
     ready: impl FnOnce(SocketAddr),
     shutdown: F,
 ) -> Result<()> {
-    serve_inner(data_dir, host, port, desktop, |addr, _| ready(addr), shutdown).await
+    serve_inner(
+        data_dir,
+        plugins::default_plugin_dir(),
+        host,
+        port,
+        desktop,
+        |addr, _| ready(addr),
+        shutdown,
+    )
+    .await
+}
+
+pub async fn serve_with_plugin_dir<F: std::future::Future<Output = ()> + Send + 'static>(
+    data_dir: PathBuf,
+    plugin_dir: PathBuf,
+    host: &str,
+    port: u16,
+    desktop: bool,
+    ready: impl FnOnce(SocketAddr),
+    shutdown: F,
+) -> Result<()> {
+    serve_inner(
+        data_dir,
+        plugin_dir,
+        host,
+        port,
+        desktop,
+        |addr, _| ready(addr),
+        shutdown,
+    )
+    .await
 }
 
 pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>(
@@ -1363,11 +1457,20 @@ pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>
     ready: impl FnOnce(SocketAddr, DesktopControl),
     shutdown: F,
 ) -> Result<()> {
-    serve_inner(data_dir, host, port, true, ready, shutdown).await
+    serve_inner(
+        data_dir,
+        plugins::default_plugin_dir(),
+        host,
+        port,
+        true,
+        ready,
+        shutdown,
+    )
+    .await
 }
 
 fn config_with_defaults(saved: Value) -> Value {
-    let mut cfg = json!({"secret":"","passwordHash":"","adminUsername":auth::DEFAULT_ADMIN_USERNAME,"proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
+    let mut cfg = json!({"secret":"","passwordHash":"","adminUsername":auth::DEFAULT_ADMIN_USERNAME,"proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit","pluginChannel":"stable",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
@@ -1391,6 +1494,7 @@ fn config_with_defaults(saved: Value) -> Value {
 
 async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     data_dir: PathBuf,
+    plugin_dir: PathBuf,
     host: &str,
     port: u16,
     desktop: bool,
@@ -1413,10 +1517,10 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     let history = history::load(&data_dir)?;
-    let hitomi_favorites = providers::hitomi::client::load_favorites(&data_dir)?;
     let search_history = history::load_search(&data_dir)?;
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let providers = Arc::new(providers::build_default_registry());
+    let plugins = Arc::new(plugins::PluginManager::new(plugin_dir));
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(Arc::new(cfg)),
@@ -1425,7 +1529,6 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         client: Mutex::default(),
         jobs: Mutex::new(jobs),
         history: Mutex::new(history),
-        hitomi_favorites: Mutex::new(hitomi_favorites),
         search_history: Mutex::new(search_history),
         user_records: Mutex::default(),
         queue: tokio::sync::Notify::new(),
@@ -1437,6 +1540,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
         providers,
+        plugins,
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
         recent_warnings: Mutex::default(),
@@ -1444,6 +1548,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         local_port: address.port(),
         desktop,
     });
+    // Scan %LOCALAPPDATA%\Eh-web\plugin and register all installed runtime plugins!
+    app.plugins.load_installed(&app);
     app.providers.init_all(&app).await;
     let latest_path = app.dir.join("latest.json");
     let app_version = env!("CARGO_PKG_VERSION");
@@ -1574,7 +1680,6 @@ mod tests {
             client: Mutex::default(),
             jobs: Mutex::new(Vec::new()),
             history: Mutex::new(json!({})),
-            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),
@@ -1586,6 +1691,7 @@ mod tests {
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
             providers: Arc::new(providers::build_default_registry()),
+            plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

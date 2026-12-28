@@ -862,14 +862,7 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
         ));
     }
     let width = width(q(query, "width").parse().ok()).unwrap_or(0);
-    let jm_aid: u64 = q(query, "jm_aid").parse().unwrap_or(0);
-    let jm_img = q(query, "jm_img");
-    let jm_sid: u64 = q(query, "jm_sid").parse().unwrap_or(0);
-    let descramble = if jm_aid > 0 && !jm_img.is_empty() {
-        crate::providers::jm::client::scramble_num(jm_aid, jm_img, jm_sid)
-    } else {
-        0
-    };
+    let descramble = app.providers.descramble_segments(app, query);
     if descramble > 1 || width > 0 {
         let bytes = images::jpeg_with_descramble(app, reply, width, descramble).await?;
         if use_cache {

@@ -8,14 +8,30 @@ struct Server {
     desktop: bool,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), eh_web::Error>>,
+    _plugin_dir: tempfile::TempDir,
 }
 
 impl Server {
     async fn start(data: &Path, desktop: bool) -> Self {
+        let plugin_dir = tempfile::tempdir().unwrap();
+        let repo_jm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("plugin")
+            .join("jm");
+        let dst = plugin_dir.path().join("jm");
+        std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
+        std::fs::copy(repo_jm.join("manifest.json"), dst.join("manifest.json")).unwrap();
+        std::fs::copy(
+            repo_jm.join("bin").join("windows-x64").join("jm.dll"),
+            dst.join("bin").join("windows-x64").join("jm.dll"),
+        )
+        .unwrap();
         let (ready, address) = tokio::sync::oneshot::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(eh_web::serve(
+        let task = tokio::spawn(eh_web::serve_with_plugin_dir(
             data.to_owned(),
+            plugin_dir.path().to_owned(),
             "127.0.0.1",
             0,
             desktop,
@@ -34,6 +50,7 @@ impl Server {
             desktop,
             stop,
             task,
+            _plugin_dir: plugin_dir,
         }
     }
 

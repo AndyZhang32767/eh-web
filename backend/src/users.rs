@@ -3,10 +3,10 @@ use super::*;
 pub(super) const ALL_SITES: [&str; 5] = ["eh", "ex", "nh", "jm", "ht"];
 
 fn normalize_sites_with(
-    valid_sites: &[&'static str],
+    valid_sites: &[String],
     value: Option<&Value>,
     allow_missing: bool,
-) -> Result<Vec<&'static str>> {
+) -> Result<Vec<String>> {
     let Some(raw) = value else {
         return if allow_missing {
             Ok(valid_sites.to_vec())
@@ -22,13 +22,21 @@ fn normalize_sites_with(
         let Some(site) = item.as_str() else {
             return Err(error(400, "可见分组包含无效站点"));
         };
-        if !valid_sites.contains(&site) {
+        if !valid_sites.iter().any(|s| s == site) && !ALL_SITES.contains(&site) {
             return Err(error(400, "可见分组包含无效站点"));
         }
     }
-    for &site in valid_sites {
-        if arr.iter().any(|v| v.as_str() == Some(site)) {
-            selected.push(site);
+    for site in valid_sites {
+        if arr.iter().any(|v| v.as_str() == Some(site.as_str())) {
+            selected.push(site.clone());
+        }
+    }
+    for item in arr {
+        if let Some(site) = item.as_str()
+            && ALL_SITES.contains(&site)
+            && !selected.iter().any(|s| s == site)
+        {
+            selected.push(site.to_owned());
         }
     }
     if selected.is_empty() {
@@ -37,9 +45,9 @@ fn normalize_sites_with(
     Ok(selected)
 }
 
-pub(super) fn allowed_sites(cfg: &Value, id: &str) -> Vec<&'static str> {
+pub(super) fn allowed_sites(cfg: &Value, id: &str, valid_sites: &[String]) -> Vec<String> {
     let raw = cfg["users"][id].get("sites");
-    normalize_sites_with(&ALL_SITES, raw, true).unwrap_or_else(|_| ALL_SITES.to_vec())
+    normalize_sites_with(valid_sites, raw, true).unwrap_or_else(|_| valid_sites.to_vec())
 }
 
 fn directory(app: &App, id: &str) -> Result<PathBuf> {
@@ -47,13 +55,13 @@ fn directory(app: &App, id: &str) -> Result<PathBuf> {
     Ok(app.dir.join("users").join(parsed.to_string()))
 }
 
-pub(super) fn list(cfg: &Value) -> Value {
+pub(super) fn list(cfg: &Value, valid_sites: &[String]) -> Value {
     let mut users: Vec<_> = cfg["users"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(id, user)| {
-            let sites = allowed_sites(cfg, id);
+            let sites = allowed_sites(cfg, id, valid_sites);
             json!({"id":id,"remark":user["remark"],"sites":sites})
         })
         .collect();
@@ -69,7 +77,7 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
     if auth::username_taken(&app.config(), remark, None) {
         return Err(error(409, "此用户名已被使用"));
     }
-    let sites = normalize_sites_with(app.providers.ids(), body.get("sites"), true)?;
+    let sites = normalize_sites_with(&app.providers.ids(), body.get("sites"), true)?;
     let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let dir = directory(app, &id)?;
@@ -114,7 +122,7 @@ pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> R
             return Ok(json!({"ok":true,"username":name,"remark":name}));
         }
         "sites" => {
-            let sites = normalize_sites_with(app.providers.ids(), body.get("sites"), false)?;
+            let sites = normalize_sites_with(&app.providers.ids(), body.get("sites"), false)?;
             app.update(|cfg| {
                 exists(cfg, id)?;
                 cfg["users"][id]["sites"] = json!(sites);

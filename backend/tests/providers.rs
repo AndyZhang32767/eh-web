@@ -1,14 +1,20 @@
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-async fn spawn_server(dir: &std::path::Path) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+async fn spawn_server(
+    dir: &Path,
+    plugin_dir: &Path,
+) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let (tx_addr, rx_addr) = oneshot::channel();
     let (tx_stop, rx_stop) = oneshot::channel();
     let data = dir.to_path_buf();
+    let pdir = plugin_dir.to_path_buf();
     let handle = tokio::spawn(async move {
-        let _ = eh_web::serve(
+        let _ = eh_web::serve_with_plugin_dir(
             data,
+            pdir,
             "127.0.0.1",
             0,
             false,
@@ -28,16 +34,30 @@ async fn spawn_server(dir: &std::path::Path) -> (String, oneshot::Sender<()>, to
     (format!("http://{addr}"), tx_stop, handle)
 }
 
-#[tokio::test]
-async fn provider_discovery_toggle_weights_and_link_parser_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (base, stop, handle) = spawn_server(dir.path()).await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap();
+fn copy_plugin_from_repo(id: &str, dst_root: &Path) {
+    let repo_plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("plugin")
+        .join(id);
+    let dst = dst_root.join(id);
+    std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
+    std::fs::create_dir_all(dst.join("assets")).unwrap();
+    std::fs::copy(repo_plugin.join("manifest.json"), dst.join("manifest.json")).unwrap();
+    std::fs::copy(
+        repo_plugin.join("bin").join("windows-x64").join(format!("{id}.dll")),
+        dst.join("bin").join("windows-x64").join(format!("{id}.dll")),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(repo_plugin.join("assets")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            std::fs::copy(&path, dst.join("assets").join(path.file_name().unwrap())).unwrap();
+        }
+    }
+}
 
-    // Initialize admin passcode
+async fn setup_admin(client: &reqwest::Client, base: &str) -> String {
     let setup = client
         .post(format!("{base}/api/session/setup"))
         .json(&json!({"password": "123456"}))
@@ -45,16 +65,86 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
         .await
         .unwrap();
     assert_eq!(setup.status(), 200);
-    let cookie = setup
+    setup
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .filter_map(|s| s.split(';').next())
         .collect::<Vec<_>>()
-        .join("; ");
+        .join("; ")
+}
 
-    // 1. GET /api/providers?all=1 returns all 5 registered providers with metadata & capabilities
+#[tokio::test]
+async fn base_server_without_plugins_loads_only_builtin_eh_and_ex() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let (base, stop, handle) = spawn_server(dir.path(), plugin_dir.path()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let cookie = setup_admin(&client, &base).await;
+
+    let res: Value = client
+        .get(format!("{base}/api/providers?all=1"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = res["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["eh", "ex"]);
+
+    // Plugin channel switching persists between stable (main) and beta (dev-v2)
+    let ch: Value = client
+        .post(format!("{base}/api/admin/plugins/channel"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"channel": "beta"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch["ok"], true);
+    assert_eq!(ch["channel"], "beta");
+    assert_eq!(ch["branch"], "dev-v2");
+
+    let status: Value = client
+        .get(format!("{base}/api/admin/plugins?fetch=0"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["channel"], "beta");
+    assert_eq!(status["branch"], "dev-v2");
+    assert_eq!(status["installed"].as_array().unwrap().len(), 0);
+
+    let _ = stop.send(());
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = tempfile::tempdir().unwrap();
+    for id in ["nh", "jm", "ht"] {
+        copy_plugin_from_repo(id, plugin_dir.path());
+    }
+
+    let (base, stop, handle) = spawn_server(dir.path(), plugin_dir.path()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let cookie = setup_admin(&client, &base).await;
+
+    // 1. GET /api/providers?all=1 returns built-in EH/EX + dynamically loaded HT/JM/NH
     let res: Value = client
         .get(format!("{base}/api/providers?all=1"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -67,12 +157,21 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
     let providers = res["providers"].as_array().unwrap();
     assert_eq!(providers.len(), 5);
     let ids: Vec<&str> = providers.iter().filter_map(|p| p["id"].as_str()).collect();
-    assert_eq!(ids, vec!["eh", "ex", "nh", "jm", "ht"]);
+    assert_eq!(ids, vec!["eh", "ex", "ht", "jm", "nh"]);
     assert_eq!(providers[0]["metadata"]["theme"]["defaultTheme"], "eh-classic");
     assert_eq!(providers[1]["metadata"]["theme"]["defaultTheme"], "ex-classic");
-    assert_eq!(providers[4]["capabilities"]["favorites"]["localOnly"], true);
+    assert_eq!(providers[2]["capabilities"]["favorites"]["localOnly"], true);
 
-    // 2. Toggle provider disable/enable and verify persistence + non-empty guard
+    // 2. Plugin static assets are served cleanly via /api/plugins/:id/assets/:file
+    let asset = client
+        .get(format!("{base}/api/plugins/nh/assets/nh.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), 200);
+    assert_eq!(asset.headers()["content-type"], "image/svg+xml");
+
+    // 3. Toggle provider disable/enable and verify persistence
     let off = client
         .post(format!("{base}/api/providers/ht/toggle"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -97,9 +196,8 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
-    assert_eq!(active_ids, vec!["eh", "ex", "nh", "jm"]);
+    assert_eq!(active_ids, vec!["eh", "ex", "jm", "nh"]);
 
-    // Re-enable Hitomi
     let on = client
         .post(format!("{base}/api/providers/ht/toggle"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -109,7 +207,7 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
         .unwrap();
     assert_eq!(on.status(), 200);
 
-    // 3. Configure unified search weights
+    // 4. Configure unified search weights
     let w_res: Value = client
         .post(format!("{base}/api/providers/weights"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -124,7 +222,7 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
     assert_eq!(w_res["weights"]["eh"], 1.8);
     assert_eq!(w_res["weights"]["ht"], 1.5);
 
-    // 4. Parse links across providers via unified LinkParser API
+    // 5. Parse links across dynamically loaded plugins via unified LinkParser API
     let link_res: Value = client
         .post(format!("{base}/api/providers/parse-link"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -137,6 +235,69 @@ async fn provider_discovery_toggle_weights_and_link_parser_api() {
         .unwrap();
     assert_eq!(link_res["matched"], true);
     assert_eq!(link_res["pasteKey"], "ht-4017044");
+
+    // 6. Hot-uninstall a plugin (unloads DLL and removes directory) and verify removal
+    let uninst: Value = client
+        .post(format!("{base}/api/admin/plugins/uninstall"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"id": "ht"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uninst["ok"], true);
+    assert!(!plugin_dir.path().join("ht").exists());
+
+    let after_uninst: Value = client
+        .get(format!("{base}/api/providers?all=1"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let after_ids: Vec<&str> = after_uninst["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(after_ids, vec!["eh", "ex", "jm", "nh"]);
+
+    // 7. Re-place plugin files and hot-rescan to load it back without restarting server
+    copy_plugin_from_repo("ht", plugin_dir.path());
+    let rescan: Value = client
+        .post(format!("{base}/api/admin/plugins/rescan"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rescan["ok"], true);
+
+    let after_rescan: Value = client
+        .get(format!("{base}/api/providers?all=1"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut rescan_ids: Vec<&str> = after_rescan["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    rescan_ids.sort_unstable();
+    assert_eq!(rescan_ids, vec!["eh", "ex", "ht", "jm", "nh"]);
 
     let _ = stop.send(());
     let _ = handle.await;

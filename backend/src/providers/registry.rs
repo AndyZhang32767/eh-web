@@ -1,12 +1,7 @@
-//! Centralized Provider Manager (`ProviderManager`).
+//! Centralized thread-safe Provider Manager (`ProviderManager`).
 //!
-//! Responsibilities:
-//! - Static provider registration, lookup, discovery, and enable/disable state
-//! - Lifecycle hooks (`init_all`, `on_config_update`, `shutdown_all`, background tasks)
-//! - Permission filtering & default site resolution
-//! - Capability & metadata descriptors for frontend consumption (`GET /api/providers`)
-//! - Concurrent health checks (`GET /api/providers/health`)
-//! - Unified request dispatch, link parsing, image host matching, and error standardization
+//! Supports both statically registered built-in providers (EH / EX) and dynamically
+//! loaded runtime plugin providers (NH / JM / Hitomi / third-party DLL plugins).
 
 use crate::models::{
     Gallery, GallerySummary, HealthStatus, ImageFetchSpec, Page, ParsedLink, ProviderCapabilities,
@@ -17,12 +12,16 @@ use crate::{App, Query, Result, error};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use url::Url;
 
+struct RegistryInner {
+    order: Vec<String>,
+    providers: HashMap<String, Arc<dyn Provider>>,
+}
+
 pub struct ProviderManager {
-    order: Vec<&'static str>,
-    providers: HashMap<&'static str, Arc<dyn Provider>>,
+    inner: RwLock<RegistryInner>,
 }
 
 impl Default for ProviderManager {
@@ -34,66 +33,76 @@ impl Default for ProviderManager {
 impl ProviderManager {
     pub fn new() -> Self {
         Self {
-            order: Vec::new(),
-            providers: HashMap::new(),
+            inner: RwLock::new(RegistryInner {
+                order: Vec::new(),
+                providers: HashMap::new(),
+            }),
         }
     }
 
-    pub fn register<P: Provider + 'static>(&mut self, provider: P) {
-        let id = provider.id();
-        if !self.providers.contains_key(id) {
-            self.order.push(id);
-        }
-        self.providers.insert(id, Arc::new(provider));
+    pub fn register<P: Provider + 'static>(&self, provider: P) {
+        self.register_arc(Arc::new(provider));
     }
 
-    pub fn ids(&self) -> &[&'static str] {
-        &self.order
+    pub fn register_arc(&self, provider: Arc<dyn Provider>) {
+        let id = provider.id().to_owned();
+        let mut guard = self.inner.write().unwrap();
+        if !guard.providers.contains_key(&id) {
+            guard.order.push(id.clone());
+        }
+        guard.providers.insert(id, provider);
+    }
+
+    /// Unregisters a dynamically loaded plugin provider (built-in providers are protected).
+    pub fn unregister(&self, id: &str) -> Option<Arc<dyn Provider>> {
+        let mut guard = self.inner.write().unwrap();
+        if guard.providers.get(id).is_some_and(|p| p.is_builtin()) {
+            return None;
+        }
+        guard.order.retain(|k| k != id);
+        guard.providers.remove(id)
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.inner.read().unwrap().order.clone()
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.providers.contains_key(id)
+        self.inner.read().unwrap().providers.contains_key(id)
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Provider>> {
-        self.providers.get(id).cloned()
+        self.inner.read().unwrap().providers.get(id).cloned()
     }
 
     pub fn all(&self) -> Vec<Arc<dyn Provider>> {
-        self.order
+        let guard = self.inner.read().unwrap();
+        guard
+            .order
             .iter()
-            .filter_map(|id| self.providers.get(id).cloned())
+            .filter_map(|id| guard.providers.get(id).cloned())
             .collect()
     }
 
     // --- Enable / Disable & Weights ---
 
     pub fn is_enabled(&self, cfg: &Value, id: &str) -> bool {
-        if !self.contains(id) {
+        let Some(p) = self.get(id) else {
             return false;
-        }
+        };
         cfg["providers"]["enabled"][id]
             .as_bool()
-            .unwrap_or_else(|| {
-                self.providers
-                    .get(id)
-                    .map(|p| p.default_config().enabled)
-                    .unwrap_or(true)
-            })
+            .unwrap_or_else(|| p.default_config().enabled)
     }
 
-    pub fn enabled_ids(&self, cfg: &Value) -> Vec<&'static str> {
-        let list: Vec<&'static str> = self
-            .order
+    pub fn enabled_ids(&self, cfg: &Value) -> Vec<String> {
+        let all_ids = self.ids();
+        let list: Vec<String> = all_ids
             .iter()
-            .copied()
             .filter(|id| self.is_enabled(cfg, id))
+            .cloned()
             .collect();
-        if list.is_empty() {
-            self.order.clone()
-        } else {
-            list
-        }
+        if list.is_empty() { all_ids } else { list }
     }
 
     pub fn search_weight(&self, cfg: &Value, id: &str) -> f64 {
@@ -101,8 +110,7 @@ impl ProviderManager {
             .as_f64()
             .filter(|w| w.is_finite() && *w >= 0.0 && *w <= 10.0)
             .unwrap_or_else(|| {
-                self.providers
-                    .get(id)
+                self.get(id)
                     .map(|p| p.default_config().search_weight)
                     .unwrap_or(1.0)
             })
@@ -110,17 +118,14 @@ impl ProviderManager {
 
     pub fn set_enabled(&self, app: &App, id: &str, enabled: bool) -> Result<Value> {
         let canonical = self
-            .order
-            .iter()
-            .copied()
-            .find(|&p| p == id)
+            .resolve_id(id)
             .ok_or_else(|| error(404, "未找到该站点 Provider"))?;
+        let all_ids = self.ids();
         app.update(|cfg| {
             if !enabled {
-                let remaining = self
-                    .order
+                let remaining = all_ids
                     .iter()
-                    .filter(|&&p| p != canonical && self.is_enabled(cfg, p))
+                    .filter(|p| p.as_str() != canonical.as_str() && self.is_enabled(cfg, p))
                     .count();
                 if remaining == 0 {
                     return Err(error(400, "至少需要保留一个启用的站点"));
@@ -132,7 +137,7 @@ impl ProviderManager {
             if !cfg["providers"]["enabled"].is_object() {
                 cfg["providers"]["enabled"] = json!({});
             }
-            cfg["providers"]["enabled"][canonical] = json!(enabled);
+            cfg["providers"]["enabled"][&canonical] = json!(enabled);
             Ok(())
         })?;
         Ok(json!({ "ok": true, "id": canonical, "enabled": enabled }))
@@ -144,7 +149,7 @@ impl ProviderManager {
             .ok_or_else(|| error(400, "权重配置格式无效"))?;
         let mut validated = Vec::new();
         for (id, val) in map {
-            let Some(&canonical) = self.order.iter().find(|&&p| p == id.as_str()) else {
+            let Some(canonical) = self.resolve_id(id) else {
                 return Err(error(400, format!("未知的站点 Provider: {id}")));
             };
             let w = val
@@ -161,31 +166,33 @@ impl ProviderManager {
                 cfg["providers"]["weights"] = json!({});
             }
             for (id, w) in &validated {
-                cfg["providers"]["weights"][*id] = json!(w);
+                cfg["providers"]["weights"][id] = json!(w);
             }
             Ok(())
         })?;
         let cfg = app.config();
-        let out: HashMap<&str, f64> = self
-            .order
-            .iter()
-            .map(|&id| (id, self.search_weight(&cfg, id)))
+        let out: HashMap<String, f64> = self
+            .ids()
+            .into_iter()
+            .map(|id| {
+                let w = self.search_weight(&cfg, &id);
+                (id, w)
+            })
             .collect();
         Ok(json!({ "ok": true, "weights": out }))
     }
 
-    /// Resolves a site string to a registered `&'static str` ID if known.
-    pub fn resolve_id(&self, raw: &str) -> Option<&'static str> {
-        self.order.iter().copied().find(|&id| id == raw)
+    pub fn resolve_id(&self, raw: &str) -> Option<String> {
+        let guard = self.inner.read().unwrap();
+        guard.order.iter().find(|id| id.as_str() == raw).cloned()
     }
 
-    /// Resolves allowed sites intersected with enabled providers.
-    pub fn allowed_enabled_sites(&self, cfg: &Value, user_allowed: &[&'static str]) -> Vec<&'static str> {
+    pub fn allowed_enabled_sites(&self, cfg: &Value, user_allowed: &[String]) -> Vec<String> {
         let enabled = self.enabled_ids(cfg);
-        let filtered: Vec<&'static str> = user_allowed
+        let filtered: Vec<String> = user_allowed
             .iter()
-            .copied()
             .filter(|id| enabled.contains(id))
+            .cloned()
             .collect();
         if filtered.is_empty() {
             enabled
@@ -197,7 +204,7 @@ impl ProviderManager {
     pub fn require_enabled(&self, cfg: &Value, id: &str) -> Result<Arc<dyn Provider>> {
         let provider = self
             .get(id)
-            .ok_or_else(|| error(404, format!("未知的站点 Provider: {id}")))?;
+            .ok_or_else(|| error(404, format!("未安装或未知的站点 Provider: {id}")))?;
         if !self.is_enabled(cfg, id) {
             return Err(ProviderError::new(
                 id,
@@ -213,22 +220,29 @@ impl ProviderManager {
     // --- Metadata & Capabilities ---
 
     pub fn metadata(&self, id: &str) -> Option<ProviderMetadata> {
-        self.providers.get(id).map(|p| p.metadata())
+        self.get(id).map(|p| p.metadata())
     }
 
     pub fn capabilities(&self, id: &str) -> Option<ProviderCapabilities> {
-        self.providers.get(id).map(|p| p.capabilities())
+        self.get(id).map(|p| p.capabilities())
     }
 
     pub fn search_bucket(&self, id: &str) -> String {
-        self.providers
-            .get(id)
+        self.get(id)
             .map(|p| p.metadata().search_bucket)
-            .unwrap_or_else(|| "eh".to_owned())
+            .unwrap_or_else(|| match id {
+                "nh" => "nh".into(),
+                "jm" => "jm".into(),
+                "ht" => "ht".into(),
+                _ => "eh".into(),
+            })
     }
 
     pub fn search_buckets(&self) -> Vec<String> {
-        let mut buckets = Vec::new();
+        let mut buckets: Vec<String> = ["eh", "nh", "jm", "ht"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
         for p in self.all() {
             let b = p.metadata().search_bucket;
             if !buckets.contains(&b) {
@@ -239,34 +253,34 @@ impl ProviderManager {
     }
 
     pub fn token_bound_to_gid(&self, id: &str) -> bool {
-        self.providers
-            .get(id)
+        self.get(id)
             .map(|p| p.token_bound_to_gid())
-            .unwrap_or(false)
+            .unwrap_or_else(|| matches!(id, "jm" | "ht"))
     }
 
     pub fn valid_gallery(&self, id: &str, gid: &str, token: &str) -> bool {
-        self.providers
-            .get(id)
+        self.get(id)
             .is_some_and(|p| p.valid_gallery(gid, token))
     }
 
     /// Returns the provider manifest consumed by the frontend (`GET /api/providers`).
-    pub fn describe(&self, cfg: &Value, allowed: &[&'static str], include_disabled: bool) -> Value {
+    pub fn describe(&self, cfg: &Value, allowed: &[String], include_disabled: bool) -> Value {
         let mut items = Vec::new();
         for p in self.all() {
-            let id = p.id();
-            let enabled = self.is_enabled(cfg, id);
-            if !include_disabled && (!enabled || !allowed.contains(&id)) {
+            let id = p.id().to_owned();
+            let enabled = self.is_enabled(cfg, &id);
+            let is_allowed = allowed.iter().any(|s| s == &id);
+            if !include_disabled && (!enabled || !is_allowed) {
                 continue;
             }
             let meta = p.metadata();
             let caps = p.capabilities();
             items.push(json!({
                 "id": id,
+                "builtin": p.is_builtin(),
                 "enabled": enabled,
-                "allowed": allowed.contains(&id),
-                "searchWeight": self.search_weight(cfg, id),
+                "allowed": is_allowed,
+                "searchWeight": self.search_weight(cfg, &id),
                 "metadata": meta,
                 "capabilities": caps,
             }));
@@ -300,6 +314,20 @@ impl ProviderManager {
         for p in self.all() {
             handles.extend(p.spawn_background_tasks(&ctx));
         }
+        // Generic periodic tick worker for dynamically loaded plugins (e.g. JM keep-alive).
+        let app_tick = app.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let ctx = ProviderContext::new(app_tick.clone());
+                let cfg = app_tick.config();
+                for p in app_tick.providers.all() {
+                    if !p.is_builtin() && app_tick.providers.is_enabled(&cfg, p.id()) {
+                        p.tick(&ctx).await;
+                    }
+                }
+            }
+        }));
         handles
     }
 
@@ -321,12 +349,12 @@ impl ProviderManager {
                 ok: false,
                 authenticated: None,
                 latency_ms: None,
-                message: "未知的站点 Provider".into(),
+                message: "未安装或未知的站点 Provider".into(),
                 error: Some(ProviderError::new(
                     id,
                     ProviderErrorKind::NotFound,
                     404,
-                    "未知的站点 Provider",
+                    "未安装或未知的站点 Provider",
                 )),
                 details: Default::default(),
             };
@@ -348,7 +376,8 @@ impl ProviderManager {
     }
 
     pub async fn health_all(&self, app: &App) -> Vec<ProviderHealth> {
-        let futs = self.order.iter().map(|&id| self.health(app, id));
+        let ids = self.ids();
+        let futs = ids.iter().map(|id| self.health(app, id));
         join_all(futs).await
     }
 
@@ -367,7 +396,7 @@ impl ProviderManager {
         None
     }
 
-    // --- Image Host Matching & Request Headers ---
+    // --- Image Host Matching, Request Headers & Descramble ---
 
     pub fn is_allowed_image_host(&self, app: &App, host: &str) -> bool {
         let ctx = ProviderContext::new(app.clone());
@@ -385,6 +414,45 @@ impl ProviderManager {
             }
         }
         ImageFetchSpec::default()
+    }
+
+    pub fn descramble_segments(&self, app: &App, query: &Query) -> u32 {
+        let ctx = ProviderContext::new(app.clone());
+        for p in self.all() {
+            let n = p.descramble_segments(&ctx, query);
+            if n > 1 {
+                return n;
+            }
+        }
+        0
+    }
+
+    // --- Settings Summaries & Admin Actions ---
+
+    pub async fn settings_summaries(&self, app: &App) -> HashMap<String, Value> {
+        let ctx = ProviderContext::new(app.clone());
+        let mut out = HashMap::new();
+        for p in self.all() {
+            if let Some(summary) = p.settings_summary(&ctx).await {
+                out.insert(p.id().to_owned(), summary);
+            }
+        }
+        out
+    }
+
+    pub async fn admin_action(
+        &self,
+        app: &App,
+        site: &str,
+        action: &str,
+        query: &Query,
+        body: &Value,
+    ) -> Result<Value> {
+        let Some(p) = self.get(site) else {
+            return Err(error(404, format!("请先在插件管理中安装 {site} 插件")));
+        };
+        let ctx = ProviderContext::new(app.clone());
+        p.admin_action(&ctx, action, query, body).await
     }
 
     // --- Unified Dispatched Operations ---
