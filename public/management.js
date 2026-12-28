@@ -823,8 +823,11 @@ function createPluginPanels(onPluginsChanged) {
   const installedPanel = h('section', { class: 'panel', id: 'installedPluginsSettings' },
     h('h2', {}, '已安装插件'),
     h('p', { class: 'muted' }, '管理已下载到本地插件目录的站点插件，启动时自动加载，可随时启用、停用、更新或卸载。'),
-    h('p', { class: 'muted plugin-dir-line' }, '插件安装目录：', dirText),
-    h('div', { class: 'row' }, rescanBtn, openDirBtn),
+    h('div', { class: 'plugin-local-bar' },
+      h('div', { class: 'plugin-dir-group' },
+        h('span', { class: 'plugin-dir-label' }, '插件安装目录'),
+        dirText),
+      h('div', { class: 'plugin-local-actions' }, rescanBtn, openDirBtn)),
     installedList,
     installedStatus);
 
@@ -832,8 +835,8 @@ function createPluginPanels(onPluginsChanged) {
     h('h2', {}, '云端插件'),
     h('p', { class: 'muted' }, '从 GitHub 官方仓库按需下载扩展站点插件（正式版对应 main:/plugin，Beta 对应 dev-v2:/plugin）。'),
     h('div', { class: 'plugin-mgmt-toolbar' },
-      h('label', { class: 'plugin-channel-label' }, h('span', {}, '插件源频道'), channelSelect),
-      h('div', { class: 'row' }, refreshBtn)),
+      h('label', { class: 'plugin-channel-label' }, h('span', { class: 'plugin-dir-label' }, '插件源频道'), channelSelect),
+      h('div', { class: 'plugin-local-actions' }, refreshBtn)),
     remoteWarn,
     cloudList,
     cloudStatus);
