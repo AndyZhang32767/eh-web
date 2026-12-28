@@ -1,64 +1,110 @@
 <p align="center">
-  <img src="public/app.png" width="112" alt="EH Web icon">
+  <img src="public/app.png" width="104" alt="EH Web icon">
 </p>
 
 <h1 align="center">EH Web</h1>
 
+<p align="center"><strong>One host, multiple devices. A self-hosted web reader.</strong></p>
+
 <p align="center">
-  <a href="README.md"><img alt="简体中文" src="https://img.shields.io/badge/ZH--CN-555555.svg"></a>
-  <a href="README.zh-TW.md"><img alt="繁體中文" src="https://img.shields.io/badge/ZH--TW-555555.svg"></a>
-  <img alt="English (US) · Current version" src="https://img.shields.io/badge/EN--US-9c387c.svg">
+  <a href="README.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>English</strong>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">Download Windows x64</a></strong><br>
+  <a href="https://github.com/AndyZhang32767/eh-web/releases"><img src="https://img.shields.io/badge/Download-Windows%20x64-9C387C?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows x64"></a>
 </p>
 
-EH Web bundles the desktop app and web server into a single EXE. The Windows host connects to source sites and serves the web UI, while other devices access it via browser. Built-in support covers **E-Hentai** and **ExHentai**, with on-demand inspectable code plugins for **nHentai**, **Hitomi.la**, and **JMComic**.
+<p align="center">
+  <a href="https://github.com/AndyZhang32767/eh-web/tree/dev-v2"><img src="https://img.shields.io/badge/branch-dev--v2-6E7781?style=flat-square" alt="dev-v2"></a>
+  <img src="https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-6E7781?style=flat-square" alt="GPL-3.0"></a>
+</p>
 
-1. **Download and launch.** Download [`EH-Web-Windows-x64.exe` from GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases/latest) and double-click to run on Windows.
-2. Complete setup via the onboarding flow. To add NH / Hitomi / JM, install them from **Admin → Plugins → Cloud Plugins**.
+## Quick start
 
-> HTTP remote access is intended for trusted local networks only. For external access, use the SSL settings below.
+**No separate database or web server setup required.** The Windows desktop app bundles the application and server into a single EXE.
 
-## Key features
+1. Visit [GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases), choose the appropriate release, and download `EH-Web-Windows-x64.exe`.
+2. Double-click the executable and complete the first-run setup.
+3. Use the app directly on the host, or enable local network access and open the address provided by the app in a browser on your phone, tablet, or another computer.
 
-- **Unified Offline UTD Tag Database**: Powered by [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) through native Rust SQLite offline queries. Supports Simplified Chinese, Traditional Chinese, English, and Japanese tag resolution, SHA-256 verification, SQLite integrity checks, and atomic rollback on failed updates, with backward compatibility for EhPanda / EhTagTranslation configs.
-- **Modular Provider SDK & 3-Mode `tagSearch`**: Supports `specified` (direct UTD native mappings), `detailed` (load-time validated regex namespace conversion rules), and `fuzzy` (multi-synonym concurrent search). Includes a centralized concurrent branch scheduler (≥1s launch stagger, configurable concurrency cap, singleflight deduplication, HTTP 429 `Retry-After` backoff, HTTP 403 sibling abort) and fair Weighted RRF ranking. See [Provider SDK & Plugin Guide](docs/PROVIDER_SDK.md) and [tag-search.schema.json](docs/tag-search.schema.json).
-- **Inspectable Code Plugin Architecture**: The standalone EXE ships only EH / EX. Optional plugins download into `%LOCALAPPDATA%\Eh-web\plugin\`. NH and Hitomi are 100% pure readable JavaScript (zero DLLs), while JM combines readable JS with its thread-safe ABI v2 `jcon.dll` protocol library.
-- **Filtering, History, Caching & Downloads**: Multilingual tag autocomplete with rounded tag chips, segmented image/cover/path cache visualization, 1–50 concurrent JPEG downloads, 0–100 page preloading, per-user site permissions, and device session management.
+> [!NOTE]
+> This document describes the `dev-v2` development branch. Stable releases and prereleases may differ from the current branch.
+> HTTP is intended for trusted local networks only. Configure HTTPS and access controls before exposing the service externally.
 
-### Windows desktop app
+## Overview
 
-Install the `x86_64-pc-windows-msvc` Rust toolchain and Visual Studio C++ Build Tools, then run in PowerShell:
+EH Web is a Rust-based, self-hosted desktop application and web server. A Windows host handles site connections, data, and caching, while other devices access the service through a browser without installing a dedicated client.
+
+| Feature | Description |
+| :--- | :--- |
+| Cross-device access | Run on a Windows host and access it from other devices in a browser. |
+| Multi-site architecture | Built-in E-Hentai / ExHentai support, with independent extension plugins. |
+| Unified tag database | [UTD](https://github.com/AndyZhang32767/utd) provides offline multilingual tag lookup in Simplified Chinese, Traditional Chinese, English, and Japanese. |
+| Search and reading | Multilingual tag suggestions, filters, cross-site search, history, caching, preloading, and download management. |
+| Users and devices | User permission groups, per-site permissions, and device session management. |
+
+### Sites and plugins
+
+| Type | Source | Implementation |
+| :--- | :--- | :--- |
+| Built-in | E-Hentai, ExHentai | Rust Provider |
+| Optional plugin | nHentai, Hitomi.la | JavaScript |
+| Optional plugin | JMComic (18comic) | JavaScript + `jcon.dll` |
+
+Extension plugins are not bundled with the main executable. Install them as needed under **Admin → Plugins → Cloud Plugins**. JavaScript source files are inspectable; JMComic's separate protocol library, `jcon.dll`, is closed-source.
+
+## Development and building
+
+- [Provider SDK and unified tag search](docs/PROVIDER_SDK.md): three search modes (`specified`, `detailed`, and `fuzzy`), concurrent scheduling, and WRRF ranking.
+- [Plugin development and interface specification](plugin/PLUGIN.md): plugin structure, runtime interfaces, verification, and publishing.
+- [Tag search JSON Schema](docs/tag-search.schema.json): `tagSearch` capability declarations.
+
+<details>
+<summary><strong>Build the Windows desktop app from source</strong></summary>
+
+Install the `x86_64-pc-windows-msvc` Rust toolchain and Visual Studio C++ Build Tools. Run from the repository root:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
 ```
 
-The generated file is `dist/EH-Web-Windows-x64.exe` (without bundling `/plugin`).
+Output: `dist/EH-Web-Windows-x64.exe`.
 
-### Run tests & web server standalone
+</details>
+
+<details>
+<summary><strong>Run the standalone web server and tests</strong></summary>
+
+Run from the repository root:
 
 ```sh
 cargo test --manifest-path backend/Cargo.toml
 cargo run --locked --manifest-path backend/Cargo.toml
 ```
 
-Open `http://127.0.0.1:3000`. Use `HOST`, `PORT`, `EH_DATA_DIR`, and `EH_PLUGIN_DIR` to configure listen address, port, data directory, and plugin directory.
+Open `http://127.0.0.1:3000`. Configure the service using these environment variables:
 
-## Feedback and updates
+| Variable | Purpose |
+| :--- | :--- |
+| `HOST` / `PORT` | Listen address / port |
+| `EH_DATA_DIR` | Data directory |
+| `EH_PLUGIN_DIR` | Plugin directory |
 
-- [GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases) provides downloads and version updates.
-- [GitHub Issues](https://github.com/AndyZhang32767/eh-web/issues) is for reporting bugs or suggesting features.
+</details>
 
-## Credits
+## Feedback and contributions
 
-- [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) for the unified multilingual cross-site tag database.
-- [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) for feature and search logic references.
-- [EhTagTranslation](https://github.com/EhTagTranslation/Database) for Chinese tag dictionary references.
-- [Google Material Symbols](https://github.com/google/material-design-icons) for UI icons.
+Report bugs or suggest improvements in [GitHub Issues](https://github.com/AndyZhang32767/eh-web/issues), or submit a [Pull Request](https://github.com/AndyZhang32767/eh-web/pulls). Follow [Releases](https://github.com/AndyZhang32767/eh-web/releases) for updates.
+
+### Credits
+
+Thanks to [Universal Tag Database](https://github.com/AndyZhang32767/utd), [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ), [EhTagTranslation](https://github.com/EhTagTranslation/Database), and [Google Material Symbols](https://github.com/google/material-design-icons) for tag data, feature references, and UI icons.
 
 ## License
 
-This project is licensed under [GNU GPL v3](LICENSE).
+The main project is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only).
+
+---
+
+<p align="center"><a href="https://github.com/AndyZhang32767/eh-web">EH Web</a> · <a href="https://github.com/AndyZhang32767/eh-web/releases">Releases</a> · <a href="https://github.com/AndyZhang32767/eh-web/issues">Issues</a></p>
