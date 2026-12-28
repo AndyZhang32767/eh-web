@@ -304,7 +304,10 @@ async function showGate() {
   }
   if (version !== routeVersion) return;
   if (s.setup) return showSetup();
-  const retained = s.retained && s.retained.username ? s.retained : null;
+  const desktopForcedWelcome = Boolean(s.desktopOnly);
+  const retained = desktopForcedWelcome
+    ? { username: s.retained?.username || s.adminUsername || 'admin', admin: true }
+    : (s.retained && s.retained.username ? s.retained : null);
   let useRetained = Boolean(retained);
 
   const renderGate = () => {
@@ -332,15 +335,19 @@ async function showGate() {
         h('strong', { 'data-no-i18n': 'true' }, retained.username),
         h('span', {}, '，欢迎回来'))
       : null;
-    const switchBtn = retained
+    const switchBtn = retained && !desktopForcedWelcome
       ? h('button', {
         type: 'button',
         class: 'm3-text-btn gate-switch-btn',
-        onclick: () => {
-          useRetained = !useRetained;
-          renderGate();
+        async onclick(ev) {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          try {
+            await api('/session/switch-account', { method: 'POST', body: {}, withSite: false });
+          } catch { /* proceed to reload */ }
+          location.reload();
         },
-      }, useRetained ? '使用其他账号登录' : '返回欢迎登录')
+      }, '切换账号')
       : null;
     const form = h('form', { class: 'form' },
       welcome,

@@ -711,6 +711,9 @@ pub(super) async fn route(
             "admin": current.is_some_and(|s| s.user.is_none()),
             "username": current.map(|s| account_username(&cfg, s.user.as_deref())),
         });
+        if desktop_only && !setup_needed {
+            payload["adminUsername"] = json!(admin_username(&cfg));
+        }
         if let Some(info) = retained_info {
             payload["retained"] = info;
         }
@@ -729,13 +732,13 @@ pub(super) async fn route(
         *app.version_warning.lock().unwrap() = None;
         return Ok(Some(response(json!({"ok":true}))));
     }
-    if path == "/api/session/lock" {
+    if path == "/api/session/lock" || path == "/api/session/logout" {
         if let Some(session) = current {
             let _ = app.update(|cfg| revoke_active_only(cfg, &session.id));
         }
         return Ok(Some(response(json!({"ok":true}))));
     }
-    if path == "/api/session/logout" {
+    if path == "/api/session/switch-account" {
         if let Some(session) = current {
             let _ = revoke(app, &session.id);
         } else if let Some(ret) = retained(app, &parts.headers, desktop_only, tls) {
@@ -778,10 +781,15 @@ pub(super) async fn route(
             }
 
             let target_user: Option<String> = if raw_username.is_empty() {
-                // Welcome-back flow: identify user via retained session cookie.
-                let ret = retained_session
-                    .ok_or_else(|| error(400, "请输入用户名和密码"))?;
-                ret.user
+                if desktop_only {
+                    // Desktop console only permits admin login.
+                    None
+                } else {
+                    // Welcome-back flow: identify user via retained session cookie.
+                    let ret = retained_session
+                        .ok_or_else(|| error(400, "请输入用户名和密码"))?;
+                    ret.user
+                }
             } else {
                 let matched = find_user_by_username(&cfg, raw_username)
                     .ok_or_else(|| error(401, "用户名或密码错误"))?;

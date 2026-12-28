@@ -322,9 +322,10 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     );
     assert_eq!(server.get("/api/session", &admin).await["username"], "rootadmin");
 
-    // Test retained session welcome-back flow after active session lock/expiry.
+    // Test logout expires active session while keeping retained session, then welcome-back re-login
+    // issues a new session replacing the old one in both tables, and switch-account expires retained session.
     assert_eq!(
-        server.post("/api/session/lock", &bob, json!({})).await.status(),
+        server.post("/api/session/logout", &bob, json!({})).await.status(),
         StatusCode::OK
     );
     let bob_status = server.get("/api/session", &bob).await;
@@ -339,7 +340,26 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     assert_eq!(server.get("/api/session", &bob).await["authed"], false);
     assert!(server.get("/api/session", &bob).await["retained"].is_null());
     assert_eq!(server.get("/api/session", &bob_reauthed).await["authed"], true);
-    let bob = bob_reauthed;
+
+    assert_eq!(
+        server.post("/api/session/logout", &bob_reauthed, json!({})).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.get("/api/session", &bob_reauthed).await["retained"]["username"], "Bob");
+    assert_eq!(
+        server.post("/api/session/switch-account", &bob_reauthed, json!({})).await.status(),
+        StatusCode::OK
+    );
+    assert!(server.get("/api/session", &bob_reauthed).await["retained"].is_null());
+    let bob = session_cookie(
+        server
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"Bob","password":"reset123"}),
+            )
+            .await,
+    );
 
     let admin = session_cookie(
         server
@@ -370,7 +390,7 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     let desktop = Server::start(temp.path(), true).await;
     assert_eq!(
         desktop.get("/api/session", &bob).await,
-        json!({"setup":false,"authed":false,"desktopOnly":true,"admin":false,"username":null})
+        json!({"setup":false,"authed":false,"desktopOnly":true,"admin":false,"username":null,"adminUsername":"rootadmin"})
     );
     assert_eq!(
         desktop
@@ -383,12 +403,13 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
             .status(),
         StatusCode::FORBIDDEN
     );
+    // Desktop console allows password-only admin login even without a retained cookie.
     let admin = session_cookie(
         desktop
             .post(
                 "/api/session/login",
                 "",
-                json!({"username":"rootadmin","password":"654322"}),
+                json!({"password":"654322"}),
             )
             .await,
     );
