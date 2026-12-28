@@ -14,18 +14,19 @@
   <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">Download Windows x64</a></strong><br>
 </p>
 
-EH Web bundles the desktop app and web server into a single EXE. The Windows host connects to source sites and serves the web UI, while other devices access it via browser. Supports E-Hentai, ExHentai, nHentai, and JMComic.
+EH Web bundles the desktop app and web server into a single EXE. The Windows host connects to source sites and serves the web UI, while other devices access it via browser. Built-in support covers **E-Hentai** and **ExHentai**, with on-demand inspectable code plugins for **nHentai**, **Hitomi.la**, and **JMComic**.
 
 1. **Download and launch.** Download [`EH-Web-Windows-x64.exe` from GitHub Releases](https://github.com/AndyZhang32767/eh-web/releases/latest) and double-click to run on Windows.
-2. Complete setup following the startup guide.
+2. Complete setup via the onboarding flow. To add NH / Hitomi / JM, install them from **Admin → Plugins → Cloud Plugins**.
 
 > HTTP remote access is intended for trusted local networks only. For external access, use the SSL settings below.
 
-## Common features
+## Key features
 
-- The search bar supports Chinese tag suggestions and displays recognized exact tags as rounded chips. **Filters** lets you configure categories, minimum rating, and page counts. Reading history is saved to `history.json` in the server data directory and can be adjusted under **Admin → History Settings**.
-- After selecting a folder under **Admin → Download Settings** on the host computer, you can start downloads from any gallery. Each page is converted to JPEG.
-- Downloads can be disabled independently, with 1–50 concurrent downloads, configurable image width, and ascending disk write order. Reader settings allow 0–100 preload pages (0 disables preloading). **Login Sessions** lets you view or revoke individual device sessions.
+- **Unified Offline UTD Tag Database**: Powered by [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) through native Rust SQLite offline queries. Supports Simplified Chinese, Traditional Chinese, English, and Japanese tag resolution, SHA-256 verification, SQLite integrity checks, and atomic rollback on failed updates, with backward compatibility for EhPanda / EhTagTranslation configs.
+- **Modular Provider SDK & 3-Mode `tagSearch`**: Supports `specified` (direct UTD native mappings), `detailed` (load-time validated regex namespace conversion rules), and `fuzzy` (multi-synonym concurrent search). Includes a centralized concurrent branch scheduler (≥1s launch stagger, configurable concurrency cap, singleflight deduplication, HTTP 429 `Retry-After` backoff, HTTP 403 sibling abort) and fair Weighted RRF ranking. See [Provider SDK & Plugin Guide](docs/PROVIDER_SDK.md) and [tag-search.schema.json](docs/tag-search.schema.json).
+- **Inspectable Code Plugin Architecture**: The standalone EXE ships only EH / EX. Optional plugins download into `%LOCALAPPDATA%\Eh-web\plugin\`. NH and Hitomi are 100% pure readable JavaScript (zero DLLs), while JM combines readable JS with its thread-safe ABI v2 `jcon.dll` protocol library.
+- **Filtering, History, Caching & Downloads**: Multilingual tag autocomplete with rounded tag chips, segmented image/cover/path cache visualization, 1–50 concurrent JPEG downloads, 0–100 page preloading, per-user site permissions, and device session management.
 
 ### Windows desktop app
 
@@ -35,15 +36,16 @@ Install the `x86_64-pc-windows-msvc` Rust toolchain and Visual Studio C++ Build 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
 ```
 
-The generated file is `dist/EH-Web-Windows-x64.exe`.
+The generated file is `dist/EH-Web-Windows-x64.exe` (without bundling `/plugin`).
 
-### Run the web server on its own
+### Run tests & web server standalone
 
 ```sh
+cargo test --manifest-path backend/Cargo.toml
 cargo run --locked --manifest-path backend/Cargo.toml
 ```
 
-Open `http://127.0.0.1:3000`. Use `HOST`, `PORT`, and `EH_DATA_DIR` to configure the listening address, port, and data directory. The Rust backend can read existing configurations, tag dictionaries, and download records.
+Open `http://127.0.0.1:3000`. Use `HOST`, `PORT`, `EH_DATA_DIR`, and `EH_PLUGIN_DIR` to configure listen address, port, data directory, and plugin directory.
 
 ## Feedback and updates
 
@@ -52,8 +54,9 @@ Open `http://127.0.0.1:3000`. Use `HOST`, `PORT`, and `EH_DATA_DIR` to configure
 
 ## Credits
 
+- [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) for the unified multilingual cross-site tag database.
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) for feature and search logic references.
-- [EhTagTranslation](https://github.com/EhTagTranslation/Database) for the Chinese tag dictionary.
+- [EhTagTranslation](https://github.com/EhTagTranslation/Database) for Chinese tag dictionary references.
 - [Google Material Symbols](https://github.com/google/material-design-icons) for UI icons.
 
 ## License

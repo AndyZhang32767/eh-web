@@ -14,18 +14,19 @@
   <strong><a href="https://github.com/AndyZhang32767/eh-web/releases/latest">下載 Windows x64 版</a></strong><br>
 </p>
 
-EH Web 將桌面程式和網頁服務打包成單一 EXE。Windows 主機負責連線至來源網站並提供網頁介面，其他裝置透過瀏覽器存取。支援 E-Hentai、ExHentai、nHentai 和 JMComic。
+EH Web 將桌面程式與網頁服務打包成單一 EXE。Windows 主機負責連線至來源網站並提供網頁介面，其他裝置透過瀏覽器存取。內建 **E-Hentai** 與 **ExHentai**，並可透過可讀程式碼外掛按需擴充 **nHentai**、**Hitomi.la** 與 **JMComic**。
 
 1. **下載並啟動。** 從 [GitHub Releases 下載 `EH-Web-Windows-x64.exe`](https://github.com/AndyZhang32767/eh-web/releases/latest)，在 Windows 上按兩下執行。
-2. 根據啟動引導完成設定
+2. 根據啟動引導完成設定；如需 NH / Hitomi / JM 擴充站點，請在 **管理 → 外掛 → 雲端外掛** 中按需下載安裝。
 
 > HTTP 遠端存取僅用於可信任的區域網路。對外存取請使用下方的 SSL 設定。
 
-## 常用功能
+## 核心特色
 
-- 搜尋框支援中文標籤聯想，並以圓角標籤顯示已識別的精確標籤。「分類與篩選」可設定分類、評分和頁數。閱讀紀錄儲存在伺服端資料目錄的 `history.json`，可在「管理 → 閱讀歷史設定」調整保留筆數。
-- 在服務所在電腦的「管理 → 下載設定」選好目錄後，可從圖庫發起下載。每頁轉換為 JPEG。
-- 下載設定可獨立停用下載，支援輸入 1–50 張並行下載，以及設定圖片寬度和升序寫入磁碟。閱讀設定可輸入 0–100 頁預載，填 0 時關閉。「登入工作階段」可檢視或踢除單一裝置的應用工作階段。
+- **UTD 統一離線標籤詞庫**：預設接入 [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd)，採用原生 Rust SQLite 離線查詢，支援簡體中文、繁體中文、英文與日文標籤解析、SHA-256 校驗、完整性檢查與更新失敗自動回滾，並相容舊版 EhPanda / EhTagTranslation 詞庫設定。
+- **外掛化 Provider SDK 與三模式 `tagSearch`**：支援 `specified`（站點原生映射）、`detailed`（基於正規表達式的命名空間轉換）與 `fuzzy`（多同義詞並行檢索）三種搜尋能力宣告，內建通用並行搜尋排程器（≥1 秒錯峰啟動、並行上限控制、Singleflight 去重、HTTP 429/403 規範處理）以及跨站 WRRF 加權排序。詳見 [Provider SDK 與外掛開發指南](docs/PROVIDER_SDK.md)。
+- **可讀程式碼外掛體系**：主程式單 EXE 僅內建 EH / EX，擴充外掛自雲端下載至 `%LOCALAPPDATA%\Eh-web\plugin\`。NH 與 Hitomi 為 100% 純可讀 JS 外掛（零 DLL），JM 採用可讀 JS 與執行緒安全 ABI v2 協定庫 `jcon.dll`。
+- **篩選、紀錄、快取與下載**：搜尋框支援多語言標籤聯想與精確標籤晶片顯示；支援圖片/封面/路徑分層快取統計、1–50 並行 JPEG 下載、0–100 頁預載、多使用者權限分組與裝置工作階段管理。
 
 ### Windows 桌面版
 
@@ -35,15 +36,16 @@ EH Web 將桌面程式和網頁服務打包成單一 EXE。Windows 主機負責�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File desktop/package.ps1
 ```
 
-產出檔案為 `dist/EH-Web-Windows-x64.exe`。
+產出檔案為 `dist/EH-Web-Windows-x64.exe`（不打包 `/plugin`）。
 
-### 單獨執行網頁服務
+### 單獨執行網頁服務與測試
 
 ```sh
+cargo test --manifest-path backend/Cargo.toml
 cargo run --locked --manifest-path backend/Cargo.toml
 ```
 
-開啟 `http://127.0.0.1:3000`。可用 `HOST`、`PORT` 和 `EH_DATA_DIR` 分別設定監聽位址、連接埠與資料目錄。Rust 後端可讀取既有的設定、詞庫和下載紀錄。
+開啟 `http://127.0.0.1:3000`。可用 `HOST`、`PORT`、`EH_DATA_DIR` 與 `EH_PLUGIN_DIR` 分別設定監聽位址、連接埠、資料目錄與外掛目錄。
 
 ## 回饋與更新
 
@@ -52,8 +54,9 @@ cargo run --locked --manifest-path backend/Cargo.toml
 
 ## 致謝
 
+- [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) 提供跨站點多語言統一標籤資料庫。
 - [EhViewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) 提供功能與搜尋邏輯參考。
-- [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文標籤詞庫。
+- [EhTagTranslation](https://github.com/EhTagTranslation/Database) 提供中文標籤詞庫參考。
 - [Google Material Symbols](https://github.com/google/material-design-icons) 提供介面圖示。
 
 ## 授權條款
