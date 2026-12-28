@@ -95,8 +95,61 @@ impl ProviderManager {
             .unwrap_or_else(|| p.default_config().enabled)
     }
 
-    pub fn enabled_ids(&self, cfg: &Value) -> Vec<String> {
+    pub fn ordered_ids(&self, cfg: &Value) -> Vec<String> {
         let all_ids = self.ids();
+        let mut out = Vec::with_capacity(all_ids.len());
+        if let Some(arr) = cfg["providers"]["order"].as_array() {
+            for item in arr {
+                if let Some(raw) = item.as_str()
+                    && all_ids.iter().any(|id| id == raw)
+                    && !out.iter().any(|id| id == raw)
+                {
+                    out.push(raw.to_owned());
+                }
+            }
+        }
+        for id in all_ids {
+            if !out.iter().any(|x| x == &id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    pub fn set_order(&self, app: &App, order: &Value) -> Result<Value> {
+        let arr = order
+            .as_array()
+            .ok_or_else(|| error(400, "排序参数必须为站点 ID 数组"))?;
+        let all_ids = self.ids();
+        let mut clean = Vec::with_capacity(all_ids.len());
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(error(400, "排序数组包含无效站点 ID"));
+            };
+            let Some(canonical) = self.resolve_id(raw) else {
+                continue;
+            };
+            if !clean.iter().any(|x| x == &canonical) {
+                clean.push(canonical);
+            }
+        }
+        for id in all_ids {
+            if !clean.iter().any(|x| x == &id) {
+                clean.push(id);
+            }
+        }
+        app.update(|cfg| {
+            if !cfg["providers"].is_object() {
+                cfg["providers"] = json!({});
+            }
+            cfg["providers"]["order"] = json!(clean);
+            Ok(())
+        })?;
+        Ok(json!({ "ok": true, "order": clean }))
+    }
+
+    pub fn enabled_ids(&self, cfg: &Value) -> Vec<String> {
+        let all_ids = self.ordered_ids(cfg);
         let list: Vec<String> = all_ids
             .iter()
             .filter(|id| self.is_enabled(cfg, id))
@@ -189,9 +242,9 @@ impl ProviderManager {
 
     pub fn allowed_enabled_sites(&self, cfg: &Value, user_allowed: &[String]) -> Vec<String> {
         let enabled = self.enabled_ids(cfg);
-        let filtered: Vec<String> = user_allowed
+        let filtered: Vec<String> = enabled
             .iter()
-            .filter(|id| enabled.contains(id))
+            .filter(|id| user_allowed.iter().any(|a| a == *id))
             .cloned()
             .collect();
         if filtered.is_empty() {
@@ -265,11 +318,14 @@ impl ProviderManager {
 
     /// Returns the provider manifest consumed by the frontend (`GET /api/providers`).
     pub fn describe(&self, cfg: &Value, allowed: &[String], include_disabled: bool) -> Value {
+        let order = self.ordered_ids(cfg);
         let mut items = Vec::new();
-        for p in self.all() {
-            let id = p.id().to_owned();
-            let enabled = self.is_enabled(cfg, &id);
-            let is_allowed = allowed.iter().any(|s| s == &id);
+        for id in &order {
+            let Some(p) = self.get(id) else {
+                continue;
+            };
+            let enabled = self.is_enabled(cfg, id);
+            let is_allowed = allowed.iter().any(|s| s == id);
             if !include_disabled && (!enabled || !is_allowed) {
                 continue;
             }
@@ -280,12 +336,12 @@ impl ProviderManager {
                 "builtin": p.is_builtin(),
                 "enabled": enabled,
                 "allowed": is_allowed,
-                "searchWeight": self.search_weight(cfg, &id),
+                "searchWeight": self.search_weight(cfg, id),
                 "metadata": meta,
                 "capabilities": caps,
             }));
         }
-        json!({ "providers": items })
+        json!({ "providers": items, "order": order })
     }
 
     // --- Lifecycle ---

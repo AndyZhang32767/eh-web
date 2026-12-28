@@ -92,6 +92,7 @@ pub async fn execute_planned_search(
             && (app.utd.is_loaded() || plan.mode != crate::providers::capabilities::TagSearchType::Specified)
         {
             adjusted.raw.insert("search".into(), branch.native_query.clone());
+            adjusted.raw.insert("_utd_planned".into(), "1".into());
             adjusted.text = branch.native_query.clone();
         }
         let mut res = app.providers.search(app, provider_id, &adjusted).await?;
@@ -136,6 +137,7 @@ pub async fn execute_planned_search(
                 let pid = pid_owned.clone();
                 let mut q = base_query.clone();
                 q.raw.insert("search".into(), native_query.clone());
+                q.raw.insert("_utd_planned".into(), "1".into());
                 q.text = native_query;
                 q.raw.remove("prev");
                 if let Some(c) = cursor {

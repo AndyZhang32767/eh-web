@@ -254,7 +254,8 @@ impl Provider for DynamicPluginProvider {
         ctx: &'a ProviderContext,
         query: &'a SearchQuery,
     ) -> BoxFuture<'a, Result<SearchResult>> {
-        let raw = query.raw.clone();
+        let mut raw = query.raw.clone();
+        let utd_planned = raw.remove("_utd_planned").as_deref() == Some("1");
         let id = self.id.clone();
         let syntax_eh = self.capabilities.search.syntax_mode == "eh";
         let is_hitomi = self.tag_translation_mode == "hitomi";
@@ -268,8 +269,14 @@ impl Provider for DynamicPluginProvider {
             } else {
                 raw_tag.to_owned()
             };
-            let resolved_search = if syntax_eh && !combined.trim().is_empty() {
-                Some(tags::resolve(&ctx.app, &combined).await)
+            let resolved_search = if !combined.trim().is_empty() {
+                if utd_planned {
+                    Some(combined.clone())
+                } else if syntax_eh {
+                    Some(tags::resolve(&ctx.app, &combined).await)
+                } else {
+                    None
+                }
             } else {
                 None
             };

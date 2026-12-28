@@ -385,6 +385,198 @@ pub struct SearchCapabilities {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AuthUiStyle {
+    /// Layout style of the account config modal: `"tabs"` | `"stacked"` | `"card"`.
+    #[serde(default = "default_auth_layout")]
+    pub layout: String,
+    /// Modal dialog width preset: `"sm"` | `"md"` | `"lg"`.
+    #[serde(default = "default_dialog_width")]
+    pub dialog_width: String,
+    /// Optional brand accent color override (falls back to provider metadata theme accent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    /// Badge visual style: `"tonal"` | `"outlined"` | `"filled"`.
+    #[serde(default = "default_badge_style")]
+    pub badge_style: String,
+    /// Whether to display the top live status summary card.
+    #[serde(default = "default_true")]
+    pub show_status_card: bool,
+    /// Optional custom CSS class hook on the dialog element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_class: Option<String>,
+}
+
+fn default_auth_layout() -> String {
+    "stacked".into()
+}
+fn default_dialog_width() -> String {
+    "md".into()
+}
+fn default_badge_style() -> String {
+    "tonal".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthHelpLink {
+    pub label: String,
+    pub href: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthFieldSpec {
+    pub name: String,
+    pub label: String,
+    /// `"text"` | `"password"` | `"url"` | `"select"` | `"checkbox"`.
+    #[serde(default = "default_input_type")]
+    pub input_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spellcheck: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Static options for `select` inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SelectOption>,
+    /// Settings summary key (dot path) providing dynamic select options array (e.g. `"jm.apiLines"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_source: Option<String>,
+    /// Settings summary key (dot path) providing current initial value (e.g. `"jm.apiDomain"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_source: Option<String>,
+    /// Optional custom fallback text input when a select equals `"__custom__"`.
+    #[serde(default)]
+    pub allow_custom: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_placeholder: Option<String>,
+    /// If true, toggling a checkbox immediately POSTs to its parent section endpoint.
+    #[serde(default)]
+    pub immediate_submit: bool,
+}
+
+fn default_input_type() -> String {
+    "text".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthActionSpec {
+    pub id: String,
+    pub label: String,
+    /// `"GET"` | `"POST"` | `"desktop"`.
+    #[serde(default = "default_post_method")]
+    pub method: String,
+    /// Relative API endpoint (e.g. `"/admin/status"`, `"/admin/jm/tcping"`) or desktop IPC action.
+    pub endpoint: String,
+    #[serde(default)]
+    pub danger: bool,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub require_logged_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_toast: Option<String>,
+    /// `"status"` | `"logout"` | `"refresh_lines"` | `"tcping"` | `"refresh_ex"` | `"web_login"` | `"custom"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<String>,
+}
+
+fn default_post_method() -> String {
+    "POST".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthLoginMethodSpec {
+    pub id: String,
+    pub label: String,
+    pub endpoint: String,
+    #[serde(default = "default_post_method")]
+    pub method: String,
+    pub submit_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_link: Option<AuthHelpLink>,
+    #[serde(default)]
+    pub fields: Vec<AuthFieldSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthExtraSectionSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub endpoint: String,
+    #[serde(default = "default_post_method")]
+    pub method: String,
+    pub submit_label: String,
+    #[serde(default)]
+    pub fields: Vec<AuthFieldSpec>,
+    #[serde(default)]
+    pub actions: Vec<AuthActionSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusSpec {
+    /// Key inside `/api/admin/settings` carrying this provider's account summary (`"eh"`, `"nh"`, `"jm"`, etc.).
+    pub summary_key: String,
+    /// Relative endpoint for live site connectivity check (e.g. `"/admin/status"`, `"/admin/nh/status"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_out_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_targets: Vec<SelectOption>,
+}
+
+/// Complete declarative account & login configuration UI specification carried
+/// inside `capabilities.auth.ui` so providers own their account config UI & styling.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthUiSchema {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_notice: Option<String>,
+    #[serde(default)]
+    pub style: AuthUiStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AuthStatusSpec>,
+    #[serde(default)]
+    pub actions: Vec<AuthActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_login_action: Option<AuthActionSpec>,
+    #[serde(default)]
+    pub login_methods: Vec<AuthLoginMethodSpec>,
+    #[serde(default)]
+    pub extra_sections: Vec<AuthExtraSectionSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuthCapabilities {
     pub supported: bool,
     pub required: bool,
@@ -396,6 +588,9 @@ pub struct AuthCapabilities {
     pub supports_web_login: bool,
     pub supports_cookie_import: bool,
     pub supports_refresh: bool,
+    /// Declarative account login/configuration UI & styling owned by this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<AuthUiSchema>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

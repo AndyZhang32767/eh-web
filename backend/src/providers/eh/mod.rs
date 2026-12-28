@@ -13,13 +13,14 @@ use crate::models::{
     ProviderNetworkConfig, ProviderTheme, SearchQuery, SearchResult,
 };
 use crate::providers::capabilities::{
-    AuthCapabilities, CatalogCapabilities, CommunityCapabilities, DownloadCapabilities,
+    AuthActionSpec, AuthCapabilities, AuthFieldSpec, AuthLoginMethodSpec, AuthStatusSpec,
+    AuthUiSchema, AuthUiStyle, CatalogCapabilities, CommunityCapabilities, DownloadCapabilities,
     FavoritesCapabilities, LinkParserCapabilities, NetworkCapabilities, ReaderCapabilities,
     SearchCapabilities, SelectOption, SubscriptionCapabilities, TagOperatorSupport,
     TagSearchCapabilities,
 };
 use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
-use crate::{Query, Result, cached_regex, q, tags, width};
+use crate::{Query, Result, cached_regex, cookies, error, q, string, tags, width};
 use serde_json::{Value, json};
 use std::time::Instant;
 use url::Url;
@@ -61,6 +62,151 @@ impl EhFamilyProvider {
             css_class: Some(format!("c-{id}")),
         })
         .collect()
+    }
+
+    fn auth_ui_schema(&self) -> AuthUiSchema {
+        let accent = if self.ex { "#9090b8" } else { "#8c3b3b" };
+        AuthUiSchema {
+            title: "E-Hentai / ExHentai 账号设置".into(),
+            subtitle: Some("E-Hentai 与 ExHentai 共用同一套论坛账号与 Cookie 凭证。".into()),
+            empty_notice: None,
+            style: AuthUiStyle {
+                layout: "tabs".into(),
+                dialog_width: "md".into(),
+                accent_color: Some(accent.into()),
+                badge_style: "tonal".into(),
+                show_status_card: true,
+                custom_class: Some("auth-ui-eh".into()),
+            },
+            status: Some(AuthStatusSpec {
+                summary_key: "eh".into(),
+                status_endpoint: Some("/admin/status".into()),
+                logged_out_hint: Some("未配置站点账号，目前以游客身份浏览 E-Hentai".into()),
+                status_targets: vec![
+                    SelectOption::new("eh", "E-Hentai"),
+                    SelectOption::new("ex", "ExHentai"),
+                ],
+            }),
+            actions: vec![
+                AuthActionSpec {
+                    id: "check".into(),
+                    label: "检测站点".into(),
+                    method: "GET".into(),
+                    endpoint: "/admin/status".into(),
+                    busy_label: Some("检测中…".into()),
+                    behavior: Some("status".into()),
+                    ..Default::default()
+                },
+                AuthActionSpec {
+                    id: "refresh-ex".into(),
+                    label: "刷新 EX Cookie".into(),
+                    method: "POST".into(),
+                    endpoint: "/admin/refresh-ex".into(),
+                    behavior: Some("refresh_ex".into()),
+                    ..Default::default()
+                },
+                AuthActionSpec {
+                    id: "logout".into(),
+                    label: "退出 EH 账号".into(),
+                    method: "POST".into(),
+                    endpoint: "/admin/logout".into(),
+                    danger: true,
+                    confirm_title: Some("退出 EH 账号".into()),
+                    confirm_message: Some("确定退出 EH 账号？已保存的 Cookie 会被清除。".into()),
+                    confirm_text: Some("退出".into()),
+                    success_toast: Some("已退出".into()),
+                    behavior: Some("logout".into()),
+                    ..Default::default()
+                },
+            ],
+            desktop_login_action: Some(AuthActionSpec {
+                id: "web-login".into(),
+                label: "Web 登录".into(),
+                method: "desktop".into(),
+                endpoint: "open-web-login".into(),
+                behavior: Some("web_login".into()),
+                ..Default::default()
+            }),
+            login_methods: vec![
+                AuthLoginMethodSpec {
+                    id: "password".into(),
+                    label: "账号密码登录".into(),
+                    endpoint: "/admin/login".into(),
+                    method: "POST".into(),
+                    submit_label: "登录".into(),
+                    description: Some("通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。".into()),
+                    desktop_description: Some("通过 forums.e-hentai.org 登录。如遇验证码，可使用 Web 登录。".into()),
+                    help_link: None,
+                    fields: vec![
+                        AuthFieldSpec {
+                            name: "username".into(),
+                            label: "E-Hentai 用户名".into(),
+                            input_type: "text".into(),
+                            required: true,
+                            autocomplete: Some("username".into()),
+                            ..Default::default()
+                        },
+                        AuthFieldSpec {
+                            name: "password".into(),
+                            label: "密码".into(),
+                            input_type: "password".into(),
+                            required: true,
+                            autocomplete: Some("current-password".into()),
+                            ..Default::default()
+                        },
+                    ],
+                },
+                AuthLoginMethodSpec {
+                    id: "cookies".into(),
+                    label: "Cookie 登录".into(),
+                    endpoint: "/admin/cookies".into(),
+                    method: "POST".into(),
+                    submit_label: "保存 Cookie".into(),
+                    description: Some("在浏览器登录 e-hentai.org 后，从开发者工具 → Application → Cookies 中复制以下值。".into()),
+                    desktop_description: None,
+                    help_link: None,
+                    fields: vec![
+                        AuthFieldSpec {
+                            name: "ipb_member_id".into(),
+                            label: "ipb_member_id".into(),
+                            input_type: "text".into(),
+                            required: true,
+                            autocomplete: Some("off".into()),
+                            spellcheck: Some(false),
+                            ..Default::default()
+                        },
+                        AuthFieldSpec {
+                            name: "ipb_pass_hash".into(),
+                            label: "ipb_pass_hash".into(),
+                            input_type: "text".into(),
+                            required: true,
+                            autocomplete: Some("off".into()),
+                            spellcheck: Some(false),
+                            ..Default::default()
+                        },
+                        AuthFieldSpec {
+                            name: "igneous".into(),
+                            label: "igneous（可选，留空自动获取）".into(),
+                            input_type: "text".into(),
+                            required: false,
+                            autocomplete: Some("off".into()),
+                            spellcheck: Some(false),
+                            ..Default::default()
+                        },
+                        AuthFieldSpec {
+                            name: "sk".into(),
+                            label: "sk（可选）".into(),
+                            input_type: "text".into(),
+                            required: false,
+                            autocomplete: Some("off".into()),
+                            spellcheck: Some(false),
+                            ..Default::default()
+                        },
+                    ],
+                },
+            ],
+            extra_sections: Vec::new(),
+        }
     }
 }
 
@@ -193,6 +339,7 @@ impl Provider for EhFamilyProvider {
                 supports_web_login: true,
                 supports_cookie_import: true,
                 supports_refresh: true,
+                ui: Some(self.auth_ui_schema()),
             },
             network: NetworkCapabilities {
                 supports_proxy: true,
@@ -441,5 +588,49 @@ impl Provider for EhFamilyProvider {
     ) -> BoxFuture<'a, Result<Value>> {
         let site = self.site_id();
         Box::pin(async move { client::my_tags(&ctx.app, site, set, body).await })
+    }
+
+    fn admin_action<'a>(
+        &'a self,
+        ctx: &'a ProviderContext,
+        action: &'a str,
+        _query: &'a Query,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let action_owned = action.to_owned();
+        let body_owned = body.clone();
+        Box::pin(async move {
+            match action_owned.as_str() {
+                "status" => Ok(client::status(&ctx.app).await),
+                "login" => {
+                    let username = string(&body_owned["username"]);
+                    let password = string(&body_owned["password"]);
+                    if username.is_empty() || password.is_empty() {
+                        return Err(error(400, "Username and password required"));
+                    }
+                    let member = client::login(&ctx.app, username, password).await?;
+                    Ok(json!({
+                        "ok": true,
+                        "memberId": member,
+                        "ex": client::refresh(&ctx.app).await,
+                    }))
+                }
+                "cookies" => {
+                    client::set_cookies(&ctx.app, &body_owned)?;
+                    let ex = if string(&body_owned["igneous"]).is_empty() {
+                        client::refresh(&ctx.app).await
+                    } else {
+                        Value::Null
+                    };
+                    Ok(json!({ "ok": true, "ex": ex }))
+                }
+                "refresh-ex" => Ok(json!({ "ok": true, "ex": client::refresh(&ctx.app).await })),
+                "logout" => {
+                    ctx.app.patch(json!({"cookies": cookies(), "username": ""}))?;
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Err(error(404, "Not found")),
+            }
+        })
     }
 }

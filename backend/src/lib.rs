@@ -203,19 +203,36 @@ impl StateData {
             Ok(())
         })
     }
+    fn append_runtime_log(&self, level: &str, message: &str) {
+        use std::io::Write;
+        let path = self.dir.join("runtime.log");
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > 512 * 1024
+        {
+            let _ = fs::rename(&path, self.dir.join("runtime.log.1"));
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let clean = message.replace(['\r', '\n'], " ");
+            let _ = writeln!(file, "[{}] [{}] {}", now(), level, clean);
+        }
+    }
     fn record_error(&self, message: impl Into<String>) {
+        let msg = message.into();
+        self.append_runtime_log("ERROR", &msg);
         let mut list = self.recent_errors.lock().unwrap();
         if list.len() >= 8 {
             list.pop_back();
         }
-        list.push_front((now(), message.into()));
+        list.push_front((now(), msg));
     }
     fn record_warning(&self, message: impl Into<String>) {
+        let msg = message.into();
+        self.append_runtime_log("WARN", &msg);
         let mut list = self.recent_warnings.lock().unwrap();
         if list.len() >= 8 {
             list.pop_back();
         }
-        list.push_front((now(), message.into()));
+        list.push_front((now(), msg));
     }
     fn record_http_error(&self, err: &Error) {
         if err.0 >= 500 {
@@ -728,8 +745,9 @@ async fn handle(
         && matches!(
             segments.as_slice(),
             ["admin" | "downloads" | "rating", ..]
-                | ["providers", "health" | "weights"]
+                | ["providers", "health" | "weights" | "order"]
                 | ["providers", _, "toggle"]
+                | ["providers", _, "admin", _]
                 | ["tags", "mine", ..]
                 | ["tags", "dictionary", "update" | "import"]
         )
@@ -900,6 +918,24 @@ async fn handle(
         }
         (&Method::POST, ["providers", "weights"]) => {
             app.providers.set_weights(app, &body["weights"])?
+        }
+        (&Method::POST, ["providers", "order"]) => {
+            app.providers.set_order(app, &body["order"])?
+        }
+        (&Method::GET, ["providers", provider_id, "admin", action]) => {
+            app.providers
+                .admin_action(app, provider_id, action, &query, &body)
+                .await?
+        }
+        (&Method::POST, ["providers", provider_id, "admin", action]) => {
+            let mut result = app
+                .providers
+                .admin_action(app, provider_id, action, &query, &body)
+                .await?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("settings".into(), settings(app, &current_theme_val).await);
+            }
+            result
         }
         (&Method::POST, ["providers", "parse-link"]) => {
             let input = string(&body["text"]).trim();
