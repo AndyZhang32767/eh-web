@@ -1,10 +1,8 @@
 use super::*;
 
 const DEFAULT_LIMIT: usize = 200;
-const MAX_LIMIT: u64 = 2000;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MIN_SEARCH_LIMIT: u64 = 1;
-const MAX_SEARCH_LIMIT: u64 = 10;
 
 pub(super) fn load(dir: &Path) -> Result<Value> {
     let path = dir.join("history.json");
@@ -20,8 +18,7 @@ pub(super) fn load(dir: &Path) -> Result<Value> {
 fn limit(history: &Value) -> usize {
     history["limit"]
         .as_u64()
-        .filter(|n| *n <= MAX_LIMIT)
-        .map_or(DEFAULT_LIMIT, |n| n as usize)
+        .map_or(DEFAULT_LIMIT, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 pub(super) fn settings(app: &App) -> Value {
@@ -115,15 +112,14 @@ pub(super) fn set_limit(app: &App, body: &Value) -> Result<Value> {
     if let Some(raw_limit) = body.get("limit") {
         let n = raw_limit
             .as_u64()
-            .filter(|n| *n <= MAX_LIMIT)
-            .ok_or_else(|| error(400, "请输入 0–2000 之间的浏览记录条数"))?;
+            .ok_or_else(|| error(400, "请输入不小于 0 的浏览记录条数"))?;
         update(app, None, |history| history["limit"] = json!(n))?;
     }
     if let Some(raw_search) = body.get("searchLimit") {
         let n = raw_search
             .as_u64()
-            .filter(|n| (MIN_SEARCH_LIMIT..=MAX_SEARCH_LIMIT).contains(n))
-            .ok_or_else(|| error(400, "请输入 1–10 之间的搜索记录条数"))?;
+            .filter(|n| *n >= MIN_SEARCH_LIMIT)
+            .ok_or_else(|| error(400, "请输入不小于 1 的搜索记录条数"))?;
         update_search(app, None, |search| search["limit"] = json!(n))?;
     }
     Ok(settings(app))
@@ -143,6 +139,7 @@ fn valid_key(entry: &Value) -> Result<(&str, &str, &str)> {
         "eh" | "ex" => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
         "nh" => nh::valid_gallery(gid, token),
         "jm" => jm::valid_gallery(gid, token),
+        "ht" => hitomi::valid_gallery(gid, token),
         _ => false,
     };
     if !ok {
@@ -212,6 +209,7 @@ fn search_bucket(site: &str) -> &'static str {
     match site {
         "nh" => "nh",
         "jm" => "jm",
+        "ht" => "ht",
         _ => "eh",
     }
 }
@@ -219,7 +217,7 @@ fn search_bucket(site: &str) -> &'static str {
 fn search_limit(search: &Value) -> usize {
     search["limit"]
         .as_u64()
-        .map(|n| n.clamp(MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT) as usize)
+        .map(|n| usize::try_from(n.max(MIN_SEARCH_LIMIT)).unwrap_or(usize::MAX))
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
 }
 
@@ -227,14 +225,14 @@ pub(super) fn load_search(dir: &Path) -> Result<Value> {
     let path = dir.join("search_history.json");
     let mut search = read(
         &path,
-        json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[]}),
+        json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]}),
     )?;
     if !search.is_object() {
         return Err(error(500, "无法读取搜索记录"));
     }
     let limit = search_limit(&search);
     search["limit"] = json!(limit);
-    for bucket in ["eh", "nh", "jm"] {
+    for bucket in ["eh", "nh", "jm", "ht"] {
         if !search[bucket].is_array() {
             search[bucket] = json!([]);
         }
@@ -247,7 +245,7 @@ fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value))
     let apply = |next: &mut Value| {
         change(next);
         let limit = search_limit(next);
-        for bucket in ["eh", "nh", "jm"] {
+        for bucket in ["eh", "nh", "jm", "ht"] {
             if !next[bucket].is_array() {
                 next[bucket] = json!([]);
             }
@@ -256,7 +254,7 @@ fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value))
         Ok(())
     };
     if let Some(id) = user {
-        return users::update_record(app, id, "search", json!({"eh":[],"nh":[],"jm":[]}), apply);
+        return users::update_record(app, id, "search", json!({"eh":[],"nh":[],"jm":[],"ht":[]}), apply);
     }
     let mut search = app.search_history.lock().unwrap();
     let mut next = search.clone();
@@ -360,6 +358,7 @@ pub(super) fn clear_search(app: &App, user: Option<&str>) -> Result<Value> {
         search["eh"] = json!([]);
         search["nh"] = json!([]);
         search["jm"] = json!([]);
+        search["ht"] = json!([]);
     })?;
     Ok(json!({"ok":true}))
 }
@@ -369,21 +368,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_buckets_separate_eh_ex_nh_and_jm() {
+    fn search_buckets_separate_eh_ex_nh_jm_and_ht() {
         assert_eq!(search_bucket("eh"), "eh");
         assert_eq!(search_bucket("ex"), "eh");
         assert_eq!(search_bucket("nh"), "nh");
         assert_eq!(search_bucket("jm"), "jm");
+        assert_eq!(search_bucket("ht"), "ht");
     }
 
     #[test]
-    fn load_search_defaults_clamps_and_truncates_all_buckets() {
+    fn load_search_defaults_enforces_min_without_upper_cap() {
         let dir = tempfile::tempdir().unwrap();
         let initial = load_search(dir.path()).unwrap();
         assert_eq!(DEFAULT_SEARCH_LIMIT, 10);
         assert_eq!(
             initial,
-            json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[]})
+            json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]})
         );
 
         std::fs::write(
@@ -392,7 +392,8 @@ mod tests {
                 "limit": 0,
                 "eh": [{"query":"a","time":2},{"query":"b","time":1}],
                 "nh": [{"query":"c","time":2},{"query":"d","time":1}],
-                "jm": [{"query":"+e","time":2},{"query":"f","time":1}]
+                "jm": [{"query":"+e","time":2},{"query":"f","time":1}],
+                "ht": [{"query":"g","time":2},{"query":"h","time":1}]
             })
             .to_string(),
         )
@@ -402,6 +403,7 @@ mod tests {
         assert_eq!(clamped_min["eh"].as_array().unwrap().len(), 1);
         assert_eq!(clamped_min["nh"].as_array().unwrap().len(), 1);
         assert_eq!(clamped_min["jm"].as_array().unwrap().len(), 1);
+        assert_eq!(clamped_min["ht"].as_array().unwrap().len(), 1);
 
         let entries: Vec<_> = (0..12)
             .map(|i| json!({"query": format!("q{i}"), "time": i}))
@@ -412,15 +414,17 @@ mod tests {
                 "limit": 50,
                 "eh": entries,
                 "nh": entries,
-                "jm": entries
+                "jm": entries,
+                "ht": entries
             })
             .to_string(),
         )
         .unwrap();
-        let clamped_max = load_search(dir.path()).unwrap();
-        assert_eq!(clamped_max["limit"], 10);
-        assert_eq!(clamped_max["eh"].as_array().unwrap().len(), 10);
-        assert_eq!(clamped_max["nh"].as_array().unwrap().len(), 10);
-        assert_eq!(clamped_max["jm"].as_array().unwrap().len(), 10);
+        let high_limit = load_search(dir.path()).unwrap();
+        assert_eq!(high_limit["limit"], 50);
+        assert_eq!(high_limit["eh"].as_array().unwrap().len(), 12);
+        assert_eq!(high_limit["nh"].as_array().unwrap().len(), 12);
+        assert_eq!(high_limit["jm"].as_array().unwrap().len(), 12);
+        assert_eq!(high_limit["ht"].as_array().unwrap().len(), 12);
     }
 }

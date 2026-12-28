@@ -323,7 +323,7 @@ async fn existing_data_auth_and_admin_routes() {
             .await
             .unwrap()
             .status(),
-        400
+        200
     );
     assert!(
         post("/api/admin/history-settings", json!({"searchLimit":1}))
@@ -414,7 +414,7 @@ async fn existing_data_auth_and_admin_routes() {
 
     let login = client
         .post(format!("{base}/api/session/login"))
-        .json(&json!({"password":"654321"}))
+        .json(&json!({"username":"admin","password":"654321"}))
         .send()
         .await
         .unwrap();

@@ -148,7 +148,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     const controller = new AbortController();
     request = controller;
     const site = extra.getSite?.() || 'eh';
-    const siteLabel = site === 'jm' ? '18comic' : site === 'nh' ? 'Nhentai' : 'EH / EX';
+    const siteLabel = site === 'jm' ? '18comic' : site === 'nh' ? 'Nhentai' : site === 'ht' ? 'Hitomi.la' : 'EH / EX';
     void (async () => {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
@@ -746,7 +746,7 @@ function viewAbout() {
   ];
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.4.2'),
+    h('p', { class: 'muted' }, '版本 v1.5.0'),
     h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
     h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
       href, target: '_blank', rel: 'noopener noreferrer',

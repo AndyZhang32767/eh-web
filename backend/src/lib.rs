@@ -4,6 +4,7 @@ mod cache;
 mod downloads;
 mod eh;
 mod history;
+mod hitomi;
 mod images;
 mod jm;
 mod nh;
@@ -161,6 +162,7 @@ struct StateData {
     client: Mutex<Option<(String, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
     history: Mutex<Value>,
+    hitomi_favorites: Mutex<Value>,
     search_history: Mutex<Value>,
     user_records: Mutex<()>,
     queue: tokio::sync::Notify,
@@ -255,7 +257,7 @@ fn settings(app: &App, theme: &str) -> Value {
     let mask = |key: &str| mask_value(string(&c["cookies"][key]));
     let nh_key = string(&c["nh"]["apiKey"]);
     let jm_avs = string(&c["jm"]["avs"]);
-    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":theme,"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"username":c["username"],"cookies":{
+    json!({"proxy":c["proxy"],"defaultSite":c["defaultSite"],"theme":theme,"language":saved_language(&c),"tagSource":saved_tag_source(&c),"closeAction":saved_close_action(&c),"desktop":app.desktop,"adminUsername":auth::admin_username(&c),"username":c["username"],"cookies":{
     "ipb_member_id":c["cookies"]["ipb_member_id"],"ipb_pass_hash":mask("ipb_pass_hash"),"igneous":mask("igneous"),"sk":mask("sk")},
     "nh":{"loggedIn":!nh_key.is_empty(),"username":c["nh"]["username"],"userId":c["nh"]["userId"],"apiKey":mask_value(nh_key)},
     "jm":{
@@ -535,6 +537,7 @@ async fn gallery_comments(
     match site {
         "nh" if nh::valid_gallery(gid, token) => nh::comments(app, gid, page).await,
         "jm" if jm::valid_gallery(gid, token) => jm::comments(app, gid, page).await,
+        "ht" if hitomi::valid_gallery(gid, token) => Ok(json!({"comments":[],"more":false})),
         _ => Err(error(400, "Invalid gallery")),
     }
 }
@@ -543,6 +546,7 @@ async fn gallery_data(app: &App, site: &str, gid: &str, token: &str, page: u64) 
     match site {
         "nh" => nh::gallery(app, gid, token).await,
         "jm" => jm::gallery(app, gid, token).await,
+        "ht" => hitomi::gallery(app, gid, token).await,
         _ => {
             let mut data = eh::gallery(app, site, gid, token, page).await?;
             tags::translate_gallery(app, &mut data);
@@ -595,6 +599,7 @@ async fn handle(
                             "ex" => "ex",
                             "nh" => "nh",
                             "jm" => "jm",
+                            "ht" => "ht",
                             _ => "eh",
                         };
                         Body::from(html.replacen(
@@ -699,15 +704,28 @@ async fn handle(
         return Err(error(401, "Unauthorized"));
     };
     let cfg = app.config();
-    let site = match q(&query, "site") {
-        "ex" => "ex",
-        "eh" => "eh",
-        "nh" => "nh",
-        "jm" => "jm",
-        _ => string(&cfg["defaultSite"]),
-    };
     let segments: Vec<_> = path.trim_end_matches('/').split('/').skip(2).collect();
     let user = session.user.as_deref();
+    let allowed_sites = user
+        .map(|id| users::allowed_sites(&cfg, id))
+        .unwrap_or_else(|| users::ALL_SITES.to_vec());
+    let default_site = {
+        let configured = string(&cfg["defaultSite"]);
+        if allowed_sites.contains(&configured) {
+            configured
+        } else {
+            allowed_sites[0]
+        }
+    };
+    let explicit_site = match q(&query, "site") {
+        "ex" => Some("ex"),
+        "eh" => Some("eh"),
+        "nh" => Some("nh"),
+        "jm" => Some("jm"),
+        "ht" => Some("ht"),
+        _ => None,
+    };
+    let site = explicit_site.unwrap_or(default_site);
     if user.is_some()
         && matches!(
             segments.as_slice(),
@@ -717,6 +735,22 @@ async fn handle(
         )
     {
         return Err(error(403, "仅管理员可使用此功能"));
+    }
+    if user.is_some()
+        && !allowed_sites.contains(&site)
+        && matches!(
+            segments.as_slice(),
+            ["list"]
+                | ["random"]
+                | ["preview", _]
+                | ["comments", _, _]
+                | ["gallery", _, _]
+                | ["page", _, _, _]
+                | ["favorite", _, _]
+                | ["tags", "map"]
+        )
+    {
+        return Err(error(403, "无权访问该站点分组"));
     }
     let selected_theme = match (method, segments.as_slice()) {
         (&Method::POST, ["preferences"]) => Some(string(&body["theme"])),
@@ -734,9 +768,18 @@ async fn handle(
     };
     let settings = || settings(app, current_theme());
     let data = match (method, segments.as_slice()) {
+        (&Method::POST, ["session", "username"]) => {
+            auth::set_current_username(app, user, &body)?
+        }
         (&Method::POST, ["preferences"]) => json!({"theme":current_theme()}),
         (&Method::GET, ["preferences"]) => {
-            let mut prefs = json!({"theme":current_theme(),"defaultSite":cfg["defaultSite"],"language":saved_language(&cfg)});
+            let mut prefs = json!({
+                "theme": current_theme(),
+                "defaultSite": default_site,
+                "allowedSites": allowed_sites,
+                "language": saved_language(&cfg),
+                "username": auth::account_username(&cfg, user),
+            });
             if user.is_none() && cfg["setupStep"].is_string() {
                 prefs["setupStep"] = cfg["setupStep"].clone();
             }
@@ -790,6 +833,7 @@ async fn handle(
                     "ex" => "ex",
                     "nh" => "nh",
                     "jm" => "jm",
+                    "ht" => "ht",
                     _ => "eh",
                 });
             }
@@ -798,8 +842,9 @@ async fn handle(
             }
             settings()
         }
+        (&Method::POST, ["admin", "username"]) => auth::set_admin_username(app, &body)?,
         (&Method::GET, ["admin", "sessions"]) => auth::list(app, &session.id),
-        (&Method::GET, ["admin", "session-timeout"]) => json!({"minutes":auth::timeout(&cfg)}),
+        (&Method::GET, ["admin", "session-timeout"]) => auth::timeout_settings(&cfg),
         (&Method::POST, ["admin", "session-timeout"]) => auth::set_timeout(app, &body)?,
         (&Method::POST, ["admin", "sessions", id]) => {
             auth::revoke(app, id)?;
@@ -809,6 +854,10 @@ async fn handle(
                 auth::clear(&mut res, tls);
             }
             return Ok(res);
+        }
+        (&Method::POST, ["admin", "retained-sessions", id]) => {
+            auth::revoke_retained(app, id)?;
+            json!({"ok":true})
         }
         (&Method::GET, ["admin", "remote-access"]) => remote_settings(app, local).await,
         (&Method::GET, ["admin", "ssl"]) => ssl::settings(app, local).await,
@@ -989,6 +1038,8 @@ async fn handle(
                 nh::list(app, query).await?
             } else if site == "jm" {
                 jm::list(app, query).await?
+            } else if site == "ht" {
+                hitomi::list(app, query).await?
             } else {
                 eh::list(app, site, query).await?
             };
@@ -1008,6 +1059,7 @@ async fn handle(
             let card = match site {
                 "nh" => nh::preview(app, gid).await?,
                 "jm" => jm::preview(app, gid, q(&query, "photo") == "1").await?,
+                "ht" => hitomi::preview(app, gid).await?,
                 _ => {
                     let token = q(&query, "token");
                     let g = eh::gallery(app, site, gid, token, 0).await?;
@@ -1061,6 +1113,8 @@ async fn handle(
                 nh::page(app, gid, token, page).await?
             } else if site == "jm" {
                 jm::page(app, gid, token, page).await?
+            } else if site == "ht" {
+                hitomi::page(app, gid, token, page).await?
             } else {
                 eh::page(
                     app,
@@ -1081,6 +1135,8 @@ async fn handle(
                 nh::favorite(app, gid, token, None).await?
             } else if site == "jm" {
                 jm::favorite(app, gid, token, None).await?
+            } else if site == "ht" {
+                hitomi::favorite(app, gid, token, None).await?
             } else {
                 eh::favorite(app, site, gid, token, None).await?
             }
@@ -1092,6 +1148,8 @@ async fn handle(
                 nh::favorite(app, gid, token, Some(&body)).await?
             } else if site == "jm" {
                 jm::favorite(app, gid, token, Some(&body)).await?
+            } else if site == "ht" {
+                hitomi::favorite(app, gid, token, Some(&body)).await?
             } else {
                 eh::favorite(app, site, gid, token, Some(&body)).await?
             }
@@ -1238,6 +1296,7 @@ impl DesktopControl {
                 "ex" => "ex",
                 "nh" => "nh",
                 "jm" => "jm",
+                "ht" => "ht",
                 _ => "eh",
             },
             "status": {
@@ -1282,10 +1341,10 @@ pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>
 }
 
 fn config_with_defaults(saved: Value) -> Value {
-    let mut cfg = json!({"secret":"","passwordHash":"","proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
+    let mut cfg = json!({"secret":"","passwordHash":"","adminUsername":auth::DEFAULT_ADMIN_USERNAME,"proxy":"http://127.0.0.1:10808","defaultSite":"eh","theme":"modern-dark","language":"zh-CN","tagSource":"ehpanda","closeAction":"exit",
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
-        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"sessions":{},"users":{},"cookies":cookies(),"username":"",
+        "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false}});
     cfg["sslAccess"] = ssl::defaults();
@@ -1327,6 +1386,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     let history = history::load(&data_dir)?;
+    let hitomi_favorites = hitomi::load_favorites(&data_dir)?;
     let search_history = history::load_search(&data_dir)?;
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
     let app = Arc::new(StateData {
@@ -1337,6 +1397,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         client: Mutex::default(),
         jobs: Mutex::new(jobs),
         history: Mutex::new(history),
+        hitomi_favorites: Mutex::new(hitomi_favorites),
         search_history: Mutex::new(search_history),
         user_records: Mutex::default(),
         queue: tokio::sync::Notify::new(),
@@ -1480,6 +1541,7 @@ mod tests {
             client: Mutex::default(),
             jobs: Mutex::new(Vec::new()),
             history: Mutex::new(json!({})),
+            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),

@@ -211,6 +211,12 @@
   --site-on-accent: #ffffff;
 }
 
+:root[data-site="ht"],
+.ui-transition-snapshot[data-site="ht"] {
+  --site-accent: #6c84e5;
+  --site-on-accent: #ffffff;
+}
+
 [data-theme="jm-classic"] {
   color-scheme: light;
   --bg: #ffffff;
@@ -273,6 +279,7 @@
   --category-western: #ab9f60;
   --category-nonh: #5fa9cf;
   --category-imageset: #325ca2;
+  --category-anime: #2f8f9d;
   --category-cosplay: #6a32a2;
   --category-asianporn: #a23282;
   --category-misc: #686868;
