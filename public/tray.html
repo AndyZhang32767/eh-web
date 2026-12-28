@@ -372,7 +372,7 @@
       <div class="tray-head-body">
         <div class="tray-title-row">
           <span class="tray-title">Eh Web</span>
-          <span class="tray-version" id="versionText">v1.4.2</span>
+          <span class="tray-version" id="versionText">v1.5.0</span>
         </div>
         <div class="tray-status-row">
           <div class="status-trigger" id="statusTrigger" data-state="running" tabindex="0">
@@ -539,7 +539,7 @@
         return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'modern-dark' : 'modern-light';
       }
       if (theme === 'site') {
-        return ({ eh: 'eh-classic', ex: 'ex-classic', nh: 'nh-classic', jm: 'jm-classic' })[site] || 'eh-classic';
+        return ({ eh: 'eh-classic', ex: 'ex-classic', nh: 'nh-classic', jm: 'jm-classic', ht: 'modern-dark' })[site] || 'eh-classic';
       }
       return theme || 'modern-dark';
     }

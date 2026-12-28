@@ -114,12 +114,13 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
         server.get("/api/admin/users", &admin).await,
         json!([alice, bob])
     );
+    // Duplicate passwords are now allowed across accounts; duplicate usernames are rejected.
     assert_eq!(
         server
             .post(
                 "/api/admin/users",
                 &admin,
-                account("duplicate", "reader123")
+                account("Alice", "otherpass123")
             )
             .await
             .status(),
@@ -130,23 +131,40 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
             .post(
                 "/api/admin/users",
                 &admin,
-                account("admin-password", "654321")
+                account("admin", "otherpass123")
             )
             .await
             .status(),
         StatusCode::CONFLICT
+    );
+    // Logging in without username (and without retained session) is rejected.
+    assert_eq!(
+        server
+            .post("/api/session/login", "", json!({"password":"reader123"}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
     );
     let alice = session_cookie(
         server
-            .post("/api/session/login", "", json!({"password":"reader123"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"Alice","password":"reader123"}),
+            )
             .await,
     );
     let bob = session_cookie(
         server
-            .post("/api/session/login", "", json!({"password":"456789"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"Bob","password":"456789"}),
+            )
             .await,
     );
     assert_eq!(server.get("/api/session", &alice).await["admin"], false);
+    assert_eq!(server.get("/api/session", &alice).await["username"], "Alice");
 
     for path in ["/api/admin/settings", "/api/admin/users", "/api/downloads"] {
         assert_eq!(
@@ -245,6 +263,7 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
         json!([])
     );
 
+    // Duplicate passwords are allowed when changing passwords too.
     assert_eq!(
         server
             .post(
@@ -254,38 +273,20 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
             )
             .await
             .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        server
-            .post(
-                "/api/admin/password",
-                &admin,
-                json!({"current":"654321","next":"456789"})
-            )
-            .await
-            .status(),
-        StatusCode::CONFLICT
+        StatusCode::OK
     );
     let updated = session_cookie(
         server
             .post(
-                "/api/session/password",
-                &alice,
-                json!({"current":"reader123","next":"changed123"}),
+                "/api/session/login",
+                "",
+                json!({"username":"Alice","password":"456789"}),
             )
             .await,
     );
     assert_eq!(server.get("/api/session", &alice).await["authed"], false);
     assert_eq!(server.get("/api/session", &updated).await["authed"], true);
     let reset = format!("/api/admin/users/{bob_id}/password");
-    assert_eq!(
-        server
-            .post(&reset, &admin, json!({"password":"changed123"}))
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
     assert_eq!(
         server
             .post(&reset, &admin, json!({"password":"reset123"}))
@@ -296,9 +297,49 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     assert_eq!(server.get("/api/session", &bob).await["authed"], false);
     let bob = session_cookie(
         server
-            .post("/api/session/login", "", json!({"password":"reset123"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"Bob","password":"reset123"}),
+            )
             .await,
     );
+
+    // Test admin rename & duplicate-password user creation.
+    assert_eq!(
+        server
+            .post("/api/admin/username", &admin, json!({"username":"Bob"}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        server
+            .post("/api/admin/username", &admin, json!({"username":"rootadmin"}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.get("/api/session", &admin).await["username"], "rootadmin");
+
+    // Test retained session welcome-back flow after active session lock/expiry.
+    assert_eq!(
+        server.post("/api/session/lock", &bob, json!({})).await.status(),
+        StatusCode::OK
+    );
+    let bob_status = server.get("/api/session", &bob).await;
+    assert_eq!(bob_status["authed"], false);
+    assert_eq!(bob_status["retained"]["username"], "Bob");
+    let bob_reauthed = session_cookie(
+        server
+            .post("/api/session/login", &bob, json!({"password":"reset123"}))
+            .await,
+    );
+    assert_ne!(bob_reauthed, bob);
+    assert_eq!(server.get("/api/session", &bob).await["authed"], false);
+    assert!(server.get("/api/session", &bob).await["retained"].is_null());
+    assert_eq!(server.get("/api/session", &bob_reauthed).await["authed"], true);
+    let bob = bob_reauthed;
 
     let admin = session_cookie(
         server
@@ -317,33 +358,42 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     );
     assert!(!alice_dir.exists());
     assert_eq!(server.get("/api/session", &updated).await["authed"], false);
+    // Two distinct users can now share the same password.
     let (one, two) = tokio::join!(
         server.post("/api/admin/users", &admin, account("One", "same123")),
         server.post("/api/admin/users", &admin, account("Two", "same123"))
     );
-    let mut statuses = [one.status(), two.status()];
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(one.status(), StatusCode::OK);
+    assert_eq!(two.status(), StatusCode::OK);
     server.stop().await;
 
     let desktop = Server::start(temp.path(), true).await;
     assert_eq!(
         desktop.get("/api/session", &bob).await,
-        json!({"setup":false,"authed":false,"desktopOnly":true,"admin":false})
+        json!({"setup":false,"authed":false,"desktopOnly":true,"admin":false,"username":null})
     );
     assert_eq!(
         desktop
-            .post("/api/session/login", "", json!({"password":"reset123"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"Bob","password":"reset123"}),
+            )
             .await
             .status(),
         StatusCode::FORBIDDEN
     );
     let admin = session_cookie(
         desktop
-            .post("/api/session/login", "", json!({"password":"654322"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"rootadmin","password":"654322"}),
+            )
             .await,
     );
     assert_eq!(desktop.get("/api/session", &admin).await["admin"], true);
+    assert_eq!(desktop.get("/api/session", &admin).await["username"], "rootadmin");
     desktop.stop().await;
 }
 
@@ -381,7 +431,11 @@ async fn setup_progress_survives_restart_and_completion() {
     let server = Server::start(temp.path(), false).await;
     let admin = session_cookie(
         server
-            .post("/api/session/login", "", json!({"password":"654321"}))
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"admin","password":"654321"}),
+            )
             .await,
     );
     assert_eq!(

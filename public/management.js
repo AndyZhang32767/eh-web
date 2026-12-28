@@ -282,14 +282,14 @@ function cacheSettingsPanel() {
 }
 
 function historySettingsPanel() {
-  const limit = h('input', { type: 'number', min: 0, max: 2000, step: 1, inputmode: 'numeric', required: true });
-  const searchLimit = h('input', { type: 'number', min: 1, max: 10, step: 1, inputmode: 'numeric', required: true });
+  const limit = h('input', { type: 'number', min: 0, step: 1, inputmode: 'numeric', required: true });
+  const searchLimit = h('input', { type: 'number', min: 1, step: 1, inputmode: 'numeric', required: true });
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存历史设置');
   const clearSearchBtn = h('button', { type: 'button' }, '清除搜索记录');
   const status = h('p', { class: 'muted', role: 'status' });
   const form = h('form', { class: 'form' },
-    h('label', {}, '浏览记录（0–2000，0 为关闭并清空）', limit),
-    h('label', {}, '搜索记录（1–10 条）', searchLimit),
+    h('label', {}, '浏览记录（0 为关闭并清空）', limit),
+    h('label', {}, '搜索记录（至少 1 条）', searchLimit),
     status,
     h('div', { class: 'row' }, save, clearSearchBtn));
   let savedLimit;
@@ -333,26 +333,37 @@ function historySettingsPanel() {
 function sessionsPanel() {
   const enabled = h('input', { type: 'checkbox', disabled: true });
   const minutes = h('input', { type: 'number', min: 1, max: 525600, step: 1, value: 60, required: true, disabled: true });
+  const retainedDays = h('input', { type: 'number', min: 0, max: 3650, step: 1, value: 30, required: true, disabled: true });
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存会话设置');
   const message = h('p', { role: 'status', class: 'muted' });
   const timeoutForm = h('form', { class: 'form' },
     h('label', { class: 'checkbox-label' }, enabled, '限制登录会话有效期'),
     h('label', {}, '有效期（分钟）', minutes),
-    h('p', { class: 'muted' }, '从登录时开始计时。缩短有效期会同时限制已有会话的剩余时间，延长或关闭限制从下次登录生效。'),
+    h('label', {}, '重置会话时间（日，0 表示关闭保留会话）', retainedDays),
+    h('p', { class: 'muted' }, '有效会话到期后会从有效会话表移除，但仍在保留会话表中保留至重置会话时间，用户重新打开时可直接输入密码登录。'),
     h('div', { class: 'row' }, save), message);
   enabled.addEventListener('change', () => { minutes.disabled = !enabled.checked; });
   api('/admin/session-timeout', { withSite: false }).then((settings) => {
     enabled.checked = settings.minutes > 0;
     minutes.value = settings.minutes || 60;
     minutes.disabled = !enabled.checked;
+    retainedDays.value = settings.retainedDays ?? 30;
+    retainedDays.disabled = false;
     enabled.disabled = save.disabled = false;
   }).catch((error) => { message.textContent = error.message; });
   timeoutForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     save.disabled = true;
     try {
-      await api('/admin/session-timeout', { method: 'POST', withSite: false,
-        body: { minutes: enabled.checked ? Number(minutes.value) : 0 } });
+      const saved = await api('/admin/session-timeout', {
+        method: 'POST',
+        withSite: false,
+        body: {
+          minutes: enabled.checked ? Number(minutes.value) : 0,
+          retainedDays: Number(retainedDays.value),
+        },
+      });
+      retainedDays.value = saved.retainedDays ?? Number(retainedDays.value);
       message.textContent = '会话设置已保存';
       await load();
     } catch (error) { message.textContent = error.message; }
@@ -365,13 +376,34 @@ function sessionsPanel() {
     refresh.disabled = true;
     status.textContent = '';
     try {
-      const sessions = await api('/admin/sessions', { withSite: false });
-      body.replaceChildren(h('ul', { class: 'download-list' }, sessions.map((session) => h('li', { class: 'download-job' },
-        h('div', { class: 'history-info' }, h('strong', {}, session.current ? '当前会话' : session.remark || session.ip || '其他会话'),
-          h('span', { class: 'muted' }, session.agent || '未知浏览器'),
-          h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`),
-          h('span', { class: 'muted' }, session.expires ? `到期时间 ${new Date(session.expires).toLocaleString()}` : '未限制有效期')),
-        h('button', { type: 'button', onclick: (event) => revoke(session, event.currentTarget) }, session.current ? '退出当前会话' : '踢除')))));
+      const data = await api('/admin/sessions', { withSite: false });
+      const active = Array.isArray(data) ? data : (data.active || []);
+      const retained = Array.isArray(data) ? [] : (data.retained || []);
+      const activeList = active.length
+        ? h('ul', { class: 'download-list' }, active.map((session) => h('li', { class: 'download-job' },
+          h('div', { class: 'history-info' },
+            h('strong', {}, session.current ? `当前会话 (${session.username || 'admin'})` : (session.username || session.remark || session.ip || '其他会话')),
+            h('span', { class: 'muted' }, session.agent || '未知浏览器'),
+            h('span', { class: 'muted' }, `最近活动 ${new Date(session.lastSeen).toLocaleString()}`),
+            h('span', { class: 'muted' }, session.expires ? `到期时间 ${new Date(session.expires).toLocaleString()}` : '未限制有效期')),
+          h('button', { type: 'button', onclick: (event) => revoke(session, event.currentTarget) }, session.current ? '退出当前会话' : '踢除'))))
+        : h('p', { class: 'muted' }, '暂无有效登录会话');
+
+      const retainedList = retained.length
+        ? h('ul', { class: 'download-list' }, retained.map((session) => h('li', { class: 'download-job' },
+          h('div', { class: 'history-info' },
+            h('strong', {}, `${session.username || 'admin'} · ${session.active ? '有效中' : '等待重新验证'}`),
+            h('span', { class: 'muted' }, session.agent || '未知浏览器'),
+            h('span', { class: 'muted' }, `保留至 ${new Date(session.expires).toLocaleString()}`)),
+          h('button', { type: 'button', onclick: (event) => revokeRetained(session, event.currentTarget) }, '移除'))))
+        : h('p', { class: 'muted' }, '暂无保留会话');
+
+      body.replaceChildren(
+        h('h3', { class: 'panel-subhead' }, '有效登录会话'),
+        activeList,
+        h('h3', { class: 'panel-subhead' }, '保留会话'),
+        retainedList,
+      );
     } catch (e) { status.textContent = e.message; }
     finally { refresh.disabled = false; }
   }
@@ -384,35 +416,83 @@ function sessionsPanel() {
     } catch (e) { status.textContent = e.message; }
     finally { button.disabled = false; }
   }
+  async function revokeRetained(session, button) {
+    if (!await m3Confirm('移除此保留会话？下次打开该设备时需要重新输入用户名和密码。', { title: '移除保留会话', confirmText: '移除', danger: true })) return;
+    button.disabled = true;
+    try {
+      await api(`/admin/retained-sessions/${session.id}`, { method: 'POST', body: {}, withSite: false });
+      await load();
+    } catch (e) { status.textContent = e.message; }
+    finally { button.disabled = false; }
+  }
   void load();
   return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), timeoutForm, refresh, status, body);
 }
+
+const SITE_PERMISSION_OPTIONS = [
+  ['eh', 'EH', 'E-Hentai'],
+  ['ex', 'EX', 'ExHentai'],
+  ['nh', 'NH', 'Nhentai'],
+  ['jm', 'JM', '18comic (JM)'],
+  ['ht', 'HT', 'Hitomi.la'],
+];
 
 function userManagementPanel() {
   const list = h('ul', { class: 'history-list user-list', 'aria-label': '普通用户' });
   const status = h('p', { class: 'muted', role: 'status' });
   const add = h('button', { class: 'primary', type: 'button', onclick: () => showEditor() }, '添加账号');
 
+  function buildSiteCheckboxes(initialSites) {
+    const selected = new Set(Array.isArray(initialSites) && initialSites.length
+      ? initialSites
+      : SITE_PERMISSION_OPTIONS.map(([id]) => id));
+    const boxes = [];
+    const group = h('fieldset', { class: 'user-sites-fieldset' },
+      h('legend', {}, '可见分组'),
+      h('div', { class: 'user-sites-grid' },
+        ...SITE_PERMISSION_OPTIONS.map(([id, shortLabel, fullName]) => {
+          const input = h('input', { type: 'checkbox', value: id, checked: selected.has(id) });
+          boxes.push(input);
+          return h('label', { class: 'checkbox-label user-site-option' },
+            input,
+            h('span', { 'data-no-i18n': 'true' }, `${shortLabel} (${fullName})`));
+        })));
+    return {
+      element: group,
+      values: () => boxes.filter((b) => b.checked).map((b) => b.value),
+    };
+  }
+
   async function load() {
     try {
       const users = await api('/admin/users', { withSite: false });
-      list.replaceChildren(...users.map(user => h('li', { class: 'history-item' },
-        h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
-        h('div', { class: 'user-actions' },
-          h('button', { type: 'button', onclick: () => showEditor(user) }, '更改密码'),
-          h('button', { type: 'button', onclick: () => remove(user, false) }, '删除记录'),
-          h('button', { type: 'button', class: 'm3-danger-btn', onclick: () => remove(user, true) }, '删除账号')))));
+      list.replaceChildren(...users.map(user => {
+        const sites = Array.isArray(user.sites) && user.sites.length
+          ? user.sites
+          : SITE_PERMISSION_OPTIONS.map(([id]) => id);
+        const badges = h('div', { class: 'user-site-badges', 'aria-label': '可见分组' },
+          ...SITE_PERMISSION_OPTIONS
+            .filter(([id]) => sites.includes(id))
+            .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)));
+        return h('li', { class: 'history-item' },
+          h('div', { class: 'user-meta' },
+            h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
+            badges),
+          h('div', { class: 'user-actions' },
+            h('button', { type: 'button', onclick: () => showPermissions(user) }, '权限设置'),
+            h('button', { type: 'button', onclick: () => showEditor(user) }, '更改密码'),
+            h('button', { type: 'button', onclick: () => remove(user, false) }, '删除记录'),
+            h('button', { type: 'button', class: 'm3-danger-btn', onclick: () => remove(user, true) }, '删除账号')));
+      }));
       status.textContent = users.length ? '' : '暂无普通用户';
     } catch (error) {
       status.textContent = error.message;
     }
   }
 
-  function showEditor(user) {
-    const title = user ? '更改密码' : '添加账号';
-    const remark = h('input', { id: 'accountRemark', required: true, maxlength: 80, autocomplete: 'off' });
-    const password = h('input', { id: 'accountPassword', type: 'password', required: true,
-      minlength: 6, maxlength: 128, autocomplete: 'new-password' });
+  function showPermissions(user) {
+    const title = '权限设置';
+    const sitePicker = buildSiteCheckboxes(user.sites);
     const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
     const error = h('p', { class: 'error', role: 'alert' });
     const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
@@ -424,18 +504,69 @@ function userManagementPanel() {
     };
     const form = h('form', { class: 'form' },
       h('h2', {}, title),
-      user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '备注名', remark),
-      h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
+      h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark),
+      sitePicker.element,
       error,
       h('div', { class: 'm3-dialog-actions' },
         h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
+      const sites = sitePicker.values();
+      if (!sites.length) {
+        error.textContent = '请至少选择一个可见分组';
+        return;
+      }
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        await api(`/admin/users/${user.id}/sites`, { method: 'POST', body: { sites }, withSite: false });
+        close();
+        toast('权限已更新');
+        await load();
+      } catch (e) { error.textContent = e.message; }
+      finally { submit.disabled = false; }
+    });
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function showEditor(user) {
+    const title = user ? '更改密码' : '添加账号';
+    const remark = h('input', { id: 'accountRemark', required: true, maxlength: 80, autocomplete: 'off' });
+    const password = h('input', { id: 'accountPassword', type: 'password', required: true,
+      minlength: 6, maxlength: 128, autocomplete: 'new-password' });
+    const sitePicker = user ? null : buildSiteCheckboxes(null);
+    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
+    const error = h('p', { class: 'error', role: 'alert' });
+    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
+    const close = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+      else dialog.remove();
+    };
+    const form = h('form', { class: 'form' },
+      h('h2', {}, title),
+      user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '用户名', remark),
+      h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
+      sitePicker?.element,
+      error,
+      h('div', { class: 'm3-dialog-actions' },
+        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const sites = sitePicker ? sitePicker.values() : null;
+      if (sites && !sites.length) {
+        error.textContent = '请至少选择一个可见分组';
+        return;
+      }
       submit.disabled = true;
       error.textContent = '';
       try {
         const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
-        const body = user ? { password: password.value } : { remark: remark.value.trim(), password: password.value };
+        const body = user ? { password: password.value } : { remark: remark.value.trim(), password: password.value, sites };
         await api(path, { method: 'POST', body, withSite: false });
         password.value = '';
         close();
@@ -472,7 +603,37 @@ function userManagementPanel() {
     h('div', { class: 'row user-management-bar' }, add), list, status);
 }
 
-function accountPasswordPanel(admin) {
+function accountPasswordPanel(admin, adminUsername = 'admin') {
+  const userForm = admin ? (() => {
+    const nameInput = h('input', {
+      id: 'adminUsernameInput',
+      type: 'text',
+      value: adminUsername || 'admin',
+      required: true,
+      maxlength: 80,
+      autocomplete: 'username',
+    });
+    const saveName = h('button', { class: 'primary', type: 'submit' }, '保存用户名');
+    const nameForm = h('form', { class: 'form' },
+      h('label', { for: 'adminUsernameInput' }, '管理员用户名', nameInput),
+      h('div', { class: 'row' }, saveName));
+    nameForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      saveName.disabled = true;
+      try {
+        const res = await api('/admin/username', {
+          method: 'POST',
+          body: { username: nameInput.value.trim() },
+          withSite: false,
+        });
+        nameInput.value = res.username || nameInput.value.trim();
+        toast('用户名已修改');
+      } catch (error) { toast(error.message); }
+      finally { saveName.disabled = false; }
+    });
+    return [nameForm, h('hr', { class: 'panel-divider' })];
+  })() : [];
+
   const current = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
   const next = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true,
     ...(admin ? passcodeAttributes : { minlength: 6, maxlength: 128 }) });
@@ -499,7 +660,7 @@ function accountPasswordPanel(admin) {
     } catch (error) { toast(error.message); }
     finally { submit.disabled = false; }
   });
-  return h('section', { class: 'panel', id: admin ? 'passwordSettings' : undefined }, h('h2', {}, '修改密码'), form);
+  return h('section', { class: 'panel', id: admin ? 'passwordSettings' : undefined }, h('h2', {}, '修改密码'), ...userForm, form);
 }
 
 function createChevronSvg() {

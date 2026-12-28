@@ -152,6 +152,7 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
     let valid = match site {
         "nh" => nh::valid_gallery(gid, token),
         "jm" => jm::valid_gallery(gid, token),
+        "ht" => hitomi::valid_gallery(gid, token),
         _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token),
     };
     if !valid {
@@ -550,6 +551,8 @@ async fn fetch_page(
                 nh::page(app, gid, token, &page.to_string()).await?
             } else if site == "jm" {
                 jm::page(app, gid, token, &page.to_string()).await?
+            } else if site == "ht" {
+                hitomi::page(app, gid, token, &page.to_string()).await?
             } else {
                 eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
             };
@@ -681,6 +684,8 @@ async fn run(app: &App, job: &Value) -> Result<()> {
         nh::gallery(app, gid, token).await?
     } else if site == "jm" {
         jm::gallery(app, gid, token).await?
+    } else if site == "ht" {
+        hitomi::gallery(app, gid, token).await?
     } else {
         eh::gallery(app, site, gid, token, 0).await?
     };
@@ -2038,6 +2043,7 @@ mod tests {
                 "sha256": null
             })]),
             history: Mutex::new(json!([])),
+            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),
@@ -2148,6 +2154,7 @@ mod tests {
             client: Mutex::default(),
             jobs: Mutex::new(loaded),
             history: Mutex::new(json!([])),
+            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),

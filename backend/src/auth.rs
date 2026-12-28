@@ -6,6 +6,65 @@ use subtle::ConstantTimeEq;
 
 // Keep the 13-digit timestamp format used by existing signed cookies.
 const NO_DEADLINE: u64 = 9_999_999_999_999;
+pub(super) const DEFAULT_ADMIN_USERNAME: &str = "admin";
+pub(super) const DEFAULT_RETAINED_DAYS: u64 = 30;
+const MAX_RETAINED_DAYS: u64 = 3650;
+const DAY_MS: u64 = 86_400_000;
+
+pub(super) fn admin_username(cfg: &Value) -> &str {
+    let raw = string(&cfg["adminUsername"]).trim();
+    if raw.is_empty() {
+        DEFAULT_ADMIN_USERNAME
+    } else {
+        raw
+    }
+}
+
+pub(super) fn account_username(cfg: &Value, user: Option<&str>) -> String {
+    match user {
+        None => admin_username(cfg).to_owned(),
+        Some(id) => string(&cfg["users"][id]["remark"]).trim().to_owned(),
+    }
+}
+
+pub(super) fn valid_username(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 80
+        && !trimmed.chars().any(char::is_control)
+}
+
+pub(super) fn username_taken(cfg: &Value, candidate: &str, ignore_user: Option<&str>) -> bool {
+    let lower = candidate.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if ignore_user != Some("__admin__") && admin_username(cfg).to_lowercase() == lower {
+        return true;
+    }
+    cfg["users"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(id, row)| {
+            ignore_user != Some(id.as_str())
+                && string(&row["remark"]).trim().to_lowercase() == lower
+        })
+}
+
+pub(super) fn set_admin_username(app: &App, body: &Value) -> Result<Value> {
+    let name = string(&body["username"]).trim();
+    if !valid_username(name) {
+        return Err(error(400, "请输入 1–80 个字符的用户名"));
+    }
+    app.update(|cfg| {
+        if username_taken(cfg, name, Some("__admin__")) {
+            return Err(error(409, "此用户名已被使用"));
+        }
+        cfg["adminUsername"] = json!(name);
+        Ok(json!({"username": name}))
+    })
+}
 
 pub(super) fn timeout(cfg: &Value) -> u64 {
     cfg["sessionMinutes"]
@@ -14,27 +73,74 @@ pub(super) fn timeout(cfg: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn set_timeout(app: &App, body: &Value) -> Result<Value> {
-    let minutes = body["minutes"]
+pub(super) fn retained_days(cfg: &Value) -> u64 {
+    cfg["retainedSessionDays"]
         .as_u64()
-        .filter(|n| *n <= 525600)
-        .ok_or_else(|| error(400, "会话有效期应为 1–525600 分钟，0 表示关闭"))?;
+        .filter(|n| *n <= MAX_RETAINED_DAYS)
+        .unwrap_or(DEFAULT_RETAINED_DAYS)
+}
+
+pub(super) fn timeout_settings(cfg: &Value) -> Value {
+    json!({
+        "minutes": timeout(cfg),
+        "retainedDays": retained_days(cfg),
+    })
+}
+
+pub(super) fn set_timeout(app: &App, body: &Value) -> Result<Value> {
+    let minutes = match body.get("minutes") {
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n <= 525600)
+                .ok_or_else(|| error(400, "会话有效期应为 1–525600 分钟，0 表示关闭"))?,
+        ),
+        None => None,
+    };
+    let retained = match body.get("retainedDays") {
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n <= MAX_RETAINED_DAYS)
+                .ok_or_else(|| error(400, "重置会话时间应为 1–3650 日，0 表示关闭"))?,
+        ),
+        None => None,
+    };
+    if minutes.is_none() && retained.is_none() {
+        return Err(error(400, "请输入有效的会话设置"));
+    }
     app.update(|cfg| {
-        cfg["sessionMinutes"] = json!(minutes);
-        if minutes > 0
-            && let Some(records) = cfg["sessions"].as_object_mut()
-        {
-            let deadline = now() + minutes * 60_000;
-            for row in records.values_mut() {
-                if row["expires"]
-                    .as_u64()
-                    .is_some_and(|expiry| expiry > deadline)
-                {
-                    row["expires"] = json!(deadline);
+        if let Some(m) = minutes {
+            cfg["sessionMinutes"] = json!(m);
+            if m > 0
+                && let Some(records) = cfg["sessions"].as_object_mut()
+            {
+                let deadline = now() + m * 60_000;
+                for row in records.values_mut() {
+                    if row["expires"]
+                        .as_u64()
+                        .is_some_and(|expiry| expiry > deadline)
+                    {
+                        row["expires"] = json!(deadline);
+                    }
                 }
             }
         }
-        Ok(json!({"minutes":minutes}))
+        if let Some(days) = retained {
+            cfg["retainedSessionDays"] = json!(days);
+            if days == 0 {
+                cfg["retainedSessions"] = json!({});
+            } else if let Some(records) = cfg["retainedSessions"].as_object_mut() {
+                let deadline = now().saturating_add(days.saturating_mul(DAY_MS));
+                for row in records.values_mut() {
+                    if row["expires"]
+                        .as_u64()
+                        .is_some_and(|expiry| expiry > deadline)
+                    {
+                        row["expires"] = json!(deadline);
+                    }
+                }
+            }
+        }
+        Ok(timeout_settings(cfg))
     })
 }
 
@@ -72,6 +178,12 @@ fn reads_split_cookie_headers_and_prefers_https_session() {
 pub(super) struct Session {
     pub id: String,
     pub user: Option<String>,
+}
+
+pub(super) struct RetainedSession {
+    pub id: String,
+    pub user: Option<String>,
+    pub username: String,
 }
 
 fn digest(password: &str, salt: &[u8]) -> [u8; 64] {
@@ -112,34 +224,16 @@ fn password_hash<'a>(cfg: &'a Value, user: Option<&str>) -> &'a str {
     }
 }
 
-type Credentials = Vec<(Option<String>, String)>;
-
-fn credentials(cfg: &Value) -> Credentials {
-    let mut entries = vec![(None, password_hash(cfg, None).to_owned())];
-    entries.extend(
-        cfg["users"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(id, user)| (Some(id.clone()), string(&user["passwordHash"]).to_owned())),
-    );
-    entries
-}
-
 fn admin_passcode(password: &str) -> bool {
     password.len() == 6 && password.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(super) struct PreparedPassword {
-    credentials: Credentials,
     hash: String,
 }
 
 impl PreparedPassword {
-    pub fn into_hash(self, cfg: &Value) -> Result<String> {
-        if credentials(cfg) != self.credentials {
-            return Err(error(409, "账号密码已更新，请重试"));
-        }
+    pub fn into_hash(self, _cfg: &Value) -> Result<String> {
         Ok(self.hash)
     }
 }
@@ -149,6 +243,7 @@ fn signature(cfg: &Value, value: &str, user: Option<&str>) -> String {
     mac.update(format!("{value}.{}", password_hash(cfg, user)).as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
+
 fn record(
     headers: &HeaderMap,
     peer: IpAddr,
@@ -165,6 +260,7 @@ fn record(
         .collect();
     json!({"expires":expiry,"lastSeen":now(),"ip":peer.to_string(),"agent":agent,"user":user,"desktop":desktop})
 }
+
 fn store(cfg: &mut Value, id: &str, value: Value) {
     if !cfg["sessions"].is_object() {
         cfg["sessions"] = json!({});
@@ -179,7 +275,23 @@ fn store(cfg: &mut Value, id: &str, value: Value) {
         cfg["sessions"][id] = value;
     }
 }
-fn revoke_in(cfg: &mut Value, id: &str) -> Result<()> {
+
+fn store_retained(cfg: &mut Value, id: &str, value: Value) {
+    if !cfg["retainedSessions"].is_object() {
+        cfg["retainedSessions"] = json!({});
+    }
+    cfg["retainedSessions"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, r| r["expires"].as_u64().unwrap_or(0) > now());
+    if value.is_null() {
+        cfg["retainedSessions"].as_object_mut().unwrap().remove(id);
+    } else {
+        cfg["retainedSessions"][id] = value;
+    }
+}
+
+fn revoke_active_only(cfg: &mut Value, id: &str) -> Result<()> {
     let old = &cfg["sessions"][id];
     if old.is_null() || old["revoked"] == true {
         return Err(error(404, "会话已结束"));
@@ -192,14 +304,48 @@ fn revoke_in(cfg: &mut Value, id: &str) -> Result<()> {
     store(cfg, id, value);
     Ok(())
 }
+
+fn revoke_in(cfg: &mut Value, id: &str) -> Result<()> {
+    let active_res = revoke_active_only(cfg, id);
+    let had_retained = cfg["retainedSessions"]
+        .as_object()
+        .is_some_and(|m| m.contains_key(id));
+    if had_retained {
+        store_retained(cfg, id, Value::Null);
+    }
+    if active_res.is_ok() || had_retained {
+        Ok(())
+    } else {
+        Err(error(404, "会话已结束"))
+    }
+}
+
 pub(super) fn revoke(app: &App, id: &str) -> Result<()> {
     app.update(|cfg| revoke_in(cfg, id))
 }
+
+pub(super) fn revoke_retained(app: &App, id: &str) -> Result<()> {
+    app.update(|cfg| {
+        let had = cfg["retainedSessions"]
+            .as_object()
+            .is_some_and(|m| m.contains_key(id));
+        if !had {
+            return Err(error(404, "保留会话已结束"));
+        }
+        store_retained(cfg, id, Value::Null);
+        Ok(())
+    })
+}
+
 pub(super) fn revoke_user_sessions(cfg: &mut Value, user: Option<&str>) {
     if let Some(sessions) = cfg["sessions"].as_object_mut() {
         sessions.retain(|_, session| session["user"].as_str() != user);
     }
+    if let Some(retained) = cfg["retainedSessions"].as_object_mut() {
+        retained.retain(|_, session| session["user"].as_str() != user);
+    }
 }
+
 fn is_desktop_session(row: &Value) -> bool {
     if row["revoked"] == true || row["expires"].as_u64().unwrap_or(0) <= now() {
         return false;
@@ -209,6 +355,7 @@ fn is_desktop_session(row: &Value) -> bool {
             && row["user"].is_null()
             && matches!(string(&row["ip"]), "127.0.0.1" | "::1"))
 }
+
 pub(super) fn active_session_count(cfg: &Value) -> usize {
     let current = now();
     cfg.get("sessions")
@@ -227,11 +374,10 @@ pub(super) fn active_session_count(cfg: &Value) -> usize {
 pub(super) fn revoke_all_sessions(app: &App) -> Result<usize> {
     let current = now();
     app.update(|cfg| {
-        let Some(sessions) = cfg["sessions"].as_object_mut() else {
-            return Ok(0);
-        };
-        let ids: Vec<String> = sessions
-            .iter()
+        let ids: Vec<String> = cfg["sessions"]
+            .as_object()
+            .into_iter()
+            .flatten()
             .filter_map(|(id, row)| {
                 (row["revoked"] != true && row["expires"].as_u64().unwrap_or(0) > current)
                     .then(|| id.clone())
@@ -241,10 +387,13 @@ pub(super) fn revoke_all_sessions(app: &App) -> Result<usize> {
         for id in ids {
             let _ = revoke_in(cfg, &id);
         }
+        cfg["retainedSessions"] = json!({});
         Ok(count)
     })
 }
 
+/// Locking the desktop removes active desktop sessions while preserving retained sessions
+/// so the user sees "<username>, welcome back" when unlocking.
 pub(super) fn revoke_desktop_sessions(app: &App) -> Result<bool> {
     let has_desktop = app
         .config()
@@ -266,9 +415,84 @@ pub(super) fn revoke_desktop_sessions(app: &App) -> Result<bool> {
             return Ok(false);
         }
         for id in ids {
-            let _ = revoke_in(cfg, &id);
+            let _ = revoke_active_only(cfg, &id);
         }
         Ok(true)
+    })
+}
+
+fn parse_cookie_token<'a>(
+    headers: &'a HeaderMap,
+    tls: bool,
+) -> Option<(String, String, Option<String>, u64, String)> {
+    let raw = session_cookie(headers, tls)?;
+    let token = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let (value, sig) = token.rsplit_once('.')?;
+    let (id, time) = value
+        .rsplit_once('.')
+        .map_or((None, value), |(id, time)| (Some(id), time));
+    let expires = time.parse::<u64>().ok()?;
+    if time.len() != 13
+        || sig.len() != 64
+        || id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+    {
+        return None;
+    }
+    let key = id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("legacy-{}", hex::encode(Sha256::digest(token.as_bytes()))));
+    Some((
+        value.to_owned(),
+        sig.to_owned(),
+        id.map(str::to_owned),
+        expires,
+        key,
+    ))
+}
+
+pub(super) fn retained(
+    app: &App,
+    headers: &HeaderMap,
+    desktop_only: bool,
+    tls: bool,
+) -> Option<RetainedSession> {
+    let (value, sig, id, cookie_expires, key) = parse_cookie_token(headers, tls)?;
+    id.as_ref()?;
+    if cookie_expires <= now() {
+        return None;
+    }
+    let cfg = app.config();
+    let row = &cfg["retainedSessions"][&key];
+    if row.is_null() {
+        return None;
+    }
+    let retained_exp = row["expires"].as_u64().unwrap_or(0);
+    if retained_exp <= now() {
+        let _ = app.update(|c| {
+            store_retained(c, &key, Value::Null);
+            Ok(())
+        });
+        return None;
+    }
+    let user = row["user"].as_str().map(str::to_owned);
+    if (desktop_only && user.is_some())
+        || password_hash(&cfg, user.as_deref()).is_empty()
+        || !bool::from(
+            signature(&cfg, &value, user.as_deref())
+                .as_bytes()
+                .ct_eq(sig.as_bytes()),
+        )
+    {
+        return None;
+    }
+    let username = account_username(&cfg, user.as_deref());
+    if username.is_empty() {
+        return None;
+    }
+    Some(RetainedSession {
+        id: key,
+        user,
+        username,
     })
 }
 
@@ -279,41 +503,32 @@ pub(super) fn current(
     desktop_only: bool,
     tls: bool,
 ) -> Result<Option<Session>> {
-    let Some(token) = session_cookie(headers, tls) else {
+    let Some((value, sig, id, expires, key)) = parse_cookie_token(headers, tls) else {
         return Ok(None);
     };
-    let token = percent_encoding::percent_decode_str(token).decode_utf8_lossy();
-    let Some((value, sig)) = token.rsplit_once('.') else {
-        return Ok(None);
-    };
-    let (id, time) = value
-        .rsplit_once('.')
-        .map_or((None, value), |(id, time)| (Some(id), time));
-    let Ok(expires) = time.parse::<u64>() else {
-        return Ok(None);
-    };
-    if expires <= now()
-        || time.len() != 13
-        || sig.len() != 64
-        || id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
-    {
+    if expires <= now() {
         return Ok(None);
     }
     let cfg = app.config();
-    let key = id
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("legacy-{}", hex::encode(Sha256::digest(token.as_bytes()))));
     let old = &cfg["sessions"][&key];
     let user = old["user"].as_str().map(str::to_owned);
+    if !old.is_null()
+        && old["revoked"] != true
+        && old["expires"].as_u64().is_some_and(|expiry| expiry <= now())
+    {
+        // Active session expired: delete from active table only; keep retained table intact.
+        let _ = app.update(|c| {
+            store(c, &key, Value::Null);
+            Ok(())
+        });
+        return Ok(None);
+    }
     if old["revoked"] == true
-        || old["expires"]
-            .as_u64()
-            .is_some_and(|expiry| expiry <= now())
         || (id.is_some() && old.is_null())
         || (desktop_only && user.is_some())
         || password_hash(&cfg, user.as_deref()).is_empty()
         || !bool::from(
-            signature(&cfg, value, user.as_deref())
+            signature(&cfg, &value, user.as_deref())
                 .as_bytes()
                 .ct_eq(sig.as_bytes()),
         )
@@ -323,7 +538,7 @@ pub(super) fn current(
     if now().saturating_sub(old["lastSeen"].as_u64().unwrap_or(0)) >= 60_000 {
         return app.update(|cfg| {
             let old = &cfg["sessions"][&key];
-            let expires = expires.min(old["expires"].as_u64().unwrap_or_else(|| {
+            let active_expires = expires.min(old["expires"].as_u64().unwrap_or_else(|| {
                 let minutes = timeout(cfg);
                 if minutes == 0 {
                     expires
@@ -332,48 +547,79 @@ pub(super) fn current(
                 }
             }));
             if old["revoked"] == true
-                || expires <= now()
+                || active_expires <= now()
                 || (id.is_some() && old.is_null())
                 || old["user"].as_str() != user.as_deref()
                 || !bool::from(
-                    signature(cfg, value, user.as_deref())
+                    signature(cfg, &value, user.as_deref())
                         .as_bytes()
                         .ct_eq(sig.as_bytes()),
                 )
             {
+                if active_expires <= now() && !old.is_null() && old["revoked"] != true {
+                    store(cfg, &key, Value::Null);
+                }
                 return Ok(None);
             }
             store(
                 cfg,
                 &key,
-                record(headers, ip, expires, user.as_deref(), desktop_only),
+                record(headers, ip, active_expires, user.as_deref(), desktop_only),
             );
             Ok(Some(Session { id: key, user }))
         });
     }
     Ok(Some(Session { id: key, user }))
 }
+
 pub(super) fn list(app: &App, current: &str) -> Value {
     let cfg = app.config();
-    let mut sessions = vec![];
+    let current_time = now();
+    let mut active = vec![];
+    let mut active_ids = std::collections::HashSet::new();
     if let Some(records) = cfg["sessions"].as_object() {
         for (id, row) in records {
-            if row["revoked"] == true || row["expires"].as_u64().unwrap_or(0) <= now() {
+            if row["revoked"] == true || row["expires"].as_u64().unwrap_or(0) <= current_time {
                 continue;
             }
+            active_ids.insert(id.clone());
             let mut row = row.clone();
             if row["expires"] == NO_DEADLINE {
                 row["expires"] = Value::Null;
             }
             row["id"] = json!(id);
             row["current"] = json!(id == current);
-            row["remark"] = cfg["users"][string(&row["user"])]["remark"].clone();
-            sessions.push(row);
+            let u = row["user"].as_str().map(str::to_owned);
+            row["username"] = json!(account_username(&cfg, u.as_deref()));
+            row["remark"] = if let Some(uid) = &u {
+                cfg["users"][uid]["remark"].clone()
+            } else {
+                json!(admin_username(&cfg))
+            };
+            active.push(row);
         }
     }
-    sessions.sort_by_key(|r| std::cmp::Reverse((r["current"] == true, r["lastSeen"].as_u64())));
-    json!(sessions)
+    active.sort_by_key(|r| std::cmp::Reverse((r["current"] == true, r["lastSeen"].as_u64())));
+
+    let mut retained = vec![];
+    if let Some(records) = cfg["retainedSessions"].as_object() {
+        for (id, row) in records {
+            if row["expires"].as_u64().unwrap_or(0) <= current_time {
+                continue;
+            }
+            let mut row = row.clone();
+            row["id"] = json!(id);
+            row["active"] = json!(active_ids.contains(id));
+            row["current"] = json!(id == current);
+            let u = row["user"].as_str();
+            row["username"] = json!(account_username(&cfg, u));
+            retained.push(row);
+        }
+    }
+    retained.sort_by_key(|r| std::cmp::Reverse((r["active"] == true, r["lastSeen"].as_u64())));
+    json!({"active": active, "retained": retained})
 }
+
 pub(super) fn clear(res: &mut Response, tls: bool) {
     res.headers_mut().insert(
         header::SET_COOKIE,
@@ -390,6 +636,7 @@ pub(super) fn clear(res: &mut Response, tls: bool) {
         );
     }
 }
+
 pub(super) async fn prepare_password(
     app: &App,
     password: &str,
@@ -402,7 +649,6 @@ pub(super) async fn prepare_password(
     } else if !(6..=128).contains(&password.chars().count()) {
         return Err(error(400, "请输入 6–128 个字符的密码"));
     }
-    let credentials = credentials(&app.config());
     let password = password.to_owned();
     let permit = app
         .password_checks
@@ -412,17 +658,27 @@ pub(super) async fn prepare_password(
         .expect("password checks are open");
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if credentials
-            .iter()
-            .any(|(_, stored)| verify(&password, stored))
-        {
-            return Err(error(409, "此密码已被使用，请换一个密码"));
-        }
         let hash = hash(&password);
-        Ok(PreparedPassword { credentials, hash })
+        Ok(PreparedPassword { hash })
     })
     .await
     .map_err(|e| error(500, e.to_string()))?
+}
+
+fn find_user_by_username(cfg: &Value, username: &str) -> Option<Option<String>> {
+    let lower = username.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if admin_username(cfg).to_lowercase() == lower {
+        return Some(None);
+    }
+    cfg["users"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(_, row)| string(&row["remark"]).trim().to_lowercase() == lower)
+        .map(|(id, _)| Some(id.clone()))
 }
 
 pub(super) async fn route(
@@ -436,12 +692,28 @@ pub(super) async fn route(
 ) -> Result<Option<Response>> {
     let path = parts.uri.path().trim_end_matches('/');
     if parts.method == Method::GET && path == "/api/session" {
+        let cfg = app.config();
+        let setup_needed = password_hash(&cfg, None).is_empty();
+        let retained_info = if current.is_none() && !setup_needed {
+            retained(app, &parts.headers, desktop_only, tls).map(|r| {
+                json!({
+                    "username": r.username,
+                    "admin": r.user.is_none(),
+                })
+            })
+        } else {
+            None
+        };
         let mut payload = json!({
-            "setup": password_hash(&app.config(), None).is_empty(),
+            "setup": setup_needed,
             "authed": current.is_some(),
             "desktopOnly": desktop_only,
             "admin": current.is_some_and(|s| s.user.is_none()),
+            "username": current.map(|s| account_username(&cfg, s.user.as_deref())),
         });
+        if let Some(info) = retained_info {
+            payload["retained"] = info;
+        }
         if let Some(warning) = app.version_warning.lock().unwrap().clone() {
             payload["versionWarning"] = json!(warning);
         }
@@ -457,9 +729,17 @@ pub(super) async fn route(
         *app.version_warning.lock().unwrap() = None;
         return Ok(Some(response(json!({"ok":true}))));
     }
+    if path == "/api/session/lock" {
+        if let Some(session) = current {
+            let _ = app.update(|cfg| revoke_active_only(cfg, &session.id));
+        }
+        return Ok(Some(response(json!({"ok":true}))));
+    }
     if path == "/api/session/logout" {
         if let Some(session) = current {
             let _ = revoke(app, &session.id);
+        } else if let Some(ret) = retained(app, &parts.headers, desktop_only, tls) {
+            let _ = revoke(app, &ret.id);
         }
         let mut res = response(json!({"ok":true}));
         clear(&mut res, tls);
@@ -468,13 +748,9 @@ pub(super) async fn route(
     let cfg = app.config();
     let setup = path == "/api/session/setup";
     let changing = matches!(path, "/api/admin/password" | "/api/session/password");
-    let login = path == "/api/session/login";
     let password = string(&body[if changing { "current" } else { "password" }]);
-    let login_credentials = if login && !desktop_only {
-        Some(credentials(&cfg))
-    } else {
-        None
-    };
+    let mut old_retained_id: Option<String> = None;
+
     let user = match path {
         "/api/session/setup" => {
             if !password_hash(&cfg, None).is_empty() {
@@ -494,15 +770,48 @@ pub(super) async fn route(
             if blocked {
                 return Err(error(429, "Too many attempts, try again later"));
             }
-            if desktop_only && !admin_passcode(password) {
-                return Err(error(403, "桌面端仅支持管理员登录"));
+
+            let raw_username = string(&body["username"]).trim();
+            let retained_session = retained(app, &parts.headers, desktop_only, tls);
+            if let Some(ret) = &retained_session {
+                old_retained_id = Some(ret.id.clone());
+            }
+
+            let target_user: Option<String> = if raw_username.is_empty() {
+                // Welcome-back flow: identify user via retained session cookie.
+                let ret = retained_session
+                    .ok_or_else(|| error(400, "请输入用户名和密码"))?;
+                ret.user
+            } else {
+                let matched = find_user_by_username(&cfg, raw_username)
+                    .ok_or_else(|| error(401, "用户名或密码错误"))?;
+                if desktop_only && matched.is_some() {
+                    return Err(error(403, "桌面端仅支持管理员登录"));
+                }
+                matched
+            };
+
+            if target_user.is_none() && !admin_passcode(password) {
+                return Err(error(
+                    401,
+                    if raw_username.is_empty() {
+                        "密码错误"
+                    } else {
+                        "用户名或密码错误"
+                    },
+                ));
             }
             if !(6..=128).contains(&password.chars().count()) {
-                return Err(error(401, "密码错误"));
+                return Err(error(
+                    401,
+                    if raw_username.is_empty() {
+                        "密码错误"
+                    } else {
+                        "用户名或密码错误"
+                    },
+                ));
             }
-            let candidates = login_credentials
-                .clone()
-                .unwrap_or_else(|| vec![(None, password_hash(&cfg, None).to_owned())]);
+            let expected = password_hash(&cfg, target_user.as_deref()).to_owned();
             let password = password.to_owned();
             let permit = app
                 .password_checks
@@ -510,19 +819,23 @@ pub(super) async fn route(
                 .acquire_owned()
                 .await
                 .expect("password checks are open");
-            tokio::task::spawn_blocking(move || {
+            let ok = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let mut matched = candidates.into_iter().filter(|(user, stored)| {
-                    (user.is_some() || admin_passcode(&password)) && verify(&password, stored)
-                });
-                let (user, _) = matched.next().ok_or_else(|| error(401, "密码错误"))?;
-                if matched.next().is_some() {
-                    return Err(error(401, "此密码无法登录，请由管理员重置密码"));
-                }
-                Ok(user)
+                verify(&password, &expected)
             })
             .await
-            .map_err(|e| error(500, e.to_string()))??
+            .map_err(|e| error(500, e.to_string()))?;
+            if !ok {
+                return Err(error(
+                    401,
+                    if raw_username.is_empty() {
+                        "密码错误"
+                    } else {
+                        "用户名或密码错误"
+                    },
+                ));
+            }
+            target_user
         }
         "/api/admin/password" | "/api/session/password" => {
             let session = current.ok_or_else(|| error(401, "Unauthorized"))?;
@@ -541,6 +854,7 @@ pub(super) async fn route(
         }
         _ => return Ok(None),
     };
+
     let stored = password_hash(&cfg, user.as_deref()).to_owned();
     let next = if setup {
         Some(password)
@@ -554,19 +868,33 @@ pub(super) async fn route(
         None => None,
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let (value, sig, minutes) = app.update(|cfg| {
+    let (value, sig, cookie_max_age, username) = app.update(|cfg| {
         let minutes = timeout(cfg);
-        let expires = if minutes == 0 {
+        let r_days = retained_days(cfg);
+        let current_time = now();
+        let active_expires = if minutes == 0 {
             NO_DEADLINE
         } else {
-            now() + minutes * 60_000
+            current_time + minutes * 60_000
         };
-        let value = format!("{id}.{expires}");
-        if password_hash(cfg, user.as_deref()) != stored
-            || login_credentials
-                .as_ref()
-                .is_some_and(|known| *known != credentials(cfg))
-        {
+        let retained_expires = if r_days == 0 {
+            0
+        } else {
+            current_time.saturating_add(r_days.saturating_mul(DAY_MS))
+        };
+        let cookie_expires = if minutes == 0 {
+            NO_DEADLINE
+        } else {
+            active_expires.max(retained_expires)
+        };
+        let cookie_max_age = if minutes == 0 {
+            400 * 86400
+        } else {
+            (minutes * 60).max(r_days * 86400)
+        };
+
+        let value = format!("{id}.{cookie_expires}");
+        if password_hash(cfg, user.as_deref()) != stored {
             return Err(error(409, "Password changed, retry"));
         }
         if changing
@@ -574,12 +902,15 @@ pub(super) async fn route(
             && cfg["sessions"][&session.id]["expires"]
                 .as_u64()
                 .unwrap_or(0)
-                <= now()
+                <= current_time
         {
             return Err(error(401, "Unauthorized"));
         }
         if let Some(session) = current {
             let _ = revoke_in(cfg, &session.id);
+        }
+        if let Some(old_id) = &old_retained_id {
+            let _ = revoke_in(cfg, old_id);
         }
         if let Some(prepared) = prepared {
             let hash = prepared.into_hash(cfg)?;
@@ -587,6 +918,9 @@ pub(super) async fn route(
                 cfg["users"][user]["passwordHash"] = json!(hash);
             } else {
                 cfg["passwordHash"] = json!(hash);
+                if setup && string(&cfg["adminUsername"]).trim().is_empty() {
+                    cfg["adminUsername"] = json!(DEFAULT_ADMIN_USERNAME);
+                }
             }
             if setup {
                 cfg["setupStep"] = json!("remote");
@@ -599,22 +933,31 @@ pub(super) async fn route(
         store(
             cfg,
             &id,
-            record(&parts.headers, ip, expires, user.as_deref(), desktop_only),
+            record(&parts.headers, ip, active_expires, user.as_deref(), desktop_only),
         );
+        if r_days > 0 {
+            store_retained(
+                cfg,
+                &id,
+                record(
+                    &parts.headers,
+                    ip,
+                    retained_expires,
+                    user.as_deref(),
+                    desktop_only,
+                ),
+            );
+        }
         let sig = signature(cfg, &value, user.as_deref());
-        Ok((value, sig, minutes))
+        let uname = account_username(cfg, user.as_deref());
+        Ok((value, sig, cookie_max_age, uname))
     })?;
-    let mut res = response(json!({"ok":true,"admin":user.is_none()}));
+    let mut res = response(json!({"ok":true,"admin":user.is_none(),"username":username}));
     res.headers_mut().insert(
         header::SET_COOKIE,
         format!(
-            "{}ehweb_session={value}.{sig}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+            "{}ehweb_session={value}.{sig}; Path=/; HttpOnly; SameSite=Strict; Max-Age={cookie_max_age}{}",
             if tls { "__Host-" } else { "" },
-            if minutes == 0 {
-                400 * 86400
-            } else {
-                minutes * 60
-            },
             if tls { "; Secure" } else { "" }
         )
         .parse()

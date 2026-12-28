@@ -772,6 +772,10 @@ pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
         }
     }
 }
+pub(super) fn translate_hitomi(app: &App, gallery: &mut Value) {
+    translate_nh(app, gallery);
+}
+
 fn find_nh_tag_namespace(db: &Dictionary, name: &str) -> Option<&'static str> {
     ["female", "male", "mixed", "other", "cosplayer", "location"]
         .into_iter()
@@ -883,6 +887,7 @@ pub(super) fn map_query_with_db(
 ) -> Value {
     if (matches!(from_site, "eh" | "ex") && matches!(target_site, "eh" | "ex"))
         || (from_site == "jm" && target_site == "jm")
+        || (from_site == "ht" && target_site == "ht")
     {
         return json!({"query": raw.trim(), "countries": "", "mapped": false, "dropped": []});
     }
@@ -890,6 +895,7 @@ pub(super) fn map_query_with_db(
     let token_re = token_regex();
     let to_nh = target_site == "nh";
     let to_jm = target_site == "jm";
+    let to_ht = target_site == "ht";
     let mut nh_countries: Vec<&'static str> = Vec::new();
 
     if from_site == "jm" {
@@ -1098,14 +1104,113 @@ pub(super) fn map_query_with_db(
                     }
                 }
             }
+        } else if to_ht {
+            if has_or || has_plus || !weak_prefix.is_empty() {
+                mapped = true;
+            }
+            match split {
+                Some((p, _))
+                    if matches!(
+                        p.as_str(),
+                        "uploader"
+                            | "comment"
+                            | "favnote"
+                            | "gid"
+                            | "reclass"
+                            | "pages"
+                            | "favorites"
+                            | "uploaded"
+                    ) || namespace(&p) == Some("reclass") =>
+                {
+                    dropped.push(term.to_owned());
+                    mapped = true;
+                }
+                Some((p, rest)) if matches!(p.as_str(), "type" | "category") => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    mapped = true;
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                    } else {
+                        out.push(format!("{negate}{}", quote_term(Some("type"), &val)));
+                    }
+                }
+                Some((p, rest)) if p == "series" => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    mapped = true;
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                    } else {
+                        out.push(format!("{negate}{}", exact(&format!("parody:{val}"))));
+                    }
+                }
+                Some((p, rest)) if matches!(p.as_str(), "tag" | "tags") => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else if let Some(ns) = db.and_then(|db| find_nh_tag_namespace(db, &val)) {
+                        let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    } else {
+                        let emitted = format!("{negate}{}", quote_term(Some("tag"), &val));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    }
+                }
+                Some((p, rest)) if namespace(&p).is_some() => {
+                    let ns = namespace(&p).unwrap();
+                    if ns == "language" {
+                        has_language = true;
+                    }
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                        mapped = true;
+                    } else {
+                        let emitted = format!("{negate}{}", exact(&format!("{ns}:{val}")));
+                        if emitted != term {
+                            mapped = true;
+                        }
+                        out.push(emitted);
+                    }
+                }
+                _ => {
+                    let clean = bare.replace('"', "");
+                    let trimmed = clean.trim().trim_end_matches('$');
+                    if chinese(trimmed)
+                        && let Some(key) = resolve_unique(db, trimmed)
+                    {
+                        out.push(format!("{negate}{}", exact(key)));
+                        mapped = true;
+                    } else if has_plus {
+                        out.push(format!("{negate}{bare}"));
+                    } else {
+                        out.push(format!("{negate}{bare}"));
+                    }
+                }
+            }
         } else {
             if has_plus {
                 mapped = true;
             }
             match split {
-                Some((p, _)) if matches!(p.as_str(), "pages" | "favorites" | "uploaded") => {
+                Some((p, _)) if matches!(p.as_str(), "pages" | "favorites" | "uploaded" | "type") => {
                     dropped.push(term.to_owned());
                     mapped = true;
+                }
+                Some((p, rest)) if p == "series" => {
+                    let val = normalize(rest.replace('"', "").trim_end_matches('$'));
+                    mapped = true;
+                    if val.is_empty() {
+                        dropped.push(term.to_owned());
+                    } else {
+                        out.push(format!("{ops}{}", exact(&format!("parody:{val}"))));
+                    }
                 }
                 Some((p, rest)) if p == "category" => {
                     let val = normalize(rest.replace('"', "").trim_end_matches('$'));

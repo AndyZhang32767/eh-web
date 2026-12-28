@@ -747,7 +747,11 @@ fn allowed_image_for(app: &App, u: &Url) -> bool {
     {
         return false;
     }
-    matches!(u.host(), Some(url::Host::Domain(host)) if jm::allowed_image_host(app, host))
+    matches!(
+        u.host(),
+        Some(url::Host::Domain(host))
+            if jm::allowed_image_host(app, host) || hitomi::allowed_image_host(host)
+    )
 }
 pub(super) async fn image(
     app: &App,
@@ -768,6 +772,11 @@ pub(super) async fn image(
         let default = if is_jm {
             jm_ref = jm::referer_for(app);
             jm_ref.as_str()
+        } else if target
+            .host_str()
+            .is_some_and(hitomi::allowed_image_host)
+        {
+            hitomi::REFERER
         } else if target
             .host_str()
             .is_some_and(|host| domain(host, "nhentai.net"))

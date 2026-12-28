@@ -6,6 +6,7 @@ const DOWNLOAD_STATUS = {
 const SITE_SOURCE = {
   jm: { icon: 'jm-icon.jpg', label: '18comic' },
   nh: { icon: 'nh-favicon.png', label: 'Nhentai' },
+  ht: { icon: 'hitomi-icon.png', label: 'Hitomi.la' },
   ex: { icon: 'eh-favicon.ico', label: 'ExHentai' },
   eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
 };

@@ -20,6 +20,9 @@ function pastedLinks(text) {
     } else if (host === 'nhentai.net') {
       const match = path.match(/^\/g\/([1-9]\d{0,9})(?:\/|$)/);
       if (match) links.push('nh-' + match[1]);
+    } else if (host === 'hitomi.la') {
+      const match = path.match(/(?:^\/(?:galleries|reader)\/|-)([1-9]\d{0,9})\.html$/i);
+      if (match) links.push('ht-' + match[1]);
     } else if (/(?:^|\.)(?:18comic|18jm|jm-?comic|jmtt|jm18|jm365|jm)[0-9]*\.[a-z]+$/.test(host)) {
       const match = path.match(/^\/(album|photo)\/([1-9]\d{0,9})(?:\/|$)/);
       if (match) links.push('jm-' + match[2] + (match[1] === 'photo' ? '-photo' : ''));
@@ -31,7 +34,7 @@ function pastedLinks(text) {
 function pasteEntries(hash) {
   if (!hash.startsWith('#/paste/') || hash.length > 16384) return null;
   const entries = hash.slice(8).split(',');
-  const valid = /^(?:e[hx]-[1-9]\d{0,15}-[a-f0-9]{10}|nh-[1-9]\d{0,9}|jm-[1-9]\d{0,9}(?:-photo)?)$/;
+  const valid = /^(?:e[hx]-[1-9]\d{0,15}-[a-f0-9]{10}|(?:nh|ht)-[1-9]\d{0,9}|jm-[1-9]\d{0,9}(?:-photo)?)$/;
   return entries.every(key => valid.test(key)) ? entries : null;
 }
 

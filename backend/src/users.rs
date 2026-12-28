@@ -1,5 +1,43 @@
 use super::*;
 
+pub(super) const ALL_SITES: [&str; 5] = ["eh", "ex", "nh", "jm", "ht"];
+
+fn normalize_sites(value: Option<&Value>, allow_missing: bool) -> Result<Vec<&'static str>> {
+    let Some(raw) = value else {
+        return if allow_missing {
+            Ok(ALL_SITES.to_vec())
+        } else {
+            Err(error(400, "请至少选择一个可见分组"))
+        };
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| error(400, "可见分组格式无效"))?;
+    let mut selected = Vec::new();
+    for item in arr {
+        let Some(site) = item.as_str() else {
+            return Err(error(400, "可见分组包含无效站点"));
+        };
+        if !ALL_SITES.contains(&site) {
+            return Err(error(400, "可见分组包含无效站点"));
+        }
+    }
+    for &site in &ALL_SITES {
+        if arr.iter().any(|v| v.as_str() == Some(site)) {
+            selected.push(site);
+        }
+    }
+    if selected.is_empty() {
+        return Err(error(400, "请至少选择一个可见分组"));
+    }
+    Ok(selected)
+}
+
+pub(super) fn allowed_sites(cfg: &Value, id: &str) -> Vec<&'static str> {
+    let raw = cfg["users"][id].get("sites");
+    normalize_sites(raw, true).unwrap_or_else(|_| ALL_SITES.to_vec())
+}
+
 fn directory(app: &App, id: &str) -> Result<PathBuf> {
     let parsed = uuid::Uuid::parse_str(id).map_err(|_| error(404, "找不到普通用户"))?;
     Ok(app.dir.join("users").join(parsed.to_string()))
@@ -10,7 +48,10 @@ pub(super) fn list(cfg: &Value) -> Value {
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(id, user)| json!({"id":id,"remark":user["remark"]}))
+        .map(|(id, user)| {
+            let sites = allowed_sites(cfg, id);
+            json!({"id":id,"remark":user["remark"],"sites":sites})
+        })
         .collect();
     users.sort_by(|a, b| string(&a["remark"]).cmp(string(&b["remark"])));
     json!(users)
@@ -18,17 +59,24 @@ pub(super) fn list(cfg: &Value) -> Value {
 
 pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
     let remark = string(&body["remark"]).trim();
-    if remark.is_empty() || remark.chars().count() > 80 || remark.chars().any(char::is_control) {
-        return Err(error(400, "请输入 1–80 个字符的备注名"));
+    if !auth::valid_username(remark) {
+        return Err(error(400, "请输入 1–80 个字符的用户名"));
     }
+    if auth::username_taken(&app.config(), remark, None) {
+        return Err(error(409, "此用户名已被使用"));
+    }
+    let sites = normalize_sites(body.get("sites"), true)?;
     let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let dir = directory(app, &id)?;
     app.update(|cfg| {
+        if auth::username_taken(cfg, remark, None) {
+            return Err(error(409, "此用户名已被使用"));
+        }
         let hash = prepared.into_hash(cfg)?;
         fs::create_dir_all(&dir)?;
-        cfg["users"][&id] = json!({"remark":remark,"passwordHash":hash});
-        Ok(json!({"id":id,"remark":remark}))
+        cfg["users"][&id] = json!({"remark":remark,"passwordHash":hash,"sites":sites});
+        Ok(json!({"id":id,"remark":remark,"sites":sites}))
     })
 }
 
@@ -41,6 +89,15 @@ fn exists(cfg: &Value, id: &str) -> Result<()> {
 
 pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> Result<Value> {
     match action {
+        "sites" => {
+            let sites = normalize_sites(body.get("sites"), false)?;
+            app.update(|cfg| {
+                exists(cfg, id)?;
+                cfg["users"][id]["sites"] = json!(sites);
+                Ok(())
+            })?;
+            return Ok(json!({"ok":true,"sites":sites}));
+        }
         "password" => {
             let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
             app.update(|cfg| {
@@ -135,7 +192,7 @@ pub(super) fn favorites(app: &App, user: &str, site: &str) -> Result<Value> {
 }
 
 fn favorite_matches(item: &Value, site: &str, gid: &str, token: &str) -> bool {
-    item["site"] == site && item["gid"] == gid && (site == "jm" || item["token"] == token)
+    item["site"] == site && item["gid"] == gid && (matches!(site, "jm" | "ht") || item["token"] == token)
 }
 
 pub(super) fn is_favorite(
@@ -163,6 +220,7 @@ pub(super) async fn favorite(
     let valid = match site {
         "nh" => nh::valid_gallery(gid, token),
         "jm" => jm::valid_gallery(gid, token),
+        "ht" => hitomi::valid_gallery(gid, token),
         _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[0-9a-f]{10}$", token),
     };
     if !valid {
@@ -177,7 +235,7 @@ pub(super) async fn favorite(
     let item = if want {
         let g = gallery_data(app, site, gid, token, 0).await?;
         Some(
-            json!({"site":site,"gid":gid,"token":if site == "jm" {gid} else {token},
+            json!({"site":site,"gid":gid,"token":if matches!(site, "jm" | "ht") {gid} else {token},
             "title":g["title"],"titleJpn":g["titleJpn"],"thumb":g["cover"],"category":g["category"],
             "pages":g["pages"],"rating":g["rating"],"uploader":g["uploader"]}),
         )

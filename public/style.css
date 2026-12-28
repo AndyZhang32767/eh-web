@@ -1231,6 +1231,7 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 .c-western { --category: var(--category-western); }
 .c-nonh { --category: var(--category-nonh); }
 .c-imageset { --category: var(--category-imageset); }
+.c-anime { --category: var(--category-anime); }
 .c-cosplay { --category: var(--category-cosplay); }
 .c-asianporn { --category: var(--category-asianporn); }
 .c-misc { --category: var(--category-misc); }
@@ -1967,6 +1968,49 @@ button.btn-download-invalid:not(:disabled):hover {
 }
 .user-management-bar {
   margin-bottom: 10px;
+}
+.user-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.user-site-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.user-site-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--shape-full);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.user-sites-fieldset {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-md);
+}
+.user-sites-fieldset legend {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.user-sites-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.user-site-option {
+  margin: 0;
 }
 :root[data-motion="reduced"] .admin-card-body,
 :root[data-motion="reduced"] .admin-card-inner,
@@ -2914,6 +2958,18 @@ dialog.m3-dialog {
 .login-controls .tabs { margin-bottom: 0; }
 
 .gate { max-width: 380px; margin: 12vh auto; }
+.gate-welcome {
+  margin: 0 0 4px;
+  font-size: 16px;
+  color: var(--fg);
+}
+.gate-welcome strong {
+  color: var(--primary);
+}
+.gate-switch-btn {
+  margin-left: auto;
+  font-size: 13px;
+}
 
 /* M3 Snackbar / Toast */
 #toast {

@@ -45,6 +45,7 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
         "eh" | "ex" => eh::valid_gallery(gid, token),
         "nh" => nh::valid_gallery(gid, token),
         "jm" => jm::valid_gallery(gid, token),
+        "ht" => hitomi::valid_gallery(gid, token),
         _ => false,
     };
     if !valid || gid.len() > 16 {
@@ -272,6 +273,7 @@ pub(super) async fn public(app: &App, path: &str, query: Option<&str>) -> Result
             let info = match site {
                 "jm" => jm::page(app, gid, string(&data["activeChapter"]), &page).await?,
                 "nh" => nh::page(app, gid, token, &page).await?,
+                "ht" => hitomi::page(app, gid, token, &page).await?,
                 _ => eh::page(app, site, gid, string(&thumb["ptoken"]), &page, "", 0).await?,
             };
             json!({"src":image_url(secret, id, &info["src"]),

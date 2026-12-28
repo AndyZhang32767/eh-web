@@ -506,6 +506,7 @@ mod tests {
             client: Mutex::default(),
             jobs: Mutex::new(Vec::new()),
             history: Mutex::new(json!([])),
+            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),

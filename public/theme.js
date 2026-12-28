@@ -36,7 +36,7 @@ const appearance = (() => {
   let saved = preference;
 
   function normalizeSite(site) {
-    return site === 'ex' || site === 'nh' || site === 'jm' ? site : 'eh';
+    return site === 'ex' || site === 'nh' || site === 'jm' || site === 'ht' ? site : 'eh';
   }
 
   function resolve(mode, site) {
@@ -45,6 +45,7 @@ const appearance = (() => {
       if (site === 'jm') return 'jm-classic';
       if (site === 'nh') return 'nh-classic';
       if (site === 'ex') return 'ex-classic';
+      if (site === 'ht') return 'modern-dark';
       return 'eh-classic';
     }
     return mode;
