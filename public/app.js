@@ -13,7 +13,7 @@ let sharedGallery = null;
 let appAuthed = false;
 let appAdmin = false;
 let appUsername = '';
-let allowedSites = ['eh', 'ex', 'nh', 'jm', 'ht'];
+let allowedSites = ['eh', 'ex'];
 let routeVersion = 0;
 let galleryVersion = 0;
 let readerVersion = 0;
@@ -309,7 +309,7 @@ async function showGate() {
   appAuthed = false;
   appAdmin = false;
   appUsername = '';
-  allowedSites = ['eh', 'ex', 'nh', 'jm', 'ht'];
+  allowedSites = ['eh', 'ex'];
   lastSavedSearch = { key: '', ts: 0 };
   siteStatus = null;
   nhSiteStatus = null;
@@ -2264,8 +2264,11 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   }
   if (version !== routeVersion) return;
 
-  // --- account status (EH, NH & JM unified card)
-  let siteTab = currentSite() === 'jm' ? 'jm' : currentSite() === 'nh' ? 'nh' : 'eh';
+  // --- account status (EH, plus installed NH / JM plugins)
+  const hasNhPlugin = Boolean(window.ProviderRegistry?.has('nh'));
+  const hasJmPlugin = Boolean(window.ProviderRegistry?.has('jm'));
+  let siteTab = currentSite() === 'jm' && hasJmPlugin ? 'jm'
+    : currentSite() === 'nh' && hasNhPlugin ? 'nh' : 'eh';
   const tabSiteEh = h('button', {
     type: 'button', role: 'tab', id: 'tab-site-eh',
     'aria-selected': String(siteTab === 'eh'), 'aria-controls': 'panel-site-eh',
@@ -2745,37 +2748,42 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     h('h3', { class: 'panel-subhead' }, '线路与 CDN 设置'),
     jmDomainForm);
 
+  const activeAccountEntries = [
+    { id: 'eh', tab: tabSiteEh, pane: ehPane },
+    ...(hasNhPlugin ? [{ id: 'nh', tab: tabSiteNh, pane: nhPane }] : []),
+    ...(hasJmPlugin ? [{ id: 'jm', tab: tabSiteJm, pane: jmPane }] : []),
+  ];
+
   const selectSiteTab = (target) => {
     const changed = siteTab !== target;
     siteTab = target;
-    tabSiteEh.setAttribute('aria-selected', String(target === 'eh'));
-    tabSiteNh.setAttribute('aria-selected', String(target === 'nh'));
-    tabSiteJm.setAttribute('aria-selected', String(target === 'jm'));
-    tabSiteEh.tabIndex = target === 'eh' ? 0 : -1;
-    tabSiteNh.tabIndex = target === 'nh' ? 0 : -1;
-    tabSiteJm.tabIndex = target === 'jm' ? 0 : -1;
-    ehPane.hidden = target !== 'eh';
-    nhPane.hidden = target !== 'nh';
-    jmPane.hidden = target !== 'jm';
+    for (const entry of activeAccountEntries) {
+      const selected = entry.id === target;
+      entry.tab.setAttribute('aria-selected', String(selected));
+      entry.tab.tabIndex = selected ? 0 : -1;
+      entry.pane.hidden = !selected;
+    }
     if (changed) {
-      const activePane = target === 'jm' ? jmPane : target === 'eh' ? ehPane : nhPane;
-      window.fadeThroughTabPanel?.(activePane);
-      const activeTab = target === 'jm' ? tabSiteJm : target === 'eh' ? tabSiteEh : tabSiteNh;
-      window.animateConnectedButtonGroup?.(activeTab.closest('.tabs'), activeTab);
+      const activeEntry = activeAccountEntries.find((e) => e.id === target);
+      if (activeEntry) {
+        window.fadeThroughTabPanel?.(activeEntry.pane);
+        window.animateConnectedButtonGroup?.(activeEntry.tab.closest('.tabs'), activeEntry.tab);
+      }
     }
   };
-  tabSiteEh.addEventListener('click', () => selectSiteTab('eh'));
-  tabSiteNh.addEventListener('click', () => selectSiteTab('nh'));
-  tabSiteJm.addEventListener('click', () => selectSiteTab('jm'));
+  for (const entry of activeAccountEntries) {
+    entry.tab.addEventListener('click', () => selectSiteTab(entry.id));
+  }
 
-  const siteTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' }, tabSiteEh, tabSiteNh, tabSiteJm);
-  window.wireTablist?.(siteTablist, [tabSiteEh, tabSiteNh, tabSiteJm], (i) => selectSiteTab(['eh', 'nh', 'jm'][i]));
+  const siteTablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '站点账号切换' },
+    ...activeAccountEntries.map((e) => e.tab));
+  window.wireTablist?.(siteTablist, activeAccountEntries.map((e) => e.tab), (i) => selectSiteTab(activeAccountEntries[i].id));
 
   const accountPanel = h('section', { class: 'panel', id: 'accountSettings' },
     h('h2', {}, '站点账号'),
     h('div', { class: 'tab-group account-tab-group' },
       h('div', { class: 'account-card-tabs tab-strip-bar' }, siteTablist),
-      h('div', { class: 'tab-surface account-tab-surface' }, ehPane, nhPane, jmPane)));
+      h('div', { class: 'tab-surface account-tab-surface' }, ...activeAccountEntries.map((e) => e.pane))));
 
   // --- site settings (default site)
   const defSite = h('select', { id: 'defSite' },
@@ -2810,6 +2818,29 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   });
   const networkSettingsPanel = h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络设置'), networkForm);
 
+  const syncAfterPluginsChanged = async () => {
+    const prevScroll = window.scrollY;
+    const [providerData, prefs] = await Promise.all([
+      api('/providers?all=1', { withSite: false }).catch(() => null),
+      api('/preferences', { withSite: false }).catch(() => null),
+    ]);
+    if (providerData) window.ProviderRegistry?.hydrate(providerData);
+    const enabledIds = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
+    allowedSites = Array.isArray(prefs?.allowedSites) && prefs.allowedSites.length
+      ? prefs.allowedSites
+      : (enabledIds.length ? enabledIds : ['eh', 'ex']);
+    serverDefaultSite = allowedSites.includes(prefs?.defaultSite) ? prefs.defaultSite : allowedSites[0];
+    if (state.site && !allowedSites.includes(state.site)) {
+      state.site = null;
+      localStorage.removeItem('site');
+    }
+    renderSiteSwitch();
+    updateSiteButtons(serverDefaultSite);
+    if (version === routeVersion) {
+      await viewAdmin(routeVersion, 'site', { keepContent: true, preserveScroll: prevScroll });
+    }
+  };
+
   const categories = [
     {
       id: 'general',
@@ -2826,6 +2857,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '站点',
       icon: 'public',
       items: [
+        { label: '插件管理', icon: 'extension', panel: pluginManagementPanel(syncAfterPluginsChanged) },
         { label: '来源站点管理', icon: 'hub', panel: providerManagementPanel(() => {
           allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
           renderSiteSwitch();
@@ -2967,15 +2999,17 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
 
   if (initialCategory) {
     openCategory(initialCategory, { animate: false });
-    if (deepLinkMap[section]?.panelId) {
+    if (typeof opts.preserveScroll === 'number') {
+      window.scrollTo({ top: opts.preserveScroll, behavior: 'instant' });
+    } else if (deepLinkMap[section]?.panelId) {
       const targetId = deepLinkMap[section].panelId;
       collapsibles.get(initialCategory)?.expandById(targetId);
       document.getElementById(targetId)?.scrollIntoView();
     }
   }
   renderStatus();
-  renderNhStatus();
-  renderJmStatus();
+  if (hasNhPlugin) renderNhStatus();
+  if (hasJmPlugin) renderJmStatus();
 }
 
 // ---------- router ----------
@@ -2996,7 +3030,7 @@ async function openApp(session, beforeEnter) {
   const fallbackSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
-    : (fallbackSites.length ? fallbackSites : ['eh', 'ex', 'nh', 'jm', 'ht']);
+    : (fallbackSites.length ? fallbackSites : ['eh', 'ex']);
   serverDefaultSite = allowedSites.includes(settings.defaultSite) ? settings.defaultSite : allowedSites[0];
   if (state.site && !allowedSites.includes(state.site)) {
     state.site = null;

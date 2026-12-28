@@ -478,10 +478,277 @@ function sitePermissionOptions() {
   return window.ProviderRegistry?.permissionOptions() || [
     ['eh', 'EH', 'E-Hentai'],
     ['ex', 'EX', 'ExHentai'],
-    ['nh', 'NH', 'Nhentai'],
-    ['jm', 'JM', '18comic'],
-    ['ht', 'HT', 'Hitomi.la'],
   ];
+}
+
+function pluginManagementPanel(onPluginsChanged) {
+  let currentChannel = 'stable';
+  let busy = false;
+
+  const dirText = h('code', { class: 'plugin-dir-code', 'data-no-i18n': 'true' }, '...');
+  const channelSelect = h('select', { 'aria-label': '插件来源分支' },
+    h('option', { value: 'stable' }, '正式版 (GitHub main:/plugin)'),
+    h('option', { value: 'beta' }, 'Beta (GitHub dev-v2:/plugin)'));
+  const refreshBtn = h('button', { type: 'button', onclick: () => void load(true) }, '刷新列表');
+  const rescanBtn = h('button', { type: 'button', onclick: () => void rescan() }, '扫描本地插件');
+  const status = h('p', { class: 'muted', role: 'status' });
+  const remoteWarn = h('p', { class: 'error', role: 'alert', hidden: true });
+  const list = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
+
+  const channelLabel = (ch) => ch === 'beta' ? 'Beta' : ch === 'stable' ? '正式版' : '本地';
+
+  function setBusy(flag) {
+    busy = flag;
+    channelSelect.disabled = flag;
+    refreshBtn.disabled = flag;
+    rescanBtn.disabled = flag;
+    list.querySelectorAll('button').forEach((b) => { b.disabled = flag; });
+  }
+
+  function mergeItems(data) {
+    const map = new Map();
+    for (const item of data.catalog || []) {
+      map.set(item.id, { ...item, fromCatalog: true });
+    }
+    for (const local of data.installed || []) {
+      const existing = map.get(local.id);
+      if (existing) {
+        existing.installed = true;
+        existing.loaded = local.loaded;
+        existing.installedVersion = local.version;
+        existing.installedChannel = local.channel;
+        existing.localIcon = local.icon;
+        if (!existing.size && local.size) existing.size = local.size;
+      } else {
+        map.set(local.id, {
+          ...local,
+          localIcon: local.icon,
+          installed: true,
+          loaded: local.loaded,
+          installedVersion: local.version,
+          installedChannel: local.channel,
+          updateAvailable: false,
+          fromCatalog: false,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  }
+
+  function render(data) {
+    currentChannel = data.channel === 'beta' ? 'beta' : 'stable';
+    channelSelect.value = currentChannel;
+    dirText.textContent = data.dir || '';
+    if (data.remoteError) {
+      remoteWarn.textContent = data.remoteError;
+      remoteWarn.hidden = false;
+    } else {
+      remoteWarn.textContent = '';
+      remoteWarn.hidden = true;
+    }
+
+    const items = mergeItems(data);
+    if (!items.length) {
+      list.replaceChildren(h('p', { class: 'muted' }, '暂无可用插件'));
+      return;
+    }
+
+    list.replaceChildren(...items.map((item) => {
+      const isInstalled = Boolean(item.installed);
+      const isLoaded = Boolean(item.loaded);
+      const hasUpdate = Boolean(item.updateAvailable);
+      const channelDiff = isInstalled && item.fromCatalog && item.installedChannel && item.installedChannel !== currentChannel;
+      const iconSrc = item.localIcon || item.remoteIcon || '';
+      const iconEl = iconSrc
+        ? h('img', {
+          class: 'provider-mgmt-icon',
+          src: iconSrc,
+          alt: '',
+          width: 24,
+          height: 24,
+          onerror() { this.style.display = 'none'; },
+        })
+        : null;
+
+      let badgeText = '未安装';
+      let badgeClass = 'provider-badge';
+      if (isInstalled) {
+        if (!isLoaded) {
+          badgeText = '已安装（未加载）';
+          badgeClass = 'provider-badge is-err';
+        } else if (hasUpdate) {
+          badgeText = `有更新 (${item.installedVersion || '?'} → ${item.version || '?'})`;
+          badgeClass = 'provider-badge is-update';
+        } else {
+          badgeText = `已安装 · ${channelLabel(item.installedChannel)}`;
+          badgeClass = 'provider-badge is-ok';
+        }
+      }
+
+      const metaParts = [
+        item.version ? `v${item.version}` : null,
+        item.size ? formatCacheBytes(item.size) : null,
+      ].filter(Boolean);
+
+      const controls = h('div', { class: 'provider-mgmt-controls' });
+      if (!isInstalled && item.fromCatalog) {
+        controls.append(h('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: busy,
+          onclick: () => void installPlugin(item),
+        }, '安装'));
+      } else if (isInstalled) {
+        if (item.fromCatalog) {
+          const actionLabel = hasUpdate || channelDiff
+            ? (channelDiff ? `切换至${channelLabel(currentChannel)}` : '更新')
+            : '重新安装';
+          controls.append(h('button', {
+            type: 'button',
+            class: hasUpdate || channelDiff ? 'primary' : '',
+            disabled: busy,
+            onclick: () => void installPlugin(item),
+          }, actionLabel));
+        }
+        controls.append(h('button', {
+          type: 'button',
+          class: 'm3-danger-btn',
+          disabled: busy,
+          onclick: () => void uninstallPlugin(item),
+        }, '卸载'));
+      }
+
+      return h('div', { class: 'provider-mgmt-row plugin-mgmt-row' },
+        h('div', { class: 'provider-mgmt-info' },
+          iconEl,
+          h('div', { class: 'provider-mgmt-text' },
+            h('div', { class: 'provider-mgmt-head' },
+              h('strong', { 'data-no-i18n': 'true' }, item.name || item.id),
+              item.shortName ? h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${item.shortName})`) : null,
+              h('span', { class: badgeClass }, badgeText)),
+            item.description ? h('p', { class: 'plugin-mgmt-desc muted' }, item.description) : null,
+            metaParts.length ? h('div', { class: 'provider-cap-pills' },
+              ...metaParts.map((t) => h('span', { class: 'provider-cap-pill', 'data-no-i18n': 'true' }, t))) : null)),
+        controls);
+    }));
+  }
+
+  async function load(fetchRemote = true, channelOverride = null) {
+    setBusy(true);
+    status.textContent = fetchRemote ? '正在获取插件列表…' : '';
+    try {
+      const qs = new URLSearchParams();
+      if (!fetchRemote) qs.set('fetch', '0');
+      if (channelOverride) qs.set('channel', channelOverride);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const data = await api(`/admin/plugins${suffix}`, { withSite: false });
+      render(data);
+      status.textContent = '';
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installPlugin(item) {
+    setBusy(true);
+    status.textContent = `正在从 ${channelLabel(currentChannel)} 频道下载并安装 ${item.name || item.id}…`;
+    try {
+      await api('/admin/plugins/install', {
+        method: 'POST',
+        body: { id: item.id, channel: currentChannel },
+        withSite: false,
+      });
+      toast(`${item.name || item.id} 已安装并加载`);
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      status.textContent = '安装失败：' + e.message;
+      toast('安装失败：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function uninstallPlugin(item) {
+    if (!await m3Confirm(`确定卸载插件「${item.name || item.id}」？卸载后将移除对应站点入口，已有配置与下载文件会保留。`, {
+      title: '卸载插件',
+      confirmText: '卸载',
+      danger: true,
+    })) return;
+    setBusy(true);
+    status.textContent = `正在卸载 ${item.name || item.id}…`;
+    try {
+      await api('/admin/plugins/uninstall', {
+        method: 'POST',
+        body: { id: item.id },
+        withSite: false,
+      });
+      toast(`${item.name || item.id} 已卸载`);
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      status.textContent = '卸载失败：' + e.message;
+      toast('卸载失败：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rescan() {
+    setBusy(true);
+    status.textContent = '正在扫描本地插件目录…';
+    try {
+      const r = await api('/admin/plugins/rescan', { method: 'POST', body: {}, withSite: false });
+      const count = Array.isArray(r.loaded) ? r.loaded.length : 0;
+      toast(count ? `已加载 ${count} 个本地插件` : '未发现可加载的本地插件');
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  channelSelect.addEventListener('change', async () => {
+    const next = channelSelect.value;
+    setBusy(true);
+    status.textContent = '正在切换插件源…';
+    try {
+      await api('/admin/plugins/channel', { method: 'POST', body: { channel: next }, withSite: false });
+      currentChannel = next;
+      await load(true, next);
+    } catch (e) {
+      channelSelect.value = currentChannel;
+      status.textContent = e.message;
+      setBusy(false);
+    }
+  });
+
+  const toolbar = h('div', { class: 'plugin-mgmt-toolbar' },
+    h('label', { class: 'plugin-channel-label' }, h('span', {}, '插件源频道'), channelSelect),
+    h('div', { class: 'row' }, refreshBtn, rescanBtn));
+
+  void load(true);
+  return h('section', { class: 'panel', id: 'pluginSettings' },
+    h('h2', {}, '插件管理'),
+    h('p', { class: 'muted' }, '扩展来源站点（如 Nhentai、18comic、Hitomi.la）以独立插件形式按需从 GitHub 安装，启动时自动加载。'),
+    h('p', { class: 'muted plugin-dir-line' }, '插件安装目录：', dirText),
+    toolbar,
+    remoteWarn,
+    list,
+    status);
 }
 
 function providerManagementPanel(onProvidersChanged) {

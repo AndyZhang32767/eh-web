@@ -27,14 +27,15 @@ function showSetup(step = 'welcome', settings = {}) {
     ['ssl', 'SSL', 'SSL 设置', '使用 HTTPS 加密连接。没有证书可以稍后设置。'],
     ['users', '普通用户', '添加普通用户', '为每位用户设置独立密码。保存后可以继续添加。'],
     ['eh', '平台账号', 'E-Hentai / ExHentai', '使用 E-Hentai 账号登录，应用会自动检查 ExHentai 权限。'],
-    ['nh', '平台账号', 'nHentai', '使用账号设置中生成的 API Key 登录。'],
-    ['jm', '平台账号', 'JMComic', '登录后可同步收藏和浏览历史。'],
+    ...(window.ProviderRegistry?.has('nh') ? [['nh', '平台账号', 'nHentai', '使用账号设置中生成的 API Key 登录。']] : []),
+    ...(window.ProviderRegistry?.has('jm') ? [['jm', '平台账号', 'JMComic', '登录后可同步收藏和浏览历史。']] : []),
     ['downloads', '下载设置', '下载设置'],
     ['appearance', '外观', '选择外观', '选择主题即可预览并保存。'],
     ['window', '窗口与托盘', '窗口与托盘'],
   ];
   if (!(settings.desktop ?? window.ipc?.postMessage)) steps.pop();
   if (step === 'window' && !settings.desktop) step = 'appearance';
+  if (!steps.some(([id]) => id === step)) step = 'downloads';
   const index = steps.findIndex(([id]) => id === step);
   const [, group, title, hint] = steps[index];
   const groups = [...new Set(steps.map(row => row[1]))];
@@ -135,7 +136,7 @@ function showSetup(step = 'welcome', settings = {}) {
   } else if (step === 'window') {
     content.append(desktopWindowPanel(settings));
   } else {
-    const connected = step === 'eh' ? settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash : settings[step].loggedIn;
+    const connected = step === 'eh' ? settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash : Boolean(settings[step]?.loggedIn);
     if (connected) {
       content.append(h('p', { role: 'status' }, '账号已连接'));
     } else {
