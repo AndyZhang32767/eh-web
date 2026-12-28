@@ -1,20 +1,275 @@
 <!doctype html>
 <html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="下载 EH Web，设置 Windows 主机，并在同一局域网的设备上阅读。">
-<title>EH Web 项目指南</title>
+<meta name="description" content="EH Web 是开源的 Windows 自托管网页阅读客户端。了解项目技术架构、功能、安装方式及使用注意事项。">
+<meta name="theme-color" content="#fff8fb">
+<meta name="rating" content="adult">
+<title>EH Web — 在自己的设备上，按自己的方式阅读</title>
 <link rel="icon" href="public/app.png">
 <style>
-:root{color-scheme:light;--ink:#231c26;--muted:#5d5062;--plum:#662a5a;--pink:#f8e5ee;--line:#dfcbd8}*{box-sizing:border-box}body{margin:0;background:#fffafd;color:var(--ink);font:1rem/1.65 system-ui,"Microsoft YaHei",sans-serif}a{color:var(--plum);text-underline-offset:.2em}a:focus-visible{outline:3px solid #a32e76;outline-offset:4px}.wrap{width:min(1120px,calc(100% - 40px));margin:auto}header{border-bottom:1px solid var(--line)}header .wrap,footer .wrap{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem 0}nav{display:flex;gap:1.25rem;flex-wrap:wrap}.brand{font-weight:800;text-decoration:none}.hero{background:var(--pink);border-bottom:1px solid var(--line)}.hero .wrap{display:grid;grid-template-columns:1.65fr 1fr;align-items:center;gap:3rem;padding:clamp(3rem,8vw,7rem) 0}.hero img{width:min(100%,280px);height:auto;justify-self:center;filter:drop-shadow(0 16px 24px #6b275331)}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(4rem,11vw,8rem);line-height:.95;letter-spacing:-.08em;margin-bottom:1.5rem}h2{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.2;margin-bottom:1.4rem}h3{font-size:1.2rem;margin-bottom:.45rem}.lead{font-size:clamp(1.15rem,2.5vw,1.55rem);font-weight:650;max-width:28em}.muted{color:var(--muted)}.actions{display:flex;gap:.8rem;flex-wrap:wrap;margin-top:1.6rem}.button{display:inline-block;padding:.6rem 1rem;border:1px solid var(--plum);border-radius:.7rem;text-decoration:none;font-weight:650}.primary{background:var(--plum);color:white}main>.wrap>section{padding:3rem 0;border-bottom:1px solid var(--line)}ol{padding-left:1.6rem}li{padding:.4rem 0 .4rem .3rem}aside{background:#f8e5ee;border-left:4px solid var(--plum);padding:1rem 1.25rem;margin-top:1.5rem}.features{display:grid;grid-template-columns:repeat(3,1fr);gap:1.5rem}.features article{border-top:2px solid var(--line);padding-top:1rem}.features p{margin-bottom:0}footer .wrap{padding:1.5rem 0}@media(max-width:650px){.hero .wrap{grid-template-columns:1fr;gap:2rem}.hero img{width:130px;grid-row:1;justify-self:start}.features{grid-template-columns:1fr}}
+:root{color-scheme:light;--bg:#fff9fc;--paper:#fff;--ink:#261e28;--muted:#685d69;--accent:#a13c77;--accent-dark:#81275d;--soft:#f5e3ee;--line:#e9dde6;--radius:24px}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:88px}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}a{color:inherit;text-decoration:none}button{font:inherit;cursor:pointer}a:focus-visible,button:focus-visible{outline:3px solid #ae4c8a;outline-offset:4px}h1,h2,h3,p{margin:0}img{max-width:100%;display:block}button[disabled]{cursor:default}.wrap{width:min(1160px,calc(100% - 64px));margin:auto}.hdr{position:sticky;top:0;z-index:5;background:#fff9fcf2;border-bottom:1px solid var(--line);backdrop-filter:blur(18px)}.nav{height:76px;display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{display:flex;align-items:center;gap:12px;font-size:21px;font-weight:750;letter-spacing:-.045em}.brand img{width:38px;height:38px;border-radius:10px}.links{display:flex;gap:25px;align-items:center;color:var(--muted);font-size:14px;font-weight:600}.links a:hover,.foot a:hover{color:var(--accent)}.btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;border:1px solid var(--line);border-radius:13px;background:#fff;padding:13px 20px;font-weight:650;line-height:1.4;transition:transform .18s,background .18s;color:var(--ink)}.btn:hover{transform:translateY(-2px);background:#f9edf4}.primary{background:var(--accent);border-color:var(--accent);color:#fff}.primary:hover{background:var(--accent-dark)}.small{padding:10px 16px;font-size:14px}.hero{padding:86px 0 76px;overflow:hidden;background:radial-gradient(ellipse at 90% 20%,#f4e0ee 0,transparent 62%)}.hero-grid{display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:center}.eyebrow{color:var(--accent-dark);font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;display:flex;gap:9px;align-items:center;margin-bottom:18px}.eyebrow:before{content:"";width:8px;height:8px;border-radius:50%;background:var(--accent)}h1{font-size:clamp(48px,6vw,88px);letter-spacing:-.075em;line-height:1.03;margin-bottom:24px;font-weight:780}h1 span{display:block;color:var(--accent);font-size:.56em;letter-spacing:-.055em;line-height:1.25;margin-top:13px}.hero p{color:var(--muted);font-size:18px;max-width:500px}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:31px}.note{margin-top:17px;font-size:12px!important;color:var(--muted)}.visual{position:relative;min-height:420px;display:grid;place-items:center;background:linear-gradient(145deg,#f6e7f1,#eacde2);border:1px solid #e6ccdf;border-radius:32px;overflow:hidden;isolation:isolate}.visual:before,.visual:after{content:"";position:absolute;border-radius:50%;border:1px solid #fff9;width:440px;height:440px;z-index:-1;right:-150px;top:-200px}.visual:after{width:580px;height:580px;right:-220px;top:-270px}.desktop{position:relative;width:83%;min-width:250px;background:#fff;border:1px solid #e4d3e0;border-radius:18px;box-shadow:0 24px 55px #73365b30;overflow:hidden;transform:translate(-3%,-5%)}.windowbar{height:42px;padding:0 14px;display:flex;align-items:center;gap:6px;border-bottom:1px solid #efe6ed;font-size:11px;color:#6b5769}.dot{width:7px;height:7px;border-radius:50%;background:#d4a8c6}.windowbar strong{margin-left:8px}.appbody{display:grid;grid-template-columns:26% 1fr;min-height:238px}.sidebar{background:#faf1f7;padding:17px 10px;font-size:10px;color:#765d6e;display:flex;flex-direction:column;gap:15px}.sidebar b{color:#87336e}.sidebar img{width:36px;height:36px;border-radius:9px;margin:0 auto 3px}.appmain{padding:14px 16px 25px}.search{background:#f5f0f5;border:1px solid #eee3ed;border-radius:20px;height:31px;padding:5px 12px;color:#8b7887;font-size:10px}.chips{display:flex;gap:5px;margin:12px 0}.chip{font-size:9px;background:#f5ddec;color:#813962;border-radius:20px;padding:3px 8px}.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.tile{background:#f6edf3;border-radius:7px;overflow:hidden}.cover{height:82px;background:linear-gradient(145deg,#d9e4df,#a8c3b2);position:relative;overflow:hidden}.tile:nth-child(2) .cover{background:linear-gradient(145deg,#efdcd3,#d2a28f)}.tile:nth-child(3) .cover{background:linear-gradient(145deg,#dbe0f1,#afbbdc)}.cover:after{content:"";width:80px;height:80px;position:absolute;background:#ffffff5c;border-radius:50%;bottom:-28px;right:-10px}.tile span{display:block;margin:8px 6px;height:5px;width:70%;background:#d9c9d4;border-radius:20px}.tile span:last-child{width:45%;margin-top:0}.phone{position:absolute;z-index:2;width:24%;min-width:98px;right:7%;bottom:10%;padding:6px;border:1px solid #ccabc2;background:#fff;border-radius:19px;box-shadow:0 20px 36px #74446630;transform:rotate(4deg)}.phone-screen{height:183px;overflow:hidden;background:#faf4f8;border-radius:13px;padding:10px 7px}.phone-logo{width:22px;height:22px;margin:auto auto 10px}.phone-line{height:10px;background:#ead5e3;border-radius:10px;margin-bottom:10px}.phone-page{height:73px;background:linear-gradient(140deg,#d8e4da,#b0ccbc);border-radius:6px;position:relative;margin-bottom:7px}.phone-page:after{content:"";position:absolute;width:50px;height:50px;border-radius:50%;right:3px;bottom:0;background:#fff4}.phone-text{height:5px;background:#d6bbc9;border-radius:9px;margin:6px 4px}.visual-label{position:absolute;bottom:12px;left:16px;color:#77566d;font-size:11px}.techline{background:#fff;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:24px 0}.techrow{display:flex;gap:22px;justify-content:space-between;align-items:center;flex-wrap:wrap}.techitem{display:flex;align-items:center;gap:10px}.techitem b{font-size:14px}.techitem span{font-size:12px;color:var(--muted);display:block}.techicon{width:40px;height:40px;background:var(--soft);border-radius:12px;display:grid;place-items:center;color:var(--accent-dark);font-weight:800}.section{padding:88px 0;border-bottom:1px solid var(--line)}.section h2{font-size:clamp(29px,4vw,45px);line-height:1.17;letter-spacing:-.04em;margin-bottom:14px}.sub{max-width:670px;color:var(--muted);margin-bottom:34px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}.feature{padding:28px;border:1px solid var(--line);background:#fff;border-radius:var(--radius);min-height:175px}.feature h3{font-size:20px;letter-spacing:-.025em;margin-bottom:7px}.feature p{font-size:14px;color:var(--muted)}.feature-label{font-weight:750;color:var(--accent);font-size:12px;margin-bottom:14px}.sources{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}.source{padding:8px 16px;background:#fff;border:1px solid var(--line);border-radius:100px;font-size:14px;font-weight:650}.architecture{display:grid;grid-template-columns:1fr 50px 1fr 50px 1fr;gap:10px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:25px;margin-top:28px}.node{background:#f9eff6;border:1px solid #eadbe6;border-radius:16px;padding:20px;min-height:112px}.node b{display:block}.node span{font-size:13px;color:var(--muted)}.arrow{text-align:center;color:#a97095;font-size:26px}.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:26px;counter-reset:steps;margin-top:34px}.step{border-top:1px solid #d9bdce;padding-top:20px}.step:before{counter-increment:steps;content:"0" counter(steps);font-size:14px;color:var(--accent);font-weight:700}.step h3{margin:9px 0;font-size:20px}.step p{color:var(--muted);font-size:14px}.safety{margin-top:30px;border:1px solid #e5cddd;border-left:4px solid var(--accent);padding:18px 21px;background:#f7eaf3;border-radius:10px;font-size:14px}.cta{background:#2d202e;color:#fff;border-radius:30px;padding:45px;display:flex;justify-content:space-between;align-items:center;gap:25px}.cta h2{font-size:36px;color:#fff}.cta .sub{color:#e3cedd;margin:7px 0 0}.cta .btn{white-space:nowrap}.foot{padding:28px 0;color:var(--muted);font-size:13px}.footrow{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}.footlinks{display:flex;gap:18px;flex-wrap:wrap}.foot button{border:0;background:transparent;padding:0;color:inherit;text-decoration:underline}.locked #site{display:none}.age-cover{min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 20% 15%,#eed2e5,transparent 48%),radial-gradient(circle at 90% 85%,#e4d3ef,transparent 44%),#f8eff6}.age-cover[hidden]{display:none}.age-card{width:min(100%,475px);background:#fff;border:1px solid #e7d9e5;border-radius:30px;padding:35px;box-shadow:0 30px 75px #6a3a581e}.age-top{display:flex;align-items:center;gap:12px;margin-bottom:28px}.age-top img{width:42px;height:42px;border-radius:10px}.age-top b{font-size:19px;letter-spacing:-.04em}.age-mark{width:64px;height:64px;border-radius:50%;display:grid;place-items:center;background:#f9e5ef;color:#972b6b;font-size:23px;letter-spacing:-.055em;font-weight:800;margin-bottom:22px}.age-card h1{font-size:35px;letter-spacing:-.045em;line-height:1.15;margin-bottom:16px}.age-card p{font-size:15px;color:var(--muted);margin-bottom:16px}.age-card p strong{color:var(--ink)}.age-actions{display:grid;gap:10px;margin-top:24px}.age-actions .btn{width:100%}.age-disclaimer{font-size:12px!important;margin:17px 0 0!important}.age-declined{margin-top:16px;color:#8c2a60!important;font-size:13px!important}.age-declined[hidden]{display:none}.age-card .language{color:var(--muted);font-size:12px;margin-top:16px}noscript{display:block;margin-top:12px;color:#8c2a60;font-size:13px}
+@media(max-width:850px){.wrap{width:min(100% - 40px,1160px)}.hero{padding:58px 0}.hero-grid{grid-template-columns:1fr;gap:32px}.visual{min-height:350px}.desktop{max-width:440px}.phone{max-width:115px;right:10%}.grid{grid-template-columns:repeat(2,1fr)}.architecture{grid-template-columns:1fr}.arrow{transform:rotate(90deg)}.steps{gap:18px}.links a:not(.navrepo){display:none}.section{padding:60px 0}.cta{flex-direction:column;align-items:flex-start}.techrow{display:grid;grid-template-columns:repeat(2,1fr)}}@media(max-width:520px){.wrap{width:calc(100% - 36px)}.nav{height:64px}.hero{padding:42px 0}.visual{min-height:310px}.desktop{width:87%;min-width:0}.appbody{min-height:190px}.sidebar{gap:9px;padding:12px 6px}.appmain{padding:12px 9px}.cover{height:60px}.phone-screen{height:135px}.phone-page{height:54px}.phone{right:6%;bottom:9%}.grid,.steps{grid-template-columns:1fr}.feature{min-height:auto;padding:22px}.techrow{gap:16px 6px}.techitem{gap:8px}.techicon{width:32px;height:32px;font-size:12px}.techitem b{font-size:12px}.techitem span{font-size:11px}.cta{padding:29px 23px}.cta h2{font-size:27px}.age-card{padding:25px}.age-card h1{font-size:30px}.actions .btn{width:100%}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.btn{transition:none}.btn:hover{transform:none}}
+
+/* Product previews: desktop classic theme and mobile dark list layout. */
+.visual{min-height:420px;background:linear-gradient(145deg,#f5e7ee,#eacde2)}
+.desktop{width:94%;min-width:0;border-color:#cfc7b9;background:#eeeae0;border-radius:12px;transform:translate(-1%,-9%);container-type:inline-size}
+.app-top{display:flex;align-items:center;gap:1.05cqw;height:4.6cqw;min-height:20px;padding:0 1.65cqw;background:#e5e1d5;border-bottom:1px solid #cfcabc;color:#5f554b;white-space:nowrap}
+.app-brand,.app-tabs,.app-tools,.app-sites{display:flex;align-items:center;flex-shrink:0}
+.app-brand{gap:1.25cqw;color:#701c28;font-size:1.12cqw}
+.app-brand img{width:2.18cqw;height:2.18cqw;border-radius:.36cqw}
+.app-tabs{gap:1.8cqw;font-size:1.02cqw;font-weight:600}
+.app-search{height:2.9cqw;min-width:0;flex:1;display:flex;align-items:center;gap:.62cqw;border:1px solid #c8c3b5;border-radius:4cqw;padding:0 .94cqw;font-size:.95cqw;overflow:hidden}
+.magnifier{display:inline-block;flex-shrink:0;width:1.1em;height:1.1em;border:.16em solid currentColor;border-radius:50%;position:relative;transform:scale(.85);margin-right:.24em}
+.magnifier:after{content:"";position:absolute;width:.58em;height:.15em;background:currentColor;transform:rotate(45deg);right:-.44em;bottom:-.16em;transform-origin:left}
+.app-tools{gap:.42cqw;color:#711b2c}
+.app-tools>i{display:grid;place-items:center;width:2.8cqw;height:2.8cqw;border:1px solid #c9c3b6;border-radius:50%;font-size:1.5cqw;font-style:normal;position:relative}
+.tool-search{display:inline-block;position:relative;flex-shrink:0}
+.tool-search:before{content:"";width:.46em;height:.39em;position:absolute;top:36%;left:19%;border-top:.11em solid currentColor;border-bottom:.11em solid currentColor}
+.tool-search:after{content:"";position:absolute;width:.45em;height:.45em;border:.12em solid currentColor;border-radius:50%;top:22%;right:15%;box-shadow:.16em .32em 0 -.13em currentColor}
+.tool-view:before,.tool-view:after{content:"";width:.78em;height:.42em;border:.13em solid currentColor;border-radius:.13em;position:absolute;left:50%;transform:translateX(-50%);top:25%}
+.tool-view:after{top:56%}
+.app-sites{gap:.22cqw;color:#751a28;font-size:.98cqw;font-weight:750}
+.app-sites>*{display:grid;place-items:center;height:2.85cqw;min-width:3.5cqw;padding:0 .65cqw;border:1px solid #c8c2b4;border-radius:.62cqw;background:#dddacd}
+.app-sites b{border-radius:2cqw;background:#81202b;border-color:#81202b;color:#fff;min-width:4.2cqw}
+.app-sites span:last-child{border-radius:.62cqw 2cqw 2cqw .62cqw}
+.appbody{display:block;min-height:0;background:#eeeae0}
+.appmain{padding:14px 16px 17px}
+.tiles{grid-template-columns:repeat(3,1fr);gap:10px}
+.tile{background:#f6f1e6;border:1px solid #d7cfc0;border-radius:9px}
+.cover{height:clamp(58px,8.2cqw,88px)}
+.tile:nth-child(4) .cover{background:linear-gradient(145deg,#e2d9bc,#c4b188)}
+.tile:nth-child(5) .cover{background:linear-gradient(145deg,#c9d8dc,#91b3bf)}
+.tile:nth-child(6) .cover{background:linear-gradient(145deg,#e8d7df,#caa5b8)}
+.tile span{background:#c6beb0}
+.phone{width:30%;max-width:172px;min-width:116px;right:4%;bottom:8%;padding:5px;background:#24262b;border:1px solid #666975;border-radius:20px;box-shadow:0 20px 36px #4a324b45;transform:rotate(3deg)}
+.phone-screen{height:235px;padding:0;border-radius:15px;background:#2c2e35;overflow:hidden;container-type:inline-size;color:#e7e8eb}
+.mobile-nav{height:13cqw;background:#393d46;border-bottom:1px solid #575c65;display:flex;align-items:center;gap:4cqw;padding:0 4cqw;font-size:5.5cqw}
+.mobile-nav span{font-size:5.6cqw;white-space:nowrap;flex:1;overflow:hidden;color:#c0c2c9}
+.mobile-nav .hamburger{width:7cqw;height:5cqw;position:relative;border-top:.75cqw solid currentColor;border-bottom:.75cqw solid currentColor;flex-shrink:0}
+.mobile-nav .hamburger:after{content:"";position:absolute;left:0;right:0;height:.75cqw;top:1.4cqw;background:currentColor}
+.mobile-nav .tool-search{width:8cqw;height:9cqw;font-size:9cqw}
+.mobile-nav b{font-size:10cqw;line-height:1}
+.mobile-list{margin:5cqw 3cqw 0;border:1px solid #5a5e68;border-radius:5cqw;padding:1cqw 3cqw;background:#33363f}
+.mobile-row{min-height:37cqw;display:flex;gap:3cqw;align-items:center;border-bottom:1px solid #555a64;padding:4cqw 0;position:relative}
+.mobile-row:last-child{border-bottom:0}
+.mobile-thumb{width:18cqw;height:25cqw;flex-shrink:0;background:#454955;border-radius:3.2cqw}
+.mobile-info{display:flex;flex-direction:column;align-items:flex-start;min-width:0;flex:1;gap:1.2cqw}
+.mobile-info strong{font-size:5.1cqw;line-height:1.3;font-weight:550;max-width:100%;overflow-wrap:anywhere}
+.mobile-info span{font-size:4.6cqw;color:#b4b7c0;line-height:1.2}
+.mobile-info i{font-size:4.1cqw;background:#696b6d;color:#f1f0ef;padding:.5cqw 1.2cqw;border-radius:1.4cqw;font-style:normal}
+.mobile-row:nth-child(1) .mobile-info i,.mobile-row:nth-child(4) .mobile-info i{background:#bca965;color:#252118}
+.mobile-row small{position:absolute;right:0;bottom:5cqw;font-size:3.6cqw;color:#c4c6ce}
+@media(max-width:850px){.visual{min-height:380px}.desktop{width:94%;max-width:600px}.phone{max-width:160px;right:5%}}
+@media(max-width:520px){.visual{min-height:325px}.desktop{width:94%;min-width:0}.app-top{min-height:17px}.appmain{padding:10px 10px 14px}.tiles{gap:6px}.cover{height:57px}.phone{width:31%;min-width:100px;bottom:9%;right:4%}.phone-screen{height:175px}.visual-label{font-size:10px}}
+
+/* Render isolated static previews using public/index.html, style.css and themes.css. */
+.visual{min-height:430px}
+.desktop.preview-frame{position:relative;container-type:normal;width:94%;max-width:660px;aspect-ratio:1400/850;transform:translate(-1%,-9%);border:1px solid #c4beae;border-radius:12px;overflow:hidden;background:#e3e0d1;box-shadow:0 24px 55px #73365b30}
+.preview-frame iframe{position:absolute;top:0;left:0;display:block;border:0;pointer-events:none;transform-origin:0 0}
+.desktop.preview-frame iframe{width:1400px;height:850px}
+.phone{width:29%;min-width:105px;max-width:170px;bottom:8%;right:4%;transform:rotate(3deg)}
+.phone-screen.preview-frame{position:relative;container-type:normal;width:100%;height:auto;aspect-ratio:430/880;overflow:hidden;border-radius:14px;background:#2d2f36}
+.phone-screen.preview-frame iframe{width:430px;height:880px}
+@media(max-width:850px){.visual{min-height:400px}.desktop.preview-frame{width:94%}.phone{width:24%}}
+@media(max-width:520px){.visual{min-height:310px}.desktop.preview-frame{width:94%}.phone{width:32%;min-width:95px;bottom:8%;right:5%}.phone-screen.preview-frame{height:auto}}
 </style>
-<header><div class="wrap"><a class="brand" href="./">EH Web</a><nav aria-label="项目导航"><a href="#start">快速开始</a><a href="#features">功能</a><a href="https://github.com/AndyZhang32767/eh-web">GitHub</a></nav></div></header>
+</head>
+<body class="locked">
+<section id="ageGate" class="age-cover" aria-labelledby="ageTitle">
+  <div class="age-card">
+    <div class="age-top"><img src="public/app.png" alt="" width="42" height="42"><b>EH Web</b></div>
+    <div class="age-mark" aria-label="十八岁以上">18+</div>
+    <h1 id="ageTitle">R18 年龄限制</h1>
+    <p>EH Web 是一款开源客户端，可能连接包含仅限成年人的内容的第三方来源。本站仅介绍软件项目，不提供成人内容。</p>
+    <p><strong>您必须年满 18 周岁，并达到当地法律规定的成年年龄，方可继续访问。</strong></p>
+    <div class="age-actions">
+      <button id="ageAccept" class="btn primary" type="button">我已年满 18 周岁，继续访问</button>
+      <button id="ageDecline" class="btn" type="button">未满 18 周岁 / 离开</button>
+    </div>
+    <p id="ageDeclined" class="age-declined" hidden role="status">访问已停止。您可以关闭此页面。</p>
+    <p class="age-disclaimer">确认仅保存在当前浏览器会话，不收集个人身份信息。请遵守所在地法律及第三方服务条款。</p>
+    <p class="language" lang="en">Adults only (18+). This is a software project information page.</p>
+    <noscript>此页面需要 JavaScript 以完成年龄提示确认。</noscript>
+  </div>
+</section>
+<div id="site" hidden>
+<header class="hdr"><div class="wrap nav"><a href="#" class="brand" aria-label="EH Web 首页"><img src="public/app.png" width="38" height="38" alt="">EH Web</a><nav class="links" aria-label="主导航"><a href="#features">功能</a><a href="#architecture">架构</a><a href="#start">安装</a><a class="btn small navrepo" href="https://github.com/AndyZhang32767/eh-web">GitHub ↗</a></nav></div></header>
 <main>
-<section class="hero"><div class="wrap"><div><h1>EH Web</h1><p class="lead">在 Windows 上运行，用局域网里的浏览器阅读。</p><p class="muted">单文件桌面应用，内置网页服务。支持 E-Hentai、ExHentai、nHentai 和 JMComic。</p><div class="actions"><a class="button primary" href="https://github.com/AndyZhang32767/eh-web/releases/latest">下载 Windows x64 版</a><a class="button" href="#start">查看配置步骤</a></div></div><img src="public/app.png" alt="EH Web 图标" width="280" height="280"></div></section>
-<div class="wrap">
-<section id="start"><h2>从 Windows 连到手机</h2><ol><li><strong>运行程序。</strong> 从 Releases 下载 <code>EH-Web-Windows-x64.exe</code>，双击运行并设置 6 位访问密码。</li><li><strong>配置来源。</strong> 在「管理」内按需绑定 EH 账号、填写 nHentai API 信息或设置代理。</li><li><strong>打开局域网地址。</strong> 在电脑端打开「管理 → 远程访问」，启用访问端口。让手机与电脑接入同一局域网，在手机浏览器打开显示的局域网地址并输入密码。</li></ol><aside>请在可信局域网内使用，避免通过端口转发或公网隧道直接暴露服务。</aside></section>
-<section id="features"><h2>搜索、阅读与共享</h2><div class="features"><article><h3>跨站搜索</h3><p>用中文标签联想查找画廊，按分类、评分或页数筛选。EH、EX、NH 支持标签自动转换，JM 支持单向转换。</p></article><article><h3>阅读与下载</h3><p>在卡片和列表间切换，按需预加载页面。下载可将每页保存为 JPEG，统一写入 Windows 主机上的指定目录。</p></article><article><h3>访客与会话</h3><p>给访客设置独立密码。访客的收藏和历史保存在各自的浏览器中，管理员可查看并移除设备会话。</p></article></div></section>
-<section><h2>从源码构建</h2><p>仓库提供 Windows 桌面版打包脚本，也可使用 Cargo 单独运行网页服务。</p><a href="https://github.com/AndyZhang32767/eh-web/blob/main/README.md#从源码构建">查看构建命令</a></section>
-</div></main>
-<footer><div class="wrap"><span>EH Web · GNU GPL v3</span><a href="https://github.com/AndyZhang32767/eh-web/issues">反馈问题</a></div></footer>
+<section class="hero"><div class="wrap hero-grid"><div><div class="eyebrow">开源 · 自托管 · GPL v3</div><h1>EH Web<span>在自己的设备上，<br>按自己的方式阅读。</span></h1><p>将 Windows 桌面程序与网页服务合为一体。在电脑上运行，通过可信局域网中的浏览器使用统一的阅读界面。</p><div class="actions"><a class="btn primary" href="https://github.com/AndyZhang32767/eh-web/releases/latest">查看 Windows x64 版本 ↗</a><a class="btn" href="https://github.com/AndyZhang32767/eh-web">查看项目源码</a></div><p class="note">Windows x64 · 单文件应用 · Rust 后端</p></div>
+<div class="visual" aria-label="使用项目实际样式渲染的桌面与移动端静态界面"><div class="desktop preview-frame" data-preview-width="1400" aria-hidden="true"><iframe title="EH Web 桌面布局" loading="eager" sandbox="allow-same-origin" tabindex="-1" srcdoc="&lt;!doctype html&gt;&lt;html lang=&quot;zh-CN&quot; data-theme=&quot;eh-classic&quot; data-site=&quot;eh&quot; data-motion=&quot;off&quot;&gt;&lt;head&gt;&lt;meta charset=&quot;utf-8&quot;&gt;&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width,initial-scale=1&quot;&gt;&lt;base href=&quot;public/&quot;&gt;&lt;link rel=&quot;stylesheet&quot; href=&quot;themes.css&quot;&gt;&lt;link rel=&quot;stylesheet&quot; href=&quot;style.css&quot;&gt;&lt;style&gt;html{overflow:hidden}body{overflow:hidden;pointer-events:none}main&gt;*{animation:none!important}.sk-line{display:block;background:color-mix(in srgb,var(--fg) 14%,var(--panel));border-radius:999px;height:8px;margin:4px 0}.sk-title{height:10px}.sk-subtitle{height:9px}.sk-uploader{width:38%;height:7px}.sk-badge{width:43px;height:13px;background:color-mix(in srgb,var(--fg) 15%,var(--panel));display:inline-block}.sk-summary{width:49px;height:7px;background:color-mix(in srgb,var(--fg) 18%,var(--panel));border-radius:999px;display:block!important}.search-placeholder{opacity:1}.card .thumb{background:var(--panel2)}.as-list .card .title{min-width:0;width:100%}.as-list .card .meta .sk-summary{width:44px}.topbar .brand img{object-fit:cover}.topbar .search-placeholder{color:var(--muted)}.drawer-only{display:none!important}@media(max-width:640px){#layoutToggle{display:none}.as-list .card .title .sk-line{height:9px}.as-list .card .title{min-height:28px}.as-list .card .body{min-width:0}.sk-uploader{width:65%}.sk-badge{height:13px;width:40px}}&lt;/style&gt;&lt;/head&gt;&lt;body&gt;&lt;header class=&quot;topbar&quot; id=&quot;topbar&quot;&gt;
+    &lt;a class=&quot;brand is-home&quot; href=&quot;#/list?type=home&quot; aria-label=&quot;EH Web 首页&quot; title=&quot;首页&quot;&gt;
+      &lt;img id=&quot;brandIcon&quot; src=&quot;app.ico&quot; width=&quot;28&quot; height=&quot;28&quot; alt=&quot;&quot;&gt;
+      &lt;span id=&quot;brandLabel&quot;&gt;EH Web&lt;/span&gt;
+    &lt;/a&gt;
+    &lt;button type=&quot;button&quot; id=&quot;navToggle&quot; class=&quot;icon-button nav-toggle&quot; aria-controls=&quot;primaryNavigation&quot; aria-expanded=&quot;false&quot; aria-label=&quot;展开导航&quot;&gt;
+      &lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;
+    &lt;/button&gt;
+    &lt;div id=&quot;navBackdrop&quot; class=&quot;nav-backdrop&quot; aria-hidden=&quot;true&quot;&gt;&lt;/div&gt;
+    &lt;div id=&quot;primaryNavigation&quot; class=&quot;nav-area&quot;&gt;
+      &lt;div class=&quot;drawer-header&quot;&gt;
+        &lt;img id=&quot;drawerIcon&quot; src=&quot;app.ico&quot; width=&quot;28&quot; height=&quot;28&quot; alt=&quot;&quot;&gt;
+        &lt;span id=&quot;drawerLabel&quot;&gt;EH Web&lt;/span&gt;
+      &lt;/div&gt;
+      &lt;nav aria-label=&quot;主导航&quot;&gt;
+        &lt;a href=&quot;#/list?type=home&quot; data-nav=&quot;home&quot; class=&quot;drawer-only&quot;&gt;首页&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=popular&quot; data-nav=&quot;popular&quot;&gt;热门&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=watched&quot; data-nav=&quot;watched&quot;&gt;订阅&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=favorites&quot; data-nav=&quot;favorites&quot;&gt;收藏&lt;/a&gt;
+        &lt;a href=&quot;#/history&quot; data-nav=&quot;history&quot;&gt;历史&lt;/a&gt;
+        &lt;a href=&quot;#/downloads&quot; data-nav=&quot;downloads&quot;&gt;下载&lt;/a&gt;
+        &lt;a href=&quot;#/admin&quot; data-nav=&quot;admin&quot;&gt;管理&lt;/a&gt;
+        &lt;a href=&quot;#/about&quot; data-nav=&quot;about&quot;&gt;关于&lt;/a&gt;
+        &lt;a href=&quot;#/search-guide&quot; data-nav=&quot;search-guide&quot; class=&quot;drawer-only&quot;&gt;搜索指引&lt;/a&gt;
+      &lt;/nav&gt;
+      &lt;div class=&quot;nav-controls&quot; id=&quot;navControls&quot;&gt;
+        &lt;div class=&quot;site-switch&quot; role=&quot;group&quot; aria-label=&quot;站点&quot;&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;eh&quot; aria-pressed=&quot;true&quot;&gt;EH&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;ex&quot;&gt;EX&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;nh&quot;&gt;NH&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;jm&quot;&gt;JM&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;ht&quot;&gt;HT&lt;/button&gt;
+        &lt;/div&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+    &lt;form class=&quot;search&quot; id=&quot;searchForm&quot; role=&quot;search&quot;&gt;
+      &lt;label class=&quot;sr-only&quot; for=&quot;searchInput&quot;&gt;搜索&lt;/label&gt;
+      &lt;div class=&quot;search-query&quot;&gt;
+        &lt;span class=&quot;search-leading-icon&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;
+        &lt;span class=&quot;search-placeholder&quot; aria-hidden=&quot;true&quot;&gt;标题或中文标签&lt;/span&gt;
+        &lt;div id=&quot;searchTokens&quot; class=&quot;search-tokens&quot; aria-label=&quot;已确认标签&quot;&gt;
+          &lt;input id=&quot;searchInput&quot; type=&quot;search&quot; maxlength=&quot;500&quot; placeholder=&quot;标题或中文标签&quot; autocomplete=&quot;off&quot; autocorrect=&quot;off&quot; autocapitalize=&quot;off&quot; spellcheck=&quot;false&quot; enterkeyhint=&quot;search&quot; aria-controls=&quot;searchSuggestions&quot;&gt;
+        &lt;/div&gt;
+        &lt;button type=&quot;submit&quot; class=&quot;icon-button search-submit&quot; aria-label=&quot;搜索&quot; title=&quot;搜索&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;/div&gt;
+      &lt;button type=&quot;button&quot; class=&quot;icon-button paste-search&quot; id=&quot;pasteSearch&quot; aria-label=&quot;识别剪贴板&quot; title=&quot;识别剪贴板&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;button type=&quot;button&quot; class=&quot;icon-button filter-toggle&quot; id=&quot;filterToggle&quot; aria-expanded=&quot;false&quot; aria-label=&quot;分类与筛选&quot; title=&quot;分类与筛选&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;button type=&quot;button&quot; id=&quot;layoutToggle&quot; class=&quot;icon-button layout-switch&quot; data-layout=&quot;list&quot; aria-label=&quot;当前为卡片，切换到列表&quot;&gt;&lt;span class=&quot;icon-layer icon-cards&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;span class=&quot;icon-layer icon-list&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;ul id=&quot;searchSuggestions&quot; class=&quot;suggestions&quot; aria-label=&quot;标签建议&quot; hidden&gt;&lt;/ul&gt;
+    &lt;/form&gt;
+  &lt;/header&gt;&lt;main id=&quot;main&quot; tabindex=&quot;-1&quot;&gt;&lt;div id=&quot;galleryResults&quot; class=&quot;grid&quot;&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:91%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-misc&quot;&gt;Misc&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:78%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:69%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-cosplay&quot;&gt;Cosplay&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:85%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:48%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-gamecg&quot;&gt;Game CG&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:68%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:62%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-nonh&quot;&gt;Non-H&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:94%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:72%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-western&quot;&gt;Western&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:76%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-artistcg&quot;&gt;Artist CG&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:91%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-manga&quot;&gt;Manga&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:78%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:69%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-imageset&quot;&gt;Image Set&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:85%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:48%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-misc&quot;&gt;Misc&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:68%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:62%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-cosplay&quot;&gt;Cosplay&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:94%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:72%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-gamecg&quot;&gt;Game CG&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:76%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-nonh&quot;&gt;Non-H&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;/main&gt;&lt;/body&gt;&lt;/html&gt;"></iframe></div><div class="phone" aria-hidden="true"><div class="phone-screen preview-frame" data-preview-width="430"><iframe title="EH Web 手机布局" loading="eager" sandbox="allow-same-origin" tabindex="-1" srcdoc="&lt;!doctype html&gt;&lt;html lang=&quot;zh-CN&quot; data-theme=&quot;ex-classic&quot; data-site=&quot;ex&quot; data-motion=&quot;off&quot;&gt;&lt;head&gt;&lt;meta charset=&quot;utf-8&quot;&gt;&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width,initial-scale=1&quot;&gt;&lt;base href=&quot;public/&quot;&gt;&lt;link rel=&quot;stylesheet&quot; href=&quot;themes.css&quot;&gt;&lt;link rel=&quot;stylesheet&quot; href=&quot;style.css&quot;&gt;&lt;style&gt;html{overflow:hidden}body{overflow:hidden;pointer-events:none}main&gt;*{animation:none!important}.sk-line{display:block;background:color-mix(in srgb,var(--fg) 14%,var(--panel));border-radius:999px;height:8px;margin:4px 0}.sk-title{height:10px}.sk-subtitle{height:9px}.sk-uploader{width:38%;height:7px}.sk-badge{width:43px;height:13px;background:color-mix(in srgb,var(--fg) 15%,var(--panel));display:inline-block}.sk-summary{width:49px;height:7px;background:color-mix(in srgb,var(--fg) 18%,var(--panel));border-radius:999px;display:block!important}.search-placeholder{opacity:1}.card .thumb{background:var(--panel2)}.as-list .card .title{min-width:0;width:100%}.as-list .card .meta .sk-summary{width:44px}.topbar .brand img{object-fit:cover}.topbar .search-placeholder{color:var(--muted)}.drawer-only{display:none!important}@media(max-width:640px){#layoutToggle{display:none}.as-list .card .title .sk-line{height:9px}.as-list .card .title{min-height:28px}.as-list .card .body{min-width:0}.sk-uploader{width:65%}.sk-badge{height:13px;width:40px}}&lt;/style&gt;&lt;/head&gt;&lt;body&gt;&lt;header class=&quot;topbar&quot; id=&quot;topbar&quot;&gt;
+    &lt;a class=&quot;brand is-home&quot; href=&quot;#/list?type=home&quot; aria-label=&quot;EH Web 首页&quot; title=&quot;首页&quot;&gt;
+      &lt;img id=&quot;brandIcon&quot; src=&quot;app.ico&quot; width=&quot;28&quot; height=&quot;28&quot; alt=&quot;&quot;&gt;
+      &lt;span id=&quot;brandLabel&quot;&gt;EH Web&lt;/span&gt;
+    &lt;/a&gt;
+    &lt;button type=&quot;button&quot; id=&quot;navToggle&quot; class=&quot;icon-button nav-toggle&quot; aria-controls=&quot;primaryNavigation&quot; aria-expanded=&quot;false&quot; aria-label=&quot;展开导航&quot;&gt;
+      &lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;
+    &lt;/button&gt;
+    &lt;div id=&quot;navBackdrop&quot; class=&quot;nav-backdrop&quot; aria-hidden=&quot;true&quot;&gt;&lt;/div&gt;
+    &lt;div id=&quot;primaryNavigation&quot; class=&quot;nav-area&quot;&gt;
+      &lt;div class=&quot;drawer-header&quot;&gt;
+        &lt;img id=&quot;drawerIcon&quot; src=&quot;app.ico&quot; width=&quot;28&quot; height=&quot;28&quot; alt=&quot;&quot;&gt;
+        &lt;span id=&quot;drawerLabel&quot;&gt;EH Web&lt;/span&gt;
+      &lt;/div&gt;
+      &lt;nav aria-label=&quot;主导航&quot;&gt;
+        &lt;a href=&quot;#/list?type=home&quot; data-nav=&quot;home&quot; class=&quot;drawer-only&quot;&gt;首页&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=popular&quot; data-nav=&quot;popular&quot;&gt;热门&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=watched&quot; data-nav=&quot;watched&quot;&gt;订阅&lt;/a&gt;
+        &lt;a href=&quot;#/list?type=favorites&quot; data-nav=&quot;favorites&quot;&gt;收藏&lt;/a&gt;
+        &lt;a href=&quot;#/history&quot; data-nav=&quot;history&quot;&gt;历史&lt;/a&gt;
+        &lt;a href=&quot;#/downloads&quot; data-nav=&quot;downloads&quot;&gt;下载&lt;/a&gt;
+        &lt;a href=&quot;#/admin&quot; data-nav=&quot;admin&quot;&gt;管理&lt;/a&gt;
+        &lt;a href=&quot;#/about&quot; data-nav=&quot;about&quot;&gt;关于&lt;/a&gt;
+        &lt;a href=&quot;#/search-guide&quot; data-nav=&quot;search-guide&quot; class=&quot;drawer-only&quot;&gt;搜索指引&lt;/a&gt;
+      &lt;/nav&gt;
+      &lt;div class=&quot;nav-controls&quot; id=&quot;navControls&quot;&gt;
+        &lt;div class=&quot;site-switch&quot; role=&quot;group&quot; aria-label=&quot;站点&quot;&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;eh&quot; aria-pressed=&quot;false&quot;&gt;EH&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;ex&quot; aria-pressed=&quot;true&quot;&gt;EX&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;nh&quot;&gt;NH&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;jm&quot;&gt;JM&lt;/button&gt;
+          &lt;button type=&quot;button&quot; data-site=&quot;ht&quot;&gt;HT&lt;/button&gt;
+        &lt;/div&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+    &lt;form class=&quot;search&quot; id=&quot;searchForm&quot; role=&quot;search&quot;&gt;
+      &lt;label class=&quot;sr-only&quot; for=&quot;searchInput&quot;&gt;搜索&lt;/label&gt;
+      &lt;div class=&quot;search-query&quot;&gt;
+        &lt;span class=&quot;search-leading-icon&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;
+        &lt;span class=&quot;search-placeholder&quot; aria-hidden=&quot;true&quot;&gt;标题或中文标签&lt;/span&gt;
+        &lt;div id=&quot;searchTokens&quot; class=&quot;search-tokens&quot; aria-label=&quot;已确认标签&quot;&gt;
+          &lt;input id=&quot;searchInput&quot; type=&quot;search&quot; maxlength=&quot;500&quot; placeholder=&quot;标题或中文标签&quot; autocomplete=&quot;off&quot; autocorrect=&quot;off&quot; autocapitalize=&quot;off&quot; spellcheck=&quot;false&quot; enterkeyhint=&quot;search&quot; aria-controls=&quot;searchSuggestions&quot;&gt;
+        &lt;/div&gt;
+        &lt;button type=&quot;submit&quot; class=&quot;icon-button search-submit&quot; aria-label=&quot;搜索&quot; title=&quot;搜索&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;/div&gt;
+      &lt;button type=&quot;button&quot; class=&quot;icon-button paste-search&quot; id=&quot;pasteSearch&quot; aria-label=&quot;识别剪贴板&quot; title=&quot;识别剪贴板&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;button type=&quot;button&quot; class=&quot;icon-button filter-toggle&quot; id=&quot;filterToggle&quot; aria-expanded=&quot;false&quot; aria-label=&quot;分类与筛选&quot; title=&quot;分类与筛选&quot;&gt;&lt;span aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;button type=&quot;button&quot; id=&quot;layoutToggle&quot; class=&quot;icon-button layout-switch&quot; data-layout=&quot;list&quot; aria-label=&quot;当前为卡片，切换到列表&quot;&gt;&lt;span class=&quot;icon-layer icon-cards&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;span class=&quot;icon-layer icon-list&quot; aria-hidden=&quot;true&quot;&gt;&lt;/span&gt;&lt;/button&gt;
+      &lt;ul id=&quot;searchSuggestions&quot; class=&quot;suggestions&quot; aria-label=&quot;标签建议&quot; hidden&gt;&lt;/ul&gt;
+    &lt;/form&gt;
+  &lt;/header&gt;&lt;main id=&quot;main&quot; tabindex=&quot;-1&quot;&gt;&lt;div id=&quot;galleryResults&quot; class=&quot;grid as-list&quot;&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:91%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-western&quot;&gt;Western&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:78%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:69%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-artistcg&quot;&gt;Artist CG&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:85%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:48%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-manga&quot;&gt;Manga&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:68%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:62%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-imageset&quot;&gt;Image Set&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:94%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:72%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-misc&quot;&gt;Misc&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:76%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-cosplay&quot;&gt;Cosplay&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:91%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:54%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-gamecg&quot;&gt;Game CG&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:78%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:69%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-nonh&quot;&gt;Non-H&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div class=&quot;card&quot;&gt;&lt;div class=&quot;thumb&quot;&gt;&lt;/div&gt;&lt;div class=&quot;body&quot;&gt;&lt;div class=&quot;title&quot;&gt;&lt;span class=&quot;sk-line sk-title&quot; style=&quot;width:85%&quot;&gt;&lt;/span&gt;&lt;span class=&quot;sk-line sk-subtitle&quot; style=&quot;width:48%&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;list-uploader muted&quot;&gt;&lt;span class=&quot;sk-line sk-uploader&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;div class=&quot;meta&quot;&gt;&lt;span class=&quot;badge c-western&quot;&gt;Western&lt;/span&gt;&lt;span class=&quot;meta-summary sk-summary&quot;&gt;&lt;/span&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;/main&gt;&lt;/body&gt;&lt;/html&gt;"></iframe></div></div><p class="visual-label">使用项目原生布局与样式 · 隐去作品信息</p></div>
+</div></section>
+<div class="techline"><div class="wrap techrow"><div class="techitem"><div class="techicon">W</div><div><b>Windows 主机</b><span>桌面与服务器一体</span></div></div><div class="techitem"><div class="techicon">↔</div><div><b>浏览器访问</b><span>电脑、平板、手机</span></div></div><div class="techitem"><div class="techicon">R</div><div><b>Rust 后端</b><span>可独立运行</span></div></div><div class="techitem"><div class="techicon">GPL</div><div><b>自由软件</b><span>GNU GPL v3</span></div></div></div></div>
+<section id="features" class="section"><div class="wrap"><h2>一个客户端，统一的使用体验</h2><p class="sub">在保留各来源独立性的同时，集中管理阅读体验、本地设置与设备会话。</p><div class="grid"><article class="feature"><div class="feature-label">发现</div><h3>搜索与分类</h3><p>中文标签联想、分类和筛选设置，提供统一的搜索交互。</p></article><article class="feature"><div class="feature-label">阅读</div><h3>适应不同屏幕</h3><p>浏览器界面适用于多种设备，并支持按需配置预加载页数。</p></article><article class="feature"><div class="feature-label">管理</div><h3>本地文件与历史</h3><p>在主机端配置存储、下载及阅读历史保留设置。</p></article><article class="feature"><div class="feature-label">访问</div><h3>设备会话</h3><p>管理员可以查看登录会话，按需移除单个设备。</p></article><article class="feature"><div class="feature-label">部署</div><h3>自托管服务</h3><p>Windows 端集成网页服务，也支持从源码独立运行 Rust 后端。</p></article><article class="feature"><div class="feature-label">开放</div><h3>开源与可定制</h3><p>项目源代码遵循 GNU GPL v3，欢迎反馈问题及参与贡献。</p></article></div><div class="sources" aria-label="README 中已列出的来源支持"><span class="source">E-Hentai</span><span class="source">ExHentai</span><span class="source">nHentai</span><span class="source">JMComic</span></div></div></section>
+<section id="architecture" class="section"><div class="wrap"><h2>服务运行在你自己的电脑上。</h2><p class="sub">EH Web 将桌面端与网页服务器集成在 Windows 主机中，其他设备不需要另行安装客户端。</p><div class="architecture"><div class="node"><b>第三方来源</b><span>由用户在主机中独立配置</span></div><div class="arrow" aria-hidden="true">↔</div><div class="node"><b>Windows · EH Web</b><span>桌面应用、Rust 服务、配置和数据</span></div><div class="arrow" aria-hidden="true">↔</div><div class="node"><b>可信局域网设备</b><span>手机、平板或电脑浏览器</span></div></div><div class="safety"><strong>网络安全提示：</strong> HTTP 访问仅适用于可信局域网。不要直接将服务暴露到公共互联网；如需对外访问，请按项目文档评估 SSL、身份验证及安全设置。</div></div></section>
+<section id="start" class="section"><div class="wrap"><h2>开始使用</h2><p class="sub">从 GitHub Releases 获取软件，通过首次启动引导进行设置。</p><div class="steps"><article class="step"><h3>获取程序</h3><p>在 Windows x64 设备上下载并运行项目发布的 EXE 文件。</p></article><article class="step"><h3>完成配置</h3><p>按照首次启动引导配置服务，并了解应用权限和数据设置。</p></article><article class="step"><h3>访问服务</h3><p>在可信网络环境中，使用浏览器访问主机提供的网页界面。</p></article></div><div class="actions"><a class="btn" href="https://github.com/AndyZhang32767/eh-web/blob/main/README.md">简体中文文档</a><a class="btn" href="https://github.com/AndyZhang32767/eh-web/blob/main/README.zh-TW.md">繁體中文文件</a><a class="btn" href="https://github.com/AndyZhang32767/eh-web/blob/main/README.en-US.md">English README</a></div></div></section>
+<section class="section"><div class="wrap cta"><div><h2>为你的设备而设计。</h2><p class="sub">了解 EH Web 的版本更新、源码和开源社区。</p></div><a class="btn" href="https://github.com/AndyZhang32767/eh-web/releases">GitHub Releases ↗</a></div></section>
+</main>
+<footer class="foot"><div class="wrap footrow"><div><b>EH Web</b> · <a href="https://github.com/AndyZhang32767/eh-web/blob/main/LICENSE">GNU GPL v3</a><p>本站仅为软件项目介绍，不托管第三方内容。</p></div><div class="footlinks"><a href="https://github.com/AndyZhang32767/eh-web">GitHub</a><a href="https://github.com/AndyZhang32767/eh-web/issues">问题反馈</a><button id="ageReset" type="button">年龄提示</button></div></div></footer>
+</div>
+<script>
+(function () {
+  'use strict';
+  const key = 'eh-web-age-confirm-v1';
+  const gate = document.getElementById('ageGate');
+  const site = document.getElementById('site');
+  const declined = document.getElementById('ageDeclined');
+  const accept = document.getElementById('ageAccept');
+  const decline = document.getElementById('ageDecline');
+  function showSite() {
+    gate.hidden = true;
+    site.hidden = false;
+    document.body.classList.remove('locked');
+  }
+  function showGate() {
+    site.hidden = true;
+    document.body.classList.add('locked');
+    gate.hidden = false;
+    declined.hidden = true;
+    accept.hidden = false;
+    decline.hidden = false;
+    accept.disabled = false;
+    decline.disabled = false;
+    accept.focus();
+  }
+  try { if (sessionStorage.getItem(key) === 'yes') showSite(); } catch (_) {}
+  accept.addEventListener('click', function () {
+    try { sessionStorage.setItem(key, 'yes'); } catch (_) {}
+    showSite();
+    document.querySelector('.brand').focus();
+  });
+  decline.addEventListener('click', function () {
+    try { sessionStorage.removeItem(key); } catch (_) {}
+    declined.hidden = false;
+    accept.disabled = true;
+    decline.disabled = true;
+    declined.tabIndex = -1;
+    declined.focus();
+  });
+  document.getElementById('ageReset').addEventListener('click', function () {
+    try { sessionStorage.removeItem(key); } catch (_) {}
+    showGate();
+    window.scrollTo(0, 0);
+  });
+})();
+</script>
+<script>
+(function(){
+  const frames = document.querySelectorAll('.preview-frame');
+  const fit = (frame) => {
+    const iframe = frame.querySelector('iframe');
+    const scale = frame.clientWidth / Number(frame.dataset.previewWidth);
+    if (scale > 0) iframe.style.transform = 'scale(' + scale + ')';
+  };
+  const resize = () => frames.forEach(fit);
+  if ('ResizeObserver' in window) { const observer = new ResizeObserver(resize); frames.forEach(frame => observer.observe(frame)); }
+  window.addEventListener('resize', resize);
+  document.getElementById('ageAccept').addEventListener('click', resize);
+  resize();
+})();
+</script>
+</body>
 </html>
