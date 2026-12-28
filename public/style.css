@@ -1684,6 +1684,7 @@ button.btn-download-invalid:not(:disabled):hover {
 .thumbs a:hover { background: var(--panel); color: var(--fg); transform: translateY(-2px); }
 .sprite { background-repeat: no-repeat; border-radius: var(--shape-sm); }
 .sprite-wrap { width: 100px; height: 142px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.fit-thumb-wrap .fit-thumb { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: var(--shape-sm); display: block; }
 .jm-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .jm-image { position: relative; width: 100%; overflow: hidden; }
 .jm-image-strip {

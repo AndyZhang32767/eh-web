@@ -423,10 +423,55 @@ const HT_TYPES = [
 const HT_LANGS = [
   ['all', '全部语言'], ['chinese', '中文'], ['japanese', '日语'], ['english', '英语'], ['korean', '韩语'],
 ];
+const HT_LANG_ALIAS_MAP = {
+  chinese: 'chinese', cn: 'chinese', zh: 'chinese', 中文: 'chinese', 汉语: 'chinese', 漢語: 'chinese', 华语: 'chinese', 華語: 'chinese',
+  japanese: 'japanese', jp: 'japanese', ja: 'japanese', 日语: 'japanese', 日語: 'japanese', 日文: 'japanese', 日本語: 'japanese',
+  english: 'english', us: 'english', en: 'english', 英语: 'english', 英語: 'english', 英文: 'english',
+  korean: 'korean', kr: 'korean', ko: 'korean', 韩语: 'korean', 韓語: 'korean', 韩文: 'korean',
+};
 const HT_SORTS = [
-  ['date', '最新上传 (Recent)'], ['popular-today', '今日热门'],
+  ['date', '最新上传 (Recent)'], ['date-published', '按发布时间'], ['popular-today', '今日热门'],
   ['popular-week', '本周热门'], ['popular-month', '本月热门'], ['popular-year', '今年热门'],
 ];
+
+function extractHtLanguageTokens(rawQuery) {
+  const text = String(rawQuery || '').trim();
+  if (!text) return { cleaned: '', lang: '', hasExplicitLangOp: false };
+  const tokenRe = /[+-~]*(?:weak:)?(?:[^\s":]+:"[^"]*"|"[^"]*"|\S+)/g;
+  const kept = [];
+  const langs = [];
+  let hasExplicitLangOp = false;
+  for (const match of text.matchAll(tokenRe)) {
+    const token = match[0];
+    const isOr = token.startsWith('~');
+    const isNeg = token.startsWith('-') || token.startsWith('~-');
+    const bare = token.replace(/^[+-~]+/, '').replace(/^weak:/i, '');
+    let mappedLang = '';
+    const colonIdx = bare.indexOf(':');
+    if (colonIdx > 0 && !bare.slice(0, colonIdx).includes('"')) {
+      const ns = bare.slice(0, colonIdx).toLowerCase();
+      if (['language', 'l', 'lang', '语言', '語言'].includes(ns)) {
+        const val = bare.slice(colonIdx + 1).replaceAll('"', '').replace(/\$$/, '').trim().toLowerCase();
+        mappedLang = HT_LANG_ALIAS_MAP[val] || (/^[a-z]{2,24}$/.test(val) && val !== 'all' ? val : '');
+        if (isOr || isNeg) hasExplicitLangOp = true;
+      }
+    } else if (!isOr && !isNeg) {
+      const val = bare.replaceAll('"', '').replace(/\$$/, '').trim().toLowerCase();
+      if (HT_LANG_ALIAS_MAP[val] && /[\u4e00-\u9fff]/.test(val)) {
+        mappedLang = HT_LANG_ALIAS_MAP[val];
+      }
+    }
+    if (mappedLang && !isOr && !isNeg) {
+      if (!langs.includes(mappedLang)) langs.push(mappedLang);
+      continue;
+    }
+    kept.push(token);
+  }
+  if (langs.length === 1 && !hasExplicitLangOp) {
+    return { cleaned: kept.join(' ').trim(), lang: langs[0], hasExplicitLangOp: false };
+  }
+  return { cleaned: text, lang: '', hasExplicitLangOp: hasExplicitLangOp || langs.length > 1 };
+}
 const NH_SORT_MODES = [
   ['date', '最新上传'], ['popular', '按热门排序'],
 ];
@@ -587,7 +632,8 @@ function htSearchFilters(params) {
       typeButtons.forEach((button) => button.setAttribute('aria-pressed', 'true'));
     } }, '全选')));
 
-  const savedLang = params.get('lang') || 'all';
+  const extractedSearch = extractHtLanguageTokens(params.get('search') || '');
+  const savedLang = params.get('lang') || extractedSearch.lang || 'all';
   const langSelect = h('select', { name: 'lang' },
     HT_LANGS.map(([value, label]) => h('option', { value, selected: savedLang === value }, label)));
   const defaultSort = params.get('type') === 'popular' ? 'popular-week' : 'date';
@@ -597,7 +643,7 @@ function htSearchFilters(params) {
   const pages = (name) => h('input', { name, type: 'number', inputmode: 'numeric', min: 1, max: 99999, value: params.get(name) || '' });
 
   const hint = h('p', { class: 'muted', style: { margin: '8px 0 0', fontSize: '12px' } },
-    '支持多标签交集（空格分隔）、排除（-标签）、中文标签联想及标题关键词搜索。');
+    '支持多标签交集（空格分隔）、OR（~标签 或 OR）、排除（-标签）、中文标签联想及标题关键词搜索。');
   const error = h('p', { class: 'error', role: 'alert', hidden: true });
   const form = h('form', { class: 'form' },
     typesField,
@@ -620,6 +666,15 @@ function htSearchFilters(params) {
   function apply(values) {
     const query = new URLSearchParams(params);
     for (const key of [...FILTER_KEYS, 'next', 'prev']) query.delete(key);
+    // Avoid duplicating positive language filters between `lang` dropdown and `search` box.
+    const rawSearch = query.get('search') || '';
+    if (rawSearch) {
+      const stripped = extractHtLanguageTokens(rawSearch);
+      if (stripped.lang) {
+        if (stripped.cleaned) query.set('search', stripped.cleaned);
+        else query.delete('search');
+      }
+    }
     if (values) {
       if (enabled.size !== keys.length) query.set('types', keys.filter((key) => enabled.has(key)).join(','));
       const lang = values.get('lang');
@@ -1088,6 +1143,18 @@ function sprite(s, box = { w: 100, h: 142 }) {
     wrap.append(image);
     return wrap;
   }
+  if (s.fit) {
+    const wrap = h('div', { class: 'sprite-wrap fit-thumb-wrap', 'aria-hidden': 'true' });
+    const image = h('img', {
+      class: 'fit-thumb',
+      src: img(s.url, 0, 'cover'),
+      alt: '',
+      loading: 'lazy',
+      decoding: 'async',
+    });
+    wrap.append(image);
+    return wrap;
+  }
   const el = h('div', { class: 'sprite', role: 'img', 'aria-hidden': 'true' });
   const w = s.w || 100, hh = s.h || 142;
   const scale = Math.min(box.w / w, box.h / hh, 1);
@@ -1288,6 +1355,12 @@ function tagSearchQuery(ns, name) {
 }
 
 function tagSearch(ns, name) {
+  if (currentSite() === 'ht' && ns === 'language') {
+    const lang = HT_LANG_ALIAS_MAP[String(name || '').trim().toLowerCase()];
+    if (lang) {
+      return '#/list?' + new URLSearchParams({ type: 'home', lang });
+    }
+  }
   return '#/list?' + new URLSearchParams({ type: 'home', search: tagSearchQuery(ns, name) });
 }
 
@@ -3372,13 +3445,25 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   window.syncEhSearchUi?.();
   const current = parseHash();
   const query = new URLSearchParams({ type: 'home' });
-  if (q) query.set('search', q);
   let filterSource = current.path === '/list' ? current.params : null;
   if (!filterSource && baseRoute?.hash.startsWith('#/list?')) {
     filterSource = new URLSearchParams(baseRoute.hash.split('?')[1] || '');
   }
   if (filterSource) {
     for (const key of FILTER_KEYS) if (filterSource.has(key)) query.set(key, filterSource.get(key));
+  }
+  if (currentSite() === 'ht' && q) {
+    const extracted = extractHtLanguageTokens(q);
+    if (extracted.lang) {
+      query.set('lang', extracted.lang);
+      if (extracted.cleaned) query.set('search', extracted.cleaned);
+      searchTokens.set(extracted.cleaned);
+    } else {
+      if (extracted.hasExplicitLangOp) query.delete('lang');
+      query.set('search', q);
+    }
+  } else if (q) {
+    query.set('search', q);
   }
   const destination = '/list?' + query;
   const destFull = '#' + destination;
@@ -3567,6 +3652,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
 
   let mappedSearch = rawSearch;
   let mappedCountries = '';
+  let mappedLang = '';
   let mapNotice = '';
   if (!sameEhFamily && (rawSearch || rawCountries)) {
     try {
@@ -3575,6 +3661,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       const res = await api('/tags/map?' + qs, { withSite: false });
       mappedSearch = (res.query || '').trim();
       mappedCountries = (res.countries || '').trim();
+      mappedLang = (res.lang || '').trim();
       if (res.dropped?.length) mapNotice = '已自动映射搜索标签，并忽略不兼容条件';
       else if (res.mapped) mapNotice = '已自动映射搜索标签';
     } catch { /* fall back to rawSearch */ }
@@ -3603,7 +3690,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
     };
     const resolveListType = (origType) => (
       ((next === 'nh' || next === 'ht') && origType === 'watched')
-      || ((mappedSearch || mappedCountries) && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
+      || ((mappedSearch || mappedCountries || mappedLang) && (origType === 'popular' || (next === 'jm' && origType === 'watched')))
     ) ? 'home' : origType;
     if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
       clearOverlayStack(true);
@@ -3613,6 +3700,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       const keep = new URLSearchParams({ type: targetType });
       if (mappedSearch) keep.set('search', mappedSearch);
       if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
+      if (next === 'ht' && mappedLang) keep.set('lang', mappedLang);
       if (mapNotice) toast(mapNotice);
       const dest = '/list?' + keep;
       suppressNextEnterAnim = true;
@@ -3629,6 +3717,7 @@ document.querySelectorAll('.site-switch button').forEach((b) => b.addEventListen
       }
       if (mappedSearch) keep.set('search', mappedSearch);
       if (next === 'nh' && mappedCountries) keep.set('countries', mappedCountries);
+      if (next === 'ht' && mappedLang) keep.set('lang', mappedLang);
       syncListFilters(keep);
       openFiltersOnList = wasFiltersOpen;
       if (mapNotice) toast(mapNotice);
