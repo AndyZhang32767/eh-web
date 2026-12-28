@@ -1,21 +1,24 @@
+use std::cell::Cell;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetWindowLongPtrW,
-    UnregisterClassW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW, WS_OVERLAPPED,
+    GetSystemMetrics, GetWindowLongPtrW, HICON, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR,
+    LoadImageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetTimer,
+    SetWindowLongPtrW, UnregisterClassW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
+const TIMER_SINGLE_CLICK: usize = 1;
 const CLASS_NAME: &str = "EhWebTrayMessageWindow";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub enum TrayAction {
 struct TrayState {
     taskbar_created: u32,
     nid: NOTIFYICONDATAW,
+    pending_pos: Cell<(i32, i32)>,
+    suppress_next_lbutton_up: Cell<bool>,
     on_action: Box<dyn Fn(TrayAction)>,
 }
 
@@ -105,6 +110,8 @@ impl TrayIcon {
         let state = Box::into_raw(Box::new(TrayState {
             taskbar_created,
             nid,
+            pending_pos: Cell::new((0, 0)),
+            suppress_next_lbutton_up: Cell::new(false),
             on_action: Box::new(on_action),
         }));
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize) };
@@ -133,6 +140,7 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         unsafe {
+            KillTimer(self.hwnd, TIMER_SINGLE_CLICK);
             Shell_NotifyIconW(NIM_DELETE, &self.nid);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             DestroyWindow(self.hwnd);
@@ -156,11 +164,32 @@ unsafe extern "system" fn tray_wnd_proc(
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
     if !ptr.is_null() {
         let state = unsafe { &*ptr };
+        if msg == WM_TIMER && wparam == TIMER_SINGLE_CLICK {
+            unsafe { KillTimer(hwnd, TIMER_SINGLE_CLICK) };
+            let (x, y) = state.pending_pos.get();
+            (state.on_action)(TrayAction::OpenMenu(x, y));
+            return 0;
+        }
         if msg == WM_TRAYICON {
             let event = (lparam as u32) & 0xFFFF;
             match event {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => (state.on_action)(TrayAction::Show),
+                WM_LBUTTONUP => {
+                    if state.suppress_next_lbutton_up.replace(false) {
+                        return 0;
+                    }
+                    let mut pt: POINT = unsafe { zeroed() };
+                    unsafe { GetCursorPos(&mut pt) };
+                    state.pending_pos.set((pt.x, pt.y));
+                    let delay = unsafe { GetDoubleClickTime() }.clamp(160, 260);
+                    unsafe { SetTimer(hwnd, TIMER_SINGLE_CLICK, delay, None) };
+                }
+                WM_LBUTTONDBLCLK => {
+                    unsafe { KillTimer(hwnd, TIMER_SINGLE_CLICK) };
+                    state.suppress_next_lbutton_up.set(true);
+                    (state.on_action)(TrayAction::Show);
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    unsafe { KillTimer(hwnd, TIMER_SINGLE_CLICK) };
                     let mut pt: POINT = unsafe { zeroed() };
                     unsafe { GetCursorPos(&mut pt) };
                     (state.on_action)(TrayAction::OpenMenu(pt.x, pt.y));

@@ -89,6 +89,26 @@ fn exists(cfg: &Value, id: &str) -> Result<()> {
 
 pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> Result<Value> {
     match action {
+        "rename" | "username" => {
+            let raw = string(&body["username"]).trim();
+            let name = if raw.is_empty() {
+                string(&body["remark"]).trim()
+            } else {
+                raw
+            };
+            if !auth::valid_username(name) {
+                return Err(error(400, "请输入 1–80 个字符的用户名"));
+            }
+            app.update(|cfg| {
+                exists(cfg, id)?;
+                if auth::username_taken(cfg, name, Some(id)) {
+                    return Err(error(409, "此用户名已被使用"));
+                }
+                cfg["users"][id]["remark"] = json!(name);
+                Ok(())
+            })?;
+            return Ok(json!({"ok":true,"username":name,"remark":name}));
+        }
         "sites" => {
             let sites = normalize_sites(body.get("sites"), false)?;
             app.update(|cfg| {

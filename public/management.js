@@ -196,14 +196,30 @@ function cacheSettingsPanel() {
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存缓存设置');
   const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清除缓存');
   const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 128 MB');
-  const meterFill = h('div', { class: 'cache-meter-fill' });
-  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, meterFill);
+  const segImage = h('div', { class: 'cache-meter-seg cache-seg-image' });
+  const segCover = h('div', { class: 'cache-meter-seg cache-seg-cover' });
+  const segPath = h('div', { class: 'cache-meter-seg cache-seg-path' });
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, segImage, segCover, segPath);
+  const makeLegendRow = (cls, label) => {
+    const val = h('span', { class: 'cache-legend-val', 'data-no-i18n': 'true' }, '0 B');
+    const row = h('div', { class: 'cache-legend-item' },
+      h('span', { class: `cache-dot ${cls}`, 'aria-hidden': 'true' }),
+      h('span', { class: 'cache-legend-name' }, label),
+      val);
+    return { row, val };
+  };
+  const legImage = makeLegendRow('cache-seg-image', '图片缓存');
+  const legCover = makeLegendRow('cache-seg-cover', '封面缓存');
+  const legPath = makeLegendRow('cache-seg-path', '路径缓存');
+  const legFree = makeLegendRow('cache-seg-free', '剩余空间');
+  const legendGrid = h('div', { class: 'cache-legend-grid' },
+    legImage.row, legCover.row, legPath.row, legFree.row);
   const usageRow = h('div', { class: 'cache-usage-head' },
     h('span', { class: 'muted' }, '当前缓存占用'),
     usageText);
   const status = h('p', { role: 'status', class: 'muted' });
   const form = h('form', { class: 'form' },
-    h('div', { class: 'cache-usage-box' }, usageRow, meter),
+    h('div', { class: 'cache-usage-box' }, usageRow, meter, legendGrid),
     h('label', {}, '缓存大小上限（MB，默认 128，0 为关闭）', maxMb),
     status,
     h('div', { class: 'row' }, save, clearBtn));
@@ -213,14 +229,43 @@ function cacheSettingsPanel() {
 
   const renderStatus = (data, syncInput = false) => {
     const used = Number(data?.usedBytes) || 0;
+    const imgBytes = Number(data?.imageBytes) || 0;
+    const covBytes = Number(data?.coverBytes) || 0;
+    const pathBytes = Number(data?.pathBytes) || 0;
     const total = Number(data?.maxBytes) || 0;
+    const freeBytes = Math.max(0, total > 0 ? (Number(data?.freeBytes) ?? (total - used)) : 0);
     const mb = Number(data?.maxMb);
     const totalLabel = Number.isFinite(mb)
       ? (mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`)
       : formatCacheBytes(total);
     usageText.textContent = `${formatCacheBytes(used)} / ${totalLabel}`;
-    const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
-    meterFill.style.width = `${pct.toFixed(1)}%`;
+
+    const setSeg = (el, bytes) => {
+      if (total <= 0 || bytes <= 0) {
+        el.style.width = '0%';
+        el.style.minWidth = '0';
+      } else {
+        const pct = Math.min(100, (bytes / total) * 100);
+        el.style.width = `${pct.toFixed(2)}%`;
+        el.style.minWidth = '3px';
+      }
+    };
+    setSeg(segImage, imgBytes);
+    setSeg(segCover, covBytes);
+    setSeg(segPath, pathBytes);
+
+    const fmtDetail = (bytes, extra = '') => {
+      const pct = total > 0 ? ` (${((bytes / total) * 100).toFixed(1)}%)` : '';
+      return `${formatCacheBytes(bytes)}${pct}${extra}`;
+    };
+    const folders = Number(data?.folders) || 0;
+    const covers = Number(data?.covers) || 0;
+    const paths = Number(data?.paths) || 0;
+    legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders}` : '');
+    legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers}` : '');
+    legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths}` : '');
+    legFree.val.textContent = fmtDetail(freeBytes);
+
     if (syncInput && Number.isFinite(mb)) {
       maxMb.value = mb;
       inputDirty = false;
@@ -479,6 +524,7 @@ function userManagementPanel() {
             h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
             badges),
           h('div', { class: 'user-actions' },
+            h('button', { type: 'button', onclick: () => showRename(user) }, '更改名称'),
             h('button', { type: 'button', onclick: () => showPermissions(user) }, '权限设置'),
             h('button', { type: 'button', onclick: () => showEditor(user) }, '更改密码'),
             h('button', { type: 'button', onclick: () => remove(user, false) }, '删除记录'),
@@ -488,6 +534,55 @@ function userManagementPanel() {
     } catch (error) {
       status.textContent = error.message;
     }
+  }
+
+  function showRename(user) {
+    const title = '更改名称';
+    const nameInput = h('input', {
+      id: 'renameAccountInput',
+      type: 'text',
+      value: user.remark || '',
+      required: true,
+      maxlength: 80,
+      autocomplete: 'off',
+    });
+    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
+    const error = h('p', { class: 'error', role: 'alert' });
+    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
+    const close = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+      else dialog.remove();
+    };
+    const form = h('form', { class: 'form' },
+      h('h2', {}, title),
+      h('label', { for: 'renameAccountInput' }, '用户名', nameInput),
+      error,
+      h('div', { class: 'm3-dialog-actions' },
+        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        await api(`/admin/users/${user.id}/rename`, {
+          method: 'POST',
+          body: { username: nameInput.value.trim() },
+          withSite: false,
+        });
+        close();
+        toast('用户名已修改');
+        await load();
+      } catch (e) { error.textContent = e.message; }
+      finally { submit.disabled = false; }
+    });
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+    nameInput.focus();
+    nameInput.select();
   }
 
   function showPermissions(user) {
@@ -603,36 +698,36 @@ function userManagementPanel() {
     h('div', { class: 'row user-management-bar' }, add), list, status);
 }
 
-function accountPasswordPanel(admin, adminUsername = 'admin') {
-  const userForm = admin ? (() => {
-    const nameInput = h('input', {
-      id: 'adminUsernameInput',
-      type: 'text',
-      value: adminUsername || 'admin',
-      required: true,
-      maxlength: 80,
-      autocomplete: 'username',
-    });
-    const saveName = h('button', { class: 'primary', type: 'submit' }, '保存用户名');
-    const nameForm = h('form', { class: 'form' },
-      h('label', { for: 'adminUsernameInput' }, '管理员用户名', nameInput),
-      h('div', { class: 'row' }, saveName));
-    nameForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      saveName.disabled = true;
-      try {
-        const res = await api('/admin/username', {
-          method: 'POST',
-          body: { username: nameInput.value.trim() },
-          withSite: false,
-        });
-        nameInput.value = res.username || nameInput.value.trim();
-        toast('用户名已修改');
-      } catch (error) { toast(error.message); }
-      finally { saveName.disabled = false; }
-    });
-    return [nameForm, h('hr', { class: 'panel-divider' })];
-  })() : [];
+function accountPasswordPanel(admin, currentUsername = '') {
+  const nameInput = h('input', {
+    id: admin ? 'adminUsernameInput' : 'userUsernameInput',
+    type: 'text',
+    value: currentUsername || (admin ? 'admin' : ''),
+    required: true,
+    maxlength: 80,
+    autocomplete: 'username',
+  });
+  const saveName = h('button', { class: 'primary', type: 'submit' }, '保存用户名');
+  const nameForm = h('form', { class: 'form' },
+    h('label', { for: nameInput.id }, admin ? '管理员用户名' : '用户名', nameInput),
+    h('div', { class: 'row' }, saveName));
+  nameForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    saveName.disabled = true;
+    try {
+      const res = await api(admin ? '/admin/username' : '/session/username', {
+        method: 'POST',
+        body: { username: nameInput.value.trim() },
+        withSite: false,
+      });
+      const updated = res.username || nameInput.value.trim();
+      nameInput.value = updated;
+      appUsername = updated;
+      toast('用户名已修改');
+    } catch (error) { toast(error.message); }
+    finally { saveName.disabled = false; }
+  });
+  const userForm = [nameForm, h('hr', { class: 'panel-divider' })];
 
   const current = h('input', { id: 'curPw', type: 'password', autocomplete: 'current-password', required: true });
   const next = h('input', { id: 'newPw', type: 'password', autocomplete: 'new-password', required: true,
@@ -799,5 +894,5 @@ function enhanceAdminCollapsibleCards(container, opts = {}) {
 }
 
 function viewUserAccount() {
-  $main.replaceChildren(appearanceSettingsPanel(), accountPasswordPanel(false));
+  $main.replaceChildren(appearanceSettingsPanel(), accountPasswordPanel(false, appUsername));
 }

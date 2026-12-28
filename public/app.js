@@ -12,6 +12,7 @@ const state = {
 let sharedGallery = null;
 let appAuthed = false;
 let appAdmin = false;
+let appUsername = '';
 let allowedSites = ['eh', 'ex', 'nh', 'jm', 'ht'];
 let routeVersion = 0;
 let galleryVersion = 0;
@@ -185,13 +186,17 @@ async function api(path, { method = 'GET', body, withSite = true, signal, keepal
   return data;
 }
 
-function img(url, width = 0) {
+function img(url, width = 0, cacheKind = '') {
   const raw = String(url || '');
   if (raw.startsWith('/api/share/')) return raw;
+  const suffix = (width ? `&width=${width}` : '') + (cacheKind ? `&cache_kind=${encodeURIComponent(cacheKind)}` : '');
   if (raw.startsWith('/api/img?')) {
-    return width && !raw.includes('&width=') ? `${raw}&width=${width}` : raw;
+    let out = raw;
+    if (width && !out.includes('&width=')) out += `&width=${width}`;
+    if (cacheKind && !out.includes('&cache_kind=')) out += `&cache_kind=${encodeURIComponent(cacheKind)}`;
+    return out;
   }
-  return '/api/img?u=' + encodeURIComponent(raw) + (width ? `&width=${width}` : '');
+  return '/api/img?u=' + encodeURIComponent(raw) + suffix;
 }
 
 function loading() {
@@ -282,6 +287,7 @@ function currentSite(defaultSite = serverDefaultSite) {
 async function showGate() {
   appAuthed = false;
   appAdmin = false;
+  appUsername = '';
   allowedSites = ['eh', 'ex', 'nh', 'jm', 'ht'];
   lastSavedSearch = { key: '', ts: 0 };
   siteStatus = null;
@@ -745,7 +751,7 @@ function galleryCard(g, source = null) {
     : null;
   const href = `#/g/${g.gid}/${g.token}` + (source ? '?source=' + source : '');
   return h('a', { class: 'card', href },
-    h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb), alt: '', loading: 'lazy' }) : null),
+    h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb, 0, 'cover'), alt: '', loading: 'lazy' }) : null),
     h('div', { class: 'body' },
       title ? h('div', { class: 'title', title }, title) : null,
       uploader ? h('div', { class: 'list-uploader muted' }, uploader) : null,
@@ -1087,7 +1093,7 @@ function sprite(s, box = { w: 100, h: 142 }) {
   const scale = Math.min(box.w / w, box.h / hh, 1);
   Object.assign(el.style, {
     width: w + 'px', height: hh + 'px',
-    backgroundImage: `url("${img(s.url)}")`,
+    backgroundImage: `url("${img(s.url, 0, 'cover')}")`,
     backgroundPosition: `${s.x}px ${s.y}px`,
     transform: `scale(${scale})`,
     flex: 'none',
@@ -1456,7 +1462,7 @@ async function viewGallery(gid, token, params, opts = {}) {
 
   let coverEl = null;
   if (g.cover) {
-    coverEl = h('img', { class: 'cover', src: img(g.cover), alt: '封面' });
+    coverEl = h('img', { class: 'cover', src: img(g.cover, 0, 'cover'), alt: '封面' });
     const syncCoverRatio = () => {
       if (coverEl.naturalWidth > 0 && coverEl.naturalHeight > 0) {
         coverEl.style.setProperty('--cover-ratio', String(coverEl.naturalWidth / coverEl.naturalHeight));
@@ -3003,9 +3009,9 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '网络与存储',
       icon: 'hub',
       items: [
+        { label: '图片缓存', icon: 'storage', panel: cacheSettingsPanel() },
         { label: '网络设置', icon: 'lan', panel: networkSettingsPanel },
         { label: '下载设置', icon: 'download', panel: downloadSettingsPanel() },
-        { label: '图片缓存', icon: 'storage', panel: cacheSettingsPanel() },
         { label: '远程访问', icon: 'devices', panel: remoteAccessPanel() },
         { label: 'SSL 设置', icon: 'lock', panel: sslSettingsPanel() },
       ],
@@ -3146,6 +3152,7 @@ async function openApp(session, beforeEnter) {
   const settings = await api('/preferences', { withSite: false });
   if (version !== routeVersion) return;
   appAdmin = session.admin === true;
+  appUsername = settings.username || session.username || (appAdmin ? 'admin' : '');
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
     : ['eh', 'ex', 'nh', 'jm', 'ht'];

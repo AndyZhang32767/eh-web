@@ -768,6 +768,9 @@ async fn handle(
     };
     let settings = || settings(app, current_theme());
     let data = match (method, segments.as_slice()) {
+        (&Method::POST, ["session", "username"]) => {
+            auth::set_current_username(app, user, &body)?
+        }
         (&Method::POST, ["preferences"]) => json!({"theme":current_theme()}),
         (&Method::GET, ["preferences"]) => {
             let mut prefs = json!({
@@ -775,6 +778,7 @@ async fn handle(
                 "defaultSite": default_site,
                 "allowedSites": allowed_sites,
                 "language": saved_language(&cfg),
+                "username": auth::account_username(&cfg, user),
             });
             if user.is_none() && cfg["setupStep"].is_string() {
                 prefs["setupStep"] = cfg["setupStep"].clone();

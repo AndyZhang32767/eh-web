@@ -322,6 +322,39 @@ async fn ordinary_users_have_private_local_records_and_cannot_enter_the_desktop(
     );
     assert_eq!(server.get("/api/session", &admin).await["username"], "rootadmin");
 
+    // Test admin renaming a user & user renaming themselves.
+    let rename_bob = format!("/api/admin/users/{bob_id}/rename");
+    assert_eq!(
+        server
+            .post(&rename_bob, &admin, json!({"username":"Alice"}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        server
+            .post(&rename_bob, &admin, json!({"username":"Bobby"}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.get("/api/session", &bob).await["username"], "Bobby");
+    assert_eq!(
+        server
+            .post("/api/session/username", &bob, json!({"username":"rootadmin"}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        server
+            .post("/api/session/username", &bob, json!({"username":"Bob"}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.get("/api/session", &bob).await["username"], "Bob");
+
     // Test logout expires active session while keeping retained session, then welcome-back re-login
     // issues a new session replacing the old one in both tables, and switch-account expires retained session.
     assert_eq!(

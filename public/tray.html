@@ -154,6 +154,17 @@
       font-size: 11px;
       color: var(--muted);
       font-variant-numeric: tabular-nums;
+      padding: 2px 5px;
+      margin-right: -5px;
+      border-radius: 6px;
+      cursor: default;
+      transition: background-color 140ms ease;
+    }
+
+    .cache-meta:hover,
+    .cache-meta:focus-visible {
+      background: color-mix(in srgb, var(--fg) 8%, transparent);
+      outline: none;
     }
 
     .cache-label {
@@ -161,30 +172,58 @@
     }
 
     .cache-bar-track {
+      display: flex;
       width: 100%;
-      height: 6px;
+      height: 7px;
       border-radius: 999px;
-      background: color-mix(in srgb, var(--fg) 11%, transparent);
+      background: color-mix(in srgb, var(--fg) 15%, transparent);
       overflow: hidden;
+      cursor: default;
     }
 
-    .cache-bar-fill {
+    .cache-seg {
       height: 100%;
       width: 0%;
-      border-radius: 999px;
-      background: var(--primary);
-      transition: width 200ms ease, background-color 200ms ease;
+      transition: width 200ms ease;
     }
 
-    .cache-bar-fill[data-level="warn"] { background: var(--warning); }
-    .cache-bar-fill[data-level="high"] { background: var(--error); }
+    .cache-seg-image { background: #e53935; }
+    .cache-seg-cover { background: #f4b400; }
+    .cache-seg-path { background: #2979ff; }
+    .cache-seg-free { background: color-mix(in srgb, var(--fg) 26%, transparent); }
 
-    /* Hover detail popover for status */
-    .status-popover {
+    .cache-pop-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-variant-numeric: tabular-nums;
+    }
+    .cache-pop-row + .cache-pop-row {
+      margin-top: 5px;
+    }
+    .cache-pop-dot {
+      flex: 0 0 8px;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    .cache-pop-label {
+      color: var(--muted);
+    }
+    .cache-pop-val {
+      margin-left: auto;
+      color: var(--fg);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    /* Hover detail popovers (status & cache) */
+    .status-popover,
+    .cache-popover {
       position: absolute;
       left: 10px;
       right: 10px;
-      top: 62px;
+      top: 76px;
       z-index: 30;
       padding: 10px 12px;
       border-radius: 10px;
@@ -201,7 +240,8 @@
       overflow-y: auto;
     }
 
-    .status-popover.visible {
+    .status-popover.visible,
+    .cache-popover.visible {
       opacity: 1;
       transform: translateY(0);
       pointer-events: auto;
@@ -379,18 +419,21 @@
             <span class="status-icon" aria-hidden="true"></span>
             <span class="status-text" id="statusText">运行中</span>
           </div>
-          <div class="cache-meta">
+          <div class="cache-meta" id="cacheMetaTrigger" tabindex="0">
             <span class="cache-label" id="cacheLabel">缓存</span>
             <span id="cacheNumbers">0 B / 128 MB</span>
           </div>
         </div>
-        <div class="cache-bar-track" aria-hidden="true">
-          <div class="cache-bar-fill" id="cacheBarFill"></div>
+        <div class="cache-bar-track" id="cacheBarTrigger" tabindex="0" aria-label="缓存占用">
+          <div class="cache-seg cache-seg-image" id="cacheSegImage"></div>
+          <div class="cache-seg cache-seg-cover" id="cacheSegCover"></div>
+          <div class="cache-seg cache-seg-path" id="cacheSegPath"></div>
         </div>
       </div>
     </div>
 
     <div class="status-popover" id="statusPopover" role="tooltip"></div>
+    <div class="cache-popover" id="cachePopover" role="tooltip"></div>
 
     <div class="divider"></div>
 
@@ -443,6 +486,11 @@
         restarting: '正在重启…',
         cache: '缓存',
         cacheOff: '已关闭',
+        cacheDetailsTitle: '缓存详情',
+        cacheImage: '图片缓存',
+        cacheCover: '封面缓存',
+        cachePath: '路径缓存',
+        cacheFree: '剩余空间',
         openMain: '打开主界面',
         clearCache: '清除缓存',
         closeConnections: '关闭所有连接',
@@ -471,6 +519,11 @@
         restarting: '正在重啟…',
         cache: '快取',
         cacheOff: '已停用',
+        cacheDetailsTitle: '快取詳情',
+        cacheImage: '圖片快取',
+        cacheCover: '封面快取',
+        cachePath: '路徑快取',
+        cacheFree: '剩餘空間',
         openMain: '開啟主視窗',
         clearCache: '清除快取',
         closeConnections: '關閉所有連線',
@@ -499,6 +552,11 @@
         restarting: 'Restarting…',
         cache: 'Cache',
         cacheOff: 'Disabled',
+        cacheDetailsTitle: 'Cache Usage',
+        cacheImage: 'Image Cache',
+        cacheCover: 'Cover Cache',
+        cachePath: 'Path Cache',
+        cacheFree: 'Remaining',
         openMain: 'Open Main Window',
         clearCache: 'Clear Cache',
         closeConnections: 'Close All Connections',
@@ -524,15 +582,21 @@
 
     const $trigger = document.getElementById('statusTrigger');
     const $popover = document.getElementById('statusPopover');
+    const $cachePopover = document.getElementById('cachePopover');
+    const $cacheMetaTrigger = document.getElementById('cacheMetaTrigger');
+    const $cacheBarTrigger = document.getElementById('cacheBarTrigger');
     const $statusText = document.getElementById('statusText');
     const $versionText = document.getElementById('versionText');
     const $cacheLabel = document.getElementById('cacheLabel');
     const $cacheNumbers = document.getElementById('cacheNumbers');
-    const $cacheBarFill = document.getElementById('cacheBarFill');
+    const $cacheSegImage = document.getElementById('cacheSegImage');
+    const $cacheSegCover = document.getElementById('cacheSegCover');
+    const $cacheSegPath = document.getElementById('cacheSegPath');
     const $sessionsBadge = document.getElementById('sessionsBadge');
     const $sharesBadge = document.getElementById('sharesBadge');
 
     let hidePopoverTimer = null;
+    let hideCachePopoverTimer = null;
 
     function resolveTheme(theme, site) {
       if (theme === 'system') {
@@ -625,18 +689,58 @@
       const cache = snapshot.cache || {};
       const maxBytes = Number(cache.maxBytes) || 0;
       const usedBytes = Number(cache.usedBytes) || 0;
+      const imgBytes = Number(cache.imageBytes) || 0;
+      const covBytes = Number(cache.coverBytes) || 0;
+      const pathBytes = Number(cache.pathBytes) || 0;
+      const freeBytes = Math.max(0, maxBytes > 0 ? (Number(cache.freeBytes) ?? (maxBytes - usedBytes)) : 0);
+
+      const setSeg = (el, bytes) => {
+        if (maxBytes <= 0 || bytes <= 0) {
+          el.style.width = '0%';
+          el.style.minWidth = '0';
+        } else {
+          const pct = Math.min(100, (bytes / maxBytes) * 100);
+          el.style.width = `${pct.toFixed(2)}%`;
+          el.style.minWidth = '3px';
+        }
+      };
+
       if (maxBytes <= 0) {
         $cacheNumbers.textContent = t.cacheOff;
-        $cacheBarFill.style.width = '0%';
-        $cacheBarFill.removeAttribute('data-level');
+        setSeg($cacheSegImage, 0);
+        setSeg($cacheSegCover, 0);
+        setSeg($cacheSegPath, 0);
       } else {
-        const pct = Math.min(100, Math.round((usedBytes / maxBytes) * 100));
         $cacheNumbers.textContent = `${formatBytes(usedBytes)} / ${formatBytes(maxBytes)}`;
-        $cacheBarFill.style.width = `${pct}%`;
-        if (pct >= 95) $cacheBarFill.dataset.level = 'high';
-        else if (pct >= 85) $cacheBarFill.dataset.level = 'warn';
-        else $cacheBarFill.removeAttribute('data-level');
+        setSeg($cacheSegImage, imgBytes);
+        setSeg($cacheSegCover, covBytes);
+        setSeg($cacheSegPath, pathBytes);
       }
+
+      const pctText = (bytes) => (maxBytes > 0 ? ` (${((bytes / maxBytes) * 100).toFixed(1)}%)` : '');
+      $cachePopover.innerHTML = `
+        <div class="pop-title">${esc(t.cacheDetailsTitle)}</div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-image"></span>
+          <span class="cache-pop-label">${esc(t.cacheImage)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(imgBytes) + pctText(imgBytes))}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-cover"></span>
+          <span class="cache-pop-label">${esc(t.cacheCover)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(covBytes) + pctText(covBytes))}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-path"></span>
+          <span class="cache-pop-label">${esc(t.cachePath)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(pathBytes) + pctText(pathBytes))}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-free"></span>
+          <span class="cache-pop-label">${esc(t.cacheFree)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(freeBytes) + pctText(freeBytes))}</span>
+        </div>
+      `;
 
       const lanDesc = st.remoteEnabled
         ? (st.remoteRunning ? `${t.on} :${st.remotePort || ''}` : t.stopped)
@@ -677,6 +781,7 @@
       `;
 
       $popover.classList.remove('visible');
+      $cachePopover.classList.remove('visible');
     };
 
     function syncHeight() {
@@ -691,6 +796,8 @@
 
     function showPopover() {
       clearTimeout(hidePopoverTimer);
+      clearTimeout(hideCachePopoverTimer);
+      $cachePopover.classList.remove('visible');
       $popover.classList.add('visible');
     }
 
@@ -699,12 +806,33 @@
       hidePopoverTimer = setTimeout(() => $popover.classList.remove('visible'), 160);
     }
 
+    function showCachePopover() {
+      clearTimeout(hideCachePopoverTimer);
+      clearTimeout(hidePopoverTimer);
+      $popover.classList.remove('visible');
+      $cachePopover.classList.add('visible');
+    }
+
+    function scheduleHideCachePopover() {
+      clearTimeout(hideCachePopoverTimer);
+      hideCachePopoverTimer = setTimeout(() => $cachePopover.classList.remove('visible'), 160);
+    }
+
     $trigger.addEventListener('mouseenter', showPopover);
     $trigger.addEventListener('mouseleave', scheduleHidePopover);
     $trigger.addEventListener('focus', showPopover);
     $trigger.addEventListener('blur', scheduleHidePopover);
     $popover.addEventListener('mouseenter', showPopover);
     $popover.addEventListener('mouseleave', scheduleHidePopover);
+
+    for (const el of [$cacheMetaTrigger, $cacheBarTrigger]) {
+      el.addEventListener('mouseenter', showCachePopover);
+      el.addEventListener('mouseleave', scheduleHideCachePopover);
+      el.addEventListener('focus', showCachePopover);
+      el.addEventListener('blur', scheduleHideCachePopover);
+    }
+    $cachePopover.addEventListener('mouseenter', showCachePopover);
+    $cachePopover.addEventListener('mouseleave', scheduleHideCachePopover);
 
     document.querySelectorAll('.menu-item[data-action]').forEach((btn) => {
       btn.addEventListener('click', () => {

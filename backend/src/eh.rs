@@ -836,12 +836,22 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
     };
     let cache_page: u64 = q(query, "cache_page").parse().unwrap_or(0);
     let use_cache = !cache_title.is_empty() && cache_page > 0;
+    let source_url = q(query, "u").trim().to_owned();
+    let use_cover_cache = !use_cache && q(query, "cache_kind") == "cover" && !source_url.is_empty();
     if use_cache {
         let app_c = app.clone();
         let t_c = cache_title.clone();
         let ch_c = cache_chapter.clone();
         if let Ok(Some((bytes, cached_mime))) =
             tokio::task::spawn_blocking(move || cache::read_page(&app_c, &t_c, ch_c.as_deref(), cache_page)).await
+        {
+            return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
+        }
+    } else if use_cover_cache {
+        let app_c = app.clone();
+        let url_c = source_url.clone();
+        if let Ok(Some((bytes, cached_mime))) =
+            tokio::task::spawn_blocking(move || cache::read_cover(&app_c, &url_c)).await
         {
             return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
         }
@@ -905,22 +915,30 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
         }
         return Ok((headers, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response());
     }
-    if use_cache {
+    if use_cache || use_cover_cache {
         let bytes = bounded(reply, 64 * 1024 * 1024).await?;
         let app_c = app.clone();
         let bytes_c = bytes.clone();
         let mime_c = mime.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cache::put_page(
-                &app_c,
-                &cache_title,
-                cache_chapter.as_deref(),
-                cache_page,
-                &mime_c,
-                &bytes_c,
-            );
-        })
-        .await;
+        if use_cache {
+            let _ = tokio::task::spawn_blocking(move || {
+                cache::put_page(
+                    &app_c,
+                    &cache_title,
+                    cache_chapter.as_deref(),
+                    cache_page,
+                    &mime_c,
+                    &bytes_c,
+                );
+            })
+            .await;
+        } else {
+            let url_c = source_url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
+            })
+            .await;
+        }
         return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
     let len = reply.content_length();

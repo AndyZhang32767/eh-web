@@ -53,15 +53,29 @@ pub(super) fn username_taken(cfg: &Value, candidate: &str, ignore_user: Option<&
 }
 
 pub(super) fn set_admin_username(app: &App, body: &Value) -> Result<Value> {
+    set_current_username(app, None, body)
+}
+
+pub(super) fn set_current_username(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
     let name = string(&body["username"]).trim();
     if !valid_username(name) {
         return Err(error(400, "请输入 1–80 个字符的用户名"));
     }
     app.update(|cfg| {
-        if username_taken(cfg, name, Some("__admin__")) {
-            return Err(error(409, "此用户名已被使用"));
+        if let Some(id) = user {
+            if !cfg["users"][id].is_object() {
+                return Err(error(404, "找不到普通用户"));
+            }
+            if username_taken(cfg, name, Some(id)) {
+                return Err(error(409, "此用户名已被使用"));
+            }
+            cfg["users"][id]["remark"] = json!(name);
+        } else {
+            if username_taken(cfg, name, Some("__admin__")) {
+                return Err(error(409, "此用户名已被使用"));
+            }
+            cfg["adminUsername"] = json!(name);
         }
-        cfg["adminUsername"] = json!(name);
         Ok(json!({"username": name}))
     })
 }
