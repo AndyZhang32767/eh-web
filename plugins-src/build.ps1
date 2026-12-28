@@ -1,16 +1,18 @@
 ﻿$ErrorActionPreference = 'Stop'
-$pluginRoot = $PSScriptRoot
+$srcRoot = $PSScriptRoot
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$pluginOutRoot = Join-Path $repoRoot 'plugin'
 if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 }
 
 Write-Host "Building EH Web Provider plugins (nh, jm, ht)..."
-& cargo.exe build --offline --release --manifest-path (Join-Path $pluginRoot 'Cargo.toml') --workspace
+& cargo.exe build --offline --release --manifest-path (Join-Path $srcRoot 'Cargo.toml') --workspace
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed for plugin workspace"
 }
 
-$targetRelease = Join-Path $pluginRoot 'target\release'
+$targetRelease = Join-Path $srcRoot 'target\release'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 $defs = @(
@@ -51,7 +53,7 @@ foreach ($d in $defs) {
     if (-not (Test-Path -LiteralPath $dllSrc)) {
         throw "Missing compiled plugin binary: $dllSrc"
     }
-    $binDir = Join-Path $pluginRoot "$id\bin\windows-x64"
+    $binDir = Join-Path $pluginOutRoot "$id\bin\windows-x64"
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     $dllDst = Join-Path $binDir "$id.dll"
     Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
@@ -74,7 +76,7 @@ foreach ($d in $defs) {
         assets = $d.assets
     }
     $manifestJson = $manifest | ConvertTo-Json -Depth 5
-    [System.IO.File]::WriteAllText((Join-Path $pluginRoot "$id\manifest.json"), $manifestJson, $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $pluginOutRoot "$id\manifest.json"), $manifestJson, $utf8NoBom)
 
     $indexEntries += [ordered]@{
         id = $id
@@ -100,5 +102,5 @@ $indexObj = [ordered]@{
     plugins = $indexEntries
 }
 $indexJson = $indexObj | ConvertTo-Json -Depth 6
-[System.IO.File]::WriteAllText((Join-Path $pluginRoot 'index.json'), $indexJson, $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $pluginOutRoot 'index.json'), $indexJson, $utf8NoBom)
 Write-Host "Updated plugin/index.json successfully."

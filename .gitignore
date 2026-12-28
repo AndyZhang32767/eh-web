@@ -8,5 +8,5 @@ data/
 *.key
 *.pfx
 /backend/target/
-/plugin/target/
+/plugins-src/target/
 /jm/

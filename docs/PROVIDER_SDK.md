@@ -29,14 +29,18 @@ eh-web/
 │       ├── pagination.rs        # 多站点独立游标 FederatedCursor
 │       ├── ranking.rs           # 中心化搜索权重、WRRF (Weighted Reciprocal Rank Fusion) 与标题去重
 │       └── federated.rs         # 并发联邦搜索、局部超时与错误隔离
-└── plugin/                      # 独立 Cargo Workspace（不随主 EXE 打包）
+├── plugin/                      # 纯净的云端插件分发目录（仅含插件产物与索引，不随主 EXE 打包）
+│   ├── index.json               # 供客户端拉取的插件目录索引
+│   ├── nh/                      # Nhentai 插件（manifest.json、assets/、bin/windows-x64/nh.dll）
+│   ├── jm/                      # 18comic 插件（manifest.json、assets/、bin/windows-x64/jm.dll）
+│   └── ht/                      # Hitomi.la 插件（manifest.json、assets/、bin/windows-x64/ht.dll）
+└── plugins-src/                 # 插件 Rust 编译源码 Workspace（不随主 EXE 打包，构建输出至 ../plugin/）
     ├── Cargo.toml
-    ├── build.ps1                # 编译全部插件 DLL、写入各 manifest.json（含 SHA-256）并生成 plugin/index.json
-    ├── index.json               # 供客户端拉取的插件目录索引
+    ├── build.ps1                # 编译全部插件 DLL、写入 ../plugin/<id>/manifest.json（含 SHA-256）并生成 ../plugin/index.json
     ├── sdk/                     # 共享插件 SDK（C-ABI v1 导出宏、HTTP 代理客户端、配置补丁回写）
-    ├── nh/                      # Nhentai 插件（src/、assets/、manifest.json、bin/windows-x64/nh.dll）
-    ├── jm/                      # 18comic 插件（src/、libs/jcon.lib、assets/、manifest.json、bin/windows-x64/jm.dll）
-    └── ht/                      # Hitomi.la 插件（src/、assets/、manifest.json、bin/windows-x64/ht.dll）
+    ├── nh/                      # Nhentai 插件源码
+    ├── jm/                      # 18comic 插件源码（含 libs/jcon.lib）
+    └── ht/                      # Hitomi.la 插件源码
 ```
 
 ### 主程序与 Provider / 插件的职责边界
@@ -107,7 +111,7 @@ void     eh_plugin_shutdown(void);                 // 卸载前清理内部运�
 在仓库根目录执行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File plugin\build.ps1
+powershell -ExecutionPolicy Bypass -File plugins-src\build.ps1
 ```
 
 该脚本会自动编译 `nh`、`jm`、`ht` 的 Release DLL，复制到 `plugin/<id>/bin/windows-x64/<id>.dll`，计算并回填每个 `manifest.json` 的 `sha256` 与 `size`，并刷新 `plugin/index.json`。

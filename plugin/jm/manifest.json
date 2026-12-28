@@ -8,7 +8,7 @@
     "description":  "18comic / JMComic 来源插件，内置分流节点测速、多章节阅读下载、反混淆拼图与账号收藏/历史同步。",
     "icon":  "assets/jm-icon.jpg",
     "binary":  "bin/windows-x64/jm.dll",
-    "sha256":  "68b176958b5492237159b4d9b8fe26383c51d723ff1876fc6d978c2c614d240a",
+    "sha256":  "2b452fc8be4eb1d3a90f28d2c4fc82437ac7e8f724c9ddcf5121b16f1ecca081",
     "size":  5254144,
     "assets":  [
                    "assets/jm-icon.jpg"
