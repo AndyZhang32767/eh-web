@@ -355,11 +355,23 @@ pub(super) fn load(dir: &Path) -> Option<Arc<Dictionary>> {
 }
 fn summary(app: &App, db: Option<Arc<Dictionary>>) -> Value {
     let cfg = app.config();
+    let source = saved_tag_source(&cfg);
+    let language = saved_language(&cfg);
+    if source == "utd" {
+        let mut s = app.utd.status_json();
+        s["language"] = json!(language);
+        if s["count"].as_u64().unwrap_or(0) == 0
+            && let Some(ref legacy) = db
+        {
+            s["fallbackCount"] = json!(legacy.entries.len());
+        }
+        return s;
+    }
     json!({
         "count": db.as_ref().map_or(0, |db| db.entries.len()),
         "revision": db.as_ref().and_then(|db| db.revision.as_deref()),
-        "source": saved_tag_source(&cfg),
-        "language": saved_language(&cfg),
+        "source": source,
+        "language": language,
     })
 }
 fn download_urls(source: &str, language: &str) -> &'static [&'static str] {
@@ -413,11 +425,16 @@ async fn download_locked(app: &App) -> Result<Value> {
     let language = saved_language(&config);
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(25));
+        .timeout(std::time::Duration::from_secs(30));
     if !proxy.is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let client = builder.build()?;
+    if source == "utd" {
+        let mut s = app.utd.download_and_install(&client, None).await?;
+        s["language"] = json!(language);
+        return Ok(s);
+    }
     for url in download_urls(source, language) {
         let Ok(reply) = client
             .get(*url)
@@ -440,6 +457,16 @@ async fn download_locked(app: &App) -> Result<Value> {
     ))
 }
 pub(super) async fn available(app: &App) -> Option<Arc<Dictionary>> {
+    let cfg = app.config();
+    if saved_tag_source(&cfg) == "utd" {
+        if !app.utd.is_loaded() {
+            let _lock = app.updating_tags.lock().await;
+            if !app.utd.is_loaded() && !app.tried_dictionary.swap(true, Ordering::Relaxed) {
+                let _ = download_locked(app).await;
+            }
+        }
+        return current(app);
+    }
     if let Some(db) = current(app) {
         return Some(db);
     }
@@ -450,7 +477,8 @@ pub(super) async fn available(app: &App) -> Option<Arc<Dictionary>> {
     current(app)
 }
 pub(super) async fn status(app: &App) -> Value {
-    summary(app, available(app).await)
+    let db = available(app).await;
+    summary(app, db)
 }
 fn unique<'a>(db: &'a Dictionary, s: &str) -> Option<&'a str> {
     let normalized = normalize(s);
@@ -496,6 +524,14 @@ pub(super) async fn resolve_key(app: &App, s: &str) -> Option<String> {
 pub(super) fn suggest(app: &App, s: &str) -> Value {
     if s.trim().is_empty() || s.encode_utf16().count() > 200 {
         return json!([]);
+    }
+    if app.utd.is_loaded() {
+        let cfg = app.config();
+        let lang = saved_language(&cfg);
+        let hits = app.utd.suggest(s, lang, 12);
+        if !hits.is_empty() {
+            return json!(hits);
+        }
     }
     // The app loads the full dictionary in the background. Keep common language
     // suggestions available while that network request is pending or offline.
@@ -550,20 +586,59 @@ fn resolve_with_db(db: Option<&Dictionary>, s: &str) -> String {
         })
         .into_owned()
 }
+fn resolve_with_utd(utd: &crate::utd::UtdService, db: Option<&Dictionary>, s: &str) -> String {
+    if !utd.is_loaded() {
+        return resolve_with_db(db, s);
+    }
+    token_regex()
+        .replace_all(s, |c: &regex::Captures<'_>| {
+            let term = &c[0];
+            let rest = term.trim_start_matches(['~', '-']);
+            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+            let name = bare.replace('"', "");
+            let trimmed = name.trim_end_matches('$');
+            let res = utd.resolve("auto", "eh", trimmed);
+            if res.concepts.len() == 1 {
+                let concept = &res.concepts[0];
+                return format!("{}{}", &term[..term.len() - bare.len()], exact(&concept.id));
+            }
+            if chinese(&name) {
+                resolve_unique(db, trimmed)
+                    .map(|key| format!("{}{}", &term[..term.len() - bare.len()], exact(key)))
+                    .unwrap_or_else(|| term.to_owned())
+            } else {
+                term.to_owned()
+            }
+        })
+        .into_owned()
+}
 pub(super) async fn resolve(app: &App, s: &str) -> String {
-    if !chinese(s) || s.encode_utf16().count() > 500 {
+    if s.encode_utf16().count() > 500 {
+        return s.into();
+    }
+    if app.utd.is_loaded() {
+        let db = current(app);
+        return resolve_with_utd(&app.utd, db.as_deref(), s);
+    }
+    if !chinese(s) {
         return s.into();
     }
     let Some(db) = available(app).await else {
         return s.into();
     };
-    resolve_with_db(Some(&db), s)
+    resolve_with_utd(&app.utd, Some(&db), s)
 }
 pub(super) fn resolve_local(app: &App, s: &str) -> String {
-    if !chinese(s) || s.encode_utf16().count() > 500 {
+    if s.encode_utf16().count() > 500 {
         return s.into();
     }
     let db = current(app);
+    if app.utd.is_loaded() {
+        return resolve_with_utd(&app.utd, db.as_deref(), s);
+    }
+    if !chinese(s) {
+        return s.into();
+    }
     resolve_with_db(db.as_deref(), s)
 }
 fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> {
@@ -614,6 +689,8 @@ pub(super) fn search_labels(app: &App, query: &str) -> Value {
         return json!([]);
     }
     let db = current(app);
+    let cfg = app.config();
+    let ui_lang = saved_language(&cfg);
     let terms = token_regex();
     let exact = cached_regex(r#"^([^:]+):(?:"([^"]+)\$"|([^"\s]+)\$)$"#);
     let labels: Vec<_> = terms
@@ -625,7 +702,10 @@ pub(super) fn search_labels(app: &App, query: &str) -> Value {
             let captures = exact.captures(bare)?;
             let ns = namespace(&normalize(&captures[1]))?;
             let name = normalize(captures.get(2).or_else(|| captures.get(3))?.as_str());
-            let label = lookup_translation(db.as_deref(), ns, &name)?;
+            let label = app
+                .utd
+                .translate_tag("eh", ns, &name, ui_lang)
+                .or_else(|| lookup_translation(db.as_deref(), ns, &name).map(ToOwned::to_owned))?;
             Some(json!({"term":term,"label":format!("{}{label}", &term[..term.len()-bare.len()])}))
         })
         .collect();
@@ -720,21 +800,29 @@ pub(super) fn history_labels(app: &App, query: &str) -> Value {
     history_labels_with_db(db.as_deref(), query)
 }
 pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
-    let Some(db) = current(app) else { return };
+    let db = current(app);
+    let has_utd = app.utd.is_loaded();
+    if !has_utd && db.is_none() {
+        return;
+    }
     let cfg = app.config();
     let lang = saved_language(&cfg);
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {
         let ns = string(&group["namespace"]).to_owned();
         if let Some(label) = db
-            .labels
-            .get(&ns)
-            .map(String::as_str)
+            .as_deref()
+            .and_then(|d| d.labels.get(&ns).map(String::as_str))
             .or_else(|| namespace_label(&ns, lang))
         {
             group["translation"] = json!(label);
         }
         for tag in group["tags"].as_array_mut().into_iter().flatten() {
-            if let Some(label) = translation(&db, &ns, string(&tag["name"])) {
+            let name = string(&tag["name"]).to_owned();
+            if let Some(label) = (has_utd
+                .then(|| app.utd.translate_tag("eh", &ns, &name, lang))
+                .flatten())
+            .or_else(|| db.as_deref().and_then(|d| translation(d, &ns, &name).map(ToOwned::to_owned)))
+            {
                 tag["translation"] = json!(label);
             }
         }
@@ -742,6 +830,7 @@ pub(super) fn translate_gallery(app: &App, gallery: &mut Value) {
 }
 pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
     let db = current(app);
+    let has_utd = app.utd.is_loaded();
     let cfg = app.config();
     let lang = saved_language(&cfg);
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {
@@ -753,11 +842,25 @@ pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
         {
             group["translation"] = json!(label);
         }
-        let Some(db) = db.as_deref() else {
+        if !has_utd && db.is_none() {
             continue;
-        };
+        }
         for tag in group["tags"].as_array_mut().into_iter().flatten() {
             let name = string(&tag["name"]).to_owned();
+            if has_utd {
+                if let Some(label) = app.utd.translate_tag("nh", &ns, &name, lang) {
+                    tag["translation"] = json!(label);
+                    if ns == "tag"
+                        && let Some(resolved_ns) = app.utd.find_nh_tag_namespace(&name)
+                    {
+                        tag["ns"] = json!(resolved_ns);
+                    }
+                    continue;
+                }
+            }
+            let Some(db) = db.as_deref() else {
+                continue;
+            };
             if ns == "tag" {
                 for candidate in ["female", "male", "mixed", "other", "cosplayer", "location"] {
                     if let Some(label) = translation(db, candidate, &name) {
@@ -774,6 +877,7 @@ pub(super) fn translate_nh(app: &App, gallery: &mut Value) {
 }
 pub(super) fn translate_hitomi(app: &App, gallery: &mut Value) {
     let db = current(app);
+    let has_utd = app.utd.is_loaded();
     let cfg = app.config();
     let lang = saved_language(&cfg);
     for group in gallery["tags"].as_array_mut().into_iter().flatten() {
@@ -785,11 +889,20 @@ pub(super) fn translate_hitomi(app: &App, gallery: &mut Value) {
         {
             group["translation"] = json!(label);
         }
-        let Some(db) = db.as_deref() else {
+        if !has_utd && db.is_none() {
             continue;
-        };
+        }
         for tag in group["tags"].as_array_mut().into_iter().flatten() {
             let name = string(&tag["name"]).to_owned();
+            if has_utd
+                && let Some(label) = app.utd.translate_tag("ht", &ns, &name, lang)
+            {
+                tag["translation"] = json!(label);
+                continue;
+            }
+            let Some(db) = db.as_deref() else {
+                continue;
+            };
             // Never overwrite `tag["ns"]` on Hitomi: Hitomi `.nozomi` paths depend on
             // whether the tag is untyped (`tag/...`) vs `female:`/`male:`.
             if ns == "tag" {
@@ -815,7 +928,28 @@ pub(super) fn translate_hitomi(app: &App, gallery: &mut Value) {
 }
 
 pub(super) async fn resolve_hitomi_candidates(app: &App, s: &str) -> Vec<String> {
-    if !chinese(s) || s.encode_utf16().count() > 200 {
+    if s.encode_utf16().count() > 200 {
+        return Vec::new();
+    }
+    if app.utd.is_loaded() {
+        let res = app.utd.resolve("auto", "ht", s);
+        let mut keys = Vec::new();
+        for c in res.concepts {
+            for t in c.targets {
+                let k = format!("{}:{}", t.namespace, t.name);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+                if keys.len() >= 6 {
+                    return keys;
+                }
+            }
+        }
+        if !keys.is_empty() {
+            return keys;
+        }
+    }
+    if !chinese(s) {
         return Vec::new();
     }
     let Some(db) = available(app).await else {

@@ -1,0 +1,1324 @@
+//! Native Rust SQLite client and lifecycle manager for the Universal Tag Database (UTD).
+//!
+//! - Uses bundled SQLite (`rusqlite`) with zero Python or external runtime dependencies.
+//! - Queries UTD's `concept`, `alias`, `native`, `jm_term`, and `jm_projection` tables offline.
+//! - Downloads `manifest.json` + `utd.sqlite` from UTD GitHub Releases with streaming disk write,
+//!   SHA-256 verification, `PRAGMA integrity_check`, atomic file swap, and rollback on failure.
+
+use crate::{Result, error, now, read, save};
+use futures_util::StreamExt;
+use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use unicode_normalization::UnicodeNormalization;
+
+pub const UTD_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/AndyZhang32767/utd/releases/latest";
+pub const UTD_LATEST_DOWNLOAD_BASE: &str =
+    "https://github.com/AndyZhang32767/utd/releases/latest/download";
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+const MAX_SQLITE_BYTES: usize = 256 * 1024 * 1024;
+
+const FLAT_NS: &[&str] = &["female", "male", "other", "mixed", "location", "cosplayer"];
+
+/// OpenCC Traditional-to-Simplified single-character folding table (matches UTD's `TSCharacters.txt`).
+fn ts_fold_map() -> &'static HashMap<char, char> {
+    static MAP: OnceLock<HashMap<char, char>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let raw = include_str!("ts_characters.txt");
+        let mut map = HashMap::with_capacity(5120);
+        for line in raw.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('\t') {
+                if let (Some(kc), Some(vc)) = (
+                    k.chars().next(),
+                    v.split_whitespace().next().and_then(|s| s.chars().next()),
+                ) {
+                    map.insert(kc, vc);
+                }
+            }
+        }
+        map
+    })
+}
+
+/// NFKC + lowercase + collapsed ASCII whitespace normalization matching `utd.py:norm()`.
+pub fn norm(s: &str) -> String {
+    s.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Traditional-to-Simplified character folding matching `utd.py:fold()`.
+pub fn fold(s: &str) -> String {
+    let table = ts_fold_map();
+    norm(s)
+        .chars()
+        .map(|c| table.get(&c).copied().unwrap_or(c))
+        .collect()
+}
+
+pub fn normalize_namespace(ns: &str, source: &str) -> String {
+    let n = norm(ns);
+    if matches!(source, "jm" | "auto") {
+        match n.as_str() {
+            "author" | "作者" => return "artist".into(),
+            "actors" | "角色" => return "character".into(),
+            "works" | "原作" => return "parody".into(),
+            "tags" | "标签" | "標籤" => return "tag".into(),
+            _ => {}
+        }
+    }
+    if source == "ht" && n == "series" {
+        return "parody".into();
+    }
+    match n.as_str() {
+        "language" | "l" | "lang" | "语言" | "語言" => "language".into(),
+        "artist" | "a" | "作者" => "artist".into(),
+        "parody" | "p" | "series" | "原作" | "works" => "parody".into(),
+        "character" | "c" | "char" | "角色" | "actors" => "character".into(),
+        "group" | "g" | "circle" | "社团" | "社團" => "group".into(),
+        "cosplayer" | "cos" => "cosplayer".into(),
+        "location" | "loc" | "地点" | "地點" => "location".into(),
+        "female" | "f" | "女性" => "female".into(),
+        "male" | "m" | "男性" => "male".into(),
+        "mixed" | "x" => "mixed".into(),
+        "other" | "o" | "misc" | "others" => "other".into(),
+        "reclass" | "r" => "reclass".into(),
+        "tag" | "tags" | "标签" | "標籤" => "tag".into(),
+        _ => n,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvidenceKind {
+    Reviewed,
+    Translation,
+    Source,
+    Projected,
+    Candidate,
+}
+
+impl EvidenceKind {
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "reviewed" => Self::Reviewed,
+            "translation" => Self::Translation,
+            "source" => Self::Source,
+            "projected" => Self::Projected,
+            _ => Self::Candidate,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reviewed => "reviewed",
+            Self::Translation => "translation",
+            Self::Source => "source",
+            Self::Projected => "projected",
+            Self::Candidate => "candidate",
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Reviewed => 0,
+            Self::Translation => 1,
+            Self::Source => 2,
+            Self::Projected => 3,
+            Self::Candidate => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind {
+    Exact,
+    Variant,
+    Ambiguous,
+    JmOnly,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTarget {
+    pub namespace: String,
+    pub name: String,
+    pub kind: EvidenceKind,
+    pub lossy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmEntry {
+    pub namespace: String,
+    pub name: String,
+    pub translations: Vec<String>,
+    pub sources: Vec<String>,
+    pub ids: Vec<String>,
+    pub kinds: Vec<EvidenceKind>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UtdConcept {
+    pub id: String,
+    pub namespace: String,
+    pub en: String,
+    pub cn: Option<String>,
+    pub tw: Option<String>,
+    pub ja: Option<String>,
+    pub targets: Vec<NativeTarget>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UtdResolution {
+    pub input: String,
+    pub status: MatchKind,
+    pub match_mode: Option<String>,
+    pub concepts: Vec<UtdConcept>,
+    pub jm_entries: Vec<JmEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FuzzyTerm {
+    pub term: String,
+    pub language: String,
+    pub kind: EvidenceKind,
+    pub namespace: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UtdMeta {
+    pub version: String,
+    pub release_tag: Option<String>,
+    pub updated_at: u64,
+    pub concepts: usize,
+    pub jm_terms: usize,
+    pub sha256: String,
+    pub source_url: Option<String>,
+}
+
+struct UtdState {
+    conn: Option<Connection>,
+    meta: Option<UtdMeta>,
+}
+
+pub struct UtdService {
+    dir: PathBuf,
+    state: Mutex<UtdState>,
+    update_lock: tokio::sync::Mutex<()>,
+}
+
+impl UtdService {
+    pub fn open_dir(dir: PathBuf) -> Self {
+        let svc = Self {
+            dir,
+            state: Mutex::new(UtdState {
+                conn: None,
+                meta: None,
+            }),
+            update_lock: tokio::sync::Mutex::new(()),
+        };
+        let _ = svc.reload_from_disk();
+        svc
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.dir.join("utd.sqlite")
+    }
+
+    pub fn meta_path(&self) -> PathBuf {
+        self.dir.join("utd_manifest.json")
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.state.lock().unwrap().conn.is_some()
+    }
+
+    pub fn meta(&self) -> Option<UtdMeta> {
+        self.state.lock().unwrap().meta.clone()
+    }
+
+    pub fn status_json(&self) -> Value {
+        let guard = self.state.lock().unwrap();
+        let loaded = guard.conn.is_some();
+        match &guard.meta {
+            Some(m) => json!({
+                "loaded": loaded,
+                "source": "utd",
+                "version": m.version,
+                "releaseTag": m.release_tag,
+                "updatedAt": m.updated_at,
+                "count": m.concepts,
+                "concepts": m.concepts,
+                "jmTerms": m.jm_terms,
+                "sha256": m.sha256,
+                "revision": m.version,
+            }),
+            None => json!({
+                "loaded": loaded,
+                "source": "utd",
+                "version": null,
+                "releaseTag": null,
+                "updatedAt": null,
+                "count": 0,
+                "concepts": 0,
+                "jmTerms": 0,
+                "sha256": null,
+                "revision": null,
+            }),
+        }
+    }
+
+    /// Loads or reloads `utd.sqlite` from disk (verifying required tables).
+    pub fn reload_from_disk(&self) -> Result<bool> {
+        let path = self.db_path();
+        if !path.is_file() {
+            let mut guard = self.state.lock().unwrap();
+            guard.conn = None;
+            guard.meta = None;
+            return Ok(false);
+        }
+        let conn = open_and_verify_sqlite(&path, false)?;
+        let concepts = count_table(&conn, "concept").unwrap_or(0);
+        let jm_terms = count_jm_terms(&conn).unwrap_or(0);
+        let mut meta = read(&self.meta_path(), Value::Null)
+            .ok()
+            .and_then(|v| serde_json::from_value::<UtdMeta>(v).ok())
+            .unwrap_or_else(|| UtdMeta {
+                version: "local".into(),
+                release_tag: None,
+                updated_at: now(),
+                concepts,
+                jm_terms,
+                sha256: String::new(),
+                source_url: None,
+            });
+        meta.concepts = concepts;
+        meta.jm_terms = jm_terms;
+
+        let mut guard = self.state.lock().unwrap();
+        guard.conn = Some(conn);
+        guard.meta = Some(meta);
+        Ok(true)
+    }
+
+    /// Checks whether a newer UTD version is available at `manifest_base_url` (or GitHub Releases).
+    pub async fn check_remote_version(
+        &self,
+        client: &reqwest::Client,
+        base_url_override: Option<&str>,
+    ) -> Result<Value> {
+        let (release_tag, manifest_url, _sqlite_url) =
+            resolve_release_urls(client, base_url_override).await?;
+        let manifest = fetch_manifest(client, &manifest_url).await?;
+        let remote_version = manifest["version"].as_str().unwrap_or("").to_owned();
+        let remote_sha = manifest["files"]["utd.sqlite"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let remote_concepts = manifest["concepts"].as_u64().unwrap_or(0);
+        let local_meta = self.meta();
+        let update_available = match &local_meta {
+            None => true,
+            Some(m) => {
+                m.version != remote_version
+                    || (!remote_sha.is_empty() && !m.sha256.is_empty() && m.sha256 != remote_sha)
+            }
+        };
+        Ok(json!({
+            "localVersion": local_meta.as_ref().map(|m| &m.version),
+            "remoteVersion": remote_version,
+            "releaseTag": release_tag,
+            "remoteConcepts": remote_concepts,
+            "remoteSha256": remote_sha,
+            "updateAvailable": update_available,
+        }))
+    }
+
+    /// Downloads `manifest.json` + `utd.sqlite`, verifies SHA-256 and SQLite integrity,
+    /// atomically replaces the active DB, and rolls back automatically on any error.
+    pub async fn download_and_install(
+        &self,
+        client: &reqwest::Client,
+        base_url_override: Option<&str>,
+    ) -> Result<Value> {
+        let _guard = self
+            .update_lock
+            .try_lock()
+            .map_err(|_| error(409, "UTD 词库正在更新，请稍后重试"))?;
+        fs::create_dir_all(&self.dir)?;
+
+        let (release_tag, manifest_url, sqlite_url) =
+            resolve_release_urls(client, base_url_override).await?;
+        let manifest = fetch_manifest(client, &manifest_url).await?;
+        let expected_sha = manifest["files"]["utd.sqlite"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if expected_sha.len() != 64 {
+            return Err(error(502, "UTD manifest.json 缺少有效的 utd.sqlite SHA-256 校验值"));
+        }
+        let version = manifest["version"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+
+        // Stream utd.sqlite to an isolated staging file while hashing.
+        let stage_path = self
+            .dir
+            .join(format!(".utd-stage-{}.sqlite", uuid::Uuid::new_v4().simple()));
+        let download_res = stream_download_and_hash(client, &sqlite_url, &stage_path).await;
+        let actual_sha = match download_res {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = fs::remove_file(&stage_path);
+                return Err(e);
+            }
+        };
+
+        if actual_sha != expected_sha {
+            let _ = fs::remove_file(&stage_path);
+            return Err(error(
+                502,
+                format!(
+                    "UTD 数据库 SHA-256 校验失败（期望 {}，实际 {}）",
+                    &expected_sha[..12],
+                    &actual_sha[..12]
+                ),
+            ));
+        }
+
+        // Verify SQLite integrity & schema on the staging file BEFORE touching live DB.
+        let (concepts, jm_terms) = match open_and_verify_sqlite(&stage_path, true) {
+            Ok(conn) => {
+                let c = count_table(&conn, "concept").unwrap_or(0);
+                let j = count_jm_terms(&conn).unwrap_or(0);
+                drop(conn);
+                if c == 0 {
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(error(502, "UTD 数据库概念表为空，已拒绝替换"));
+                }
+                (c, j)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&stage_path);
+                return Err(e);
+            }
+        };
+
+        let meta = UtdMeta {
+            version,
+            release_tag: Some(release_tag),
+            updated_at: now(),
+            concepts,
+            jm_terms,
+            sha256: actual_sha,
+            source_url: Some(sqlite_url),
+        };
+
+        self.install_verified_staging(&stage_path, meta)?;
+        Ok(self.status_json())
+    }
+
+    /// Atomically swaps a verified staging SQLite file into `utd.sqlite` with `.bak` rollback.
+    pub fn install_verified_staging(&self, stage_path: &Path, meta: UtdMeta) -> Result<()> {
+        let live_path = self.db_path();
+        let bak_path = self.dir.join("utd.sqlite.bak");
+
+        // Close active SQLite handle so Windows allows atomic rename/replacement.
+        let mut guard = self.state.lock().unwrap();
+        let prev_meta = guard.meta.take();
+        guard.conn = None;
+
+        let had_live = live_path.is_file();
+        if had_live {
+            let _ = fs::remove_file(&bak_path);
+            if let Err(e) = fs::rename(&live_path, &bak_path) {
+                // Reopen previous DB on failure
+                if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
+                    guard.conn = Some(conn);
+                    guard.meta = prev_meta;
+                }
+                let _ = fs::remove_file(stage_path);
+                return Err(error(500, format!("备份旧版 UTD 数据库失败：{e}")));
+            }
+        }
+
+        let swap_result = (|| -> Result<Connection> {
+            fs::rename(stage_path, &live_path)
+                .map_err(|e| error(500, format!("替换 UTD 数据库失败：{e}")))?;
+            let conn = open_and_verify_sqlite(&live_path, false)?;
+            save(&self.meta_path(), &serde_json::to_value(&meta).unwrap())?;
+            Ok(conn)
+        })();
+
+        match swap_result {
+            Ok(conn) => {
+                let _ = fs::remove_file(&bak_path);
+                guard.conn = Some(conn);
+                guard.meta = Some(meta);
+                Ok(())
+            }
+            Err(e) => {
+                // Rollback to previous working database!
+                let _ = fs::remove_file(&live_path);
+                let _ = fs::remove_file(stage_path);
+                if had_live && bak_path.is_file() {
+                    let _ = fs::rename(&bak_path, &live_path);
+                    if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
+                        guard.conn = Some(conn);
+                        guard.meta = prev_meta;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    // ---------- Query APIs ----------
+
+    /// Resolves any multilingual tag/alias/native label into UTD concepts and target mappings.
+    pub fn resolve(&self, source_site: &str, target_site: &str, text: &str) -> UtdResolution {
+        let src = if source_site == "ex" { "eh" } else { source_site };
+        let dst = if target_site == "ex" { "eh" } else { target_site };
+        let trimmed = text.trim();
+        let (raw_ns, raw_val) = match trimmed.split_once(':') {
+            Some((n, v)) if !n.is_empty() && !n.contains('"') => (n, v),
+            _ => ("", trimmed),
+        };
+        let ns = if raw_ns.is_empty() {
+            String::new()
+        } else {
+            normalize_namespace(raw_ns, src)
+        };
+        let value = raw_val
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches('$')
+            .trim()
+            .to_owned();
+        if value.is_empty() {
+            return UtdResolution {
+                input: text.to_owned(),
+                status: MatchKind::Unknown,
+                match_mode: None,
+                concepts: Vec::new(),
+                jm_entries: Vec::new(),
+            };
+        }
+
+        let guard = self.state.lock().unwrap();
+        let Some(conn) = guard.conn.as_ref() else {
+            return UtdResolution {
+                input: text.to_owned(),
+                status: MatchKind::Unknown,
+                match_mode: None,
+                concepts: Vec::new(),
+                jm_entries: Vec::new(),
+            };
+        };
+
+        let norm_val = norm(&value);
+        let folded_val = fold(&value);
+
+        let filter_ns = |ids: BTreeSet<String>| -> BTreeSet<String> {
+            if ns.is_empty() {
+                return ids;
+            }
+            ids.into_iter()
+                .filter(|uid| {
+                    let c_ns = uid.split(':').next().unwrap_or("");
+                    if ns == "tag" {
+                        FLAT_NS.contains(&c_ns)
+                            && !(src == "ht" && matches!(c_ns, "male" | "female"))
+                    } else {
+                        c_ns == ns
+                    }
+                })
+                .collect()
+        };
+
+        let mut matches: BTreeSet<String> = BTreeSet::new();
+        let mut mode = "exact";
+
+        // 1. Direct native lookup when source & namespace are known
+        if !ns.is_empty() && src != "auto" {
+            matches = query_ids(
+                conn,
+                "SELECT DISTINCT id FROM native WHERE site = ?1 AND ns = ?2 AND (name = ?3 OR lower(name) = ?4)",
+                params![src, &ns, &value, &norm_val],
+            );
+        }
+
+        // 2. Direct concept ID lookup (e.g., `female:big breasts` or `artist:foo`)
+        if matches.is_empty() && !ns.is_empty() {
+            let cid = format!("{ns}:{norm_val}");
+            matches = query_ids(conn, "SELECT id FROM concept WHERE id = ?1", params![&cid]);
+        }
+
+        // 3. Exact alias.term match
+        if matches.is_empty() {
+            let found = query_ids(
+                conn,
+                "SELECT DISTINCT id FROM alias WHERE term = ?1",
+                params![&norm_val],
+            );
+            matches = filter_ns(found);
+        }
+
+        // 4. Folded Simplified/Traditional variant match (alias.folded)
+        if matches.is_empty() {
+            let found = query_ids(
+                conn,
+                "SELECT DISTINCT id FROM alias WHERE folded = ?1",
+                params![&folded_val],
+            );
+            matches = filter_ns(found);
+            if !matches.is_empty() {
+                mode = "variant";
+            }
+        }
+
+        // 5. Direct jm_term lookup (for JM input or auto input)
+        let direct_jm = if matches!(src, "jm" | "auto") {
+            query_jm_entries(conn, &folded_val, &ns, src, &BTreeSet::new())
+        } else {
+            Vec::new()
+        };
+        if !direct_jm.is_empty() {
+            for e in &direct_jm {
+                for id in &e.ids {
+                    matches.insert(id.clone());
+                }
+            }
+        }
+
+        // 6. Gather JM entries when target is JM or source is JM/auto
+        let jm_entries = if dst == "jm" || matches!(src, "jm" | "auto") {
+            query_jm_entries(conn, &folded_val, &ns, src, &matches)
+        } else {
+            Vec::new()
+        };
+
+        // 7. Build concepts + target mappings (preserving evidence kinds & lossy flags)
+        let mut concepts = Vec::with_capacity(matches.len());
+        for uid in &matches {
+            if let Some(concept) = load_concept_with_targets(conn, uid, dst) {
+                concepts.push(concept);
+            }
+        }
+
+        let status = if matches.is_empty() {
+            if !jm_entries.is_empty() {
+                MatchKind::JmOnly
+            } else {
+                MatchKind::Unknown
+            }
+        } else if matches.len() > 1 {
+            MatchKind::Ambiguous
+        } else if concepts.first().is_some_and(|c| c.targets.is_empty()) {
+            MatchKind::Unsupported
+        } else if mode == "variant" {
+            MatchKind::Variant
+        } else {
+            MatchKind::Exact
+        };
+
+        UtdResolution {
+            input: text.to_owned(),
+            status,
+            match_mode: (!matches.is_empty()).then(|| mode.to_owned()),
+            concepts,
+            jm_entries,
+        }
+    }
+
+    /// Extracts prioritized, deduplicated keyword search terms for `fuzzy` mode.
+    ///
+    /// Priority order:
+    /// 1. Bound site native terms (`reviewed` > `translation` > `projected` from `jm_term` / `native`).
+    /// 2. Namespace-aware multilingual labels (default policy or plugin-provided overrides):
+    ///    - `female` / `male` / `other`: `zh-CN`
+    ///    - `artist`: `ja` (falling back to `en` original key)
+    ///    - `character` / `parody`: `zh-CN` & `zh-TW`
+    /// 3. Additional concept labels / original tag as `candidate` fallback.
+    pub fn extract_fuzzy_terms(
+        &self,
+        res: &UtdResolution,
+        lang_prefs: &HashMap<String, Vec<String>>,
+        max_terms: usize,
+    ) -> Vec<FuzzyTerm> {
+        let cap = max_terms.clamp(1, 16);
+        let mut out: Vec<FuzzyTerm> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let mut push_term = |out: &mut Vec<FuzzyTerm>, term: &str, language: &str, kind: EvidenceKind, ns: &str| {
+            let trimmed = term.trim();
+            if trimmed.is_empty() || out.len() >= cap {
+                return;
+            }
+            let key = norm(trimmed);
+            if seen.insert(key) {
+                out.push(FuzzyTerm {
+                    term: trimmed.to_owned(),
+                    language: language.to_owned(),
+                    kind,
+                    namespace: ns.to_owned(),
+                });
+            }
+        };
+
+        // 1. Bound JM native entries first (reviewed / translation before projected)
+        let mut jm_ranked: Vec<(&JmEntry, EvidenceKind)> = res
+            .jm_entries
+            .iter()
+            .map(|e| {
+                let best = e
+                    .kinds
+                    .iter()
+                    .copied()
+                    .min_by_key(|k| k.priority())
+                    .unwrap_or(EvidenceKind::Projected);
+                (e, best)
+            })
+            .collect();
+        jm_ranked.sort_by_key(|(_, k)| k.priority());
+        for (entry, kind) in jm_ranked {
+            push_term(&mut out, &entry.name, "native", kind, &entry.namespace);
+        }
+
+        // 2. Also inspect concept targets (if already resolved against a native site like `jm`)
+        for c in &res.concepts {
+            let mut targets = c.targets.clone();
+            targets.sort_by_key(|t| t.kind.priority());
+            for t in targets {
+                if t.kind != EvidenceKind::Candidate {
+                    push_term(&mut out, &t.name, "native", t.kind, &c.namespace);
+                }
+            }
+        }
+
+        // 3. Namespace-aware multilingual terms from resolved concepts
+        for c in &res.concepts {
+            let before = out.len();
+            let langs = preferred_languages_for_namespace(&c.namespace, lang_prefs);
+            for lang in langs {
+                match lang.as_str() {
+                    "zh-CN" | "cn" => {
+                        if let Some(ref cn) = c.cn {
+                            push_term(&mut out, cn, "zh-CN", EvidenceKind::Translation, &c.namespace);
+                        }
+                    }
+                    "zh-TW" | "tw" => {
+                        if let Some(ref tw) = c.tw {
+                            push_term(&mut out, tw, "zh-TW", EvidenceKind::Translation, &c.namespace);
+                        }
+                    }
+                    "ja" | "jp" => {
+                        if let Some(ref ja) = c.ja {
+                            push_term(&mut out, ja, "ja", EvidenceKind::Projected, &c.namespace);
+                        }
+                    }
+                    "en" => {
+                        push_term(&mut out, &c.en, "en", EvidenceKind::Source, &c.namespace);
+                    }
+                    _ => {}
+                }
+            }
+            // Fallback: original English key as candidate if nothing matched for this concept
+            if out.len() == before && !c.en.is_empty() {
+                push_term(&mut out, &c.en, "en", EvidenceKind::Candidate, &c.namespace);
+            }
+        }
+
+        out
+    }
+
+    /// Fast indexed autocomplete suggestions across EN, zh-CN, zh-TW, and JA aliases.
+    pub fn suggest(&self, query: &str, ui_lang: &str, limit: usize) -> Vec<Value> {
+        let guard = self.state.lock().unwrap();
+        let Some(conn) = guard.conn.as_ref() else {
+            return Vec::new();
+        };
+        let cleaned = query.replace('"', "");
+        let cleaned = cleaned.trim().trim_end_matches('$').trim();
+        if cleaned.is_empty() || cleaned.encode_utf16().count() > 200 {
+            return Vec::new();
+        }
+        let (raw_ns, raw_val) = match cleaned.split_once(':') {
+            Some((n, v)) if !n.is_empty() => (normalize_namespace(n, "auto"), v),
+            _ => (String::new(), cleaned),
+        };
+        let folded_q = fold(raw_val);
+        let norm_q = norm(raw_val);
+        if folded_q.is_empty() {
+            return Vec::new();
+        }
+
+        let like_prefix = format!("{folded_q}%");
+        let like_contains = format!("%{folded_q}%");
+        let cap = limit.clamp(1, 24);
+        let mut seen = HashSet::new();
+        let mut results = Vec::new();
+
+        let sql_exact = "SELECT DISTINCT c.id, c.ns, c.en, c.cn, c.tw
+             FROM alias a JOIN concept c ON c.id = a.id
+             WHERE (a.term = ?1 OR a.folded = ?2)
+               AND (?3 = '' OR c.ns = ?3)
+             LIMIT ?4";
+        let sql_prefix = "SELECT DISTINCT c.id, c.ns, c.en, c.cn, c.tw
+             FROM alias a JOIN concept c ON c.id = a.id
+             WHERE a.folded LIKE ?1
+               AND (?2 = '' OR c.ns = ?2)
+             LIMIT ?3";
+        let sql_contains = "SELECT DISTINCT c.id, c.ns, c.en, c.cn, c.tw
+             FROM alias a JOIN concept c ON c.id = a.id
+             WHERE a.folded LIKE ?1
+               AND (?2 = '' OR c.ns = ?2)
+             LIMIT ?3";
+
+        let mut collect_rows = |results: &mut Vec<Value>, rows: Vec<(String, String, String, Option<String>, Option<String>)>| {
+            for (id, ns, en, cn, tw) in rows {
+                if results.len() >= cap || !seen.insert(id.clone()) {
+                    continue;
+                }
+                let display = pick_display_label(ui_lang, &en, cn.as_deref(), tw.as_deref());
+                let query_str = if en.contains(' ') {
+                    format!("{ns}:\"{en}$\"")
+                } else {
+                    format!("{id}$")
+                };
+                results.push(json!({
+                    "key": id,
+                    "conceptId": id,
+                    "translation": display,
+                    "query": query_str,
+                }));
+            }
+        };
+
+        if let Ok(mut stmt) = conn.prepare(sql_exact) {
+            if let Ok(iter) = stmt.query_map(params![&norm_q, &folded_q, &raw_ns, cap as i64], row_concept_tuple) {
+                collect_rows(&mut results, iter.flatten().collect());
+            }
+        }
+        if results.len() < cap {
+            if let Ok(mut stmt) = conn.prepare(sql_prefix) {
+                if let Ok(iter) = stmt.query_map(params![&like_prefix, &raw_ns, (cap * 2) as i64], row_concept_tuple) {
+                    collect_rows(&mut results, iter.flatten().collect());
+                }
+            }
+        }
+        if results.len() < cap && folded_q.chars().count() >= 2 {
+            if let Ok(mut stmt) = conn.prepare(sql_contains) {
+                if let Ok(iter) = stmt.query_map(params![&like_contains, &raw_ns, (cap * 2) as i64], row_concept_tuple) {
+                    collect_rows(&mut results, iter.flatten().collect());
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Translates a tag `(ns, name)` into the requested UI language (`zh-CN`, `zh-TW`, `en`).
+    pub fn translate_tag(&self, site: &str, ns: &str, name: &str, ui_lang: &str) -> Option<String> {
+        let guard = self.state.lock().unwrap();
+        let conn = guard.conn.as_ref()?;
+        let norm_name = norm(name);
+        let norm_ns = normalize_namespace(ns, site);
+
+        // 1. Direct concept lookup by `ns:name`
+        if !norm_ns.is_empty() && norm_ns != "tag" {
+            let cid = format!("{norm_ns}:{norm_name}");
+            if let Ok((en, cn, tw)) = conn.query_row(
+                "SELECT en, cn, tw FROM concept WHERE id = ?1",
+                params![&cid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            ) {
+                let label = pick_display_label(ui_lang, &en, cn.as_deref(), tw.as_deref());
+                if !label.is_empty() && label != en {
+                    return Some(label);
+                }
+            }
+        }
+
+        // 2. Native reverse lookup for sites with flattened namespaces (NH `tag`, HT `tag`, etc.)
+        let site_key = if site == "ex" { "eh" } else { site };
+        if let Ok((en, cn, tw)) = conn.query_row(
+            "SELECT c.en, c.cn, c.tw FROM native n JOIN concept c ON c.id = n.id
+             WHERE n.site = ?1 AND n.ns = ?2 AND lower(n.name) = ?3
+             ORDER BY CASE n.kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 ELSE 3 END
+             LIMIT 1",
+            params![site_key, &norm_ns, &norm_name],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+        ) {
+            let label = pick_display_label(ui_lang, &en, cn.as_deref(), tw.as_deref());
+            if !label.is_empty() {
+                return Some(label);
+            }
+        }
+
+        None
+    }
+
+    /// Looks up the first matching EH namespace for an untyped NH tag name.
+    pub fn find_nh_tag_namespace(&self, name: &str) -> Option<String> {
+        let guard = self.state.lock().unwrap();
+        let conn = guard.conn.as_ref()?;
+        let norm_name = norm(name);
+        conn.query_row(
+            "SELECT c.ns FROM native n JOIN concept c ON c.id = n.id
+             WHERE n.site = 'nh' AND n.ns = 'tag' AND lower(n.name) = ?1
+             LIMIT 1",
+            params![&norm_name],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+}
+
+pub fn default_fuzzy_language_prefs(ns: &str) -> Vec<String> {
+    match ns {
+        "female" | "male" | "other" | "mixed" | "location" | "cosplayer" => {
+            vec!["zh-CN".into()]
+        }
+        "artist" => vec!["ja".into(), "en".into()],
+        "character" | "parody" => vec!["zh-CN".into(), "zh-TW".into()],
+        "language" => vec!["zh-CN".into(), "en".into()],
+        _ => vec!["zh-CN".into(), "zh-TW".into(), "en".into()],
+    }
+}
+
+fn preferred_languages_for_namespace(
+    ns: &str,
+    overrides: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    if let Some(custom) = overrides.get(ns)
+        && !custom.is_empty()
+    {
+        return custom.clone();
+    }
+    default_fuzzy_language_prefs(ns)
+}
+
+fn pick_display_label(ui_lang: &str, en: &str, cn: Option<&str>, tw: Option<&str>) -> String {
+    match ui_lang {
+        "en" => en.to_owned(),
+        "zh-TW" => tw
+            .filter(|s| !s.is_empty())
+            .or_else(|| cn.filter(|s| !s.is_empty()))
+            .unwrap_or(en)
+            .to_owned(),
+        _ => cn
+            .filter(|s| !s.is_empty())
+            .or_else(|| tw.filter(|s| !s.is_empty()))
+            .unwrap_or(en)
+            .to_owned(),
+    }
+}
+
+fn row_concept_tuple(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, String, Option<String>, Option<String>)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+    ))
+}
+
+fn query_ids<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> BTreeSet<String> {
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return BTreeSet::new();
+    };
+    let Ok(rows) = stmt.query_map(params, |r| r.get::<_, String>(0)) else {
+        return BTreeSet::new();
+    };
+    rows.flatten().collect()
+}
+
+fn load_concept_with_targets(conn: &Connection, uid: &str, target_site: &str) -> Option<UtdConcept> {
+    let (ns, en, cn, tw): (String, String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT ns, en, cn, tw FROM concept WHERE id = ?1",
+            params![uid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok()?;
+
+    // Look up Japanese projection/alias if present (primarily for `artist` from EhPanda ja.json)
+    let ja: Option<String> = conn
+        .query_row(
+            "SELECT name FROM jm_projection WHERE id = ?1 AND language = 'ja'
+             ORDER BY CASE WHEN source LIKE '%ehpanda%' THEN 0 ELSE 1 END LIMIT 1",
+            params![uid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .or_else(|| {
+            conn.query_row(
+                "SELECT original FROM alias WHERE id = ?1 AND source LIKE '%ja%' LIMIT 1",
+                params![uid],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        });
+
+    let mut targets = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ns, name, kind FROM native WHERE site = ?1 AND id = ?2
+         ORDER BY CASE kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 ELSE 3 END, ns, name",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![target_site, uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (t_ns, t_name, t_kind) in rows.flatten() {
+                let distinct_ids: i64 = conn
+                    .query_row(
+                        "SELECT count(DISTINCT id) FROM native WHERE site = ?1 AND ns = ?2 AND name = ?3",
+                        params![target_site, &t_ns, &t_name],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                targets.push(NativeTarget {
+                    namespace: t_ns,
+                    name: t_name,
+                    kind: EvidenceKind::from_db(&t_kind),
+                    lossy: distinct_ids > 1,
+                });
+            }
+        }
+    }
+
+    // Fallback candidate entries for JM when no explicit native mapping exists yet
+    if targets.is_empty()
+        && target_site == "jm"
+        && (matches!(ns.as_str(), "artist" | "character" | "parody") || FLAT_NS.contains(&ns.as_str()))
+    {
+        let out_ns = if FLAT_NS.contains(&ns.as_str()) {
+            "tag".to_owned()
+        } else {
+            ns.clone()
+        };
+        let mut seen = HashSet::new();
+        let candidates: Vec<&str> = if ns == "artist" {
+            [ja.as_deref(), Some(en.as_str())]
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            [tw.as_deref(), cn.as_deref(), Some(en.as_str())]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        for cand in candidates {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                targets.push(NativeTarget {
+                    namespace: out_ns.clone(),
+                    name: trimmed.to_owned(),
+                    kind: EvidenceKind::Candidate,
+                    lossy: false,
+                });
+            }
+        }
+    }
+
+    Some(UtdConcept {
+        id: uid.to_owned(),
+        namespace: ns,
+        en,
+        cn,
+        tw,
+        ja,
+        targets,
+    })
+}
+
+fn query_jm_entries(
+    conn: &Connection,
+    folded_val: &str,
+    ns: &str,
+    source: &str,
+    matches: &BTreeSet<String>,
+) -> Vec<JmEntry> {
+    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if matches!(source, "jm" | "auto") && !folded_val.is_empty() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ns, label FROM jm_term WHERE (spelling = ?1 OR label = ?1) AND (?2 = '' OR ns = ?2)",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![folded_val, ns], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for pair in rows.flatten() {
+                    keys.insert(pair);
+                }
+            }
+        }
+    }
+
+    for uid in matches {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT t.ns, t.label
+             FROM native n
+             JOIN jm_term t ON n.ns = t.ns AND n.name = t.name
+             WHERE n.site = 'jm' AND n.id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![uid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for pair in rows.flatten() {
+                    keys.insert(pair);
+                }
+            }
+        }
+    }
+
+    let mut map: BTreeMap<(String, String), JmEntry> = BTreeMap::new();
+    for (n, key) in keys {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT name, translation, sources FROM jm_term WHERE ns = ?1 AND label = ?2")
+        {
+            if let Ok(rows) = stmt.query_map(params![&n, &key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (name, label, origins_raw) in rows.flatten() {
+                    let entry = map
+                        .entry((n.clone(), name.clone()))
+                        .or_insert_with(|| JmEntry {
+                            namespace: n.clone(),
+                            name: name.clone(),
+                            translations: Vec::new(),
+                            sources: Vec::new(),
+                            ids: Vec::new(),
+                            kinds: Vec::new(),
+                        });
+                    if !entry.translations.contains(&label) {
+                        entry.translations.push(label);
+                    }
+                    if let Ok(origins) = serde_json::from_str::<Vec<String>>(&origins_raw) {
+                        for o in origins {
+                            if !entry.sources.contains(&o) {
+                                entry.sources.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ((n, name), entry) in &mut map {
+        entry.translations.sort();
+        entry.sources.sort();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT DISTINCT id, kind FROM native WHERE site = 'jm' AND ns = ?1 AND name = ?2")
+        {
+            if let Ok(rows) = stmt.query_map(params![n, name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                let mut id_set = BTreeSet::new();
+                let mut kind_set = BTreeSet::new();
+                for (cid, kind) in rows.flatten() {
+                    id_set.insert(cid);
+                    kind_set.insert(EvidenceKind::from_db(&kind));
+                }
+                entry.ids = id_set.into_iter().collect();
+                entry.kinds = kind_set.into_iter().collect();
+            }
+        }
+    }
+
+    map.into_values().collect()
+}
+
+fn open_and_verify_sqlite(path: &Path, full_integrity: bool) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| error(502, format!("无法打开 UTD SQLite 数据库：{e}")))?;
+
+    if full_integrity {
+        let check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| error(502, format!("UTD 数据库完整性检查失败：{e}")))?;
+        if check != "ok" {
+            return Err(error(502, format!("UTD 数据库损坏：{check}")));
+        }
+    }
+
+    for table in ["concept", "alias", "native", "jm_term", "jm_projection"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err(error(502, format!("UTD 数据库缺少必要数据表：{table}")));
+        }
+    }
+
+    Ok(conn)
+}
+
+fn count_table(conn: &Connection, table: &str) -> rusqlite::Result<usize> {
+    let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+    Ok(count.max(0) as usize)
+}
+
+fn count_jm_terms(conn: &Connection) -> rusqlite::Result<usize> {
+    let count: i64 =
+        conn.query_row("SELECT count(*) FROM (SELECT DISTINCT ns, name FROM jm_term)", [], |r| {
+            r.get(0)
+        })?;
+    Ok(count.max(0) as usize)
+}
+
+async fn resolve_release_urls(
+    client: &reqwest::Client,
+    base_url_override: Option<&str>,
+) -> Result<(String, String, String)> {
+    if let Some(base) = base_url_override.filter(|s| !s.trim().is_empty()) {
+        let trimmed = base.trim_end_matches('/');
+        return Ok((
+            "custom".into(),
+            format!("{trimmed}/manifest.json"),
+            format!("{trimmed}/utd.sqlite"),
+        ));
+    }
+    if let Ok(env_base) = std::env::var("EH_UTD_BASE_URL")
+        && !env_base.trim().is_empty()
+    {
+        let trimmed = env_base.trim_end_matches('/');
+        return Ok((
+            "custom".into(),
+            format!("{trimmed}/manifest.json"),
+            format!("{trimmed}/utd.sqlite"),
+        ));
+    }
+
+    // Try GitHub Releases API first to get exact tag name & asset URLs; fall back to /latest/download.
+    if let Ok(resp) = client
+        .get(UTD_LATEST_RELEASE_API)
+        .header("User-Agent", concat!("EH-Web/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(doc) = resp.json::<Value>().await
+    {
+        let tag = doc["tag_name"].as_str().unwrap_or("latest").to_owned();
+        let mut manifest_url = None;
+        let mut sqlite_url = None;
+        for asset in doc["assets"].as_array().into_iter().flatten() {
+            match asset["name"].as_str() {
+                Some("manifest.json") => {
+                    manifest_url = asset["browser_download_url"].as_str().map(ToOwned::to_owned);
+                }
+                Some("utd.sqlite") => {
+                    sqlite_url = asset["browser_download_url"].as_str().map(ToOwned::to_owned);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(m), Some(s)) = (manifest_url, sqlite_url) {
+            return Ok((tag, m, s));
+        }
+    }
+
+    Ok((
+        "latest".into(),
+        format!("{UTD_LATEST_DOWNLOAD_BASE}/manifest.json"),
+        format!("{UTD_LATEST_DOWNLOAD_BASE}/utd.sqlite"),
+    ))
+}
+
+async fn fetch_manifest(client: &reqwest::Client, url: &str) -> Result<Value> {
+    let reply = client
+        .get(url)
+        .header("User-Agent", concat!("EH-Web/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?;
+    if !reply.status().is_success() {
+        return Err(error(
+            reply.status().as_u16(),
+            format!("获取 UTD manifest.json 失败：HTTP {}", reply.status()),
+        ));
+    }
+    let bytes = crate::providers::eh::client::bounded(reply, MAX_MANIFEST_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| error(502, format!("解析 UTD manifest.json 失败：{e}")))
+}
+
+async fn stream_download_and_hash(
+    client: &reqwest::Client,
+    url: &str,
+    dst: &Path,
+) -> Result<String> {
+    let reply = client
+        .get(url)
+        .header("User-Agent", concat!("EH-Web/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(300))
+        .send()
+        .await?;
+    if !reply.status().is_success() {
+        return Err(error(
+            reply.status().as_u16(),
+            format!("下载 UTD utd.sqlite 失败：HTTP {}", reply.status()),
+        ));
+    }
+    let mut file = fs::File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut total = 0usize;
+    let mut stream = reply.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let data = chunk?;
+        total += data.len();
+        if total > MAX_SQLITE_BYTES {
+            return Err(error(502, "UTD 数据库体积超出允许上限"));
+        }
+        hasher.update(&data);
+        file.write_all(&data)?;
+    }
+    file.flush()?;
+    Ok(hex::encode(hasher.finalize()))
+}
