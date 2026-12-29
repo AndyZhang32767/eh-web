@@ -7,7 +7,7 @@
  * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
  */
 
-const VERSION = '2.0.0pre2';
+const VERSION = '2.0.0pre3';
 const API_BASE = 'https://nhentai.net/api/v2';
 const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
 const REFERER = 'https://nhentai.net/';
@@ -560,6 +560,23 @@ globalThis.plugin = {
         catalog: {
           home: true, popular: true, watched: false, random: true, related: false,
           categories: [], singleCategory: false, subToolbars: false,
+          categoryMapping: {
+            supportsNativeFilter: false,
+            supportsMultipleCategories: false,
+            supportsCategoryExclusion: false,
+            rules: [
+              { nativeId: 'doujinshi', canonicalIds: ['doujinshi'], mappingType: 'exact' },
+              { nativeId: 'manga', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: 'artistcg', canonicalIds: ['artist_cg'], mappingType: 'exact' },
+              { nativeId: 'gamecg', canonicalIds: ['game_cg'], mappingType: 'exact' },
+              { nativeId: 'western', canonicalIds: ['western'], mappingType: 'exact' },
+              { nativeId: 'non-h', canonicalIds: ['non_h'], mappingType: 'exact' },
+              { nativeId: 'imageset', canonicalIds: ['image_set'], mappingType: 'exact' },
+              { nativeId: 'cosplay', canonicalIds: ['cosplay'], mappingType: 'exact' },
+              { nativeId: 'asianporn', canonicalIds: ['asian_porn'], mappingType: 'exact' },
+              { nativeId: 'misc', canonicalIds: ['misc'], mappingType: 'exact' },
+            ],
+          },
         },
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: false,

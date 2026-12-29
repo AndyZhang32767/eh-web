@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0pre2';
+const VERSION = '2.0.0pre3';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -880,6 +880,30 @@ globalThis.plugin = {
           singleCategory: true,
           categoryLabel: '18comic 分类',
           subToolbars: true,
+          categoryMapping: {
+            supportsNativeFilter: true,
+            supportsMultipleCategories: false,
+            supportsCategoryExclusion: false,
+            rules: [
+              { nativeId: 'doujin', canonicalIds: ['doujinshi'], mappingType: 'exact' },
+              { nativeId: '同人', canonicalIds: ['doujinshi'], mappingType: 'exact' },
+              { nativeId: 'single', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: '单本', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: '單本', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: 'short', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: '短篇', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: 'hanman', canonicalIds: ['manga'], mappingType: 'overlap' },
+              { nativeId: '韩漫', canonicalIds: ['manga'], mappingType: 'overlap' },
+              { nativeId: '韓漫', canonicalIds: ['manga'], mappingType: 'overlap' },
+              { nativeId: 'meiman', canonicalIds: ['western'], mappingType: 'exact' },
+              { nativeId: '美漫', canonicalIds: ['western'], mappingType: 'exact' },
+              { nativeId: 'doujin_cosplay', canonicalIds: ['cosplay'], mappingType: 'exact' },
+              { nativeId: 'cosplay', canonicalIds: ['cosplay'], mappingType: 'exact' },
+              { nativeId: '3D', canonicalIds: ['artist_cg', 'game_cg'], mappingType: 'overlap' },
+              { nativeId: 'another', canonicalIds: ['misc'], mappingType: 'overlap' },
+              { nativeId: '其他', canonicalIds: ['misc'], mappingType: 'overlap' },
+            ],
+          },
         },
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,

@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre2';
+const VERSION = '2.0.0pre3';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -746,6 +746,19 @@ globalThis.plugin = {
           singleCategory: false,
           categoryLabel: '分类 (Type)',
           subToolbars: false,
+          categoryMapping: {
+            supportsNativeFilter: true,
+            supportsMultipleCategories: true,
+            supportsCategoryExclusion: false,
+            rules: [
+              { nativeId: 'doujinshi', canonicalIds: ['doujinshi'], mappingType: 'exact' },
+              { nativeId: 'manga', canonicalIds: ['manga'], mappingType: 'exact' },
+              { nativeId: 'artistcg', canonicalIds: ['artist_cg'], mappingType: 'exact' },
+              { nativeId: 'gamecg', canonicalIds: ['game_cg'], mappingType: 'exact' },
+              { nativeId: 'imageset', canonicalIds: ['image_set'], mappingType: 'exact' },
+              { nativeId: 'anime', canonicalIds: ['misc'], mappingType: 'overlap' },
+            ],
+          },
         },
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,
