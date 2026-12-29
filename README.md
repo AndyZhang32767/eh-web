@@ -23,7 +23,7 @@ EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责�
 
 ## V2 尝鲜
 
-V2 版本支持用户画像。想提前体验，可以查看 [V2 尝鲜分支（dev-v2）](https://github.com/AndyZhang32767/eh-web/tree/dev-v2)。
+V2 版本支持更全面的统一搜索，插件管理，用户画像，自动推荐。想提前体验，可以查看 [V2 尝鲜分支（dev-v2）](https://github.com/AndyZhang32767/eh-web/tree/dev-v2)。
 
 ## 常用功能
 
