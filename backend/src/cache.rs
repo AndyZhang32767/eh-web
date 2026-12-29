@@ -44,6 +44,11 @@ pub(super) struct ImageCache {
     image_bytes: u64,
     cover_bytes: u64,
     path_bytes: u64,
+    queue_dirty: bool,
+    cover_queue_dirty: bool,
+    routes_dirty: bool,
+    dirty_ops: u32,
+    last_flush_at: u64,
 }
 
 pub(super) fn saved_max_mb(cfg: &Value) -> u64 {
@@ -181,6 +186,18 @@ fn find_cover_file(covers_dir: &Path, key: &str) -> Option<(PathBuf, String, &'s
     None
 }
 
+fn save_index_fast(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("cache directory"))?;
+    {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, value).map_err(|e| error(500, e.to_string()))?;
+        writer.flush()?;
+    }
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl ImageCache {
     fn total_bytes(&self) -> u64 {
         self.image_bytes
@@ -192,24 +209,26 @@ impl ImageCache {
         let q_len = if self.queue.is_empty() {
             0
         } else {
-            file_len(&self.dir.join(QUEUE_FILE))
+            file_len(&self.dir.join(QUEUE_FILE)).max((self.queue.len() as u64) * 24)
         };
         let c_len = if self.cover_queue.is_empty() {
             0
         } else {
-            file_len(&self.dir.join(COVERS_QUEUE_FILE))
+            file_len(&self.dir.join(COVERS_QUEUE_FILE)).max((self.cover_queue.len() as u64) * 56)
         };
         let r_len = if self.routes.is_empty() {
             0
         } else {
             file_len(&self.dir.join(PATHS_DIR).join(PATHS_FILE))
+                .max((self.routes.len() as u64) * 72)
         };
         self.path_bytes = q_len.saturating_add(c_len).saturating_add(r_len);
     }
 
     fn save_queue(&mut self) {
         let names: Vec<&str> = self.queue.iter().map(|f| f.folder.as_str()).collect();
-        let _ = save(&self.dir.join(QUEUE_FILE), &json!(names));
+        let _ = save_index_fast(&self.dir.join(QUEUE_FILE), &json!(names));
+        self.queue_dirty = false;
         self.recompute_path_bytes();
     }
 
@@ -219,7 +238,8 @@ impl ImageCache {
             .iter()
             .map(|c| json!({"file": c.file, "key": c.key}))
             .collect();
-        let _ = save(&self.dir.join(COVERS_QUEUE_FILE), &json!(entries));
+        let _ = save_index_fast(&self.dir.join(COVERS_QUEUE_FILE), &json!(entries));
+        self.cover_queue_dirty = false;
         self.recompute_path_bytes();
     }
 
@@ -228,9 +248,32 @@ impl ImageCache {
         if self.routes.is_empty() {
             let _ = fs::remove_file(paths_dir.join(PATHS_FILE));
         } else if fs::create_dir_all(&paths_dir).is_ok() {
-            let _ = save(&paths_dir.join(PATHS_FILE), &Value::Object(self.routes.clone()));
+            let _ = save_index_fast(&paths_dir.join(PATHS_FILE), &Value::Object(self.routes.clone()));
         }
+        self.routes_dirty = false;
         self.recompute_path_bytes();
+    }
+
+    fn flush_dirty(&mut self, force: bool) {
+        if !self.queue_dirty && !self.cover_queue_dirty && !self.routes_dirty {
+            return;
+        }
+        let ts = now();
+        if !force && self.dirty_ops < 24 && ts.saturating_sub(self.last_flush_at) < 3_000 {
+            self.recompute_path_bytes();
+            return;
+        }
+        if self.queue_dirty {
+            self.save_queue();
+        }
+        if self.cover_queue_dirty {
+            self.save_cover_queue();
+        }
+        if self.routes_dirty {
+            self.save_routes();
+        }
+        self.dirty_ops = 0;
+        self.last_flush_at = ts;
     }
 
     fn touch(&mut self, folder: &str) -> bool {
@@ -239,7 +282,8 @@ impl ImageCache {
                 if let Some(item) = self.queue.remove(pos) {
                     self.queue.push_front(item);
                 }
-                self.save_queue();
+                self.queue_dirty = true;
+                self.dirty_ops = self.dirty_ops.saturating_add(1);
             }
             return true;
         }
@@ -252,7 +296,8 @@ impl ImageCache {
                 if let Some(item) = self.cover_queue.remove(pos) {
                     self.cover_queue.push_front(item);
                 }
-                self.save_cover_queue();
+                self.cover_queue_dirty = true;
+                self.dirty_ops = self.dirty_ops.saturating_add(1);
             }
             return true;
         }
@@ -444,6 +489,11 @@ pub(super) fn load(data_dir: &Path, max_mb: u64) -> ImageCache {
         image_bytes,
         cover_bytes,
         path_bytes: 0,
+        queue_dirty: false,
+        cover_queue_dirty: false,
+        routes_dirty: false,
+        dirty_ops: 0,
+        last_flush_at: now(),
     };
     cache.recompute_path_bytes();
     cache.evict_to(max_bytes_for(max_mb), false);
@@ -604,14 +654,21 @@ pub(crate) fn sweep_if_high_watermark(app: &App, keep_keys: &[&str]) -> usize {
     count
 }
 
+/// Flushes any batched dirty cache index metadata to disk (called on periodic sweeper & shutdown).
+pub(crate) fn flush_dirty_metadata(app: &App) {
+    let mut cache = app.cache.lock().unwrap();
+    cache.flush_dirty(true);
+}
+
 /// Spawns the low-overhead background watermark sweeper so batch Pop Out never blocks
 /// active search or reading threads.
 pub(crate) fn spawn_watermark_sweeper(app: App) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            flush_dirty_metadata(&app);
             if app.priority.active_high_priority_count() > 0 {
                 continue;
             }
@@ -980,8 +1037,10 @@ pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
             format!("cover:{key}"),
             json!({"url": url, "path": format!("{COVERS_DIR}/{filename}"), "mime": mime}),
         );
-        cache.save_cover_queue();
-        cache.save_routes();
+        cache.cover_queue_dirty = true;
+        cache.routes_dirty = true;
+        cache.dirty_ops = cache.dirty_ops.saturating_add(1);
+        cache.flush_dirty(false);
     }
     app.cache_mgr.register_write(
         &obj_key,
@@ -1009,11 +1068,8 @@ pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
         let _ = ugi_bg.cache_cover_url_fingerprint(&url_owned, &bytes_owned);
     }
 
-    // If visual embedding recommendation is enabled & DINOv2 model is ready, enqueue cover
-    // into background CPU inference queue (deduplicated, never blocks search or reading!).
-    if app.config()["recommendation"]["visualEnabled"].as_bool() == Some(true) {
-        let _ = app.visual.enqueue_cover_if_needed(&app.cache_mgr, &key, bytes);
-    }
+    // Visual preference embeddings are computed on the configured daily fixed schedule
+    // rather than in real-time during cover browsing/search to keep foreground loading fast.
 }
 
 pub(crate) fn read_page(
@@ -1192,8 +1248,10 @@ pub(crate) fn put_page(
         cache
             .routes
             .insert(route_key, json!({"path": rel_path, "mime": mime}));
-        cache.save_queue();
-        cache.save_routes();
+        cache.queue_dirty = true;
+        cache.routes_dirty = true;
+        cache.dirty_ops = cache.dirty_ops.saturating_add(1);
+        cache.flush_dirty(false);
         next_bytes
     };
 

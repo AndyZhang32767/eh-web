@@ -179,7 +179,7 @@ pub struct StateData {
     config: Mutex<Arc<Value>>,
     attempts: Mutex<HashMap<std::net::IpAddr, (u64, u32)>>,
     password_checks: Arc<tokio::sync::Semaphore>,
-    client: Mutex<Option<(String, reqwest::Client)>>,
+    client: Mutex<Option<(String, reqwest::Client, reqwest::Client)>>,
     jobs: Mutex<Vec<Value>>,
     history: Mutex<Value>,
     search_history: Mutex<Value>,
@@ -227,6 +227,7 @@ impl StateData {
         let result = f(&mut next)?;
         save(&self.dir.join("config.json"), &next)?;
         *config = Arc::new(next);
+        CONFIG_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(result)
     }
     fn patch(&self, patch: Value) -> Result<()> {
@@ -273,41 +274,58 @@ impl StateData {
             self.record_warning(format!("[{}] {}", err.0, err.1));
         }
     }
-    fn client(&self) -> Result<reqwest::Client> {
+    fn clients(&self) -> Result<(reqwest::Client, reqwest::Client)> {
         let config = self.config();
         let proxy = string(&config["proxy"]);
         let mut cache = self.client.lock().unwrap();
-        if let Some((key, client)) = &*cache
+        if let Some((key, direct, redirect)) = &*cache
             && key == proxy
         {
-            return Ok(client.clone());
+            return Ok((direct.clone(), redirect.clone()));
         }
-        let client = http_client_builder(proxy)?
+        let direct = http_client_builder(proxy)?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        *cache = Some((proxy.to_owned(), client.clone()));
-        Ok(client)
+        let redirect = http_client_builder(proxy)?
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        *cache = Some((proxy.to_owned(), direct.clone(), redirect.clone()));
+        Ok((direct, redirect))
+    }
+
+    fn client(&self) -> Result<reqwest::Client> {
+        Ok(self.clients()?.0)
+    }
+
+    /// Shared HTTP client that follows up to 10 redirects with keep-alive connection pooling,
+    /// honoring EH Web's configured proxy while leaving `app.client()` (no-redirect) untouched.
+    pub(crate) fn redirect_client(&self) -> Result<reqwest::Client> {
+        Ok(self.clients()?.1)
     }
 
     /// HTTP client for UTD release check & download: follows limited redirects (required for
     /// GitHub Release 302 asset redirects) while honoring EH Web's configured proxy and leaving
     /// `app.client()` (EH/EX no-redirect policy) untouched.
     pub(crate) fn utd_client(&self) -> Result<reqwest::Client> {
-        let config = self.config();
-        let proxy = string(&config["proxy"]);
-        let client = http_client_builder(proxy)?
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
-        Ok(client)
+        self.redirect_client()
     }
+}
+
+static CONFIG_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn config_version() -> u64 {
+    CONFIG_VERSION.load(std::sync::atomic::Ordering::Acquire)
 }
 
 // Only use the proxy saved in Network settings. An empty value means direct access,
 // even when the host has a system proxy or HTTP_PROXY configured.
 fn http_client_builder(proxy: &str) -> Result<reqwest::ClientBuilder> {
-    let mut builder = reqwest::Client::builder().no_proxy()
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(16)
+        .tcp_nodelay(true)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36");
     if !proxy.is_empty() {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
@@ -704,10 +722,52 @@ async fn handle(
         } else {
             "public, max-age=3600"
         };
+        if name != "tray.html"
+            && parts
+                .headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|tag| tag.trim().trim_start_matches("W/") == asset.etag)
+                })
+        {
+            return Ok((
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, asset.etag),
+                    (header::CACHE_CONTROL, cache_control),
+                ],
+            )
+                .into_response());
+        }
+        let accepts_gzip = parts
+            .headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|p| p.trim().starts_with("gzip")));
+        if accepts_gzip && let Some(gz) = asset.gzip_bytes() {
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, asset.mime),
+                    (header::CACHE_CONTROL, cache_control),
+                    (header::ETAG, asset.etag),
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::VARY, "Accept-Encoding"),
+                ],
+                if parts.method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(gz)
+                },
+            )
+                .into_response());
+        }
         return Ok((
             [
                 (header::CONTENT_TYPE, asset.mime),
                 (header::CACHE_CONTROL, cache_control),
+                (header::ETAG, asset.etag),
             ],
             if parts.method == Method::HEAD {
                 Body::empty()
@@ -1223,57 +1283,87 @@ async fn handle(
         (&Method::GET, ["recommendations"]) => {
             let user_scope = user.unwrap_or("admin");
             let rec_settings = search::saved_recommendation_settings(&cfg);
+            let since_ts = q(&query, "since").parse::<u64>().unwrap_or(0);
             let mut snapshot = app.recommendations.get_snapshot(user_scope);
-            if let Some(snap) = &mut snapshot {
-                search::admission::screen_queue(app, &mut snap.items).await;
-            }
             let status = app.recommendations.status(user_scope, &rec_settings);
-            let profile = app.preferences.get_profile(user_scope);
             let prof_summary = app
                 .user_profiles
                 .status_summary(user_scope, &rec_settings.tuning);
-            let signals = search::derive_user_signals(app, user);
-            let is_cold_start = !profile.has_explicit_preferences()
-                && !signals.has_history_or_favorites
-                && prof_summary.valid_sample_count == 0;
-            // If no snapshot yet and not already running, kick off progressive background fill
-            if snapshot.is_none() && !app.recommendations.is_running(user_scope) {
-                let app_bg = app.clone();
-                let u_owned = user.map(ToOwned::to_owned);
-                let scope_owned = user_scope.to_owned();
-                let sites_owned = allowed_sites.clone();
-                let allow_bootstrap = can_dynamic_profile;
-                tokio::spawn(async move {
-                    if allow_bootstrap {
-                        let _ = search::recommendation::bootstrap_initial_profile_from_history(
-                            &app_bg,
-                            u_owned.as_deref(),
-                            &scope_owned,
-                        )
-                        .await;
-                    }
-                    let _ = search::refresh_recommendations(
-                        &app_bg,
-                        u_owned.as_deref(),
-                        &sites_owned,
-                        search::TaskPriority::ManualRecommendation,
-                    )
-                    .await;
-                });
-            }
             let personalization_active = can_dynamic_profile
                 && prof_summary.mode == search::RecommendationMode::Personalized
                 && prof_summary.personalization_enabled;
-            json!({
-                "snapshot": snapshot,
-                "status": status,
-                "isColdStart": is_cold_start,
-                "onboardingCompleted": profile.onboarding_completed,
-                "settings": rec_settings,
-                "profileMode": if can_dynamic_profile { prof_summary.mode } else { search::RecommendationMode::General },
-                "personalizationActive": personalization_active,
-                "profileStatus": if can_dynamic_profile { Some(prof_summary) } else { None },
-            })
+            // Lightweight fast-path for background polls when snapshot hasn't changed!
+            if since_ts > 0
+                && let Some(ref snap) = snapshot
+                && snap.generated_at <= since_ts
+            {
+                json!({
+                    "unchanged": true,
+                    "generatedAt": snap.generated_at,
+                    "status": status,
+                    "profileMode": if can_dynamic_profile { prof_summary.mode } else { search::RecommendationMode::General },
+                    "personalizationActive": personalization_active,
+                    "profileStatus": if can_dynamic_profile { Some(prof_summary) } else { None },
+                })
+            } else {
+                if let Some(snap) = &mut snapshot {
+                    let adm = search::admission::settings(&cfg["search"]["admission"]);
+                    let color_on = adm["color"].as_bool().unwrap_or(true);
+                    let needs_rescreen = snap.items.iter().any(|it| {
+                        !search::admission::eligible(&it.cluster, &cfg)
+                            || (color_on
+                                && it
+                                    .cluster
+                                    .representative
+                                    .extra
+                                    .get("coverColorType")
+                                    .is_none())
+                    });
+                    if needs_rescreen {
+                        search::admission::screen_queue(app, &mut snap.items).await;
+                    }
+                }
+                let profile = app.preferences.get_profile(user_scope);
+                let signals = search::derive_user_signals(app, user);
+                let is_cold_start = !profile.has_explicit_preferences()
+                    && !signals.has_history_or_favorites
+                    && prof_summary.valid_sample_count == 0;
+                // If no snapshot yet and not already running, kick off progressive background fill
+                if snapshot.is_none() && !app.recommendations.is_running(user_scope) {
+                    let app_bg = app.clone();
+                    let u_owned = user.map(ToOwned::to_owned);
+                    let scope_owned = user_scope.to_owned();
+                    let sites_owned = allowed_sites.clone();
+                    let allow_bootstrap = can_dynamic_profile;
+                    tokio::spawn(async move {
+                        if allow_bootstrap {
+                            let _ = search::recommendation::bootstrap_initial_profile_from_history(
+                                &app_bg,
+                                u_owned.as_deref(),
+                                &scope_owned,
+                            )
+                            .await;
+                        }
+                        let _ = search::refresh_recommendations(
+                            &app_bg,
+                            u_owned.as_deref(),
+                            &sites_owned,
+                            search::TaskPriority::ManualRecommendation,
+                        )
+                        .await;
+                    });
+                }
+                json!({
+                    "snapshot": snapshot,
+                    "status": status,
+                    "isColdStart": is_cold_start,
+                    "onboardingCompleted": profile.onboarding_completed,
+                    "settings": rec_settings,
+                    "profileMode": if can_dynamic_profile { prof_summary.mode } else { search::RecommendationMode::General },
+                    "personalizationActive": personalization_active,
+                    "profileStatus": if can_dynamic_profile { Some(prof_summary) } else { None },
+                })
+            }
         }
         (&Method::POST, ["recommendations", "refresh"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -1351,6 +1441,15 @@ async fn handle(
             }
             if let Some(v) = body.get("visualEnabled").and_then(Value::as_bool) {
                 next.visual_enabled = v;
+            }
+            if let Some(v) = body.get("visualScheduleEnabled").and_then(Value::as_bool) {
+                next.visual_schedule_enabled = v;
+            }
+            if let Some(raw_time) = body.get("visualScheduleTime").and_then(Value::as_str) {
+                let Some(mins) = search::recommendation::parse_hhmm(raw_time) else {
+                    return Err(error(400, "请输入有效的视觉偏好每日计算时间（HH:MM）"));
+                };
+                next.visual_schedule_time = format!("{:02}:{:02}", mins / 60, mins % 60);
             }
             if let Some(t_val) = body.get("tuning")
                 && let Ok(mut parsed) =
@@ -1704,6 +1803,35 @@ async fn handle(
             }
             let unloaded = app.visual.unload();
             json!({ "ok": true, "unloaded": unloaded, "model": app.visual.status() })
+        }
+        (&Method::POST, ["visual", "compute-now"]) => {
+            if user.is_some() {
+                return Err(error(403, "仅管理员可手动触发视觉偏好计算"));
+            }
+            let wait = q(&query, "wait") == "1" || body["wait"].as_bool() == Some(true);
+            if wait {
+                let st = search::recommendation::run_daily_visual_preference_computation(
+                    app,
+                    search::TaskPriority::ManualRecommendation,
+                )
+                .await?;
+                json!({ "ok": true, "visualStatus": st })
+            } else {
+                let app_bg = app.clone();
+                tokio::spawn(async move {
+                    let _ = search::recommendation::run_daily_visual_preference_computation(
+                        &app_bg,
+                        search::TaskPriority::ManualRecommendation,
+                    )
+                    .await;
+                });
+                let rec_settings = search::saved_recommendation_settings(&cfg);
+                json!({
+                    "ok": true,
+                    "started": true,
+                    "visualStatus": app.recommendations.visual_status(&rec_settings),
+                })
+            }
         }
         (&Method::GET, ["preferences", "profile"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -2432,7 +2560,7 @@ fn config_with_defaults(saved: Value) -> Value {
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false},
         "providers":{"enabled":{},"weights":{}},
-        "recommendation":{"refreshOnStartup":true,"scheduleEnabled":true,"scheduleTimes":["08:00","12:00","18:00","22:00"],"minStartupIntervalSecs":900,"poolSize":48},
+        "recommendation":{"refreshOnStartup":true,"scheduleEnabled":true,"scheduleTimes":["08:00","12:00","18:00","22:00"],"minStartupIntervalSecs":900,"poolSize":48,"visualScheduleEnabled":true,"visualScheduleTime":"03:00"},
         "search":{"mode":"federated","defaultExcludedCategories":["cosplay","misc","image_set"],"unknownCategoryPolicy":"exclude","personalizationEnabled":true,"decayAlpha":0.35,"decayTauDays":30.0,"maxConcurrency":3}});
     cfg["sslAccess"] = ssl::defaults();
     if let Value::Object(fields) = saved {
@@ -2588,6 +2716,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     rec_daemon.abort();
     cache_sweeper.abort();
     visual_worker.abort();
+    cache::flush_dirty_metadata(&app);
     app.cache_mgr.flush();
     for task in provider_tasks {
         task.abort();

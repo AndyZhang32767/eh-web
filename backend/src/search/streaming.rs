@@ -425,69 +425,82 @@ async fn recall_single_provider(
     if let Some((cards, cursor)) = pending {
         recalled = cards;
         next_cur = cursor;
-    }
-    for cat_val in branch_cat_vals {
-        req_count += 1;
-        let mut raw = HashMap::new();
-        if !query_str.trim().is_empty() {
-            raw.insert("search".into(), query_str.clone());
-        }
-        if let Some(ref c) = cursor_opt {
-            raw.insert("next".into(), c.clone());
-        }
-        if let (Some(param), Some(val)) = (&pushdown.param_name, cat_val) {
-            raw.insert(param.clone(), val);
-        }
-        if sort_mode == SortMode::Latest
-            && let Some(s) = caps
-                .search
-                .sorts
-                .iter()
-                .find(|s| s.value == "date" || s.value == "mr")
-        {
-            raw.insert("sort".into(), s.value.clone());
-        }
-        let sq = SearchQuery::from_raw(raw);
+    } else if !branch_cat_vals.is_empty() {
         let effective_timeout = if plan.as_ref().is_some_and(|p| p.branches.len() > 1) {
             timeout.max(Duration::from_secs(22))
         } else {
             timeout
         };
-        let res = tokio::time::timeout(
-            effective_timeout,
-            crate::search::execute_planned_search_with_deadline(
-                &app,
-                &pid,
-                &sq,
-                "auto",
-                Some(effective_timeout),
-            ),
-        )
-        .await;
-        match res {
-            Ok(Ok(sr)) => {
-                if next_cur.is_none() {
-                    next_cur = sr.cursor.next;
+        let sort_val = (sort_mode == SortMode::Latest).then(|| {
+            caps.search
+                .sorts
+                .iter()
+                .find(|s| s.value == "date" || s.value == "mr")
+                .map(|s| s.value.clone())
+        }).flatten();
+        req_count = branch_cat_vals.len() as u64;
+        let param_name = pushdown.param_name.clone();
+        let branch_futs = branch_cat_vals.into_iter().map(|cat_val| {
+            let app_c = app.clone();
+            let pid_c = pid.clone();
+            let q_c = query_str.clone();
+            let cur_c = cursor_opt.clone();
+            let param_c = param_name.clone();
+            let sort_c = sort_val.clone();
+            async move {
+                let mut raw = HashMap::new();
+                if !q_c.trim().is_empty() {
+                    raw.insert("search".into(), q_c);
                 }
-                for g in sr.galleries {
-                    if seen_gids.insert(g.gid.clone()) {
-                        recalled.push(g);
+                if let Some(c) = cur_c {
+                    raw.insert("next".into(), c);
+                }
+                if let (Some(param), Some(val)) = (param_c, cat_val) {
+                    raw.insert(param, val);
+                }
+                if let Some(sv) = sort_c {
+                    raw.insert("sort".into(), sv);
+                }
+                let sq = SearchQuery::from_raw(raw);
+                tokio::time::timeout(
+                    effective_timeout,
+                    crate::search::execute_planned_search_with_deadline(
+                        &app_c,
+                        &pid_c,
+                        &sq,
+                        "auto",
+                        Some(effective_timeout),
+                    ),
+                )
+                .await
+            }
+        });
+        for res in futures_util::future::join_all(branch_futs).await {
+            match res {
+                Ok(Ok(sr)) => {
+                    if next_cur.is_none() {
+                        next_cur = sr.cursor.next;
+                    }
+                    for g in sr.galleries {
+                        if seen_gids.insert(g.gid.clone()) {
+                            recalled.push(g);
+                        }
                     }
                 }
-            }
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(ProviderError::from_http_error(&pid, &e));
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(ProviderError::from_http_error(&pid, &e));
+                    }
                 }
-            }
-            Err(_) => {
-                if first_err.is_none() {
-                    first_err = Some(ProviderError::new(
-                        &pid,
-                        ProviderErrorKind::Timeout,
-                        504,
-                        format!("站点 {pid} 搜索超时"),
-                    ));
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(ProviderError::new(
+                            &pid,
+                            ProviderErrorKind::Timeout,
+                            504,
+                            format!("站点 {pid} 搜索超时"),
+                        ));
+                    }
                 }
             }
         }
@@ -789,63 +802,6 @@ fn aggregate_and_rank_combined(
     (rank_works(ready, now(), ranking_cfg), merged_dups)
 }
 
-/// Processes a single provider recall batch (used by Stage-3 `/more` expansion).
-#[allow(clippy::too_many_arguments)]
-async fn process_provider_output(
-    session: &LiveStreamSession,
-    app: &App,
-    user_scope: &str,
-    user_profile: &UserPreferenceProfile,
-    user_signals: &DerivedUserSignals,
-    read_keys: &HashSet<(String, String)>,
-    download_titles: &HashSet<String>,
-    categories: &CategoryFilter,
-    ranking_cfg: &RankingConfig,
-    enrich_budget: usize,
-    out: ProviderRecallOutput,
-) -> (
-    FssProviderStatus,
-    Vec<RankedWorkResult>,
-    Vec<RankedWorkResult>,
-    Option<String>,
-    u64,
-) {
-    let (status, confirmed_raw, possible_raw, resolved_tags, next_cur, req_count) =
-        filter_provider_output(app, categories, enrich_budget, out).await;
-    let (mut confirmed_ranked, _) = aggregate_and_rank_combined(
-        session,
-        app,
-        user_scope,
-        user_profile,
-        user_signals,
-        read_keys,
-        download_titles,
-        &resolved_tags,
-        ranking_cfg,
-        confirmed_raw,
-        "confirmed",
-    );
-    let (mut possible_ranked, _) = aggregate_and_rank_combined(
-        session,
-        app,
-        user_scope,
-        user_profile,
-        user_signals,
-        read_keys,
-        download_titles,
-        &resolved_tags,
-        ranking_cfg,
-        possible_raw,
-        "possible",
-    );
-    if !ranking_cfg.exact_title_query {
-        let p = super::admission::settings(&app.config()["search"]["admission"]);
-        super::admission::inspect(app, &mut confirmed_ranked, &p).await;
-        super::admission::inspect(app, &mut possible_ranked, &p).await;
-    }
-    (status, confirmed_ranked, possible_ranked, next_cur, req_count)
-}
-
 /// Merges a newly discovered `UgiWorkCluster` into an already-emitted `RankedWorkResult`
 /// without displacing its existing preferred representative edition or shifting card position.
 fn merge_work_clusters(existing: &mut RankedWorkResult, incoming: &RankedWorkResult) -> bool {
@@ -1104,51 +1060,78 @@ async fn run_streaming_stage1_and_stage2(
     let download_titles = collect_download_keys(&app);
 
     let mut futs = FuturesUnordered::new();
+    let mut spawn_handles = Vec::with_capacity(target_providers.len());
     for pid in &target_providers {
         session.emit("provider_started", json!({ "providerId": pid }));
-        futs.push(recall_single_provider(
-            session.clone(),
-            app.clone(),
-            pid.clone(),
-            query_str.clone(),
-            categories.clone(),
-            None,
-            sort_mode,
-            timeout,
-        ));
+        let sess_c = session.clone();
+        let app_c = app.clone();
+        let pid_c = pid.clone();
+        let q_c = query_str.clone();
+        let cat_c = categories.clone();
+        // Spawn onto Tokio runtime so other providers continue fetching & enriching in parallel
+        // even while we rank, inspect covers, and emit `initial_results` for earlier arrivals!
+        let handle = tokio::spawn(async move {
+            let out = recall_single_provider(
+                sess_c,
+                app_c.clone(),
+                pid_c,
+                q_c,
+                cat_c.clone(),
+                None,
+                sort_mode,
+                timeout,
+            )
+            .await;
+            filter_provider_output(&app_c, &cat_c, 3, out).await
+        });
+        spawn_handles.push(handle.abort_handle());
+        futs.push(handle);
     }
 
-    // Wave 1 waits for ALL selected providers to finish (or fail/timeout) before painting
-    // `initial_results`, then runs unified cross-provider UGI deduplication & mixed Full Ranking
-    // so duplicate versions are merged and all sources are mixed together from the very first paint!
-    let mut wave1_confirmed_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
-    let mut wave1_possible_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
-    let mut wave1_resolved_tags: Vec<ResolvedTag> = Vec::new();
+    // True high-concurrency progressive streaming: each provider recalls, enriches, and filters
+    // in parallel on Tokio worker threads; as soon as ANY provider finishes with results, emit
+    // `initial_results` immediately without waiting for slower providers. Later providers stream in
+    // via `batch_results` and merge duplicate editions in-place via `work_merged` + `item_updated`.
+    let mut full_cfg = base_ranking_cfg.clone();
+    full_cfg.stage = RankingStage::Full;
+    let mut admission_policy = fss_cfg["admission"].clone();
+    admission_policy["timeoutMs"] = json!(timeout.as_millis() as u64);
+    let mut first_emitted = false;
 
     loop {
         if *cancel_rx.borrow() {
+            for ah in &spawn_handles {
+                ah.abort();
+            }
             return;
         }
         let next_output = tokio::select! {
             biased;
             _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() { return; }
+                if *cancel_rx.borrow() {
+                    for ah in &spawn_handles {
+                        ah.abort();
+                    }
+                    return;
+                }
                 continue;
             }
             item = futs.next() => item,
         };
-        let Some(out) = next_output else {
+        let Some(join_res) = next_output else {
             break;
         };
-
-        let pid = out.provider_id.clone();
-        let (p_status, confirmed_batch, possible_batch, resolved_tags, next_cur, req_count) =
-            filter_provider_output(&app, &categories, 3, out).await;
+        let Ok((p_status, confirmed_batch, possible_batch, resolved_tags, next_cur, req_count)) =
+            join_res
+        else {
+            continue;
+        };
 
         if *cancel_rx.borrow() {
             return;
         }
 
+        let pid = p_status.provider_id.clone();
         {
             let mut st = session.inner.lock().unwrap();
             st.cursor.set(&pid, next_cur);
@@ -1176,101 +1159,109 @@ async fn run_streaming_stage1_and_stage2(
             );
         }
 
-        if wave1_resolved_tags.is_empty() && !resolved_tags.is_empty() {
-            wave1_resolved_tags = resolved_tags;
+        if confirmed_batch.is_empty() && possible_batch.is_empty() {
+            continue;
         }
-        wave1_confirmed_raw.extend(confirmed_batch);
-        wave1_possible_raw.extend(possible_batch);
+
+        let batch_begin = Instant::now();
+        let (mut ranked_confirmed, merged_dups) = aggregate_and_rank_combined(
+            &session,
+            &app,
+            &user_scope,
+            &user_profile,
+            &user_signals,
+            &read_keys,
+            &download_titles,
+            &resolved_tags,
+            &full_cfg,
+            confirmed_batch,
+            "confirmed",
+        );
+        let (mut ranked_possible, _) = aggregate_and_rank_combined(
+            &session,
+            &app,
+            &user_scope,
+            &user_profile,
+            &user_signals,
+            &read_keys,
+            &download_titles,
+            &resolved_tags,
+            &full_cfg,
+            possible_batch,
+            "possible",
+        );
+        if merged_dups > 0 {
+            session.inner.lock().unwrap().metrics.duplicate_merged_count += merged_dups;
+        }
+
+        while !ranked_confirmed.is_empty() || !ranked_possible.is_empty() {
+            let chunk_begin = Instant::now();
+            let n = if !first_emitted {
+                page_size.min(12)
+            } else {
+                page_size
+            };
+            let mut confirmed: Vec<_> = ranked_confirmed
+                .drain(..n.min(ranked_confirmed.len()))
+                .collect();
+            let mut possible: Vec<_> = if confirmed.is_empty() {
+                ranked_possible
+                    .drain(..n.min(ranked_possible.len()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !full_cfg.exact_title_query {
+                let p = &admission_policy;
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return,
+                    _ = async {
+                        super::admission::inspect(&app, &mut confirmed, p).await;
+                        super::admission::inspect(&app, &mut possible, p).await;
+                    } => {}
+                }
+            }
+            if *cancel_rx.borrow() {
+                return;
+            }
+            if !first_emitted
+                && confirmed.is_empty()
+                && possible.is_empty()
+                && (!ranked_confirmed.is_empty() || !ranked_possible.is_empty())
+            {
+                continue;
+            }
+            if !first_emitted && (!confirmed.is_empty() || !possible.is_empty()) {
+                let ms = t_start.elapsed().as_millis() as u64;
+                super::admission::first(ms);
+                flush_initial_results(&session, &mut confirmed, &mut possible, page_size, ms);
+                first_emitted = true;
+            } else if !confirmed.is_empty() || !possible.is_empty() {
+                emit_expansion_batch(
+                    &session,
+                    confirmed,
+                    possible,
+                    page_size,
+                    chunk_begin
+                        .elapsed()
+                        .max(batch_begin.elapsed())
+                        .as_millis() as u64,
+                );
+            }
+        }
     }
 
     if *cancel_rx.borrow() {
         return;
     }
 
-    // Unified cross-provider UGI deduplication + Full Ranking + MMR diversity mixing across ALL Wave-1 results!
-    let mut full_cfg = base_ranking_cfg.clone();
-    full_cfg.stage = RankingStage::Full;
-    let (mut wave1_confirmed, merged_dups) = aggregate_and_rank_combined(
-        &session,
-        &app,
-        &user_scope,
-        &user_profile,
-        &user_signals,
-        &read_keys,
-        &download_titles,
-        &wave1_resolved_tags,
-        &full_cfg,
-        wave1_confirmed_raw,
-        "confirmed",
-    );
-    let (mut wave1_possible, _) = aggregate_and_rank_combined(
-        &session,
-        &app,
-        &user_scope,
-        &user_profile,
-        &user_signals,
-        &read_keys,
-        &download_titles,
-        &wave1_resolved_tags,
-        &full_cfg,
-        wave1_possible_raw,
-        "possible",
-    );
-    if merged_dups > 0 {
-        session.inner.lock().unwrap().metrics.duplicate_merged_count += merged_dups;
-    }
-
-    // Publish the first eligible slice before processing the reserve.
-    let mut first = true;
-    while first || !wave1_confirmed.is_empty() || !wave1_possible.is_empty() {
-        let begin = Instant::now();
-        let n = if first { page_size.min(3) } else { page_size };
-        let mut confirmed: Vec<_> = wave1_confirmed
-            .drain(..n.min(wave1_confirmed.len()))
-            .collect();
-        let mut possible: Vec<_> = if confirmed.is_empty() {
-            wave1_possible
-                .drain(..n.min(wave1_possible.len()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !full_cfg.exact_title_query {
-            let mut policy = fss_cfg["admission"].clone();
-            policy["timeoutMs"] = json!(timeout.as_millis() as u64);
-            let p = &policy;
-            tokio::select! {
-                _ = cancel_rx.changed() => return,
-                _ = async {
-                    super::admission::inspect(&app, &mut confirmed, p).await;
-                    super::admission::inspect(&app, &mut possible, p).await;
-                } => {}
-            }
-        }
-        if *cancel_rx.borrow() {
-            return;
-        }
-        if first
-            && confirmed.is_empty()
-            && possible.is_empty()
-            && (!wave1_confirmed.is_empty() || !wave1_possible.is_empty())
-        {
-            continue;
-        }
-        if first {
-            let ms = t_start.elapsed().as_millis() as u64;
-            super::admission::first(ms);
-            flush_initial_results(&session, &mut confirmed, &mut possible, page_size, ms);
-            first = false;
-        } else {
-            emit_expansion_batch(
-                &session,
-                confirmed,
-                possible,
-                page_size,
-                begin.elapsed().as_millis() as u64,
-            );
-        }
+    if !first_emitted {
+        let ms = t_start.elapsed().as_millis() as u64;
+        super::admission::first(ms);
+        let mut empty_c = Vec::new();
+        let mut empty_p = Vec::new();
+        flush_initial_results(&session, &mut empty_c, &mut empty_p, page_size, ms);
     }
 
     let (metrics, has_more) = {
@@ -1668,29 +1659,52 @@ pub async fn request_more_results(
             let download_titles = collect_download_keys(&app_bg);
 
             let mut futs = FuturesUnordered::new();
+            let mut more_handles = Vec::with_capacity(cursors.len());
             for (pid, cur) in cursors {
-                futs.push(recall_single_provider(
-                    sess_bg.clone(),
-                    app_bg.clone(),
-                    pid,
-                    query_str.clone(),
-                    categories.clone(),
-                    Some(cur),
-                    sort_mode,
-                    timeout,
-                ));
+                let sess_c = sess_bg.clone();
+                let app_c = app_bg.clone();
+                let q_c = query_str.clone();
+                let cat_c = categories.clone();
+                let handle = tokio::spawn(async move {
+                    let t0 = Instant::now();
+                    let out = recall_single_provider(
+                        sess_c,
+                        app_c.clone(),
+                        pid,
+                        q_c,
+                        cat_c.clone(),
+                        Some(cur),
+                        sort_mode,
+                        timeout,
+                    )
+                    .await;
+                    let filtered = filter_provider_output(&app_c, &cat_c, 3, out).await;
+                    (t0, filtered)
+                });
+                more_handles.push(handle.abort_handle());
+                futs.push(handle);
             }
-            while let Some(out) = tokio::select! {
+            while let Some(join_res) = tokio::select! {
                 biased;
-                _ = cancel_rx.changed() => None,
+                _ = cancel_rx.changed() => {
+                    for ah in &more_handles {
+                        ah.abort();
+                    }
+                    None
+                }
                 item = futs.next() => item,
             } {
                 if *cancel_rx.borrow() {
+                    for ah in &more_handles {
+                        ah.abort();
+                    }
                     return;
                 }
-                let t0 = Instant::now();
-                let pid = out.provider_id.clone();
-                let output = process_provider_output(
+                let Ok((t0, (p_status, confirmed_raw, possible_raw, resolved_tags, next_cur, req_count))) = join_res else {
+                    continue;
+                };
+                let pid = p_status.provider_id.clone();
+                let (mut confirmed, merged_dups) = aggregate_and_rank_combined(
                     &sess_bg,
                     &app_bg,
                     &scope_owned,
@@ -1698,21 +1712,47 @@ pub async fn request_more_results(
                     &user_signals,
                     &read_keys,
                     &download_titles,
-                    &categories,
+                    &resolved_tags,
                     &ranking_cfg,
-                    3,
-                    out,
+                    confirmed_raw,
+                    "confirmed",
                 );
-                let (p_status, confirmed, possible, next_cur, req_count) = tokio::select! {
-                    _ = cancel_rx.changed()=>return,
-                    result=output=>result,
-                };
+                let (mut possible, _) = aggregate_and_rank_combined(
+                    &sess_bg,
+                    &app_bg,
+                    &scope_owned,
+                    &user_profile,
+                    &user_signals,
+                    &read_keys,
+                    &download_titles,
+                    &resolved_tags,
+                    &ranking_cfg,
+                    possible_raw,
+                    "possible",
+                );
+                if !ranking_cfg.exact_title_query {
+                    let p = super::admission::settings(&app_bg.config()["search"]["admission"]);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => return,
+                        _ = async {
+                            super::admission::inspect(&app_bg, &mut confirmed, &p).await;
+                            super::admission::inspect(&app_bg, &mut possible, &p).await;
+                        } => {}
+                    }
+                }
+                if *cancel_rx.borrow() {
+                    return;
+                }
                 {
                     let mut st = sess_bg.inner.lock().unwrap();
                     st.cursor.set(&pid, next_cur);
                     st.tiers.failed |= !p_status.ok || p_status.error.is_some();
                     st.provider_statuses.insert(pid.clone(), p_status);
                     st.metrics.total_requests += req_count;
+                    if merged_dups > 0 {
+                        st.metrics.duplicate_merged_count += merged_dups;
+                    }
                 }
                 emit_expansion_batch(
                     &sess_bg,
@@ -1873,4 +1913,219 @@ pub fn sse_stream_response(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response()
+}
+
+#[cfg(test)]
+mod streaming_concurrency_tests {
+    use super::*;
+    use crate::models::{
+        ProviderCapabilities, ProviderHealth, ProviderMetadata, SearchCursor, SearchResult,
+    };
+    use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
+
+    struct DelayMockProvider {
+        id: &'static str,
+        delay_ms: u64,
+        galleries: Vec<GallerySummary>,
+    }
+
+    impl Provider for DelayMockProvider {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn metadata(&self) -> ProviderMetadata {
+            ProviderMetadata {
+                id: self.id.into(),
+                short_name: self.id.to_uppercase(),
+                name: self.id.into(),
+                icon: "app.ico".into(),
+                favicon: "app.ico".into(),
+                version: "1.0.0".into(),
+                homepage: "https://mock.local".into(),
+                theme: crate::models::ProviderTheme {
+                    default_theme: "modern-dark".into(),
+                    accent_color: "#8c3b3b".into(),
+                    surface_tint: None,
+                    classic_theme: None,
+                },
+                nav: crate::models::ProviderNavLabels {
+                    home: "首页".into(),
+                    popular: "热门".into(),
+                    watched: "订阅".into(),
+                    favorites: "收藏".into(),
+                    watched_href: "#/list?type=watched".into(),
+                },
+                search_bucket: self.id.into(),
+                search_placeholder: "mock".into(),
+            }
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+        fn health<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, ProviderHealth> {
+            let id = self.id.to_owned();
+            Box::pin(async move {
+                ProviderHealth {
+                    provider_id: id,
+                    status: crate::models::HealthStatus::Healthy,
+                    ok: true,
+                    authenticated: None,
+                    latency_ms: Some(1),
+                    message: "ok".into(),
+                    error: None,
+                    details: Default::default(),
+                }
+            })
+        }
+        fn valid_gallery(&self, gid: &str, _token: &str) -> bool {
+            !gid.is_empty()
+        }
+        fn preview<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            _gid: &'a str,
+            _query: &'a crate::Query,
+        ) -> BoxFuture<'a, Result<GallerySummary>> {
+            Box::pin(async { Err(error(404, "not found")) })
+        }
+        fn gallery<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            _gid: &'a str,
+            _token: &'a str,
+            _page: u64,
+        ) -> BoxFuture<'a, Result<crate::models::Gallery>> {
+            Box::pin(async { Err(error(404, "not found")) })
+        }
+        fn page<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            _gid: &'a str,
+            _token: &'a str,
+            _page: &'a str,
+            _query: &'a crate::Query,
+        ) -> BoxFuture<'a, Result<crate::models::Page>> {
+            Box::pin(async { Err(error(404, "not found")) })
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            _query: &'a SearchQuery,
+        ) -> BoxFuture<'a, Result<SearchResult>> {
+            let delay = self.delay_ms;
+            let pid = self.id.to_owned();
+            let list = self.galleries.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Ok(SearchResult {
+                    provider_id: pid,
+                    galleries: list,
+                    cursor: SearchCursor::default(),
+                    total: None,
+                    notice: None,
+                    extra: Default::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_provider_streams_initial_results_without_waiting_for_slow_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::tests::test_app(
+            &dir,
+            json!({
+                "search": {
+                    "mode": "federated",
+                    "admission": { "color": false }
+                }
+            }),
+        );
+        let mk = |pid: &str, gid: &str, title: &str| {
+            GallerySummary::from_legacy_value(
+                pid,
+                0,
+                json!({
+                    "gid": gid,
+                    "token": "0123456789",
+                    "title": title,
+                    "category": "Doujinshi",
+                    "rating": 4.6,
+                    "pages": 24,
+                    "tags": ["female:kemonomimi"]
+                }),
+            )
+        };
+        app.providers.register(DelayMockProvider {
+            id: "eh",
+            delay_ms: 20,
+            galleries: vec![
+                mk("eh", "101", "[AuthorA] Shared Book [Chinese]"),
+                mk("eh", "102", "[AuthorB] Fast Exclusive [Chinese]"),
+            ],
+        });
+        app.providers.register(DelayMockProvider {
+            id: "ex",
+            delay_ms: 450,
+            galleries: vec![
+                mk("ex", "201", "[AuthorA] Shared Book [English]"),
+                mk("ex", "202", "[AuthorC] Slow Exclusive [Chinese]"),
+            ],
+        });
+
+        let t0 = Instant::now();
+        let started = start_streaming_search(
+            &app,
+            None,
+            &["eh".into(), "ex".into()],
+            FssSearchRequest {
+                query: String::new(),
+                providers: vec!["eh".into(), "ex".into()],
+                categories: CategoryFilter::default(),
+                sort_mode: SortMode::Balanced,
+                session_id: None,
+                page: 1,
+                page_size: 24,
+                timeout_ms: Some(5000),
+                force_refresh: true,
+            },
+        )
+        .unwrap();
+        let sid = started["sessionId"].as_str().unwrap();
+        let sess = app.stream_sessions.get("admin", sid).unwrap();
+
+        let mut initial_ms = None;
+        let mut saw_merge = false;
+        let mut saw_batch = false;
+        let mut done = false;
+        let mut after = 0u64;
+        for _ in 0..80 {
+            let (_, evs, last_seq, _) = sess.events_after(after);
+            after = last_seq;
+            for ev in evs {
+                match ev.event.as_str() {
+                    "initial_results" => initial_ms = Some(t0.elapsed().as_millis() as u64),
+                    "work_merged" => saw_merge = true,
+                    "batch_results" => saw_batch = true,
+                    "search_completed" => done = true,
+                    _ => {}
+                }
+            }
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(done, "streaming search must complete");
+        let first_ms = initial_ms.expect("initial_results emitted");
+        assert!(
+            first_ms < 300,
+            "fast provider must emit initial_results without waiting for 450ms slow provider (got {first_ms}ms)"
+        );
+        assert!(saw_merge, "slow provider duplicate must merge in-place via work_merged");
+        assert!(saw_batch, "slow provider unique work must stream via batch_results");
+        let snap = sess.snapshot();
+        assert_eq!(snap.confirmed.len(), 3, "2 fast + 1 unique slow (1 duplicate merged)");
+    }
 }

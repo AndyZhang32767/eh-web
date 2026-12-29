@@ -28,10 +28,14 @@ const MAX_SQLITE_BYTES: usize = 256 * 1024 * 1024;
 const FLAT_NS: &[&str] = &["female", "male", "other", "mixed", "location", "cosplayer"];
 
 /// OpenCC Traditional-to-Simplified single-character folding table (matches UTD's `TSCharacters.txt`).
+/// Stored deflate-compressed at build time (~22 KB vs ~104 KB raw) and inflated lazily on first use.
 fn ts_fold_map() -> &'static HashMap<char, char> {
     static MAP: OnceLock<HashMap<char, char>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = include_str!("ts_characters.txt");
+        const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ts_characters.bin"));
+        let bytes = miniz_oxide::inflate::decompress_to_vec(PACKED)
+            .expect("compressed ts_characters table");
+        let raw = String::from_utf8(bytes).expect("utf-8 ts_characters table");
         let mut map = HashMap::with_capacity(5120);
         for line in raw.lines() {
             if line.is_empty() || line.starts_with('#') {
@@ -221,6 +225,7 @@ struct UtdState {
     conn: Option<Connection>,
     meta: Option<UtdMeta>,
     has_jm_projection: bool,
+    resolve_cache: HashMap<(String, String, String), UtdResolution>,
 }
 
 pub struct UtdService {
@@ -237,6 +242,7 @@ impl UtdService {
                 conn: None,
                 meta: None,
                 has_jm_projection: false,
+                resolve_cache: HashMap::new(),
             }),
             update_lock: tokio::sync::Mutex::new(()),
         };
@@ -298,6 +304,7 @@ impl UtdService {
             let mut guard = self.state.lock().unwrap();
             guard.conn = None;
             guard.meta = None;
+            guard.resolve_cache.clear();
             return Ok(false);
         }
         let conn = open_and_verify_sqlite(&path, false)?;
@@ -323,6 +330,7 @@ impl UtdService {
         guard.conn = Some(conn);
         guard.meta = Some(meta);
         guard.has_jm_projection = has_jm_projection;
+        guard.resolve_cache.clear();
         Ok(true)
     }
 
@@ -536,7 +544,15 @@ impl UtdService {
             };
         }
 
-        let guard = self.state.lock().unwrap();
+        let cache_key = (
+            src.to_owned(),
+            dst.to_owned(),
+            trimmed.to_ascii_lowercase(),
+        );
+        let mut guard = self.state.lock().unwrap();
+        if let Some(hit) = guard.resolve_cache.get(&cache_key) {
+            return hit.clone();
+        }
         let Some(conn) = guard.conn.as_ref() else {
             return UtdResolution {
                 input: text.to_owned(),
@@ -654,13 +670,18 @@ impl UtdService {
             MatchKind::Exact
         };
 
-        UtdResolution {
+        let result = UtdResolution {
             input: text.to_owned(),
             status,
             match_mode: (!matches.is_empty()).then(|| mode.to_owned()),
             concepts,
             jm_entries,
+        };
+        if guard.resolve_cache.len() >= 4096 {
+            guard.resolve_cache.clear();
         }
+        guard.resolve_cache.insert(cache_key, result.clone());
+        result
     }
 
     /// Extracts prioritized, deduplicated keyword search terms for `fuzzy` mode.

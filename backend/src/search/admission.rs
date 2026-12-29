@@ -256,15 +256,31 @@ pub async fn inspect(app: &App, items: &mut Vec<RankedWorkResult>, p: &Value) {
     let start = std::time::Instant::now();
     let threshold = p["chroma"].as_f64().unwrap_or(15.) as u8;
     let min = p["ratio"].as_f64().unwrap_or(0.1);
-    let concurrency = app.config()["search"]["maxConcurrency"]
+    let base_conc = app.config()["search"]["maxConcurrency"]
         .as_u64()
         .unwrap_or(3)
         .clamp(1, 8) as usize;
+    let concurrency = (base_conc * 3).clamp(8, 12);
     let timeout =
-        std::time::Duration::from_millis(p["timeoutMs"].as_u64().unwrap_or(5000).min(5000));
+        std::time::Duration::from_millis(p["timeoutMs"].as_u64().unwrap_or(4000).min(4500));
     let jobs = stream::iter(std::mem::take(items))
         .map(|mut item| async move {
             let g = &mut item.cluster.representative;
+            // Fast path: reuse persisted color ratio when threshold matches, re-evaluating against `min`.
+            if g.extra.get("colorDetectionVersion").and_then(Value::as_u64) == Some(1)
+                && g.extra
+                    .get("colorThreshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15)
+                    == u64::from(threshold)
+                && let Some(ratio) = g.extra.get("coverColorRatio").and_then(Value::as_f64)
+            {
+                g.extra.insert(
+                    "coverColorType".into(),
+                    json!(if ratio >= min { "color" } else { "grayscale" }),
+                );
+                return Some(item);
+            }
             LOOKUPS.fetch_add(1, Relaxed);
             let url = g.thumb.as_deref()?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -272,54 +288,61 @@ pub async fn inspect(app: &App, items: &mut Vec<RankedWorkResult>, p: &Value) {
             }
             let identity = crate::gallery_index::cover_url_key(url);
             let key = (identity, threshold, min.to_bits());
-            // Serialize misses for identical covers across concurrent sessions.
-            static LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> =
-                LazyLock::new(|| (0..256).map(|_| tokio::sync::Mutex::new(())).collect());
-            let _guard = LOCKS[key
-                .0
-                .bytes()
-                .fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(b))
-                as usize]
-                .lock()
-                .await;
-            let by_url = COLORS.lock().unwrap().get(&key).copied();
-            let cached = by_url.or_else(|| {
-                let sha = app.ugi.get_cover_url_fingerprint(url)?.sha256_hex();
-                COLORS
-                    .lock()
-                    .unwrap()
-                    .get(&(sha, threshold, min.to_bits()))
-                    .copied()
-            });
-            let (ratio, count) = if let Some(hit) = cached {
+            // Fast lock-free cache check before acquiring per-cover async serialization mutex.
+            let fast_hit = COLORS.lock().unwrap().get(&key).copied();
+            let (ratio, count) = if let Some(hit) = fast_hit {
                 HITS.fetch_add(1, Relaxed);
                 hit
             } else {
-                let (bytes, _) = tokio::time::timeout(
-                    timeout,
-                    crate::providers::eh::client::fetch_cover_bytes(app, url),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                tokio::task::spawn_blocking(move || {
-                    use sha2::{Digest, Sha256};
-                    let content_key = (
-                        hex::encode(Sha256::digest(&bytes)),
-                        threshold,
-                        min.to_bits(),
-                    );
-                    if let Some(hit) = COLORS.lock().unwrap().get(&content_key).copied() {
-                        HITS.fetch_add(1, Relaxed);
-                        return Some(hit);
-                    }
-                    let img = crate::gallery_index::fingerprint::decode_cover(&bytes)?;
-                    let result = detect(&img, threshold, min);
-                    store(content_key, result);
-                    Some(result)
-                })
-                .await
-                .ok()??
+                // Serialize misses for identical covers across concurrent sessions.
+                static LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> =
+                    LazyLock::new(|| (0..256).map(|_| tokio::sync::Mutex::new(())).collect());
+                let _guard = LOCKS[key
+                    .0
+                    .bytes()
+                    .fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(b))
+                    as usize]
+                    .lock()
+                    .await;
+                let by_url = COLORS.lock().unwrap().get(&key).copied();
+                let cached = by_url.or_else(|| {
+                    let sha = app.ugi.get_cover_url_fingerprint(url)?.sha256_hex();
+                    COLORS
+                        .lock()
+                        .unwrap()
+                        .get(&(sha, threshold, min.to_bits()))
+                        .copied()
+                });
+                if let Some(hit) = cached {
+                    HITS.fetch_add(1, Relaxed);
+                    hit
+                } else {
+                    let (bytes, _) = tokio::time::timeout(
+                        timeout,
+                        crate::providers::eh::client::fetch_cover_bytes(app, url),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?;
+                    tokio::task::spawn_blocking(move || {
+                        use sha2::{Digest, Sha256};
+                        let content_key = (
+                            hex::encode(Sha256::digest(&bytes)),
+                            threshold,
+                            min.to_bits(),
+                        );
+                        if let Some(hit) = COLORS.lock().unwrap().get(&content_key).copied() {
+                            HITS.fetch_add(1, Relaxed);
+                            return Some(hit);
+                        }
+                        let img = crate::gallery_index::fingerprint::decode_cover(&bytes)?;
+                        let result = detect(&img, threshold, min);
+                        store(content_key, result);
+                        Some(result)
+                    })
+                    .await
+                    .ok()??
+                }
             };
             store(key, (ratio, count));
             (if ratio >= min { &COLOR } else { &GRAY }).fetch_add(1, Relaxed);
@@ -329,6 +352,7 @@ pub async fn inspect(app: &App, items: &mut Vec<RankedWorkResult>, p: &Value) {
             );
             g.extra.insert("coverColorRatio".into(), json!(ratio));
             g.extra.insert("colorSampleCount".into(), json!(count));
+            g.extra.insert("colorThreshold".into(), json!(threshold));
             g.extra.insert("colorDetectionVersion".into(), json!(1));
             Some(item)
         })

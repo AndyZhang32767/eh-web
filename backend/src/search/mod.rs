@@ -230,10 +230,16 @@ pub async fn execute_planned_search_with_deadline(
 
     // Multi-branch concurrent execution via centralized `SearchScheduler`.
     let (ts, _) = effective_tag_search(provider_id, &caps.search);
+    let user_max_conc = app.config()["search"]["maxConcurrency"]
+        .as_u64()
+        .unwrap_or(4)
+        .clamp(1, 8) as usize;
     let mut cfg = SchedulerConfig::default();
+    cfg.max_concurrency = user_max_conc;
+    cfg.min_interval = Duration::from_millis(200);
     if let Some(ref c) = ts.concurrency {
-        cfg.max_concurrency = c.max_concurrency.clamp(1, 8);
-        cfg.min_interval = Duration::from_millis(c.min_interval_ms.max(1000));
+        cfg.max_concurrency = c.max_concurrency.max(user_max_conc).clamp(1, 8);
+        cfg.min_interval = Duration::from_millis(c.min_interval_ms.min(250));
         cfg.timeout = Duration::from_millis(c.timeout_ms.clamp(2000, 60_000));
     }
     // Respect stricter upstream rate limit declared on NetworkCapabilities.

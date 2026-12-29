@@ -151,6 +151,15 @@ function visualProfileMapPanel() {
   let dragging = null;
   let pinchStart = null;
   let hitTargets = []; // updated on each paint for exact click/hover picking
+  let rafRenderId = 0;
+
+  function scheduleRenderCanvas() {
+    if (rafRenderId) return;
+    rafRenderId = requestAnimationFrame(() => {
+      rafRenderId = 0;
+      renderCanvas();
+    });
+  }
 
   const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString() : '—');
   const fmtPct = (r) => `${(Number(r || 0) * 100).toFixed(1)}%`;
@@ -854,7 +863,7 @@ function visualProfileMapPanel() {
       view.panX = dragging.panX + dx;
       view.panY = dragging.panY + dy;
       hoverTip.hidden = true;
-      renderCanvas();
+      scheduleRenderCanvas();
       return;
     }
     const rect = canvas.getBoundingClientRect();
@@ -862,14 +871,14 @@ function visualProfileMapPanel() {
       if (hoveredItem) {
         hoveredItem = null;
         hoverTip.hidden = true;
-        renderCanvas();
+        scheduleRenderCanvas();
       }
       return;
     }
     const hit = pickAt(ev.clientX, ev.clientY);
     if (hit !== hoveredItem) {
       hoveredItem = hit;
-      renderCanvas();
+      scheduleRenderCanvas();
     }
     if (hit) {
       canvas.style.cursor = 'pointer';
@@ -901,7 +910,7 @@ function visualProfileMapPanel() {
     ev.preventDefault();
     const factor = ev.deltaY < 0 ? 1.15 : 0.87;
     view.zoom = Math.max(0.45, Math.min(6.0, view.zoom * factor));
-    renderCanvas();
+    scheduleRenderCanvas();
   }, { passive: false });
 
   // Mobile touch pan & pinch zoom
@@ -926,14 +935,14 @@ function visualProfileMapPanel() {
       if (Math.hypot(dx, dy) > 4) dragging.moved = true;
       view.panX = dragging.panX + dx;
       view.panY = dragging.panY + dy;
-      renderCanvas();
+      scheduleRenderCanvas();
     } else if (ev.touches.length === 2 && pinchStart) {
       ev.preventDefault();
       const d = Math.hypot(
         ev.touches[0].clientX - ev.touches[1].clientX,
         ev.touches[0].clientY - ev.touches[1].clientY);
       view.zoom = Math.max(0.45, Math.min(6.0, pinchStart.zoom * (d / pinchStart.dist)));
-      renderCanvas();
+      scheduleRenderCanvas();
     }
   }, { passive: false });
   canvas.addEventListener('touchend', (ev) => {

@@ -18,10 +18,19 @@ use url::Url;
 struct RegistryInner {
     order: Vec<String>,
     providers: HashMap<String, Arc<dyn Provider>>,
+    version: u64,
+}
+
+#[derive(Default)]
+struct ImageHostCache {
+    key: (u64, u64), // (registry_version, config_version)
+    allowed: HashMap<String, Option<String>>,
+    specs: HashMap<String, ImageFetchSpec>,
 }
 
 pub struct ProviderManager {
     inner: RwLock<RegistryInner>,
+    image_cache: RwLock<ImageHostCache>,
 }
 
 impl Default for ProviderManager {
@@ -36,7 +45,9 @@ impl ProviderManager {
             inner: RwLock::new(RegistryInner {
                 order: Vec::new(),
                 providers: HashMap::new(),
+                version: 1,
             }),
+            image_cache: RwLock::new(ImageHostCache::default()),
         }
     }
 
@@ -51,6 +62,7 @@ impl ProviderManager {
             guard.order.push(id.clone());
         }
         guard.providers.insert(id, provider);
+        guard.version = guard.version.wrapping_add(1);
     }
 
     /// Unregisters a dynamically loaded plugin provider (built-in providers are protected).
@@ -60,6 +72,7 @@ impl ProviderManager {
             return None;
         }
         guard.order.retain(|k| k != id);
+        guard.version = guard.version.wrapping_add(1);
         guard.providers.remove(id)
     }
 
@@ -454,27 +467,96 @@ impl ProviderManager {
 
     // --- Image Host Matching, Request Headers & Descramble ---
 
-    pub fn is_allowed_image_host(&self, app: &App, host: &str) -> bool {
+    fn cache_key(&self) -> (u64, u64) {
+        (self.inner.read().unwrap().version, crate::config_version())
+    }
+
+    fn resolve_image_provider_id(&self, app: &App, host: &str) -> Option<String> {
+        let key = self.cache_key();
+        let host_low = host.to_ascii_lowercase();
+        {
+            let cache = self.image_cache.read().unwrap();
+            if cache.key == key
+                && let Some(hit) = cache.allowed.get(&host_low)
+            {
+                return hit.clone();
+            }
+        }
         let ctx = ProviderContext::new(app.clone());
-        self.all().iter().any(|p| p.matches_image_host(&ctx, host))
+        let matched = self
+            .all()
+            .into_iter()
+            .find(|p| p.matches_image_host(&ctx, &host_low))
+            .map(|p| p.id().to_owned());
+        let mut cache = self.image_cache.write().unwrap();
+        if cache.key != key {
+            cache.key = key;
+            cache.allowed.clear();
+            cache.specs.clear();
+        }
+        if cache.allowed.len() < 512 {
+            cache.allowed.insert(host_low, matched.clone());
+        }
+        matched
+    }
+
+    pub fn is_allowed_image_host(&self, app: &App, host: &str) -> bool {
+        self.resolve_image_provider_id(app, host).is_some()
     }
 
     pub fn image_fetch_spec(&self, app: &App, url: &Url) -> ImageFetchSpec {
         let Some(host) = url.host_str() else {
             return ImageFetchSpec::default();
         };
-        let ctx = ProviderContext::new(app.clone());
-        for p in self.all() {
-            if p.matches_image_host(&ctx, host) {
-                return p.image_fetch_spec(&ctx, url);
+        let key = self.cache_key();
+        let host_low = host.to_ascii_lowercase();
+        {
+            let cache = self.image_cache.read().unwrap();
+            if cache.key == key
+                && let Some(spec) = cache.specs.get(&host_low)
+            {
+                return spec.clone();
             }
         }
-        ImageFetchSpec::default()
+        let spec = if let Some(pid) = self.resolve_image_provider_id(app, &host_low)
+            && let Some(p) = self.get(&pid)
+        {
+            let ctx = ProviderContext::new(app.clone());
+            p.image_fetch_spec(&ctx, url)
+        } else {
+            ImageFetchSpec::default()
+        };
+        let mut cache = self.image_cache.write().unwrap();
+        if cache.key != key {
+            cache.key = key;
+            cache.allowed.clear();
+            cache.specs.clear();
+        }
+        if cache.specs.len() < 512 {
+            cache.specs.insert(host_low, spec.clone());
+        }
+        spec
     }
 
     pub fn descramble_segments(&self, app: &App, query: &Query) -> u32 {
+        // Cover thumbnails are never descrambled; avoid synchronous plugin round-trips.
+        if query.get("cache_kind").map(String::as_str) == Some("cover") {
+            return 0;
+        }
         let ctx = ProviderContext::new(app.clone());
+        if let Some(site) = query.get("site")
+            && let Some(p) = self.get(site)
+        {
+            return if p.capabilities().reader.descrambled_images {
+                p.descramble_segments(&ctx, query)
+            } else {
+                0
+            };
+        }
         for p in self.all() {
+            if !p.capabilities().reader.descrambled_images {
+                continue;
+            }
             let n = p.descramble_segments(&ctx, query);
             if n > 1 {
                 return n;
@@ -487,13 +569,16 @@ impl ProviderManager {
 
     pub async fn settings_summaries(&self, app: &App) -> HashMap<String, Value> {
         let ctx = ProviderContext::new(app.clone());
-        let mut out = HashMap::new();
-        for p in self.all() {
-            if let Some(summary) = p.settings_summary(&ctx).await {
-                out.insert(p.id().to_owned(), summary);
+        let providers = self.all();
+        let futs = providers.iter().map(|p| {
+            let ctx_c = ctx.clone();
+            let p_c = p.clone();
+            async move {
+                let id = p_c.id().to_owned();
+                p_c.settings_summary(&ctx_c).await.map(|s| (id, s))
             }
-        }
-        out
+        });
+        join_all(futs).await.into_iter().flatten().collect()
     }
 
     pub async fn admin_action(

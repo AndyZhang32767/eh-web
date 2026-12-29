@@ -822,13 +822,8 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
             return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
         }
     } else if use_cover_cache {
-        let app_c = app.clone();
-        let url_c = source_url.clone();
-        if let Ok(Some((bytes, cached_mime))) =
-            tokio::task::spawn_blocking(move || cache::read_cover(&app_c, &url_c)).await
-        {
-            return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
-        }
+        let (bytes, mime) = fetch_cover_bytes(app, &source_url).await?;
+        return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
 
     let reply = image(app, q(query, "u"), None, 60).await?;
@@ -868,7 +863,7 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
         if use_cache {
             let app_c = app.clone();
             let bytes_c = bytes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 cache::put_page(
                     &app_c,
                     &cache_title,
@@ -877,35 +872,25 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
                     "image/jpeg",
                     &bytes_c,
                 );
-            })
-            .await;
+            });
         }
         return Ok((headers, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response());
     }
-    if use_cache || use_cover_cache {
+    if use_cache {
         let bytes = bounded(reply, 64 * 1024 * 1024).await?;
         let app_c = app.clone();
         let bytes_c = bytes.clone();
         let mime_c = mime.clone();
-        if use_cache {
-            let _ = tokio::task::spawn_blocking(move || {
-                cache::put_page(
-                    &app_c,
-                    &cache_title,
-                    cache_chapter.as_deref(),
-                    cache_page,
-                    &mime_c,
-                    &bytes_c,
-                );
-            })
-            .await;
-        } else {
-            let url_c = source_url.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
-            })
-            .await;
-        }
+        tokio::task::spawn_blocking(move || {
+            cache::put_page(
+                &app_c,
+                &cache_title,
+                cache_chapter.as_deref(),
+                cache_page,
+                &mime_c,
+                &bytes_c,
+            );
+        });
         return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
     let len = reply.content_length();
@@ -921,8 +906,17 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
     Ok(res)
 }
 
-/// Fetches a cover image's raw bytes (preferring local cover cache; otherwise downloading via the
-/// app's configured proxy/cookies/host-validation and writing back into cover cache).
+struct InFlightCover {
+    notify: tokio::sync::Notify,
+    result: Mutex<Option<std::result::Result<(Vec<u8>, String), (u16, String)>>>,
+}
+
+static INFLIGHT_COVERS: std::sync::LazyLock<Mutex<HashMap<String, Arc<InFlightCover>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Fetches a cover image's raw bytes (preferring local cover cache; coalescing duplicate
+/// concurrent requests via singleflight; writing back to disk asynchronously so callers never
+/// block on disk I/O).
 pub(crate) async fn fetch_cover_bytes(app: &App, url: &str) -> Result<(Vec<u8>, String)> {
     let url_trimmed = url.trim();
     if url_trimmed.is_empty() {
@@ -930,34 +924,75 @@ pub(crate) async fn fetch_cover_bytes(app: &App, url: &str) -> Result<(Vec<u8>, 
     }
     let app_c = app.clone();
     let url_c = url_trimmed.to_owned();
-    if let Ok(Some((bytes, cached_mime))) = tokio::task::spawn_blocking(move || {
-        cache::read_cover_with_mode(&app_c, &url_c, false)
-    })
-    .await
+    if let Ok(Some((bytes, cached_mime))) =
+        tokio::task::spawn_blocking(move || cache::read_cover(&app_c, &url_c)).await
     {
         return Ok((bytes, cached_mime.to_owned()));
     }
 
-    let reply = image(app, url_trimmed, None, 20).await?;
-    let mime = reply
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_owned();
-    if !reply.status().is_success() || !mime.starts_with("image/") {
-        return Err(error(502, format!("获取封面失败：HTTP {}", reply.status())));
+    // Singleflight deduplication so concurrent browser + backend cover requests fetch only once!
+    let (entry, is_leader) = {
+        let mut map = INFLIGHT_COVERS.lock().unwrap();
+        if let Some(existing) = map.get(url_trimmed) {
+            (existing.clone(), false)
+        } else {
+            let created = Arc::new(InFlightCover {
+                notify: tokio::sync::Notify::new(),
+                result: Mutex::new(None),
+            });
+            map.insert(url_trimmed.to_owned(), created.clone());
+            (created, true)
+        }
+    };
+
+    if !is_leader {
+        loop {
+            let notified = entry.notify.notified();
+            if let Some(res) = entry.result.lock().unwrap().clone() {
+                return res.map_err(|(code, msg)| error(code, msg));
+            }
+            notified.await;
+        }
     }
-    let bytes = bounded(reply, 16 * 1024 * 1024).await?;
-    let app_c = app.clone();
-    let url_c = url_trimmed.to_owned();
-    let mime_c = mime.clone();
-    let bytes_c = bytes.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
-    })
+
+    let fetched: Result<(Vec<u8>, String)> = async {
+        let reply = image(app, url_trimmed, None, 20).await?;
+        let mime = reply
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_owned();
+        let status = reply.status();
+        if !status.is_success() || !mime.starts_with("image/") {
+            return Err(error(
+                if status.is_success() { 502 } else { status.as_u16() },
+                format!("获取封面失败：HTTP {status}"),
+            ));
+        }
+        let bytes = bounded(reply, 16 * 1024 * 1024).await?;
+        Ok((bytes, mime))
+    }
     .await;
-    Ok((bytes, mime))
+
+    let cached_res = match &fetched {
+        Ok(pair) => Ok(pair.clone()),
+        Err(e) => Err((e.0, e.1.clone())),
+    };
+    *entry.result.lock().unwrap() = Some(cached_res);
+    entry.notify.notify_waiters();
+    INFLIGHT_COVERS.lock().unwrap().remove(url_trimmed);
+
+    if let Ok((ref bytes, ref mime)) = fetched {
+        let app_c = app.clone();
+        let url_c = url_trimmed.to_owned();
+        let mime_c = mime.clone();
+        let bytes_c = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
+        });
+    }
+    fetched
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 pub(super) struct Asset {
     name: &'static str,
     pub(super) mime: &'static str,
+    pub(super) etag: &'static str,
     data: &'static [u8],
     unpacked: Option<OnceLock<Vec<u8>>>,
 }
@@ -11,21 +12,29 @@ impl Asset {
     const fn new(
         name: &'static str,
         mime: &'static str,
+        etag: &'static str,
         data: &'static [u8],
         packed: bool,
     ) -> Self {
         Self {
             name,
             mime,
+            etag,
             data,
             unpacked: if packed { Some(OnceLock::new()) } else { None },
         }
     }
 
+    pub(super) fn gzip_bytes(&'static self) -> Option<&'static [u8]> {
+        self.unpacked.as_ref().map(|_| self.data)
+    }
+
     pub(super) fn bytes(&'static self) -> &'static [u8] {
         match &self.unpacked {
             Some(bytes) => bytes.get_or_init(|| {
-                miniz_oxide::inflate::decompress_to_vec(self.data).expect("embedded asset")
+                // Packed assets carry a 10-byte RFC 1952 gzip header and 8-byte trailer around raw deflate.
+                let inner = &self.data[10..self.data.len() - 8];
+                miniz_oxide::inflate::decompress_to_vec(inner).expect("embedded asset")
             }),
             None => self.data,
         }

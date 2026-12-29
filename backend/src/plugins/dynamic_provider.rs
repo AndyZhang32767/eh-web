@@ -243,6 +243,12 @@ impl Provider for DynamicPluginProvider {
         if !self.capabilities.reader.descrambled_images {
             return 0;
         }
+        if query.get("cache_kind").map(String::as_str) == Some("cover") {
+            return 0;
+        }
+        if self.id == "jm" && !query.contains_key("jm_aid") {
+            return 0;
+        }
         self.call_sync(&ctx.app, "descramble_segments", json!({ "query": query }))
             .ok()
             .and_then(|v| v["segments"].as_u64())

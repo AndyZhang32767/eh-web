@@ -1410,7 +1410,7 @@ async function viewGallery(gid, token, params, opts = {}) {
 
   let coverEl = null;
   if (g.cover) {
-    coverEl = h('img', { class: 'cover', src: img(g.cover, 0, 'cover'), alt: '封面' });
+    coverEl = h('img', { class: 'cover', src: img(g.cover, 0, 'cover'), alt: '封面', fetchpriority: 'high', decoding: 'async' });
     const syncCoverRatio = () => {
       if (coverEl.naturalWidth > 0 && coverEl.naturalHeight > 0) {
         coverEl.style.setProperty('--cover-ratio', String(coverEl.naturalWidth / coverEl.naturalHeight));
@@ -2572,42 +2572,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   }
   if (version !== routeVersion) return;
 
-  const myTags = myTagsPanel(() => Boolean(settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash));
-  const dictionary = dictionaryPanel(() => { gcache.clear(); void searchTokens.refresh(); myTags.reload(); });
-  const resetStatus = () => { siteStatus = null; myTags.reload(); };
-
-  // --- site settings (default site)
-  const defSite = h('select', { id: 'defSite' },
-    ...(window.ProviderRegistry?.all() || []).map((p) =>
-      h('option', { value: p.id, selected: settings.defaultSite === p.id }, p.metadata?.name || p.id)));
-  const siteForm = h('form', { class: 'form' },
-    h('label', { for: 'defSite' }, '默认站点', defSite),
-    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
-  siteForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      settings = await api('/admin/settings', { method: 'POST', body: { defaultSite: defSite.value }, withSite: false });
-      toast('设置已保存');
-      serverDefaultSite = settings.defaultSite;
-      updateSiteButtons(serverDefaultSite);
-    } catch (e) { toast('保存失败：' + e.message); }
-  });
-  const siteSettingsPanel = h('section', { class: 'panel', id: 'siteSettings' }, h('h2', {}, '站点设置'), siteForm);
-
-  // --- network settings (HTTP proxy)
-  const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
-  const networkForm = h('form', { class: 'form' },
-    h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
-    h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
-  networkForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      settings = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value }, withSite: false });
-      toast('设置已保存');
-      resetStatus();
-    } catch (e) { toast('保存失败：' + e.message); }
-  });
-  const networkSettingsPanel = h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络设置'), networkForm);
+  let myTagsCtrl = null;
+  const resetStatus = () => { siteStatus = null; myTagsCtrl?.reload?.(); };
 
   const syncAfterPluginsChanged = async () => {
     const prevScroll = window.scrollY;
@@ -2632,14 +2598,48 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     }
   };
 
-  const pluginPanels = createPluginPanels(syncAfterPluginsChanged);
+  const buildSiteSettingsPanel = () => {
+    const defSite = h('select', { id: 'defSite' },
+      ...(window.ProviderRegistry?.all() || []).map((p) =>
+        h('option', { value: p.id, selected: settings.defaultSite === p.id }, p.metadata?.name || p.id)));
+    const siteForm = h('form', { class: 'form' },
+      h('label', { for: 'defSite' }, '默认站点', defSite),
+      h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
+    siteForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        settings = await api('/admin/settings', { method: 'POST', body: { defaultSite: defSite.value }, withSite: false });
+        toast('设置已保存');
+        serverDefaultSite = settings.defaultSite;
+        updateSiteButtons(serverDefaultSite);
+      } catch (e) { toast('保存失败：' + e.message); }
+    });
+    return h('section', { class: 'panel', id: 'siteSettings' }, h('h2', {}, '站点设置'), siteForm);
+  };
 
+  const buildNetworkSettingsPanel = () => {
+    const proxy = h('input', { id: 'proxy', value: settings.proxy, placeholder: 'http://127.0.0.1:10808' });
+    const networkForm = h('form', { class: 'form' },
+      h('label', { for: 'proxy' }, 'HTTP 代理（留空为直连）', proxy),
+      h('div', { class: 'row' }, h('button', { class: 'primary', type: 'submit' }, '保存设置')));
+    networkForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        settings = await api('/admin/settings', { method: 'POST', body: { proxy: proxy.value }, withSite: false });
+        toast('设置已保存');
+        resetStatus();
+      } catch (e) { toast('保存失败：' + e.message); }
+    });
+    return h('section', { class: 'panel', id: 'networkSettings' }, h('h2', {}, '网络设置'), networkForm);
+  };
+
+  // Lazy per-category panel factories: panels only mount & fetch API data when that category is opened!
   const categories = [
     {
       id: 'general',
       label: '常规',
       icon: 'tune',
-      items: [
+      buildItems: () => [
         { label: '外观', icon: 'palette', panel: appearanceSettingsPanel() },
         { label: '界面语言', icon: 'translate', panel: languageSettingsPanel() },
         { label: '窗口与托盘', icon: 'desktop_windows', panel: desktopWindowPanel(settings) },
@@ -2649,53 +2649,64 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       id: 'site',
       label: '站点',
       icon: 'public',
-      items: [
-        { label: '来源站点管理', icon: 'hub', panel: providerManagementPanel(() => {
-          allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
-          renderSiteSwitch();
-          updateSiteButtons(serverDefaultSite);
-          myTags.reload();
-        }, {
-          getSettings: () => settings,
-          setSettings: (next) => { settings = next; },
-          onAccountChanged: () => { resetStatus(); },
-        }) },
-        { label: '搜索与排序设置', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
-        { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
-        { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
-        { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
-        { label: '我的标签', icon: 'label', panel: myTags.element },
-        { label: '标签词库', icon: 'library_books', panel: dictionary },
-      ],
+      buildItems: () => {
+        myTagsCtrl = myTagsPanel(() => Boolean(settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash));
+        const dictionary = dictionaryPanel(() => { gcache.clear(); void searchTokens.refresh(); myTagsCtrl?.reload?.(); });
+        return [
+          { label: '来源站点管理', icon: 'hub', panel: providerManagementPanel(() => {
+            allowedSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
+            renderSiteSwitch();
+            updateSiteButtons(serverDefaultSite);
+            myTagsCtrl?.reload?.();
+          }, {
+            getSettings: () => settings,
+            setSettings: (next) => { settings = next; },
+            onAccountChanged: () => { resetStatus(); },
+          }) },
+          { label: '搜索与排序设置', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
+          { label: '站点设置', icon: 'language', panel: buildSiteSettingsPanel() },
+          { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
+          { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
+          { label: '我的标签', icon: 'label', panel: myTagsCtrl.element },
+          { label: '标签词库', icon: 'library_books', panel: dictionary },
+        ];
+      },
     },
     {
       id: 'recommendations',
       label: '偏好推荐',
       icon: 'recommend',
-      items: [
-        { label: '视觉偏好画像', icon: 'insights', panel: typeof visualProfileMapPanel === 'function' ? visualProfileMapPanel() : null },
-        { label: '视觉模型与向量', icon: 'model_training', panel: typeof visualModelSettingsPanel === 'function' ? visualModelSettingsPanel() : null },
-        { label: '动态画像与校准', icon: 'psychology', panel: typeof userProfileCalibrationPanel === 'function' ? userProfileCalibrationPanel() : null },
-        { label: '推荐刷新与策略', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel() : null },
-        { label: '个人偏好与屏蔽', icon: 'auto_awesome', panel: typeof personalPreferencesPanel === 'function' ? personalPreferencesPanel() : null },
-      ],
+      buildItems: () => {
+        // Share a single `/recommendations/settings` request across panels in this category.
+        const sharedRecPromise = api('/recommendations/settings', { withSite: false });
+        return [
+          { label: '视觉偏好画像', icon: 'insights', panel: typeof visualProfileMapPanel === 'function' ? visualProfileMapPanel() : null },
+          { label: '视觉模型与向量', icon: 'model_training', panel: typeof visualModelSettingsPanel === 'function' ? visualModelSettingsPanel(sharedRecPromise) : null },
+          { label: '动态画像与校准', icon: 'psychology', panel: typeof userProfileCalibrationPanel === 'function' ? userProfileCalibrationPanel() : null },
+          { label: '推荐刷新与策略', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel(sharedRecPromise) : null },
+          { label: '个人偏好与屏蔽', icon: 'auto_awesome', panel: typeof personalPreferencesPanel === 'function' ? personalPreferencesPanel() : null },
+        ];
+      },
     },
     {
       id: 'plugins',
       label: '插件',
       icon: 'extension',
-      items: [
-        { label: '已安装插件', icon: 'extension', panel: pluginPanels.installedPanel },
-        { label: '云端插件', icon: 'download', panel: pluginPanels.cloudPanel },
-      ],
+      buildItems: () => {
+        const pluginPanels = createPluginPanels(syncAfterPluginsChanged);
+        return [
+          { label: '已安装插件', icon: 'extension', panel: pluginPanels.installedPanel },
+          { label: '云端插件', icon: 'download', panel: pluginPanels.cloudPanel },
+        ];
+      },
     },
     {
       id: 'network',
       label: '网络与存储',
       icon: 'hub',
-      items: [
+      buildItems: () => [
         { label: '缓存管理', icon: 'storage', panel: cacheSettingsPanel() },
-        { label: '网络设置', icon: 'lan', panel: networkSettingsPanel },
+        { label: '网络设置', icon: 'lan', panel: buildNetworkSettingsPanel() },
         { label: '下载设置', icon: 'download', panel: downloadSettingsPanel() },
         { label: '远程访问', icon: 'devices', panel: remoteAccessPanel() },
         { label: 'SSL 设置', icon: 'lock', panel: sslSettingsPanel() },
@@ -2705,7 +2716,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       id: 'security',
       label: '账号与安全',
       icon: 'admin_panel_settings',
-      items: [
+      buildItems: () => [
         { label: '修改密码', icon: 'password', panel: accountPasswordPanel(true, settings.adminUsername) },
         { label: '登录会话', icon: 'key', panel: sessionsPanel() },
         { label: '用户管理', icon: 'group', panel: userManagementPanel() },
@@ -2730,6 +2741,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   hubView.append(hubGrid);
 
   const detailContainer = h('div', { class: 'admin-detail-host', hidden: !initialCategory });
+  const catById = new Map(categories.map((c) => [c.id, c]));
   const panes = new Map();
   const collapsibles = new Map();
 
@@ -2741,8 +2753,56 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
+  const ensureCategoryPane = (id) => {
+    if (panes.has(id)) return panes.get(id);
+    const cat = catById.get(id);
+    if (!cat) return null;
+    const activeItems = cat.buildItems().filter((item) => Boolean(item.panel));
+    const itemIcons = {};
+    const panels = activeItems.map((item) => {
+      item.panel.dataset.icon = item.icon;
+      if (item.panel.id) itemIcons[item.panel.id] = item.icon;
+      return item.panel;
+    });
+    const toolbarActions = h('div', { class: 'admin-detail-actions' });
+    const backBtn = h('button', {
+      type: 'button',
+      class: 'm3-text-btn admin-back-btn',
+      onclick: () => showHub(),
+    },
+    h('span', {
+      class: 'admin-back-icon',
+      style: `--item-icon: url('icons/arrow_back.svg')`,
+      'aria-hidden': 'true',
+    }),
+    h('span', {}, '返回设置'));
+    const detailHead = h('div', { class: 'admin-detail-bar' },
+      backBtn,
+      h('div', { class: 'admin-detail-title-wrap' },
+        h('span', {
+          class: 'admin-detail-cat-icon',
+          style: `--item-icon: url('icons/${cat.icon}.svg')`,
+          'aria-hidden': 'true',
+        }),
+        h('h1', { class: 'admin-category-heading' }, cat.label)),
+      toolbarActions);
+    const pane = h('div', {
+      class: 'admin-category-pane',
+      id: `admin-pane-${cat.id}`,
+      hidden: true,
+    }, detailHead, ...panels);
+    collapsibles.set(cat.id, enhanceAdminCollapsibleCards(pane, {
+      defaultCollapsed: false,
+      icons: itemIcons,
+      toolbarSlot: toolbarActions,
+    }));
+    panes.set(cat.id, pane);
+    detailContainer.append(pane);
+    return pane;
+  };
+
   const openCategory = (id, { animate = true } = {}) => {
-    const pane = panes.get(id);
+    const pane = ensureCategoryPane(id);
     if (!pane) return;
     hubView.hidden = true;
     detailContainer.hidden = false;
@@ -2753,14 +2813,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
   };
 
   for (const cat of categories) {
-    const activeItems = cat.items.filter((item) => Boolean(item.panel));
-    const itemIcons = {};
-    const panels = activeItems.map((item) => {
-      item.panel.dataset.icon = item.icon;
-      if (item.panel.id) itemIcons[item.panel.id] = item.icon;
-      return item.panel;
-    });
-
     const hubCard = h('button', {
       type: 'button',
       class: 'admin-hub-card',
@@ -2775,44 +2827,6 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       h('span', { class: 'admin-hub-card-title' }, cat.label),
       h('span', { class: 'admin-hub-arrow', 'aria-hidden': 'true' })));
     hubGrid.append(hubCard);
-
-    const toolbarActions = h('div', { class: 'admin-detail-actions' });
-    const backBtn = h('button', {
-      type: 'button',
-      class: 'm3-text-btn admin-back-btn',
-      onclick: () => showHub(),
-    },
-    h('span', {
-      class: 'admin-back-icon',
-      style: `--item-icon: url('icons/arrow_back.svg')`,
-      'aria-hidden': 'true',
-    }),
-    h('span', {}, '返回设置'));
-
-    const detailHead = h('div', { class: 'admin-detail-bar' },
-      backBtn,
-      h('div', { class: 'admin-detail-title-wrap' },
-        h('span', {
-          class: 'admin-detail-cat-icon',
-          style: `--item-icon: url('icons/${cat.icon}.svg')`,
-          'aria-hidden': 'true',
-        }),
-        h('h1', { class: 'admin-category-heading' }, cat.label)),
-      toolbarActions);
-
-    const pane = h('div', {
-      class: 'admin-category-pane',
-      id: `admin-pane-${cat.id}`,
-      hidden: cat.id !== initialCategory,
-    }, detailHead, ...panels);
-
-    collapsibles.set(cat.id, enhanceAdminCollapsibleCards(pane, {
-      defaultCollapsed: false,
-      icons: itemIcons,
-      toolbarSlot: toolbarActions,
-    }));
-    panes.set(cat.id, pane);
-    detailContainer.append(pane);
   }
 
   const adminContent = h('div', { class: 'admin-content' }, hubView, detailContainer);

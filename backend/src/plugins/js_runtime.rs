@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const JS_WORKER_POOL_SIZE: usize = 3;
+const JS_WORKER_POOL_SIZE: usize = 6;
 
 struct JsRequest {
     payload: Value,
@@ -53,8 +53,10 @@ impl JsPluginRuntime {
         let (tx, rx) = mpsc::channel::<JsRequest>();
         let shared_rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(JS_WORKER_POOL_SIZE);
+        let mut init_rxs = Vec::with_capacity(JS_WORKER_POOL_SIZE);
         let mut manifest_out: Option<Value> = None;
 
+        // Spawn all Boa worker threads in parallel so startup doesn't wait sequentially per worker.
         for idx in 0..JS_WORKER_POOL_SIZE {
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<Value>>(1);
             let app_c = app.clone();
@@ -95,13 +97,17 @@ impl JsPluginRuntime {
                 })
                 .map_err(|e| error(500, format!("无法启动插件工作线程：{e}")))?;
 
+            workers.push(worker);
+            init_rxs.push(init_rx);
+        }
+
+        for init_rx in init_rxs {
             let manifest = init_rx
                 .recv()
                 .map_err(|_| error(500, "插件初始化线程异常退出"))??;
             if manifest_out.is_none() {
                 manifest_out = Some(manifest);
             }
-            workers.push(worker);
         }
 
         Ok(Self {
@@ -464,19 +470,9 @@ async fn exec_http(app: &App, req: &Value) -> Value {
     let follow_redirects = req["followRedirects"].as_bool().unwrap_or(false);
 
     let client = if follow_redirects {
-        let proxy = app.config()["proxy"].as_str().unwrap_or("").to_owned();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
-            .timeout(Duration::from_millis(timeout_ms));
-        if !proxy.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(&proxy) {
-                builder = builder.proxy(p);
-            }
-        }
-        match builder.build() {
+        match app.redirect_client() {
             Ok(c) => c,
-            Err(e) => return json!({ "ok": false, "status": 0, "error": e.to_string() }),
+            Err(e) => return json!({ "ok": false, "status": 0, "error": e.1 }),
         }
     } else {
         match app.client() {

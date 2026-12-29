@@ -435,42 +435,51 @@ pub async fn run_fss_search(
                 timeout
             };
 
-            for cat_val in branch_cat_vals {
-                let mut raw = HashMap::new();
-                if !query_str.trim().is_empty() {
-                    raw.insert("search".into(), query_str.clone());
+            let sort_val = (sort_mode == SortMode::Latest).then(|| {
+                caps.search
+                    .sorts
+                    .iter()
+                    .find(|s| s.value == "date" || s.value == "mr")
+                    .map(|s| s.value.clone())
+            }).flatten();
+            let param_name = pushdown.param_name.clone();
+            let branch_futs = branch_cat_vals.into_iter().map(|cat_val| {
+                let app_c = app.clone();
+                let pid_c = pid.clone();
+                let q_c = query_str.clone();
+                let cur_c = cursor_opt.clone();
+                let param_c = param_name.clone();
+                let sort_c = sort_val.clone();
+                async move {
+                    let mut raw = HashMap::new();
+                    if !q_c.trim().is_empty() {
+                        raw.insert("search".into(), q_c);
+                    }
+                    if let Some(c) = cur_c {
+                        raw.insert("next".into(), c);
+                    }
+                    if let (Some(param), Some(val)) = (param_c, cat_val) {
+                        raw.insert(param, val);
+                    }
+                    if let Some(v) = sort_c {
+                        raw.insert("sort".into(), v);
+                    }
+                    let sq = SearchQuery::from_raw(raw);
+                    tokio::time::timeout(
+                        effective_timeout + Duration::from_secs(2),
+                        crate::search::execute_planned_search_with_deadline(
+                            &app_c,
+                            &pid_c,
+                            &sq,
+                            "auto",
+                            Some(effective_timeout),
+                        ),
+                    )
+                    .await
                 }
-                if let Some(ref c) = cursor_opt {
-                    raw.insert("next".into(), c.clone());
-                }
-                if let (Some(param), Some(val)) = (&pushdown.param_name, cat_val) {
-                    raw.insert(param.clone(), val);
-                }
-                // Align provider native sort when user explicitly requests `latest` or `explore`
-                if sort_mode == SortMode::Latest
-                    && caps.search.sorts.iter().any(|s| s.value == "date" || s.value == "mr")
-                {
-                    let v = caps
-                        .search
-                        .sorts
-                        .iter()
-                        .find(|s| s.value == "date" || s.value == "mr")
-                        .map(|s| s.value.clone())
-                        .unwrap();
-                    raw.insert("sort".into(), v);
-                }
-                let sq = SearchQuery::from_raw(raw);
-                let res = tokio::time::timeout(
-                    effective_timeout + Duration::from_secs(2),
-                    crate::search::execute_planned_search_with_deadline(
-                        &app,
-                        &pid,
-                        &sq,
-                        "auto",
-                        Some(effective_timeout),
-                    ),
-                )
-                .await;
+            });
+
+            for res in join_all(branch_futs).await {
                 match res {
                     Ok(Ok(sr)) => {
                         if next_cur.is_none() {
@@ -519,146 +528,190 @@ pub async fn run_fss_search(
     let recalled_batches = join_all(recall_tasks).await;
 
     // Step 5 & 6: Stage-2 UCM category check + Tri-state tag filtering + budgeted enrichment
+    // Run per-provider enrichment concurrently across all recalled providers!
     let mut next_cursor = incoming_cursor;
-    let mut provider_statuses = Vec::with_capacity(recalled_batches.len());
+    let exact_query = is_exact_title_or_id_query(&req.query);
+    let enrich_futs = recalled_batches.into_iter().map(
+        |(pid, plan, opt_report, mut galleries, mut next_cur, latency, limitations, err)| {
+            let app_c = app.clone();
+            let categories_c = req.categories.clone();
+            let pending_tail = if !exact_query {
+                super::filtering::split_like_batch(&mut galleries, &mut next_cur)
+            } else {
+                None
+            };
+            async move {
+                let recalled_count = galleries.len();
+                if let Some(ref e) = err
+                    && galleries.is_empty()
+                {
+                    return (
+                        pid.clone(),
+                        pending_tail,
+                        next_cur,
+                        true,
+                        0usize,
+                        FssProviderStatus {
+                            provider_id: pid,
+                            ok: false,
+                            recalled: 0,
+                            admitted: 0,
+                            possible: 0,
+                            rejected: 0,
+                            latency_ms: latency,
+                            limitations,
+                            next_cursor: None,
+                            optimization: opt_report,
+                            error: Some(e.clone()),
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+
+                let caps = app_c.providers.capabilities(&pid);
+                let strict_native = caps
+                    .as_ref()
+                    .and_then(|c| c.search.tag_search.as_ref())
+                    .is_some_and(|ts| ts.search_type == TagSearchType::Specified);
+                let resolved_tags = plan
+                    .as_ref()
+                    .map(|p| p.resolved_tags.as_slice())
+                    .unwrap_or(&[]);
+
+                let mut needs_enrich = vec![false; galleries.len()];
+                for (i, g) in galleries.iter().enumerate() {
+                    let cat_res = resolve_gallery_category(g, caps.as_ref().map(|c| &c.catalog));
+                    let cat_dec = evaluate_category_filter_for_provider(
+                        caps.as_ref().map(|c| &c.catalog),
+                        &cat_res,
+                        &categories_c,
+                    );
+                    let tag_ev =
+                        evaluate_candidate_tags(&app_c.utd, g, resolved_tags, strict_native);
+                    if tag_ev.needs_enrichment
+                        || (!exact_query && super::filtering::needs_likes(g))
+                        || (cat_res.is_unknown()
+                            && !categories_c.is_empty()
+                            && cat_dec != CategoryDecision::Pass)
+                    {
+                        needs_enrich[i] = true;
+                    }
+                }
+
+                let mut enriched = 0usize;
+                if needs_enrich.iter().any(|&b| b) {
+                    let (enrich_max, enrich_ms) = if strict_native {
+                        (4, 2500)
+                    } else {
+                        (super::filtering::LIKE_BATCH, 5500)
+                    };
+                    enriched = enrich_candidates_budgeted(
+                        &app_c,
+                        &mut galleries,
+                        &needs_enrich,
+                        enrich_max,
+                        Duration::from_millis(enrich_ms),
+                    )
+                    .await;
+                }
+
+                let mut admitted = 0usize;
+                let mut possible = 0usize;
+                let mut rejected = 0usize;
+                let mut conf_out = Vec::new();
+                let mut poss_out = Vec::new();
+
+                for g in galleries {
+                    let cat_res = resolve_gallery_category(&g, caps.as_ref().map(|c| &c.catalog));
+                    let cat_dec = evaluate_category_filter_for_provider(
+                        caps.as_ref().map(|c| &c.catalog),
+                        &cat_res,
+                        &categories_c,
+                    );
+                    if cat_dec == CategoryDecision::Reject {
+                        rejected += 1;
+                        continue;
+                    }
+                    let canon_strs: Vec<String> = cat_res
+                        .canonical_ids
+                        .iter()
+                        .map(|c| c.as_str().to_owned())
+                        .collect();
+
+                    let tag_ev =
+                        evaluate_candidate_tags(&app_c.utd, &g, resolved_tags, strict_native);
+                    match (cat_dec, tag_ev.bucket) {
+                        (_, AdmissionBucket::Rejected) => {
+                            rejected += 1;
+                        }
+                        (CategoryDecision::Pass, AdmissionBucket::Confirmed) => {
+                            admitted += 1;
+                            conf_out.push((g, canon_strs, tag_ev.tag_relevance_score));
+                        }
+                        (CategoryDecision::NeedsVerification, _) | (_, AdmissionBucket::Possible) => {
+                            if categories_c.unknown_policy == UnknownCategoryPolicy::Exclude
+                                && cat_res.is_unknown()
+                                && !categories_c.is_empty()
+                            {
+                                rejected += 1;
+                            } else {
+                                possible += 1;
+                                poss_out.push((g, canon_strs, tag_ev.tag_relevance_score));
+                            }
+                        }
+                        _ => {
+                            rejected += 1;
+                        }
+                    }
+                }
+
+                let had_err = err.is_some();
+                let status = FssProviderStatus {
+                    provider_id: pid.clone(),
+                    ok: err.is_none() || admitted > 0 || possible > 0,
+                    recalled: recalled_count,
+                    admitted,
+                    possible,
+                    rejected,
+                    latency_ms: latency,
+                    limitations,
+                    next_cursor: next_cur.clone(),
+                    optimization: opt_report,
+                    error: err,
+                };
+                (
+                    pid,
+                    pending_tail,
+                    next_cur,
+                    had_err,
+                    enriched,
+                    status,
+                    conf_out,
+                    poss_out,
+                )
+            }
+        },
+    );
+
+    let enriched_results = join_all(enrich_futs).await;
+    let mut provider_statuses = Vec::with_capacity(enriched_results.len());
     let mut confirmed_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
     let mut possible_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
     let mut total_enriched = 0usize;
 
-    for (pid, plan, opt_report, mut galleries, mut next_cur, latency, limitations, err) in recalled_batches {
-        if !is_exact_title_or_id_query(&req.query)
-            && let Some(tail) = super::filtering::split_like_batch(&mut galleries, &mut next_cur)
-        {
+    for (pid, pending_tail, next_cur, had_err, enriched, status, conf_out, poss_out) in
+        enriched_results
+    {
+        if let Some(tail) = pending_tail {
             pending_recall.insert(pid.clone(), tail);
         }
-        tiers.failed |= err.is_some();
-        next_cursor.set(&pid, next_cur.clone());
-        let recalled_count = galleries.len();
-        if let Some(ref e) = err
-            && galleries.is_empty()
-        {
-            provider_statuses.push(FssProviderStatus {
-                provider_id: pid,
-                ok: false,
-                recalled: 0,
-                admitted: 0,
-                possible: 0,
-                rejected: 0,
-                latency_ms: latency,
-                limitations,
-                next_cursor: None,
-                optimization: opt_report,
-                error: Some(e.clone()),
-            });
-            continue;
-        }
-
-        let caps = app.providers.capabilities(&pid);
-        let strict_native = caps
-            .as_ref()
-            .and_then(|c| c.search.tag_search.as_ref())
-            .is_some_and(|ts| ts.search_type == TagSearchType::Specified);
-        let resolved_tags = plan
-            .as_ref()
-            .map(|p| p.resolved_tags.as_slice())
-            .unwrap_or(&[]);
-
-        // First-pass evaluation to identify candidates needing budgeted metadata enrichment
-        let mut needs_enrich = vec![false; galleries.len()];
-        for (i, g) in galleries.iter().enumerate() {
-            let cat_res = resolve_gallery_category(g, caps.as_ref().map(|c| &c.catalog));
-            let cat_dec = evaluate_category_filter_for_provider(
-                caps.as_ref().map(|c| &c.catalog),
-                &cat_res,
-                &req.categories,
-            );
-            let tag_ev = evaluate_candidate_tags(&app.utd, g, resolved_tags, strict_native);
-            if tag_ev.needs_enrichment
-                || (!is_exact_title_or_id_query(&req.query) && super::filtering::needs_likes(g))
-                || (cat_res.is_unknown() && !req.categories.is_empty() && cat_dec != CategoryDecision::Pass)
-            {
-                needs_enrich[i] = true;
-            }
-        }
-
-        // Enrich candidates (give non-strict fuzzy providers like JM enough budget so cards
-        // without list-view tags can fetch preview/album tags and enter `confirmed`).
-        if needs_enrich.iter().any(|&b| b) {
-            let (enrich_max, enrich_ms) = if strict_native {
-                (4, 2500)
-            } else {
-                (super::filtering::LIKE_BATCH, 5500)
-            };
-            total_enriched += enrich_candidates_budgeted(
-                app,
-                &mut galleries,
-                &needs_enrich,
-                enrich_max,
-                Duration::from_millis(enrich_ms),
-            )
-            .await;
-        }
-
-        let mut admitted = 0usize;
-        let mut possible = 0usize;
-        let mut rejected = 0usize;
-
-        for g in galleries {
-            let cat_res = resolve_gallery_category(&g, caps.as_ref().map(|c| &c.catalog));
-            let cat_dec = evaluate_category_filter_for_provider(
-                caps.as_ref().map(|c| &c.catalog),
-                &cat_res,
-                &req.categories,
-            );
-            if cat_dec == CategoryDecision::Reject {
-                rejected += 1;
-                continue;
-            }
-            let canon_strs: Vec<String> = cat_res
-                .canonical_ids
-                .iter()
-                .map(|c| c.as_str().to_owned())
-                .collect();
-
-            let tag_ev = evaluate_candidate_tags(&app.utd, &g, resolved_tags, strict_native);
-            match (cat_dec, tag_ev.bucket) {
-                (_, AdmissionBucket::Rejected) => {
-                    rejected += 1;
-                }
-                (CategoryDecision::Pass, AdmissionBucket::Confirmed) => {
-                    admitted += 1;
-                    confirmed_raw.push((g, canon_strs, tag_ev.tag_relevance_score));
-                }
-                (CategoryDecision::NeedsVerification, _) | (_, AdmissionBucket::Possible) => {
-                    if req.categories.unknown_policy == UnknownCategoryPolicy::Exclude
-                        && cat_res.is_unknown()
-                        && !req.categories.is_empty()
-                    {
-                        rejected += 1;
-                    } else {
-                        possible += 1;
-                        possible_raw.push((g, canon_strs, tag_ev.tag_relevance_score));
-                    }
-                }
-                _ => {
-                    rejected += 1;
-                }
-            }
-        }
-
-        provider_statuses.push(FssProviderStatus {
-            provider_id: pid,
-            ok: err.is_none() || admitted > 0 || possible > 0,
-            recalled: recalled_count,
-            admitted,
-            possible,
-            rejected,
-            latency_ms: latency,
-            limitations,
-            next_cursor: next_cur,
-            optimization: opt_report,
-            error: err,
-        });
+        tiers.failed |= had_err;
+        next_cursor.set(&pid, next_cur);
+        total_enriched += enriched;
+        provider_statuses.push(status);
+        confirmed_raw.extend(conf_out);
+        possible_raw.extend(poss_out);
     }
 
     // Build history & local download lookup sets for work badge annotations

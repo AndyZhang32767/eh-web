@@ -895,7 +895,15 @@ pub fn build_profile_visualization(
         }
     }
 
-    let storage_bytes = serde_json::to_vec(prof).map(|v| v.len()).unwrap_or(0);
+    // Fast O(N) approximate storage size instead of full serde_json serialization on every build.
+    let storage_bytes = prof
+        .representative_samples
+        .iter()
+        .map(|s| 240 + if s.embedding.is_some() { 384 * 10 } else { 0 } + s.tags.len() * 24)
+        .sum::<usize>()
+        + prof.tag_weights.len() * 72
+        + prof.history_snapshots.len() * 1400
+        + 1024;
 
     // Single shared EH tag resolver cache used across ALL regions!
     let mut tag_cache: HashMap<(String, String), Option<ResolvedEhTag>> = HashMap::new();

@@ -1222,6 +1222,7 @@ fn recalibrate_centers_from_samples(
 pub struct DynamicUserProfileService {
     dir: PathBuf,
     profiles: Mutex<HashMap<String, DynamicUserProfile>>,
+    viz_cache: Mutex<HashMap<(String, String), ((u64, u64, usize, u64), ProfileVisualizationResponse)>>,
 }
 
 use crate::search::sanitize_scope;
@@ -1231,6 +1232,7 @@ impl DynamicUserProfileService {
         Self {
             dir: data_dir.join("user_profiles"),
             profiles: Mutex::new(HashMap::new()),
+            viz_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -3172,7 +3174,47 @@ impl DynamicUserProfileService {
         self.visualization_with_dict(user_scope, utd, None, ugi, ui_lang, force_refit)
     }
 
+    /// Attaches newly computed DINOv2 embeddings (from the daily scheduled visual job)
+    /// to existing profile samples missing an embedding, then rebuilds visual centers cleanly.
+    pub fn attach_embeddings_and_rebuild(
+        &self,
+        user_scope: &str,
+        embeddings_by_work: &HashMap<String, Vec<f32>>,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<usize> {
+        if embeddings_by_work.is_empty() {
+            return Ok(0);
+        }
+        let attached = {
+            let mut guard = self.profiles.lock().unwrap();
+            let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+            let mut count = 0usize;
+            for sample in &mut prof.representative_samples {
+                if sample.embedding.is_none()
+                    && let Some(vec) = embeddings_by_work.get(&sample.work_id)
+                    && is_valid_compatible_embedding(vec, None, None)
+                {
+                    sample.embedding = Some(vec.clone());
+                    sample.embedding_model_version = Some(DINOV2_MODEL_VERSION.into());
+                    sample.embedding_preprocess_version = Some(DINOV2_PREPROCESS_VERSION.into());
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                prof.profile_revision += 1;
+                let _ = self.persist_locked(&mut guard, prof)?;
+            }
+            count
+        };
+        if attached > 0 {
+            let _ = self.rebuild_profile_from_existing_samples(user_scope, cfg);
+        }
+        Ok(attached)
+    }
+
     /// Builds the interactive 2D Visual Preference Profile map with optional EH fallback dictionary.
+    /// Serves from in-memory snapshot cache whenever the profile has not changed and `force_refit`
+    /// is false so UI page loads never trigger real-time PCA/TF-IDF/UTD recomputation.
     pub fn visualization_with_dict(
         &self,
         user_scope: &str,
@@ -3182,14 +3224,44 @@ impl DynamicUserProfileService {
         ui_lang: &str,
         force_refit: bool,
     ) -> Result<ProfileVisualizationResponse> {
+        let scope = sanitize_scope(user_scope);
+        let cache_key = (scope.clone(), ui_lang.to_owned());
         let mut guard = self.profiles.lock().unwrap();
-        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let mut prof = self.load_or_create_locked(&mut guard, &scope);
+        let stamp = (
+            prof.updated_at,
+            prof.profile_revision,
+            prof.representative_samples.len(),
+            prof.pca_basis.as_ref().map_or(0, |b| b.version),
+        );
+        if !force_refit {
+            let vcache = self.viz_cache.lock().unwrap();
+            if let Some((cached_stamp, cached_viz)) = vcache.get(&cache_key)
+                && *cached_stamp == stamp
+            {
+                return Ok(cached_viz.clone());
+            }
+        }
         let ts = now();
         let (viz, mutated) =
             build_profile_visualization(&mut prof, utd, eh_dict, ugi, ui_lang, ts, force_refit);
-        if mutated {
-            let _ = self.persist_locked(&mut guard, prof)?;
+        let final_stamp = if mutated {
+            let saved = self.persist_locked(&mut guard, prof)?;
+            (
+                saved.updated_at,
+                saved.profile_revision,
+                saved.representative_samples.len(),
+                saved.pca_basis.as_ref().map_or(0, |b| b.version),
+            )
+        } else {
+            stamp
+        };
+        drop(guard);
+        let mut vcache = self.viz_cache.lock().unwrap();
+        if vcache.len() >= 32 && !vcache.contains_key(&cache_key) {
+            vcache.clear();
         }
+        vcache.insert(cache_key, (final_stamp, viz.clone()));
         Ok(viz)
     }
 }

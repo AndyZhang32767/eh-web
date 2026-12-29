@@ -4100,7 +4100,14 @@ dialog.m3-dialog {
 }
 
 /* Unified 6-Field Work Card (Desktop Grid & Mobile/Compact List) */
-.work-card { cursor: pointer; }
+.work-card {
+  cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: 220px 360px;
+}
+.as-list .work-card {
+  contain-intrinsic-size: auto 128px;
+}
 .work-card .work-card-title { color: inherit; text-decoration: none; }
 .work-card .work-card-thumb { position: relative; }
 .work-cover-fallback {

@@ -12,6 +12,12 @@ const i18n = (() => {
   const DICT = {
     'zh-TW': {
       '作品版本': '作品版本',
+      '保存视觉计算计划': '儲存視覺計算計畫',
+      '立即计算视觉偏好': '立即計算視覺偏好',
+      '每日固定时间自动计算视觉偏好（非实时加载，节省运行时资源）': '每日固定時間自動計算視覺偏好（非即時載入，節省執行階段資源）',
+      '视觉偏好每日固定计算时刻（本地时区）': '視覺偏好每日固定計算時刻（本機時區）',
+      '视觉偏好设置已保存': '視覺偏好設定已儲存',
+      '视觉偏好计算完成': '視覺偏好計算完成',
       '作品来源': '作品來源',
       '作者：': '作者：',
       '中文': '中文',
@@ -720,6 +726,12 @@ const i18n = (() => {
     },
     en: {
       '作品版本': 'Work editions',
+      '保存视觉计算计划': 'Save visual schedule',
+      '立即计算视觉偏好': 'Compute visual preferences now',
+      '每日固定时间自动计算视觉偏好（非实时加载，节省运行时资源）': 'Compute visual preferences daily at a fixed time (non-realtime, lowers runtime overhead)',
+      '视觉偏好每日固定计算时刻（本地时区）': 'Daily fixed visual computation time (local timezone)',
+      '视觉偏好设置已保存': 'Visual preference settings saved',
+      '视觉偏好计算完成': 'Visual preference computation completed',
       '作品来源': 'Work sources',
       '作者：': 'Author: ',
       '中文': 'Chinese',
@@ -1631,11 +1643,31 @@ const i18n = (() => {
     }
   }
 
+  let observing = false;
+
+  function syncObserver() {
+    if (!document.body) return;
+    if (current === 'zh-CN') {
+      if (observing) {
+        observer.disconnect();
+        observing = false;
+      }
+      return;
+    }
+    if (!observing) {
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: ATTRS });
+      observing = true;
+    }
+  }
+
   function apply() {
     root.lang = current;
     root.dataset.lang = current;
     if (document.body) {
-      translateTree(document.body);
+      if (current !== 'zh-CN' || textOriginals.size > 0) {
+        translateTree(document.body);
+      }
+      syncObserver();
       requestAnimationFrame(() => window.syncNavIndicator?.(false));
     }
   }
@@ -1676,8 +1708,10 @@ const i18n = (() => {
 
   function startObserver() {
     if (!document.body) return;
-    translateTree(document.body);
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: ATTRS });
+    if (current !== 'zh-CN') {
+      translateTree(document.body);
+      syncObserver();
+    }
   }
 
   root.lang = current;

@@ -90,12 +90,19 @@ pub struct RecommendationSettings {
     pub pool_size: usize,
     #[serde(default)]
     pub visual_enabled: bool,
+    #[serde(default = "default_true")]
+    pub visual_schedule_enabled: bool,
+    #[serde(default = "default_visual_schedule_time")]
+    pub visual_schedule_time: String,
     #[serde(default)]
     pub tuning: ProfileTuningConfig,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_visual_schedule_time() -> String {
+    "03:00".into()
 }
 fn default_schedule_times() -> Vec<String> {
     vec!["08:00".into(), "12:00".into(), "18:00".into(), "22:00".into()]
@@ -116,6 +123,8 @@ impl Default for RecommendationSettings {
             min_startup_interval_secs: DEFAULT_STARTUP_MIN_INTERVAL_SECS,
             pool_size: DEFAULT_POOL_SIZE,
             visual_enabled: false,
+            visual_schedule_enabled: true,
+            visual_schedule_time: default_visual_schedule_time(),
             tuning: ProfileTuningConfig::default(),
         }
     }
@@ -159,6 +168,9 @@ pub fn saved_recommendation_settings(cfg: &Value) -> RecommendationSettings {
     s.tuning.clamp();
     s.pool_size = s.tuning.queue_limit;
     s.min_startup_interval_secs = s.min_startup_interval_secs.clamp(60, 86_400);
+    s.visual_schedule_time = parse_hhmm(&s.visual_schedule_time)
+        .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
+        .unwrap_or_else(default_visual_schedule_time);
     s
 }
 
@@ -420,12 +432,41 @@ impl Default for RecommendationTaskStatus {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualScheduleStatus {
+    pub state: String, // "idle" | "running" | "failed"
+    pub last_computed_at: Option<u64>,
+    pub next_scheduled_at: Option<u64>,
+    pub last_duration_ms: Option<u64>,
+    pub last_processed_users: usize,
+    pub last_embeddings_computed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl Default for VisualScheduleStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            last_computed_at: None,
+            next_scheduled_at: None,
+            last_duration_ms: None,
+            last_processed_users: 0,
+            last_embeddings_computed: 0,
+            last_error: None,
+        }
+    }
+}
+
 pub struct RecommendationService {
     cache_dir: PathBuf,
     snapshots: Mutex<HashMap<String, RecommendationSnapshot>>,
     queue_states: Mutex<HashMap<String, RecUserQueueState>>,
     statuses: Mutex<HashMap<String, RecommendationTaskStatus>>,
     running: Mutex<HashSet<String>>,
+    visual_status: Mutex<VisualScheduleStatus>,
+    visual_running: std::sync::atomic::AtomicBool,
 }
 
 use crate::dir_size;
@@ -434,16 +475,46 @@ use crate::search::sanitize_scope;
 impl RecommendationService {
     pub fn open_dir(data_dir: PathBuf) -> Self {
         let cache_dir = data_dir.join("rec_cache");
+        let saved_visual = fs::read(cache_dir.join("visual_schedule_state.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<VisualScheduleStatus>(&b).ok())
+            .map(|mut st| {
+                if st.state == "running" {
+                    st.state = "idle".into();
+                }
+                st
+            })
+            .unwrap_or_default();
         let svc = Self {
             cache_dir,
             snapshots: Mutex::new(HashMap::new()),
             queue_states: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
+            visual_status: Mutex::new(saved_visual),
+            visual_running: std::sync::atomic::AtomicBool::new(false),
         };
         // Immediately hydrate existing snapshots on startup so frontend reads are instant!
         svc.preload_snapshots();
         svc
+    }
+
+    pub fn visual_status(&self, settings: &RecommendationSettings) -> VisualScheduleStatus {
+        let mut st = self.visual_status.lock().unwrap().clone();
+        if settings.visual_enabled && settings.visual_schedule_enabled {
+            st.next_scheduled_at = compute_next_scheduled_unix_ms(
+                now(),
+                std::slice::from_ref(&settings.visual_schedule_time),
+            );
+        } else {
+            st.next_scheduled_at = None;
+        }
+        st
+    }
+
+    fn save_visual_status_locked(&self, st: &VisualScheduleStatus) {
+        let _ = fs::create_dir_all(&self.cache_dir);
+        let _ = crate::save(&self.cache_dir.join("visual_schedule_state.json"), st);
     }
 
     fn snapshot_path(&self, user_scope: &str) -> PathBuf {
@@ -1549,7 +1620,7 @@ pub async fn bootstrap_initial_profile_from_history(
             .filter_map(|v| v.as_str().map(ToOwned::to_owned))
             .collect();
 
-        // Lookup or extract FP16 visual embedding from existing cached cover if visual model is ready
+        // Reuse ALREADY-cached FP16 visual embedding during startup bootstrap (NEVER run real-time inference!)
         let thumb_url = e["thumb"].as_str().unwrap_or("").trim();
         let mut embedding: Option<Vec<f32>> = None;
         if visual_ready && !thumb_url.is_empty() {
@@ -1561,20 +1632,6 @@ pub async fn bootstrap_initial_profile_from_history(
                 true,
             ) {
                 embedding = Some(cached.vector);
-            } else if let Some((cover_bytes, _)) = crate::cache::read_cover_with_mode(app, thumb_url, true)
-                && let Ok(vec) = app.visual.embed_bytes(cover_bytes).await
-            {
-                let max_bytes = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
-                let ext = crate::cache::external_used_bytes(app);
-                let _ = app.cache_mgr.put_visual_embedding(
-                    &cid,
-                    DINOV2_MODEL_VERSION,
-                    DINOV2_PREPROCESS_VERSION,
-                    vec.clone(),
-                    ext,
-                    max_bytes,
-                );
-                embedding = Some(vec);
             }
         }
 
@@ -1870,12 +1927,218 @@ pub async fn rebuild_profile_from_history(
     Ok(report)
 }
 
+/// Runs the scheduled (or manually triggered) batch visual preference computation across all
+/// eligible user profiles: extracts missing DINOv2 embeddings from cached/recent covers,
+/// recalibrates visual centers & PCA projection basis, and unloads ONNX memory afterward.
+pub async fn run_daily_visual_preference_computation(
+    app: &App,
+    priority: TaskPriority,
+) -> Result<VisualScheduleStatus> {
+    use std::sync::atomic::Ordering;
+    let cfg = app.config();
+    let settings = saved_recommendation_settings(&cfg);
+    if !settings.visual_enabled || !app.visual.is_ready() {
+        return Ok(app.recommendations.visual_status(&settings));
+    }
+    if app
+        .recommendations
+        .visual_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(app.recommendations.visual_status(&settings));
+    }
+    let t0 = Instant::now();
+    {
+        let mut st = app.recommendations.visual_status.lock().unwrap();
+        st.state = "running".into();
+        st.last_error = None;
+    }
+
+    let _bg_permit = if priority >= TaskPriority::BackgroundRecommendation {
+        if !app.priority.wait_if_preempted(priority, None).await {
+            app.recommendations
+                .visual_running
+                .store(false, Ordering::Release);
+            let mut st = app.recommendations.visual_status.lock().unwrap();
+            st.state = "idle".into();
+            return Ok(app.recommendations.visual_status(&settings));
+        }
+        app.priority.acquire_background_slot().await
+    } else {
+        None
+    };
+
+    let max_bytes = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
+    let mut scopes: Vec<(Option<String>, String)> = vec![(None, "admin".into())];
+    if let Some(users_obj) = cfg["users"].as_object() {
+        for (uid, _) in users_obj {
+            if crate::users::can_use_dynamic_profile(&cfg, uid) {
+                scopes.push((Some(uid.clone()), uid.clone()));
+            }
+        }
+    }
+
+    let mut processed_users = 0usize;
+    let mut total_computed = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for (user_opt, scope) in scopes {
+        if priority >= TaskPriority::BackgroundRecommendation {
+            let _ = app.priority.wait_if_preempted(priority, None).await;
+        }
+        let hist_val = match user_opt.as_deref() {
+            Some(id) => crate::users::read_record(app, id, "history", json!({"entries":[]}))
+                .unwrap_or_else(|_| json!({"entries":[]})),
+            None => app.history.lock().unwrap().clone(),
+        };
+        let mut thumb_by_work: HashMap<String, String> = HashMap::new();
+        for e in hist_val["entries"].as_array().into_iter().flatten().take(200) {
+            let site = e["site"].as_str().unwrap_or("eh").trim();
+            let gid = e["gid"].as_str().unwrap_or("").trim();
+            let thumb = e["thumb"].as_str().unwrap_or("").trim();
+            if gid.is_empty() || thumb.is_empty() {
+                continue;
+            }
+            let wid = e["workId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| app.ugi.lookup_work_id(site, gid))
+                .unwrap_or_else(|| format!("{site}:{gid}"));
+            thumb_by_work.entry(wid).or_insert_with(|| thumb.to_owned());
+        }
+
+        let prof = app.user_profiles.get(&scope);
+        let mut patches: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut per_user_computed = 0usize;
+        for sample in prof.representative_samples.iter().rev() {
+            if sample.embedding.is_some() {
+                continue;
+            }
+            let Some(thumb_url) = sample
+                .cover_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| thumb_by_work.get(&sample.work_id).map(String::as_str))
+            else {
+                continue;
+            };
+            if priority >= TaskPriority::BackgroundRecommendation {
+                let _ = app.priority.wait_if_preempted(priority, None).await;
+            }
+            let cid = crate::gallery_index::cover_url_key(thumb_url);
+            if let Some(cached) = app.cache_mgr.get_visual_embedding(
+                &cid,
+                DINOV2_MODEL_VERSION,
+                DINOV2_PREPROCESS_VERSION,
+                true,
+            ) {
+                patches.insert(sample.work_id.clone(), cached.vector);
+                continue;
+            }
+            // Limit new CPU inferences per user per daily run to keep batch bounded
+            if per_user_computed >= 60 {
+                continue;
+            }
+            let app_c = app.clone();
+            let t_owned = thumb_url.to_owned();
+            let bytes_opt = tokio::task::spawn_blocking(move || {
+                crate::cache::read_cover_with_mode(&app_c, &t_owned, true)
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(|(b, _)| b);
+            let bytes = match bytes_opt {
+                Some(b) => Some(b),
+                None => crate::providers::eh::client::fetch_cover_bytes(app, thumb_url)
+                    .await
+                    .ok()
+                    .map(|(b, _)| b),
+            };
+            if let Some(cover_bytes) = bytes {
+                match app.visual.embed_bytes(cover_bytes).await {
+                    Ok(vec) => {
+                        let ext = crate::cache::external_used_bytes(app);
+                        let _ = app.cache_mgr.put_visual_embedding(
+                            &cid,
+                            DINOV2_MODEL_VERSION,
+                            DINOV2_PREPROCESS_VERSION,
+                            vec.clone(),
+                            ext,
+                            max_bytes,
+                        );
+                        patches.insert(sample.work_id.clone(), vec);
+                        per_user_computed += 1;
+                        total_computed += 1;
+                    }
+                    Err(e) => {
+                        last_err = Some(e.1);
+                    }
+                }
+            }
+        }
+
+        if !patches.is_empty() {
+            let _ = app.user_profiles.attach_embeddings_and_rebuild(
+                &scope,
+                &patches,
+                &settings.tuning,
+            );
+        } else if prof.representative_samples.iter().any(|s| s.embedding.is_some())
+            && prof.pca_basis.is_none()
+        {
+            let _ = app
+                .user_profiles
+                .rebuild_profile_from_existing_samples(&scope, &settings.tuning);
+        }
+        // Pre-warm visualization cache for default UI language so UI opens instantaneously
+        let ui_lang = crate::saved_language(&cfg);
+        let eh_dict = crate::tags::current(app);
+        let _ = app.user_profiles.visualization_with_dict(
+            &scope,
+            &app.utd,
+            eh_dict.as_deref(),
+            &app.ugi,
+            ui_lang,
+            false,
+        );
+        processed_users += 1;
+    }
+
+    // Release ONNX Runtime session RAM once the daily batch finishes!
+    let _ = app.visual.unload();
+
+    let elapsed = t0.elapsed().as_millis() as u64;
+    let done_ts = now();
+    app.recommendations
+        .visual_running
+        .store(false, Ordering::Release);
+    {
+        let mut st = app.recommendations.visual_status.lock().unwrap();
+        st.state = if last_err.is_some() && total_computed == 0 && processed_users == 0 {
+            "failed".into()
+        } else {
+            "idle".into()
+        };
+        st.last_computed_at = Some(done_ts);
+        st.last_duration_ms = Some(elapsed);
+        st.last_processed_users = processed_users;
+        st.last_embeddings_computed = total_computed;
+        st.last_error = last_err;
+        app.recommendations.save_visual_status_locked(&st);
+    }
+    Ok(app.recommendations.visual_status(&settings))
+}
+
 /// Spawns the non-blocking startup & daily scheduled background recommendation daemon (Section 29).
 ///
 /// - Never blocks server startup, desktop window init, or login.
 /// - Skips startup refresh if the existing snapshot is fresh (`< min_startup_interval_secs`).
 /// - Checks every 30s for daily schedule times; coalesces multiple missed slots after sleep/offline
 ///   into exactly ONE catch-up refresh.
+/// - Also runs the daily fixed-time visual preference calculation (never real-time during browsing!).
 pub fn spawn_recommendation_daemon(app: App) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Brief yield so HTTP server & desktop window finish initializing first
@@ -1910,17 +2173,40 @@ pub fn spawn_recommendation_daemon(app: App) -> tokio::task::JoinHandle<()> {
             }
         }
 
-        // 2. Daily scheduled refresh loop (runs even when browser is closed!)
+        // 2. Daily scheduled refresh + daily fixed-time visual preference loop
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let cfg = app.config();
             let settings = saved_recommendation_settings(&cfg);
+            let now_ms = now();
+
+            // 2a. Daily fixed-time visual preference calculation (non-realtime!)
+            if settings.visual_enabled && settings.visual_schedule_enabled && app.visual.is_ready() {
+                let last_vis = app
+                    .recommendations
+                    .visual_status(&settings)
+                    .last_computed_at
+                    .or(Some(app.started_at));
+                let due_vis = count_due_schedule_slots(
+                    now_ms,
+                    last_vis,
+                    std::slice::from_ref(&settings.visual_schedule_time),
+                );
+                if due_vis > 0 {
+                    let _ = run_daily_visual_preference_computation(
+                        &app,
+                        TaskPriority::BackgroundRecommendation,
+                    )
+                    .await;
+                }
+            }
+
+            // 2b. Daily recommendation queue refresh
             if !settings.schedule_enabled || settings.schedule_times.is_empty() {
                 continue;
             }
-            let now_ms = now();
             let last_ok = app
                 .recommendations
                 .get_snapshot("admin")
@@ -1949,9 +2235,11 @@ pub fn settings_response(app: &App, user_scope: &str) -> Value {
     let cfg = app.config();
     let settings = saved_recommendation_settings(&cfg);
     let status = app.recommendations.status(user_scope, &settings);
+    let visual_status = app.recommendations.visual_status(&settings);
     json!({
         "settings": settings,
         "status": status,
+        "visualStatus": visual_status,
         "snapshotBytes": app.recommendations.disk_bytes(),
     })
 }
@@ -1983,4 +2271,36 @@ fn collect_download_keys(app: &App) -> HashSet<String> {
         }
     }
     set
+}
+
+#[cfg(test)]
+mod visual_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn visual_schedule_settings_default_and_normalize() {
+        let def = saved_recommendation_settings(&json!({}));
+        assert!(def.visual_schedule_enabled);
+        assert_eq!(def.visual_schedule_time, "03:00");
+
+        let custom = saved_recommendation_settings(&json!({
+            "recommendation": {
+                "visualEnabled": true,
+                "visualScheduleEnabled": true,
+                "visualScheduleTime": "4:5"
+            }
+        }));
+        assert!(custom.visual_enabled);
+        assert!(custom.visual_schedule_enabled);
+        assert_eq!(custom.visual_schedule_time, "04:05");
+
+        let invalid = saved_recommendation_settings(&json!({
+            "recommendation": {
+                "visualScheduleEnabled": false,
+                "visualScheduleTime": "29:99"
+            }
+        }));
+        assert!(!invalid.visual_schedule_enabled);
+        assert_eq!(invalid.visual_schedule_time, "03:00");
+    }
 }

@@ -125,7 +125,7 @@ function stopActiveSearchStream(cancelRemote = false) {
 
 function stopRecBackgroundWatch() {
   if (discoveryState.recPollTimer) {
-    clearInterval(discoveryState.recPollTimer);
+    clearTimeout(discoveryState.recPollTimer);
     discoveryState.recPollTimer = null;
   }
 }
@@ -331,7 +331,41 @@ function openWorkEditionsDialog(ranked, onSplit) {
  * 5. Rating (star + value + voter count when present; "暂无评分" when absent — never fabricated)
  * 6. Pages (actual pages of current edition; "—" when absent — never fabricated)
  */
-function buildUnifiedWorkCard(ranked, onSplit) {
+let _prefetchHoverTimer = null;
+
+function scheduleDetailPrefetch(providerId, gid, token) {
+  if (!gid || !providerId || typeof gcache === 'undefined') return;
+  const tok = token || gid;
+  const key = `${providerId}:${gid}:${tok}`;
+  const existing = gcache.get(key);
+  if (existing?.fetched?.has(0)) return;
+  clearTimeout(_prefetchHoverTimer);
+  _prefetchHoverTimer = setTimeout(() => {
+    const cur = gcache.get(key);
+    if (cur?.fetched?.has(0)) return;
+    if (gcache.size > 64) {
+      const oldest = gcache.keys().next().value;
+      if (oldest) gcache.delete(oldest);
+    }
+    const entry = cur || { perPage: 0, ptokens: new Map(), fetched: new Map() };
+    gcache.set(key, entry);
+    const pr = api(`/gallery/${encodeURIComponent(gid)}/${encodeURIComponent(tok)}?p=0&site=${encodeURIComponent(providerId)}`, { withSite: false })
+      .then((info) => {
+        if (info?.site === 'jm' && info.pages === 0) {
+          entry.fetched.delete(0);
+        }
+        if (info && !entry.perPage && (info.detailPageCount === 1 || info.detailPageCount > 1)) {
+          entry.perPage = Math.max(info.thumbs?.length || 0, 1);
+        }
+        info?.thumbs?.forEach?.((t) => entry.ptokens.set(t.page, t.ptoken));
+        return info;
+      });
+    pr.catch(() => entry.fetched.delete(0));
+    entry.fetched.set(0, pr);
+  }, 140);
+}
+
+function buildUnifiedWorkCard(ranked, onSplit, opts = {}) {
   const cl = ranked.cluster || {};
   const rep = cl.representative || {};
   const pInfo = resolveProviderBadgeInfo(rep.providerId);
@@ -350,7 +384,8 @@ function buildUnifiedWorkCard(ranked, onSplit) {
     const thumbImg = h('img', {
       src: img(rep.thumb, 0, 'cover'),
       alt: '',
-      loading: 'lazy',
+      loading: opts.eager ? 'eager' : 'lazy',
+      fetchpriority: opts.eager ? 'high' : undefined,
       decoding: 'async',
     });
     thumbImg.addEventListener('error', () => {
@@ -450,6 +485,8 @@ function buildUnifiedWorkCard(ranked, onSplit) {
   return h('article', {
     class: 'card work-card',
     'data-work-id': cl.workId || '',
+    onpointerenter: () => scheduleDetailPrefetch(pInfo.id, rep.gid, rep.token),
+    onpointerleave: () => clearTimeout(_prefetchHoverTimer),
     onclick: openPrimary,
     onauxclick: (ev) => {
       if (ev.button === 1) {
@@ -927,7 +964,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       statusLine.replaceChildren(
         h('span', { class: 'muted' }, `为你推荐 ${items.length} 部作品${updatedStr ? ` · 更新于 ${updatedStr}` : ''}`));
       const onSplit = () => void triggerRecRefresh();
-      resultsGrid.replaceChildren(...items.map((item) => buildUnifiedWorkCard(item, onSplit)));
+      resultsGrid.replaceChildren(...items.map((item, idx) => buildUnifiedWorkCard(item, onSplit, { eager: idx < 8 })));
       setupRecTelemetryObserver(items);
     };
 
@@ -981,24 +1018,36 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       if (version !== routeVersion) return;
       renderRecSnapshot(data.snapshot, data.status, data.isColdStart, data.onboardingCompleted, data);
 
-      discoveryState.recPollTimer = setInterval(async () => {
-        if (version !== routeVersion || document.hidden) return;
+      const pollRec = async () => {
+        if (version !== routeVersion) return;
+        const nextDelay = (st) => (st?.state === 'running' ? 3500 : 15000);
+        if (document.hidden) {
+          discoveryState.recPollTimer = setTimeout(pollRec, 15000);
+          return;
+        }
         try {
-          const fresh = await api('/recommendations', { withSite: false });
+          const prevGen = discoveryState.recSnapshot?.generatedAt || 0;
+          const qs = prevGen > 0 ? `?since=${prevGen}` : '';
+          const fresh = await api(`/recommendations${qs}`, { withSite: false });
           if (version !== routeVersion) return;
           if (typeof fresh.personalizationActive === 'boolean') {
             syncPersonalizedBadge(fresh.personalizationActive, fresh.profileStatus);
           }
-          const prevGen = discoveryState.recSnapshot?.generatedAt || 0;
-          const nextGen = fresh.snapshot?.generatedAt || 0;
-          if (!prevGen && nextGen > 0) {
-            renderRecSnapshot(fresh.snapshot, fresh.status, fresh.isColdStart, fresh.onboardingCompleted, fresh);
-          } else if (prevGen > 0 && nextGen > prevGen) {
-            discoveryState.recPendingSnapshot = fresh.snapshot;
-            showRecUpdateBanner(fresh.snapshot, fresh.status, fresh);
+          if (!fresh.unchanged) {
+            const nextGen = fresh.snapshot?.generatedAt || 0;
+            if (!prevGen && nextGen > 0) {
+              renderRecSnapshot(fresh.snapshot, fresh.status, fresh.isColdStart, fresh.onboardingCompleted, fresh);
+            } else if (prevGen > 0 && nextGen > prevGen) {
+              discoveryState.recPendingSnapshot = fresh.snapshot;
+              showRecUpdateBanner(fresh.snapshot, fresh.status, fresh);
+            }
           }
-        } catch { /* ignore background poll errors */ }
-      }, 8000);
+          discoveryState.recPollTimer = setTimeout(pollRec, nextDelay(fresh.status));
+        } catch {
+          discoveryState.recPollTimer = setTimeout(pollRec, 15000);
+        }
+      };
+      discoveryState.recPollTimer = setTimeout(pollRec, data.status?.state === 'running' ? 3000 : 15000);
     } catch (e) {
       if (version === routeVersion) {
         statusLine.replaceChildren(h('p', { class: 'error' }, `加载推荐失败：${e.message}`));
@@ -1140,7 +1189,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
         discoveryState.possible = [...poss];
         if (!discoveryState.searchMetrics) discoveryState.searchMetrics = {};
         if (p.firstScreenMs != null) discoveryState.searchMetrics.firstScreenMs = p.firstScreenMs;
-        resultsGrid.replaceChildren(...items.map((it) => buildUnifiedWorkCard(it, onSplit)));
+        resultsGrid.replaceChildren(...items.map((it, idx) => buildUnifiedWorkCard(it, onSplit, { eager: idx < 8 })));
         renderPossibleSection();
         updateSearchStatusLine();
         const wids = items.map((x) => x.cluster?.workId).filter(Boolean);
@@ -1341,7 +1390,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       if (res.fetching) {
         discoveryState.searchStatus = 'running';
         updateSearchStatusLine();
-        startPollingFallback(sid);
+        connectSessionStream(sid);
         return;
       }
       if (res.delivered > 0) {
@@ -1543,8 +1592,13 @@ function fssSettingsPanel() {
 /**
  * Panel 1 of 「偏好推荐」: Local DINOv2 Small 8-bit Visual Model & ONNX Runtime Management.
  */
-function visualModelSettingsPanel() {
+function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
   const enableCheck = h('input', { type: 'checkbox' });
+  const visualSchedCheck = h('input', { type: 'checkbox' });
+  const visualTimeInput = h('input', { type: 'time', value: '03:00' });
+  const saveVisualSchedBtn = h('button', { type: 'button', class: 'primary' }, '保存视觉计算计划');
+  const computeNowBtn = h('button', { type: 'button' }, '立即计算视觉偏好');
+  const visualSchedInfo = h('p', { class: 'muted' });
   const infoBox = h('div', { class: 'profile-metrics-grid' });
   const downloadBtn = h('button', { type: 'button', class: 'primary' }, '下载视觉模型');
   const unloadBtn = h('button', { type: 'button' }, '释放模型内存');
@@ -1553,8 +1607,21 @@ function visualModelSettingsPanel() {
 
   const fmtSize = (b) => (typeof formatBytes === 'function' ? formatBytes(b) : `${Number(b) || 0} B`);
 
-  const renderModel = (m, recSettings) => {
-    if (recSettings) enableCheck.checked = Boolean(recSettings.visualEnabled);
+  const renderVisualSchedule = (recSettings, visualStatus) => {
+    if (recSettings) {
+      enableCheck.checked = Boolean(recSettings.visualEnabled);
+      visualSchedCheck.checked = recSettings.visualScheduleEnabled !== false;
+      visualTimeInput.value = recSettings.visualScheduleTime || '03:00';
+    }
+    const vs = visualStatus || {};
+    const stateMap = { idle: '空闲', running: '后台计算中', failed: '上次计算失败' };
+    const lastStr = vs.lastComputedAt ? new Date(vs.lastComputedAt).toLocaleString() : '尚未计算';
+    const nextStr = vs.nextScheduledAt ? new Date(vs.nextScheduledAt).toLocaleString() : '未启用';
+    visualSchedInfo.textContent = `视觉偏好定时计算：${stateMap[vs.state] || vs.state || '空闲'} · 上次计算：${lastStr} · 下次预计：${nextStr}`;
+  };
+
+  const renderModel = (m, recSettings, visualStatus) => {
+    renderVisualSchedule(recSettings, visualStatus);
     const stateLabel = m.downloading
       ? '下载中…'
       : m.ready
@@ -1579,33 +1646,64 @@ function visualModelSettingsPanel() {
     downloadBtn.textContent = m.ready ? '校验 / 重新下载模型' : '下载视觉模型（约 24.4 MB）';
     unloadBtn.disabled = !m.loaded;
     deleteBtn.disabled = !m.modelDownloaded;
+    computeNowBtn.disabled = !m.ready || !enableCheck.checked;
   };
 
   const refresh = async () => {
     try {
       const [m, rec] = await Promise.all([
         api('/visual/model', { withSite: false }),
-        api('/recommendations/settings', { withSite: false }),
+        sharedRecSettingsPromise || api('/recommendations/settings', { withSite: false }),
       ]);
-      renderModel(m, rec.settings);
+      renderModel(m, rec.settings, rec.visualStatus);
     } catch (e) {
       status.textContent = e.message;
     }
   };
   void refresh();
 
-  enableCheck.addEventListener('change', async () => {
-    status.textContent = '正在保存视觉推荐开关…';
+  const saveVisualConfig = async (msg) => {
+    saveVisualSchedBtn.disabled = true;
+    status.textContent = msg || '正在保存视觉计算设置…';
     try {
-      await api('/recommendations/settings', {
+      const updated = await api('/recommendations/settings', {
         method: 'POST',
-        body: { visualEnabled: enableCheck.checked },
+        body: {
+          visualEnabled: enableCheck.checked,
+          visualScheduleEnabled: visualSchedCheck.checked,
+          visualScheduleTime: visualTimeInput.value || '03:00',
+        },
         withSite: false,
       });
-      status.textContent = enableCheck.checked ? '已启用本地视觉推荐（不上传封面至外部服务）。' : '已关闭视觉推荐（自动使用标签/作者/质量综合推荐）。';
-      toast(enableCheck.checked ? '已启用视觉推荐' : '已关闭视觉推荐');
+      renderVisualSchedule(updated.settings, updated.visualStatus);
+      computeNowBtn.disabled = !enableCheck.checked;
+      status.textContent = enableCheck.checked
+        ? `已保存视觉推荐与每日定时计算计划（${updated.settings?.visualScheduleTime || '03:00'}）。`
+        : '已关闭视觉推荐（自动使用标签/作者/质量综合推荐）。';
+      toast('视觉偏好设置已保存');
     } catch (e) {
       status.textContent = e.message;
+    } finally {
+      saveVisualSchedBtn.disabled = false;
+    }
+  };
+
+  enableCheck.addEventListener('change', () => void saveVisualConfig('正在保存视觉推荐开关…'));
+  saveVisualSchedBtn.addEventListener('click', () => void saveVisualConfig('正在保存视觉偏好定时计算计划…'));
+
+  computeNowBtn.addEventListener('click', async () => {
+    computeNowBtn.disabled = true;
+    status.textContent = '正在后台批量计算视觉偏好向量并更新画像…';
+    try {
+      const res = await api('/visual/compute-now?wait=1', { method: 'POST', body: { wait: true }, withSite: false });
+      renderVisualSchedule(null, res.visualStatus);
+      status.textContent = `视觉偏好计算完成：处理 ${res.visualStatus?.lastProcessedUsers ?? 0} 个账号，新提取 ${res.visualStatus?.lastEmbeddingsComputed ?? 0} 个向量。`;
+      toast('视觉偏好计算完成');
+      void document.getElementById('visualProfileMap')?.refreshProfileMap?.();
+    } catch (e) {
+      status.textContent = '计算失败：' + e.message;
+    } finally {
+      computeNowBtn.disabled = !enableCheck.checked;
     }
   });
 
@@ -1614,7 +1712,7 @@ function visualModelSettingsPanel() {
     status.textContent = '正在下载 DINOv2 Small 8-bit 模型与 ONNX Runtime 并校验 SHA256，请稍候…';
     try {
       const res = await api('/visual/model/download', { method: 'POST', body: {}, withSite: false });
-      renderModel(res.model, null);
+      renderModel(res.model, null, null);
       status.textContent = '视觉模型下载与完整性校验完成。';
       toast('视觉模型已就绪');
     } catch (e) {
@@ -1626,7 +1724,7 @@ function visualModelSettingsPanel() {
   unloadBtn.addEventListener('click', async () => {
     try {
       const res = await api('/visual/model/unload', { method: 'POST', body: {}, withSite: false });
-      renderModel(res.model, null);
+      renderModel(res.model, null, null);
       status.textContent = '已释放 ONNX 模型内存（模型文件仍保留在本地）。';
     } catch (e) {
       status.textContent = e.message;
@@ -1637,7 +1735,7 @@ function visualModelSettingsPanel() {
     if (!await m3Confirm('确定删除本地 DINOv2 视觉模型文件？不会删除个人画像、历史记录或收藏。', { title: '删除视觉模型', confirmText: '删除', danger: true })) return;
     try {
       const res = await api('/visual/model/delete', { method: 'POST', body: {}, withSite: false });
-      renderModel(res.model, null);
+      renderModel(res.model, null, null);
       status.textContent = '已删除本地视觉模型文件。';
       toast('已删除视觉模型');
     } catch (e) {
@@ -1647,9 +1745,14 @@ function visualModelSettingsPanel() {
 
   return h('section', { class: 'panel', id: 'visualModelSettings' },
     h('h2', {}, '视觉模型与向量'),
-    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small 8-bit ONNX 模型（独立于普通缓存管理），后台提取 FP16 视觉向量且不阻塞搜索与阅读。'),
+    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small 8-bit ONNX 模型（独立于普通缓存管理）；视觉偏好在每日固定时间批量计算而非实时加载，避免影响搜索与浏览速度。'),
     h('div', { class: 'form' },
       h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
+      h('label', { class: 'checkbox-label' }, visualSchedCheck, '每日固定时间自动计算视觉偏好（非实时加载，节省运行时资源）'),
+      h('div', { class: 'filter-values' },
+        h('label', {}, '视觉偏好每日固定计算时刻（本地时区）', visualTimeInput)),
+      visualSchedInfo,
+      h('div', { class: 'row' }, saveVisualSchedBtn, computeNowBtn),
       infoBox,
       status,
       h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn),
@@ -1825,7 +1928,7 @@ function userProfileCalibrationPanel() {
 /**
  * Panel 3 of 「偏好推荐」: Recommendation Schedule, Manual Next Batch & All 12 Section-13 Tuning Parameters.
  */
-function recommendationSettingsPanel() {
+function recommendationSettingsPanel(sharedRecSettingsPromise = null) {
   const startupCheck = h('input', { type: 'checkbox' });
   const schedCheck = h('input', { type: 'checkbox' });
   const timesInput = h('input', { type: 'text', placeholder: '08:00, 12:00, 18:00, 22:00' });
@@ -1876,7 +1979,7 @@ function recommendationSettingsPanel() {
     saveBtn.disabled = false;
   };
 
-  void api('/recommendations/settings', { withSite: false }).then(renderInfo).catch((e) => {
+  void (sharedRecSettingsPromise || api('/recommendations/settings', { withSite: false })).then(renderInfo).catch((e) => {
     infoText.textContent = e.message;
   });
 

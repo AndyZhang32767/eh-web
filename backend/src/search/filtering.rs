@@ -19,7 +19,7 @@ use crate::utd::{UtdService, fold};
 use crate::App;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -531,6 +531,8 @@ mod likes_tests {
 }
 
 /// Enrich candidates within the request budget using preview or full gallery metadata.
+/// Runs with high concurrency (`buffer_unordered(8)`) under a single global deadline so a single
+/// slow upstream item never stalls the remaining candidates.
 pub async fn enrich_candidates_budgeted(
     app: &App,
     candidates: &mut [GallerySummary],
@@ -538,7 +540,8 @@ pub async fn enrich_candidates_budgeted(
     max_requests: usize,
     time_budget: Duration,
 ) -> usize {
-    let start = Instant::now();
+    use futures_util::stream::{self, StreamExt};
+
     let target_indices: Vec<usize> = candidates
         .iter()
         .enumerate()
@@ -550,21 +553,30 @@ pub async fn enrich_candidates_budgeted(
         return 0;
     }
 
+    let deadline = tokio::time::Instant::now() + time_budget;
+    let jobs: Vec<(usize, String, String, String)> = target_indices
+        .into_iter()
+        .map(|idx| {
+            (
+                idx,
+                candidates[idx].provider_id.clone(),
+                candidates[idx].gid.clone(),
+                candidates[idx].token.clone(),
+            )
+        })
+        .collect();
+
     let mut done = 0usize;
-    // Concurrent batches of 4 so slow upstream RTTs overlap cleanly within budget
-    for chunk in target_indices.chunks(4) {
-        let remain = time_budget.saturating_sub(start.elapsed());
-        if remain < Duration::from_millis(150) {
-            break;
-        }
-        let per_call_timeout = remain.min(Duration::from_secs(4));
-        let mut futs = Vec::with_capacity(chunk.len());
-        for &idx in chunk {
+    let concurrency = jobs.len().clamp(1, 8);
+    let mut stream = stream::iter(jobs)
+        .map(|(idx, pid, gid, tok)| {
             let app_c = app.clone();
-            let pid = candidates[idx].provider_id.clone();
-            let gid = candidates[idx].gid.clone();
-            let tok = candidates[idx].token.clone();
-            futs.push(tokio::spawn(async move {
+            async move {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain < Duration::from_millis(120) {
+                    return None;
+                }
+                let per_call_timeout = remain.min(Duration::from_secs(4));
                 let empty_q = crate::Query::new();
                 // 1. Fast `preview` first (for JM this fetches album metadata + tags in 1 call!)
                 if let Ok(Ok(card)) = tokio::time::timeout(
@@ -573,75 +585,79 @@ pub async fn enrich_candidates_budgeted(
                 )
                 .await
                 {
-                    let has_tags = card
-                        .extra
-                        .get("tags")
-                        .is_some_and(|v| !crate::search::tag_normalize::parse_provider_tags_value(v).is_empty());
-                    if has_tags || (matches!(pid.as_str(), "jm" | "jmcomic") && !needs_likes(&card)) {
-                        return (idx, Some(card), None);
+                    let has_tags = card.extra.get("tags").is_some_and(|v| {
+                        !crate::search::tag_normalize::parse_provider_tags_value(v).is_empty()
+                    });
+                    if has_tags || (matches!(pid.as_str(), "jm" | "jmcomic") && !needs_likes(&card))
+                    {
+                        return Some((idx, Some(card), None));
                     }
+                }
+                let remain2 = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain2 < Duration::from_millis(120) {
+                    return Some((idx, None, None));
                 }
                 // 2. Fallback to full `gallery` detail
                 let detail = tokio::time::timeout(
-                    per_call_timeout,
+                    remain2.min(Duration::from_secs(4)),
                     app_c.providers.gallery(&app_c, &pid, &gid, &tok, 0),
                 )
                 .await
                 .ok()
                 .and_then(|r| r.ok());
-                (idx, None, detail)
-            }));
-        }
+                Some((idx, None, detail))
+            }
+        })
+        .buffer_unordered(concurrency);
 
-        for h in futs {
-            let Ok((idx, card_opt, detail_opt)) = h.await else {
-                continue;
-            };
-            done += 1;
-            let g = &mut candidates[idx];
-            if let Some(card) = card_opt {
-                merge_likes(g, card.extra.get("likes"));
-                if g.category.is_none() && card.category.is_some() {
-                    g.category = card.category;
-                }
-                if g.language.is_none() && card.language.is_some() {
-                    g.language = card.language;
-                }
-                if g.pages.is_none() && card.pages.is_some() {
-                    g.pages = card.pages;
-                }
-                if g.rating.is_none() && card.rating.is_some() {
-                    g.rating = card.rating;
-                }
-                if let Some(tags_val) = card.extra.get("tags") {
-                    g.extra.insert("tags".into(), tags_val.clone());
-                }
-            } else if let Some(detail) = detail_opt {
-                let d = &detail.data;
-                merge_likes(g, d.get("likes"));
-                if g.category.is_none()
-                    && let Some(cat) = d["category"].as_str().filter(|s| !s.trim().is_empty())
-                {
-                    g.category = Some(cat.to_owned());
-                }
-                if g.language.is_none()
-                    && let Some(lang) = d["language"].as_str().filter(|s| !s.trim().is_empty())
-                {
-                    g.language = Some(lang.to_owned());
-                }
-                if g.pages.is_none()
-                    && let Some(p) = d["pages"].as_u64()
-                {
-                    g.pages = Some(p);
-                }
-                if g.rating.is_none()
-                    && let Some(r) = d["rating"].as_f64()
-                {
-                    g.rating = Some(r);
-                }
-                if let Some(tags_val) = d.get("tags") {
-                    g.extra.insert("tags".into(), tags_val.clone());
-                }
+    while let Ok(Some(item)) = tokio::time::timeout_at(deadline, stream.next()).await {
+        let Some((idx, card_opt, detail_opt)) = item else {
+            continue;
+        };
+        done += 1;
+        let g = &mut candidates[idx];
+        if let Some(card) = card_opt {
+            merge_likes(g, card.extra.get("likes"));
+            if g.category.is_none() && card.category.is_some() {
+                g.category = card.category;
+            }
+            if g.language.is_none() && card.language.is_some() {
+                g.language = card.language;
+            }
+            if g.pages.is_none() && card.pages.is_some() {
+                g.pages = card.pages;
+            }
+            if g.rating.is_none() && card.rating.is_some() {
+                g.rating = card.rating;
+            }
+            if let Some(tags_val) = card.extra.get("tags") {
+                g.extra.insert("tags".into(), tags_val.clone());
+            }
+        } else if let Some(detail) = detail_opt {
+            let d = &detail.data;
+            merge_likes(g, d.get("likes"));
+            if g.category.is_none()
+                && let Some(cat) = d["category"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                g.category = Some(cat.to_owned());
+            }
+            if g.language.is_none()
+                && let Some(lang) = d["language"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                g.language = Some(lang.to_owned());
+            }
+            if g.pages.is_none()
+                && let Some(p) = d["pages"].as_u64()
+            {
+                g.pages = Some(p);
+            }
+            if g.rating.is_none()
+                && let Some(r) = d["rating"].as_f64()
+            {
+                g.rating = Some(r);
+            }
+            if let Some(tags_val) = d.get("tags") {
+                g.extra.insert("tags".into(), tags_val.clone());
             }
         }
     }
