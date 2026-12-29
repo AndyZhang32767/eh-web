@@ -1409,7 +1409,7 @@ function fssSettingsPanel() {
 }
 
 /**
- * Panel 1 of 「偏好推荐」: Local DINOv2 Small INT8 Visual Model & ONNX Runtime Management.
+ * Panel 1 of 「偏好推荐」: Local DINOv2 Small 8-bit Visual Model & ONNX Runtime Management.
  */
 function visualModelSettingsPanel() {
   const enableCheck = h('input', { type: 'checkbox' });
@@ -1436,7 +1436,7 @@ function visualModelSettingsPanel() {
     infoBox.replaceChildren(
       h('div', { class: 'profile-metric-tile' },
         h('span', { class: 'muted' }, '模型规格'),
-        h('strong', { 'data-no-i18n': 'true' }, 'DINOv2 Small INT8 · 224×224 → 384d (FP16 768 B)')),
+        h('strong', { 'data-no-i18n': 'true' }, 'DINOv2 Small 8-bit · 224×224 → 384d (FP16 768 B)')),
       h('div', { class: 'profile-metric-tile' },
         h('span', { class: 'muted' }, '状态与设备'),
         h('strong', {}, `${stateLabel} · ${m.device || 'CPU'} (${m.threads || 2} 线程 / 并发 ${m.concurrency || 1})`)),
@@ -1484,7 +1484,7 @@ function visualModelSettingsPanel() {
 
   downloadBtn.addEventListener('click', async () => {
     downloadBtn.disabled = true;
-    status.textContent = '正在下载 DINOv2 Small INT8 模型与 ONNX Runtime 并校验 SHA256，请稍候…';
+    status.textContent = '正在下载 DINOv2 Small 8-bit 模型与 ONNX Runtime 并校验 SHA256，请稍候…';
     try {
       const res = await api('/visual/model/download', { method: 'POST', body: {}, withSite: false });
       renderModel(res.model, null);
@@ -1520,7 +1520,7 @@ function visualModelSettingsPanel() {
 
   return h('section', { class: 'panel', id: 'visualModelSettings' },
     h('h2', {}, '视觉模型与向量'),
-    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small INT8 ONNX 模型（独立于普通缓存管理），后台提取 FP16 视觉向量且不阻塞搜索与阅读。'),
+    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small 8-bit ONNX 模型（独立于普通缓存管理），后台提取 FP16 视觉向量且不阻塞搜索与阅读。'),
     h('div', { class: 'form' },
       h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
       infoBox,

@@ -1,7 +1,7 @@
-//! Local DINOv2 Small (INT8 ONNX) Visual Embedding Service.
+//! Local DINOv2 Small (8-bit ONNX) Visual Embedding Service.
 //!
 //! Architecture & guarantees (Sections 2 & 3):
-//! - Model: `onnx-community/dinov2-small` (`onnx/model_int8.onnx`, Apache-2.0, ~24.4 MB, 384-d)
+//! - Model: `onnx-community/dinov2-small` (`onnx/model_quantized.onnx`, Apache-2.0, ~24.4 MB, 384-d)
 //! - Runtime: Rust `ort` 2.0 (`load-dynamic`, API v20) explicitly loading `<data_dir>/models/runtime/onnxruntime.dll`
 //!   so it never collides with system DLLs and never requires Python.
 //! - One single shared ONNX session across all users (CPU, 2 intra-op threads, concurrency 1).
@@ -34,11 +34,8 @@ pub const DINOV2_PREPROCESS_VERSION: &str = "dinov2-bicubic256-crop224-inorm-v1"
 pub const DINOV2_LICENSE: &str = "Apache-2.0";
 pub const DINOV2_EMBEDDING_DIM: usize = 384;
 pub const DINOV2_FP16_RAW_BYTES: usize = DINOV2_EMBEDDING_DIM * 2; // 768 Bytes exact
-/// Note on ONNX Runtime CPU compatibility:
-/// `onnx/model_int8.onnx` uses signed `int8` `ConvInteger(10)` which ONNX Runtime x64 CPU EP rejects
-/// (`Could not find an implementation for ConvInteger(10)`). `onnx/model_quantized.onnx` (identical
-/// 24,446,700 B 8-bit quantized build as `model_uint8.onnx`) uses `uint8` `ConvInteger` and runs
-/// natively on all Windows x64 CPUs with ONNX Runtime 1.20.1.
+/// Use the quantized build with uint8 ConvInteger, not the same-sized signed
+/// int8 variant, which ONNX Runtime 1.20.1's x64 CPU provider cannot execute.
 pub const DINOV2_MODEL_FILENAME: &str = "model_quantized.onnx";
 pub const DINOV2_MODEL_EXPECTED_SIZE: u64 = 24_446_700;
 pub const DINOV2_MODEL_EXPECTED_SHA256: &str =
@@ -49,6 +46,23 @@ pub const DINOV2_MODEL_URL: &str =
 pub const ORT_RUNTIME_VERSION: &str = "1.20.1";
 pub const ORT_WIN_X64_ZIP_URL: &str =
     "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip";
+
+struct DownloadSpec {
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+const MODEL: DownloadSpec = DownloadSpec {
+    url: DINOV2_MODEL_URL,
+    size: DINOV2_MODEL_EXPECTED_SIZE,
+    sha256: DINOV2_MODEL_EXPECTED_SHA256,
+};
+const RUNTIME_ZIP: DownloadSpec = DownloadSpec {
+    url: ORT_WIN_X64_ZIP_URL,
+    size: 65_585_496,
+    sha256: "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581",
+};
 
 pub const DEFAULT_INFERENCE_THREADS: usize = 2;
 pub const DEFAULT_INFERENCE_CONCURRENCY: usize = 1;
@@ -275,6 +289,8 @@ struct LoadedSession {
 }
 
 pub struct VisualEmbedderService {
+    model: DownloadSpec,
+    runtime_zip: DownloadSpec,
     models_dir: PathBuf,
     model_path: PathBuf,
     runtime_dll_path: PathBuf,
@@ -304,6 +320,8 @@ impl VisualEmbedderService {
         let model_path = models_dir.join("dinov2-small").join(DINOV2_MODEL_FILENAME);
         let runtime_dll_path = models_dir.join("runtime").join("onnxruntime.dll");
         Self {
+            model: MODEL,
+            runtime_zip: RUNTIME_ZIP,
             models_dir,
             model_path,
             runtime_dll_path,
@@ -332,7 +350,7 @@ impl VisualEmbedderService {
 
     pub fn is_model_downloaded(&self) -> bool {
         fs::metadata(&self.model_path)
-            .map(|m| m.is_file() && m.len() > 1_000_000)
+            .map(|m| m.is_file() && m.len() == self.model.size)
             .unwrap_or(false)
     }
 
@@ -377,7 +395,7 @@ impl VisualEmbedderService {
             .and_then(|p| fs::metadata(p).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        let model_downloaded = model_bytes > 1_000_000;
+        let model_downloaded = model_bytes == self.model.size;
         let runtime_ready = runtime_bytes > 100_000;
         let total_inf = self.total_inferences.load(Ordering::Relaxed);
         let total_us = self.total_inference_us.load(Ordering::Relaxed);
@@ -404,7 +422,7 @@ impl VisualEmbedderService {
             model_bytes,
             runtime_bytes,
             model_sha256: if model_downloaded {
-                Some(DINOV2_MODEL_EXPECTED_SHA256.into())
+                Some(self.model.sha256.into())
             } else {
                 None
             },
@@ -624,12 +642,9 @@ impl VisualEmbedderService {
             .map_err(|e| error(500, format!("视觉推理任务中断：{e}")))?
     }
 
-    /// Downloads `model_int8.onnx` (verifying exact SHA256) and Microsoft `onnxruntime.dll`
+    /// Downloads and verifies `model_quantized.onnx` and the Microsoft ONNX Runtime ZIP
     /// on demand into `<data_dir>/models/` (separate from temporary cache budget!).
-    pub async fn download_model_and_runtime(
-        &self,
-        client: &reqwest::Client,
-    ) -> Result<VisualModelStatus> {
+    pub async fn download_model_and_runtime(&self, proxy: &str) -> Result<VisualModelStatus> {
         if self
             .downloading
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -637,7 +652,7 @@ impl VisualEmbedderService {
         {
             return Err(error(409, "视觉模型正在下载中，请稍候"));
         }
-        let res = self.download_inner(client).await;
+        let res = self.download_inner(proxy).await;
         self.downloading.store(false, Ordering::Release);
         match res {
             Ok(()) => {
@@ -651,68 +666,27 @@ impl VisualEmbedderService {
         }
     }
 
-    async fn download_inner(&self, client: &reqwest::Client) -> Result<()> {
-        // 1. Download `model_int8.onnx` if missing or hash mismatched
-        let need_model = match sha256_file(&self.model_path) {
-            Ok(h) if h.eq_ignore_ascii_case(DINOV2_MODEL_EXPECTED_SHA256) => false,
-            _ => true,
-        };
-        if need_model {
-            if let Some(parent) = self.model_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let resp = client
-                .get(DINOV2_MODEL_URL)
-                .send()
-                .await
-                .map_err(|e| error(502, format!("下载 DINOv2 模型失败：{e}")))?;
-            if !resp.status().is_success() {
-                return Err(error(
-                    502,
-                    format!("下载 DINOv2 模型返回 HTTP {}", resp.status()),
-                ));
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| error(502, format!("读取 DINOv2 模型数据失败：{e}")))?;
-            let actual_sha = sha256_bytes(&bytes);
-            if !actual_sha.eq_ignore_ascii_case(DINOV2_MODEL_EXPECTED_SHA256) {
-                return Err(error(
-                    502,
-                    format!(
-                        "DINOv2 模型 SHA256 校验失败：期望 {DINOV2_MODEL_EXPECTED_SHA256}，实际 {actual_sha}"
-                    ),
-                ));
-            }
+    async fn download_inner(&self, proxy: &str) -> Result<()> {
+        // Hugging Face and GitHub redirect to signed CDN URLs. Never reuse the
+        // EH/EX client, which needs to inspect redirects and cookies itself.
+        let client = crate::http_client_builder(proxy)?
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .referer(false)
+            .timeout(std::time::Duration::from_secs(180))
+            .build()?;
+        if self.model_sha256().as_deref() != Some(self.model.sha256) {
+            let bytes = self.model.download_verified(&client, "DINOv2 模型").await?;
             atomic_write_file(&self.model_path, &bytes)?;
         }
-
-        // 2. Download official Microsoft ONNX Runtime Windows x64 DLL if missing
         if self.resolve_runtime_dll().is_none() {
-            if let Some(parent) = self.runtime_dll_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let resp = client
-                .get(ORT_WIN_X64_ZIP_URL)
-                .send()
-                .await
-                .map_err(|e| error(502, format!("下载 ONNX Runtime 运行库失败：{e}")))?;
-            if !resp.status().is_success() {
-                return Err(error(
-                    502,
-                    format!("下载 ONNX Runtime 返回 HTTP {}", resp.status()),
-                ));
-            }
-            let zip_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| error(502, format!("读取 ONNX Runtime 压缩包失败：{e}")))?;
-            let dll_bytes = extract_zip_member(&zip_bytes, "onnxruntime.dll")
+            let zip = self
+                .runtime_zip
+                .download_verified(&client, "ONNX Runtime")
+                .await?;
+            let dll = extract_zip_member(&zip, "onnxruntime.dll")
                 .ok_or_else(|| error(502, "ONNX Runtime 压缩包中未找到 onnxruntime.dll"))?;
-            atomic_write_file(&self.runtime_dll_path, &dll_bytes)?;
+            atomic_write_file(&self.runtime_dll_path, &dll)?;
         }
-
         Ok(())
     }
 
@@ -844,6 +818,59 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+impl DownloadSpec {
+    async fn download_verified(&self, client: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
+        let mut resp = client.get(self.url).send().await.map_err(|e| {
+            if e.is_redirect() {
+                error(502, format!("下载 {name} 重定向次数过多"))
+            } else {
+                error(502, format!("下载 {name} 失败：{}", e.without_url()))
+            }
+        })?;
+        if !resp.status().is_success() {
+            return Err(error(
+                502,
+                format!("下载 {name} 返回 HTTP {}", resp.status()),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(self.size as usize);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| error(502, format!("读取 {name} 数据失败：{}", e.without_url())))?
+        {
+            if bytes.len() + chunk.len() > self.size as usize {
+                return Err(error(
+                    502,
+                    format!("{name} 超出预期大小 {} 字节", self.size),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != self.size {
+            return Err(error(
+                502,
+                format!(
+                    "{name} 大小校验失败：期望 {}，实际 {}",
+                    self.size,
+                    bytes.len()
+                ),
+            ));
+        }
+        let actual = sha256_bytes(&bytes);
+        if actual != self.sha256 {
+            return Err(error(
+                502,
+                format!(
+                    "{name} SHA256 校验失败：期望 {}，实际 {actual}",
+                    self.sha256
+                ),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| error(500, "无效目标路径"))?;
     fs::create_dir_all(parent)?;
@@ -953,3 +980,6 @@ fn extract_zip_member(zip: &[u8], target_name: &str) -> Option<Vec<u8>> {
     }
     None
 }
+
+#[cfg(test)]
+mod download_tests;

@@ -1,4 +1,4 @@
-//! Comprehensive 20-Scenario Test Suite & Real DINOv2 Small INT8 ONNX Benchmark
+//! Comprehensive 20-Scenario Test Suite & Real DINOv2 Small 8-bit ONNX Benchmark
 //! for the Visual Embeddings & Dynamic User Profile System.
 
 use eh_web::cache_manager::GlobalCacheManager;
@@ -177,11 +177,11 @@ fn make_ranked_work(wid: &str, provider: &str, gid: &str, score: f64) -> RankedW
 }
 
 // ============================================================================
-// Test 1: REAL DINOv2 Small INT8 ONNX Load, Inference & Measured Benchmark
+// Test 1: REAL DINOv2 Small 8-bit ONNX Load, Inference & Measured Benchmark
 // ============================================================================
 
 #[tokio::test]
-async fn t01_dinov2_int8_model_load_and_embedding_dim_norm() {
+async fn t01_dinov2_quantized_model_load_and_embedding_dim_norm() {
     // Store model & ONNX Runtime inside `target/test_dinov2_models` (gitignored & reusable)
     let model_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -192,14 +192,11 @@ async fn t01_dinov2_int8_model_load_and_embedding_dim_norm() {
 
     // Download on demand if not yet present in target cache
     if !svc.is_ready() {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(180))
-            .build()
-            .unwrap();
+        let proxy = std::env::var("EH_WEB_TEST_PROXY").unwrap_or_default();
         let st = svc
-            .download_model_and_runtime(&client)
+            .download_model_and_runtime(&proxy)
             .await
-            .expect("Real DINOv2 Small INT8 + ONNX Runtime download should succeed");
+            .expect("Real DINOv2 Small 8-bit + ONNX Runtime download should succeed");
         assert!(st.ready, "Model + runtime must be ready after download");
     }
 
@@ -208,10 +205,10 @@ async fn t01_dinov2_int8_model_load_and_embedding_dim_norm() {
     assert!(st_before.runtime_ready);
     assert_eq!(
         st_before.model_bytes, DINOV2_MODEL_EXPECTED_SIZE,
-        "Model byte size must match verified HuggingFace model_int8.onnx"
+        "Model byte size must match verified HuggingFace model_quantized.onnx"
     );
     assert_eq!(
-        st_before.model_sha256.as_deref(),
+        svc.model_sha256().as_deref(),
         Some(DINOV2_MODEL_EXPECTED_SHA256)
     );
 
@@ -287,7 +284,7 @@ async fn t01_dinov2_int8_model_load_and_embedding_dim_norm() {
     let ten_k_disk_mb = (v_bytes as f64 * 10_000.0) / (1024.0 * 1024.0);
     let _ = std::fs::remove_dir_all(&tmp_cm_dir);
 
-    println!("=== REAL DINOV2 SMALL INT8 BENCHMARK ===");
+    println!("=== REAL DINOV2 SMALL 8-BIT BENCHMARK ===");
     println!("model_bytes={}", st_after.model_bytes);
     println!("runtime_bytes={}", st_after.runtime_bytes);
     println!("session_load_ms={:?}", st_after.last_load_ms);

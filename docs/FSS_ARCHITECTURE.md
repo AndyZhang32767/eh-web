@@ -127,6 +127,7 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
 
 - **本地 DINOv2 Small 8-bit 量化 ONNX 推理**：
   - 使用 Rust `ort = "=2.0.0-rc.15"`（`load-dynamic` + `api-20`）加载本地独立 `<data_dir>/models/runtime/onnxruntime.dll`（v1.20.1），零 Python 依赖、全部用户共享单一推理会话（CPU、2 线程、并发 1、空闲自动释放内存），模型独立于可淘汰缓存存放于 `<data_dir>/models/`。
+  - 模型和运行库共用独立的下载客户端，每次下载读取「网络」中已保存的 HTTP 代理（留空直连），每个请求超时 180 秒，最多跟随 10 次重定向。模型和官方 `onnxruntime-win-x64-1.20.1.zip` 均校验大小和 SHA256，校验通过后才解压运行库，模型和 DLL 分别原子写入。EH/EX 客户端仍手动处理重定向。
   - **ONNX Runtime x64 CPU 兼容性实测**：经实测验证 `onnx-community/dinov2-small` 仓库的 `onnx/model_int8.onnx` 含 signed INT8 `ConvInteger(10)` 节点，不被 ONNX Runtime x64 CPU EP 支持；同仓库同体积（精确 `24,446,700 B`，Apache-2.0，SHA256 `c179f8f7f592449c4c1bca4cd124a7538021428c5ffb89afde9503935b197efb`）的 8-bit 量化版 `onnx/model_quantized.onnx`（与 `model_uint8.onnx` 字节一致）使用 `uint8` `ConvInteger`，在 Windows x64 CPU 原生稳定运行。
   - 预处理严格遵循 `preprocessor_config.json`（EXIF 方向校正 → 白底 RGB → Bicubic 短边 256 → 中心裁剪 224×224 → `1/255` + ImageNet 均值/方差归一化），提取全局 CLS Token 并执行 L2 归一化（384 维）。
   - 特征缓存以 IEEE-754 FP16 二进制 `.f16` 存入全局缓存 `visual_embedding` 类别（裸向量精确 `768 B`，含版本头单文件 `855 B`），跨用户复用且与封面缓存 POP、用户画像生命周期完全解耦。

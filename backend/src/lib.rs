@@ -264,17 +264,26 @@ impl StateData {
         {
             return Ok(client.clone());
         }
-        let mut builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
-            .timeout(std::time::Duration::from_secs(30));
-        if !proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
-        let client = builder.build()?;
+        let client = http_client_builder(proxy)?
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
         *cache = Some((proxy.to_owned(), client.clone()));
         Ok(client)
     }
 }
+
+// Only use the proxy saved in Network settings. An empty value means direct access,
+// even when the host has a system proxy or HTTP_PROXY configured.
+fn http_client_builder(proxy: &str) -> Result<reqwest::ClientBuilder> {
+    let mut builder = reqwest::Client::builder().no_proxy()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36");
+    if !proxy.is_empty() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    }
+    Ok(builder)
+}
+
 async fn settings(app: &App, theme: &str) -> Value {
     let c = app.config();
     let mask_value = |raw: &str| {
@@ -1400,8 +1409,9 @@ async fn handle(
             if user.is_some() {
                 return Err(error(403, "仅管理员可下载视觉模型"));
             }
-            let client = app.client()?;
-            let st = app.visual.download_model_and_runtime(&client).await?;
+            let st = app.visual
+                .download_model_and_runtime(string(&cfg["proxy"]))
+                .await?;
             json!({ "ok": true, "model": st })
         }
         (&Method::POST, ["visual", "model", "delete"]) => {
@@ -2337,25 +2347,8 @@ mod tests {
         assert_eq!(compare_semver("1.3.0-beta.1", "1.3.0"), Ordering::Equal);
     }
 
-    #[test]
-    fn validates_close_action_and_revokes_only_desktop_sessions() {
-        assert_eq!(saved_close_action(&json!({})), "exit");
-        assert_eq!(saved_close_action(&json!({"closeAction": "tray"})), "tray");
-        assert_eq!(saved_close_action(&json!({"closeAction": "exit"})), "exit");
-        assert_eq!(saved_close_action(&json!({"closeAction": "invalid"})), "exit");
-
-        let dir = tempfile::tempdir().unwrap();
-        let future = now() + 3_600_000;
-        let cfg = json!({
-            "closeAction": "tray",
-            "sessions": {
-                "desktop-1": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null, "desktop": true},
-                "preupgrade-local": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null},
-                "lan-admin": {"expires": future, "lastSeen": now(), "ip": "192.168.1.20", "agent": "mobile", "user": null, "desktop": false},
-                "lan-user": {"expires": future, "lastSeen": now(), "ip": "192.168.1.21", "agent": "mobile", "user": "u1", "desktop": false}
-            }
-        });
-        let app = Arc::new(StateData {
+    pub(crate) fn test_app(dir: &tempfile::TempDir, cfg: Value) -> App {
+        Arc::new(StateData {
             dir: dir.path().to_path_buf(),
             config: Mutex::new(Arc::new(cfg)),
             attempts: Mutex::default(),
@@ -2402,7 +2395,28 @@ mod tests {
             started_at: now(),
             local_port: 0,
             desktop: true,
+        })
+    }
+
+    #[test]
+    fn validates_close_action_and_revokes_only_desktop_sessions() {
+        assert_eq!(saved_close_action(&json!({})), "exit");
+        assert_eq!(saved_close_action(&json!({"closeAction": "tray"})), "tray");
+        assert_eq!(saved_close_action(&json!({"closeAction": "exit"})), "exit");
+        assert_eq!(saved_close_action(&json!({"closeAction": "invalid"})), "exit");
+
+        let dir = tempfile::tempdir().unwrap();
+        let future = now() + 3_600_000;
+        let cfg = json!({
+            "closeAction": "tray",
+            "sessions": {
+                "desktop-1": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null, "desktop": true},
+                "preupgrade-local": {"expires": future, "lastSeen": now(), "ip": "127.0.0.1", "agent": "wv2", "user": null},
+                "lan-admin": {"expires": future, "lastSeen": now(), "ip": "192.168.1.20", "agent": "mobile", "user": null, "desktop": false},
+                "lan-user": {"expires": future, "lastSeen": now(), "ip": "192.168.1.21", "agent": "mobile", "user": "u1", "desktop": false}
+            }
         });
+        let app = test_app(&dir, cfg);
         let control = DesktopControl { app: app.clone() };
         assert!(control.minimize_to_tray());
         let before = app.config();
