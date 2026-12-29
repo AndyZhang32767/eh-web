@@ -1523,7 +1523,13 @@ function visualModelSettingsPanel() {
       h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
       infoBox,
       status,
-      h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn)));
+      h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn),
+      h('p', { class: 'muted' }, '从历史列表末尾向前逐条读取当前账号的记录，按从旧到新的顺序用封面向量重建个人偏好画像。'),
+      h('button', {
+        id: 'modelHistoryRebuild', type: 'button', class: 'primary',
+        onclick: () => void document.getElementById('visualProfileMap').rebuildHistory(),
+      }, '生成历史画像'),
+      h('p', { id: 'modelHistoryStatus', class: 'muted', role: 'status' })));
 }
 
 /**

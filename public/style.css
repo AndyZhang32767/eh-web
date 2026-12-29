@@ -4476,6 +4476,9 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
   }
 }
 .profile-viz-canvas {
+  /* Keep the high-DPI backing buffer out of intrinsic grid sizing. */
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;

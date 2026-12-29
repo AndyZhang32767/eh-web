@@ -877,16 +877,25 @@ function visualProfileMapPanel() {
     ro.observe(canvasWrap);
   }
 
+  root.rebuildHistory = triggerRebuildFromHistory;
   async function triggerRebuildFromHistory() {
+    const modelButton = document.getElementById('modelHistoryRebuild');
+    const modelStatus = document.getElementById('modelHistoryStatus');
+    const showStatus = (message) => {
+      statusMsg.textContent = message;
+      if (modelStatus) modelStatus.textContent = message;
+    };
     if (!await m3Confirm(
       '将按时间从旧到新追溯当前账号的全部阅读历史封面、提取视觉向量并替换原有历史画像（不会删除阅读历史、收藏或下载）。确定立即生成？',
       { title: '生成历史画像', confirmText: '开始生成' },
     )) return;
+    if (rebuildBtn.disabled) return;
+    if (modelButton) modelButton.disabled = true;
     stopPlayback();
     rebuildBtn.disabled = true;
     refitBtn.disabled = true;
     refreshBtn.disabled = true;
-    statusMsg.textContent = '正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…';
+    showStatus('正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…');
     try {
       const lang = encodeURIComponent(window.i18n?.current || 'zh-CN');
       const res = await api(`/profile/rebuild-from-history?lang=${lang}`, {
@@ -903,12 +912,13 @@ function visualProfileMapPanel() {
       }
       const r = res.report || {};
       const summary = `历史画像生成完成：扫描 ${r.historyScanned ?? 0} 条历史，追溯封面 ${r.coversResolved ?? 0} 张（复用向量 ${r.embeddingsReused ?? 0} / 新提取 ${r.embeddingsComputed ?? 0}，失败 ${r.coversFailed ?? 0}）。`;
-      statusMsg.textContent = summary;
+      showStatus(summary);
       toast('历史画像已重新生成');
     } catch (e) {
-      statusMsg.textContent = '生成失败：' + e.message;
+      showStatus('生成失败：' + e.message);
       toast('生成历史画像失败：' + e.message);
     } finally {
+      if (modelButton) modelButton.disabled = false;
       rebuildBtn.disabled = false;
       refitBtn.disabled = false;
       refreshBtn.disabled = false;

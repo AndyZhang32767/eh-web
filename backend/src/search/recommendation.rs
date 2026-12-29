@@ -1548,16 +1548,14 @@ pub async fn rebuild_profile_from_history(
         return Err(error(400, "当前账号暂无阅读历史记录，无法生成历史画像"));
     }
 
-    // Deduplicate by work_id keeping latest timestamp & highest page count, take up to 150 recent
-    // works, then sort STRICTLY OLDEST -> NEWEST (`time ASC`)!
-    raw_entries.sort_by_key(|e| std::cmp::Reverse(e["time"].as_u64().unwrap_or(0)));
-    let mut deduped: Vec<(String, Value)> = Vec::new();
-    let mut seen_works: HashSet<String> = HashSet::new();
+    // Replay newest-first history from the tail, preserving reverse order for ties.
+    raw_entries.reverse();
+    raw_entries.sort_by_key(|e| e["time"].as_u64().unwrap_or(0));
+    let mut records = Vec::new();
     for e in raw_entries {
         let site = e["site"].as_str().unwrap_or("eh").trim();
         let gid = e["gid"].as_str().unwrap_or("").trim();
-        let title = e["title"].as_str().unwrap_or("").trim();
-        if gid.is_empty() || title.is_empty() {
+        if gid.is_empty() {
             continue;
         }
         let wid = e["workId"]
@@ -1566,19 +1564,11 @@ pub async fn rebuild_profile_from_history(
             .map(ToOwned::to_owned)
             .or_else(|| app.ugi.lookup_work_id(site, gid))
             .unwrap_or_else(|| format!("{site}:{gid}"));
-        if seen_works.insert(wid.clone()) {
-            deduped.push((wid, e));
-            if deduped.len() >= 150 {
-                break;
-            }
-        }
+        records.push((wid, e));
     }
-    if deduped.is_empty() {
+    if records.is_empty() {
         return Err(error(400, "未找到有效的历史阅读记录，无法生成历史画像"));
     }
-
-    // STRICTLY OLDEST -> NEWEST!
-    deduped.sort_by_key(|(_, e)| e["time"].as_u64().unwrap_or(0));
 
     let cfg = app.config();
     let rec_settings = saved_recommendation_settings(&cfg);
@@ -1586,7 +1576,7 @@ pub async fn rebuild_profile_from_history(
     let max_bytes = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
 
     let mut report = HistoryProfileRebuildReport {
-        history_scanned: deduped.len(),
+        history_scanned: records.len(),
         covers_resolved: 0,
         embeddings_reused: 0,
         embeddings_computed: 0,
@@ -1595,9 +1585,9 @@ pub async fn rebuild_profile_from_history(
     };
 
     let mut seeds: Vec<crate::search::user_profile::HistoricalProfileSeedItem> =
-        Vec::with_capacity(deduped.len());
+        Vec::with_capacity(records.len());
 
-    for (work_id, e) in deduped {
+    for (work_id, e) in records {
         let site = e["site"].as_str().unwrap_or("eh").trim().to_owned();
         let gid = e["gid"].as_str().unwrap_or("").trim().to_owned();
         let token = e["token"].as_str().unwrap_or("").trim().to_owned();
@@ -1736,6 +1726,9 @@ pub async fn rebuild_profile_from_history(
         });
     }
 
+    if report.embeddings_reused + report.embeddings_computed == 0 {
+        return Err(error(400, "未能获取任何历史封面向量，已保留原画像"));
+    }
     report.samples_built = seeds.len();
     let _ = app
         .user_profiles
