@@ -1681,10 +1681,12 @@ function userProfileCalibrationPanel() {
   const toggleCheck = h('input', { type: 'checkbox' });
   const metricsBox = h('div', { class: 'profile-metrics-grid' });
   const driftBox = h('div', { class: 'profile-drift-row' });
-  const recalBtn = h('button', { type: 'button', class: 'primary' }, '手动重新校准画像');
+  const saveBtn = h('button', { type: 'button', class: 'primary', disabled: true }, '保存设置');
+  const recalBtn = h('button', { type: 'button' }, '手动重新校准画像');
   const exportBtn = h('button', { type: 'button' }, '导出个人画像');
   const resetBtn = h('button', { type: 'button', class: 'm3-danger-btn' }, '重置个人画像');
   const status = h('p', { class: 'muted', role: 'status' });
+  let lastQueueState = {};
 
   const modeLabels = {
     GENERAL: '综合推荐 (GENERAL)',
@@ -1694,8 +1696,10 @@ function userProfileCalibrationPanel() {
 
   const renderProfile = (data) => {
     const p = data?.profile || {};
-    const qs = data?.queueState || {};
+    if (data?.queueState) lastQueueState = data.queueState;
+    const qs = data?.queueState || lastQueueState || {};
     toggleCheck.checked = p.personalizationEnabled !== false;
+    saveBtn.disabled = false;
     const matPct = Math.round((p.maturityProgress || 0) * 100);
     const ctrText = typeof p.recentCtr === 'number'
       ? `${(p.recentCtr * 100).toFixed(2)}%`
@@ -1745,17 +1749,23 @@ function userProfileCalibrationPanel() {
       renderProfile(data);
     } catch (e) {
       status.textContent = e.message;
+      saveBtn.disabled = false;
     }
   };
   void refresh();
 
-  toggleCheck.addEventListener('change', async () => {
+  saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = true;
+    status.textContent = '';
     try {
       const res = await api('/profile/toggle', { method: 'POST', body: { enabled: toggleCheck.checked }, withSite: false });
       renderProfile({ profile: res.profile });
+      status.textContent = toggleCheck.checked ? '已保存：已开启个性化学习。' : '已保存：已暂停个性化学习。';
       toast(toggleCheck.checked ? '已开启个性化学习' : '已暂停个性化学习');
     } catch (e) {
       status.textContent = e.message;
+    } finally {
+      saveBtn.disabled = false;
     }
   });
 
@@ -1809,7 +1819,7 @@ function userProfileCalibrationPanel() {
       metricsBox,
       driftBox,
       status,
-      h('div', { class: 'row' }, recalBtn, exportBtn, resetBtn)));
+      h('div', { class: 'row' }, saveBtn, recalBtn, exportBtn, resetBtn)));
 }
 
 /**
