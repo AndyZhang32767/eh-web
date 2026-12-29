@@ -2052,6 +2052,9 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(
+                dir.path().to_path_buf(),
+            )),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
@@ -2173,6 +2176,9 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(data_dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(data_dir.path().to_path_buf())),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),

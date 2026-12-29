@@ -180,6 +180,7 @@ pub struct StateData {
     exposure: Arc<search::ExposureService>,
     preferences: Arc<search::PreferenceService>,
     priority: Arc<search::TaskPriorityCoordinator>,
+    recommendations: Arc<search::RecommendationService>,
     search_sessions: Arc<search::SearchSessionStore>,
     stream_sessions: Arc<search::StreamingSearchStore>,
     provider_stats: Arc<search::ProviderStatsTracker>,
@@ -763,7 +764,13 @@ async fn handle(
     {
         return Err(error(403, "仅管理员可使用此功能"));
     }
-    if user.is_some() && matches!((method, segments.as_slice()), (&Method::POST, ["search", "settings"])) {
+    if user.is_some()
+        && matches!(
+            (method, segments.as_slice()),
+            (&Method::POST, ["search", "settings"])
+                | (&Method::POST, ["recommendations", "settings"])
+        )
+    {
         return Err(error(403, "仅管理员可使用此功能"));
     }
     if user.is_some()
@@ -1111,6 +1118,108 @@ async fn handle(
                 let n = app.exposure.record_impressions(user_scope, &ids)?;
                 json!({ "ok": true, "recorded": n, "enabled": true })
             }
+        }
+        (&Method::GET, ["recommendations"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let snapshot = app.recommendations.get_snapshot(user_scope);
+            let status = app.recommendations.status(user_scope, &rec_settings);
+            let profile = app.preferences.get_profile(user_scope);
+            let signals = search::derive_user_signals(app, user);
+            let is_cold_start =
+                !profile.has_explicit_preferences() && !signals.has_history_or_favorites;
+            // If no snapshot yet and not already running, kick off progressive background fill
+            if snapshot.is_none() && !app.recommendations.is_running(user_scope) {
+                let app_bg = app.clone();
+                let u_owned = user.map(ToOwned::to_owned);
+                let sites_owned = allowed_sites.clone();
+                tokio::spawn(async move {
+                    let _ = search::refresh_recommendations(
+                        &app_bg,
+                        u_owned.as_deref(),
+                        &sites_owned,
+                        search::TaskPriority::ManualRecommendation,
+                    )
+                    .await;
+                });
+            }
+            json!({
+                "snapshot": snapshot,
+                "status": status,
+                "isColdStart": is_cold_start,
+                "onboardingCompleted": profile.onboarding_completed,
+                "settings": rec_settings,
+            })
+        }
+        (&Method::POST, ["recommendations", "refresh"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let wait = q(&query, "wait") == "1" || body["wait"].as_bool() == Some(true);
+            if wait {
+                let snap = search::refresh_recommendations(
+                    app,
+                    user,
+                    &allowed_sites,
+                    search::TaskPriority::ManualRecommendation,
+                )
+                .await?;
+                let rec_settings = search::saved_recommendation_settings(&cfg);
+                json!({
+                    "ok": true,
+                    "snapshot": snap,
+                    "status": app.recommendations.status(user_scope, &rec_settings),
+                })
+            } else {
+                let already = app.recommendations.is_running(user_scope);
+                if !already {
+                    let app_bg = app.clone();
+                    let u_owned = user.map(ToOwned::to_owned);
+                    let sites_owned = allowed_sites.clone();
+                    tokio::spawn(async move {
+                        let _ = search::refresh_recommendations(
+                            &app_bg,
+                            u_owned.as_deref(),
+                            &sites_owned,
+                            search::TaskPriority::ManualRecommendation,
+                        )
+                        .await;
+                    });
+                }
+                let rec_settings = search::saved_recommendation_settings(&cfg);
+                json!({
+                    "ok": true,
+                    "started": !already,
+                    "status": app.recommendations.status(user_scope, &rec_settings),
+                })
+            }
+        }
+        (&Method::GET, ["recommendations", "settings"]) => {
+            let user_scope = user.unwrap_or("admin");
+            search::recommendation::settings_response(app, user_scope)
+        }
+        (&Method::POST, ["recommendations", "settings"]) => {
+            let mut next = search::saved_recommendation_settings(&cfg);
+            if let Some(v) = body.get("refreshOnStartup").and_then(Value::as_bool) {
+                next.refresh_on_startup = v;
+            }
+            if let Some(v) = body.get("scheduleEnabled").and_then(Value::as_bool) {
+                next.schedule_enabled = v;
+            }
+            if let Some(arr) = body.get("scheduleTimes").and_then(Value::as_array) {
+                let raw: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect();
+                let normalized = search::normalize_schedule_times(&raw);
+                if normalized.is_empty() {
+                    return Err(error(400, "请至少配置一个有效的刷新时间（HH:MM）"));
+                }
+                next.schedule_times = normalized;
+            }
+            if let Some(v) = body.get("poolSize").and_then(Value::as_u64) {
+                next.pool_size = (v as usize).clamp(12, 120);
+            }
+            app.patch(json!({ "recommendation": next }))?;
+            search::recommendation::settings_response(app, user.unwrap_or("admin"))
         }
         (&Method::GET, ["preferences", "profile"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -1787,13 +1896,14 @@ fn config_with_defaults(saved: Value) -> Value {
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false},
         "providers":{"enabled":{},"weights":{}},
+        "recommendation":{"refreshOnStartup":true,"scheduleEnabled":true,"scheduleTimes":["08:00","12:00","18:00","22:00"],"minStartupIntervalSecs":900,"poolSize":48},
         "search":{"mode":"federated","defaultExcludedCategories":["cosplay","misc","image_set"],"unknownCategoryPolicy":"exclude","personalizationEnabled":true,"decayAlpha":0.35,"decayTauDays":30.0,"maxConcurrency":3}});
     cfg["sslAccess"] = ssl::defaults();
     if let Value::Object(fields) = saved {
         for (key, value) in fields {
             match key.as_str() {
                 "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
-                | "reader" | "cache" | "providers" | "search" => {
+                | "reader" | "cache" | "providers" | "search" | "recommendation" => {
                     merge(&mut cfg[key], value);
                 }
                 _ => cfg[key] = value,
@@ -1837,6 +1947,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
     let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
     let priority = Arc::new(search::TaskPriorityCoordinator::default());
+    let recommendations = Arc::new(search::RecommendationService::open_dir(data_dir.clone()));
     let search_sessions = Arc::new(search::SearchSessionStore::new());
     let stream_sessions = Arc::new(search::StreamingSearchStore::new());
     let provider_stats = Arc::new(search::ProviderStatsTracker::new());
@@ -1866,6 +1977,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         exposure,
         preferences,
         priority,
+        recommendations,
         search_sessions,
         stream_sessions,
         provider_stats,
@@ -1910,6 +2022,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     }
     ssl::start(&app).await;
     let worker = tokio::spawn(downloads::worker(app.clone()));
+    let rec_daemon = search::spawn_recommendation_daemon(app.clone());
     let provider_tasks = app.providers.spawn_background_tasks(&app);
     let result = axum::serve(
         listener,
@@ -1918,6 +2031,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     .with_graceful_shutdown(shutdown)
     .await;
     worker.abort();
+    rec_daemon.abort();
     for task in provider_tasks {
         task.abort();
     }
@@ -2029,6 +2143,9 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(
+                dir.path().to_path_buf(),
+            )),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),

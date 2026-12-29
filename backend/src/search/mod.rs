@@ -16,6 +16,7 @@ pub mod preferences;
 pub mod priority;
 pub mod query;
 pub mod ranking;
+pub mod recommendation;
 pub mod relevance;
 pub mod scheduler;
 pub mod session;
@@ -49,6 +50,12 @@ pub use preferences::{
 pub use priority::{HighPriorityGuard, TaskPriority, TaskPriorityCoordinator};
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
+pub use recommendation::{
+    RecallChannelBudgets, RecommendationService, RecommendationSettings, RecommendationSnapshot,
+    RecommendationTaskStatus, compute_next_scheduled_unix_ms, count_due_schedule_slots,
+    normalize_schedule_times, refresh_recommendations, saved_recommendation_settings,
+    spawn_recommendation_daemon,
+};
 pub use relevance::{
     ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,
     RankingWeights, RecommendationWeights, ScoreBreakdown, SortMode, bayesian_quality_score,

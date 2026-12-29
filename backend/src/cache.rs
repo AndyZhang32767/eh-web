@@ -473,11 +473,13 @@ pub(super) fn status(app: &App) -> Value {
         .approx_bytes()
         .saturating_add(app.stream_sessions.approx_bytes());
     let visual_cache_bytes = app.preferences.visual_cache_bytes();
+    let rec_snapshot_bytes = app.recommendations.disk_bytes();
     let exposure_bytes = app.exposure.disk_bytes();
     let total_used_bytes = used_bytes
         .saturating_add(ugi_stats.disk_bytes)
         .saturating_add(search_cache_bytes)
-        .saturating_add(visual_cache_bytes);
+        .saturating_add(visual_cache_bytes)
+        .saturating_add(rec_snapshot_bytes);
     let free_bytes = max_bytes.saturating_sub(total_used_bytes);
     let reclaimable_bytes = cache
         .image_bytes
@@ -485,6 +487,7 @@ pub(super) fn status(app: &App) -> Value {
         .saturating_add(cache.path_bytes)
         .saturating_add(search_cache_bytes)
         .saturating_add(visual_cache_bytes)
+        .saturating_add(rec_snapshot_bytes)
         .saturating_add(ugi_stats.reclaimable_bytes_est);
     json!({
         "usedBytes": total_used_bytes,
@@ -500,6 +503,7 @@ pub(super) fn status(app: &App) -> Value {
         "ugiOverSoftCap": ugi_stats.protected_over_soft_cap,
         "searchCacheBytes": search_cache_bytes,
         "visualCacheBytes": visual_cache_bytes,
+        "recSnapshotBytes": rec_snapshot_bytes,
         "exposureBytes": exposure_bytes,
         "reclaimableBytes": reclaimable_bytes,
         "freeBytes": free_bytes,
@@ -553,6 +557,7 @@ pub(super) fn clear(app: &App) -> Result<Value> {
     drop(cache);
     app.search_sessions.clear();
     app.stream_sessions.clear();
+    app.recommendations.clear_cache();
     let _ = app.preferences.clear_visual_cache(None);
     let _ = app.ugi.clear_reclaimable();
     Ok(status(app))
@@ -977,6 +982,7 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(dir.to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.to_path_buf())),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(dir.to_path_buf())),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
