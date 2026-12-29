@@ -15,6 +15,14 @@
 //!   direct click after scroll/click), settles each calibration window once, updates the 6-dim
 //!   Drift Counter Vector, and smoothly manages `GENERAL` / `PERSONALIZED` / `RECOVERY` modes.
 
+use crate::gallery_index::UgiService;
+use crate::search::profile_viz::{
+    HALF_LIFE_CURRENT_DAYS, InterestHistorySnapshot, MAX_HISTORY_SNAPSHOTS, MAX_IMPACT_RECORDS,
+    PcaProjectionBasis, ProfileVisualizationResponse, SampleImpactRecord, align_pca_procrustes,
+    build_history_snapshot, build_profile_visualization, compute_centroid_384d, fit_pca_basis,
+    vec_distance_384d,
+};
+use crate::utd::UtdService;
 use crate::visual::{DINOV2_EMBEDDING_DIM, DINOV2_MODEL_VERSION, l2_normalize};
 use crate::{Result, error, now};
 use serde::{Deserialize, Serialize};
@@ -207,6 +215,10 @@ pub struct WorkReadState {
 pub struct FeedbackSample {
     pub event_id: String,
     pub work_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub kind: String, // "read" | "like" | "favorite" | "dislike" | "click" | "short_complete"
     pub weight: f64,
     pub half_life_days: f64,
@@ -313,6 +325,15 @@ pub struct DynamicUserProfile {
     pub work_read_states: HashMap<String, WorkReadState>,
     #[serde(default)]
     pub representative_samples: Vec<FeedbackSample>,
+    /// Stable persisted 384-d -> 2D PCA projection basis (reused across updates; Procrustes-aligned on refit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pca_basis: Option<PcaProjectionBasis>,
+    /// Bounded compact FP16 historical interest snapshots & calibration/drift milestones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_snapshots: Vec<InterestHistorySnapshot>,
+    /// Measured pre/post impact records for individual feedback events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impact_events: Vec<SampleImpactRecord>,
     pub updated_at: u64,
 }
 
@@ -354,6 +375,9 @@ impl DynamicUserProfile {
             processed_event_ids: Vec::new(),
             work_read_states: HashMap::new(),
             representative_samples: Vec::new(),
+            pca_basis: None,
+            history_snapshots: Vec::new(),
+            impact_events: Vec::new(),
             updated_at: now(),
         }
     }
@@ -1151,6 +1175,8 @@ impl DynamicUserProfileService {
                     FeedbackSample {
                         event_id: eid,
                         work_id: ev.work_id,
+                        title: None,
+                        provider_id: None,
                         kind: if outcome.is_short_completion {
                             "short_complete".into()
                         } else {
@@ -1174,6 +1200,8 @@ impl DynamicUserProfileService {
                 FeedbackSample {
                     event_id: format!("rd_{}_{}", ev.work_id, ts),
                     work_id: ev.work_id,
+                    title: None,
+                    provider_id: None,
                     kind: "read".into(),
                     weight: applied_delta,
                     half_life_days: HALF_LIFE_VALID_READ_DAYS,
@@ -1257,6 +1285,8 @@ impl DynamicUserProfileService {
                 FeedbackSample {
                     event_id: eid,
                     work_id: ev.work_id,
+                    title: None,
+                    provider_id: None,
                     kind: ev.action,
                     weight: applied,
                     half_life_days: half_life,
@@ -1275,6 +1305,38 @@ impl DynamicUserProfileService {
         self.persist_locked(&mut guard, prof)
     }
 
+    fn push_history_snapshot(
+        prof: &mut DynamicUserProfile,
+        ts: u64,
+        marker: Option<&str>,
+        marker_label: Option<&str>,
+        force: bool,
+    ) {
+        let should_push = force
+            || marker.is_some()
+            || prof.history_snapshots.is_empty()
+            || prof.history_snapshots.last().is_some_and(|last| {
+                ts.saturating_sub(last.timestamp_ms) >= 60_000
+                    || prof.representative_samples.len().abs_diff(last.sample_count) >= 2
+            });
+        if !should_push {
+            return;
+        }
+        let snap = build_history_snapshot(prof, ts, marker, marker_label);
+        if snap.current_fp16_b64.is_none() && marker.is_none() {
+            return;
+        }
+        if prof.history_snapshots.len() >= MAX_HISTORY_SNAPSHOTS {
+            // Preserve milestone snapshots if possible when trimming oldest ordinary snapshots
+            if let Some(pos) = prof.history_snapshots.iter().position(|s| s.marker.is_none()) {
+                prof.history_snapshots.remove(pos);
+            } else {
+                prof.history_snapshots.remove(0);
+            }
+        }
+        prof.history_snapshots.push(snap);
+    }
+
     fn apply_learning_sample(
         prof: &mut DynamicUserProfile,
         sample: FeedbackSample,
@@ -1282,6 +1344,15 @@ impl DynamicUserProfileService {
     ) {
         let ts = sample.timestamp_ms;
         let w = sample.weight;
+        let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
+        let pre_centroid =
+            compute_centroid_384d(&prof.representative_samples, ts, HALF_LIFE_CURRENT_DAYS, dim);
+        let pre_pos_centers = prof.positive_long_centers.len();
+        let pre_neg_centers = prof.negative_centers.len();
+        let sample_event_id = sample.event_id.clone();
+        let sample_work_id = sample.work_id.clone();
+        let sample_has_emb = sample.embedding.as_ref().is_some_and(|e| e.len() == dim);
+        let sample_emb_clone = sample.embedding.clone();
 
         // Update UTD tags & tag-combo weights
         let clean_tags: Vec<String> = sample
@@ -1382,11 +1453,70 @@ impl DynamicUserProfileService {
         prof.samples_since_deep_cal += 1;
         prof.profile_revision += 1;
 
+        let created_new_center = prof.positive_long_centers.len() > pre_pos_centers
+            || prof.negative_centers.len() > pre_neg_centers;
+        let mut triggered_cal = false;
+
         // Automatic Light (every 20) & Deep (every 200) Calibration (Section 12)
         if prof.samples_since_deep_cal >= cfg.deep_calibration_interval {
             Self::run_calibration_locked(prof, true, ts);
+            triggered_cal = true;
         } else if prof.samples_since_light_cal >= cfg.light_calibration_interval {
             Self::run_calibration_locked(prof, false, ts);
+            triggered_cal = true;
+        }
+
+        // Measure actual pre/post 384-d interest centroid shift for key impact analysis (Section 4)
+        let post_centroid =
+            compute_centroid_384d(&prof.representative_samples, ts, HALF_LIFE_CURRENT_DAYS, dim);
+        let measured_shift = match (&pre_centroid, &post_centroid) {
+            (Some(a), Some(b)) => vec_distance_384d(a, b),
+            (None, Some(_)) => 0.12,
+            _ => 0.0,
+        };
+        if sample_has_emb {
+            let related_center_idx = sample_emb_clone.as_deref().and_then(|emb| {
+                prof.positive_long_centers
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| {
+                        cosine_sim(emb, &a.1.vector)
+                            .partial_cmp(&cosine_sim(emb, &b.1.vector))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(i, _)| i)
+            });
+            let mut reasons = Vec::new();
+            if w >= 3.0 {
+                reasons.push("高权重正向反馈".into());
+            } else if w <= -3.0 {
+                reasons.push("高权重负向反馈".into());
+            }
+            if created_new_center {
+                reasons.push("促使新视觉偏好中心形成".into());
+            }
+            if measured_shift >= 0.04 {
+                reasons.push("显著推动兴趣重心移动".into());
+            }
+            if triggered_cal {
+                reasons.push("触发画像自动校准".into());
+            }
+            if prof.impact_events.len() >= MAX_IMPACT_RECORDS {
+                prof.impact_events.remove(0);
+            }
+            prof.impact_events.push(SampleImpactRecord {
+                event_id: sample_event_id,
+                work_id: sample_work_id,
+                timestamp_ms: ts,
+                measured_shift_384d: (measured_shift * 10000.0).round() / 10000.0,
+                is_measured: true,
+                created_new_center,
+                triggered_calibration: triggered_cal,
+                triggered_rollback: false,
+                related_center_idx,
+                reasons,
+            });
+            Self::push_history_snapshot(prof, ts, None, None, created_new_center);
         }
     }
 
@@ -1415,11 +1545,26 @@ impl DynamicUserProfileService {
             );
             prof.samples_since_deep_cal = 0;
             prof.samples_since_light_cal = 0;
+            // On deep calibration, if a PCA basis already exists, refit with Procrustes alignment!
+            if let Some(ref old_basis) = prof.pca_basis.clone() {
+                let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
+                let embs: Vec<&[f32]> = prof
+                    .representative_samples
+                    .iter()
+                    .filter_map(|s| s.embedding.as_deref().filter(|e| e.len() == dim))
+                    .collect();
+                if let Some(mut fresh) = fit_pca_basis(&embs, old_basis.version + 1, ts) {
+                    align_pca_procrustes(old_basis, &mut fresh, &embs);
+                    prof.pca_basis = Some(fresh);
+                }
+            }
+            Self::push_history_snapshot(prof, ts, Some("deep_calibration"), Some("深度画像校准"), true);
         } else {
             maintain_centers(&mut prof.positive_long_centers, ts, MAX_POSITIVE_CENTERS);
             maintain_centers(&mut prof.positive_short_centers, ts, 4);
             maintain_centers(&mut prof.negative_centers, ts, MAX_NEGATIVE_CENTERS);
             prof.samples_since_light_cal = 0;
+            Self::push_history_snapshot(prof, ts, Some("calibration"), Some("轻量画像校准"), true);
         }
         prof.last_calibrated_at = Some(ts);
         prof.profile_revision += 1;
@@ -1431,6 +1576,13 @@ impl DynamicUserProfileService {
                 if prof.valid_sample_count >= cfg.maturity_sample_count {
                     prof.mode = RecommendationMode::Personalized;
                     prof.personalized_batches_done = 0;
+                    Self::push_history_snapshot(
+                        prof,
+                        ts,
+                        Some("mode_switch"),
+                        Some("切换至个性化画像推荐"),
+                        true,
+                    );
                 }
             }
             RecommendationMode::Recovery => {
@@ -1442,6 +1594,13 @@ impl DynamicUserProfileService {
                     prof.personalized_batches_done = 0;
                     prof.drift_counters = DriftCounterVector::default();
                     prof.recovery_started_at = None;
+                    Self::push_history_snapshot(
+                        prof,
+                        ts,
+                        Some("mode_switch"),
+                        Some("恢复个性化画像推荐"),
+                        true,
+                    );
                 }
             }
             RecommendationMode::Personalized => {}
@@ -1672,6 +1831,21 @@ impl DynamicUserProfileService {
                     for ws in prof.work_read_states.values_mut() {
                         ws.counted_in_recovery = false;
                     }
+                    Self::push_history_snapshot(
+                        &mut prof,
+                        ts,
+                        Some("rollback_recovery"),
+                        Some("CTR 偏低触发画像回退至恢复模式"),
+                        true,
+                    );
+                } else {
+                    Self::push_history_snapshot(
+                        &mut prof,
+                        ts,
+                        Some("drift_warning"),
+                        Some("检测到推荐 CTR 偏低并平滑校准"),
+                        true,
+                    );
                 }
                 "negative"
             };
@@ -1790,5 +1964,56 @@ impl DynamicUserProfileService {
             top_tags,
             top_authors,
         }
+    }
+
+    /// Annotates the most recent sample matching `work_id` with human-readable title/provider
+    /// (called optionally after `/api/reading/progress` or `/api/profile/feedback`).
+    pub fn annotate_work_metadata(&self, user_scope: &str, work_id: &str, title: Option<&str>, provider_id: Option<&str>) {
+        if title.is_none_or(|t| t.trim().is_empty()) && provider_id.is_none_or(|p| p.trim().is_empty()) {
+            return;
+        }
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let mut changed = false;
+        for s in prof.representative_samples.iter_mut().rev() {
+            if s.work_id == work_id {
+                if s.title.is_none()
+                    && let Some(t) = title.map(str::trim).filter(|t| !t.is_empty())
+                {
+                    s.title = Some(t.to_owned());
+                    changed = true;
+                }
+                if s.provider_id.is_none()
+                    && let Some(p) = provider_id.map(str::trim).filter(|p| !p.is_empty())
+                {
+                    s.provider_id = Some(p.to_owned());
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if changed {
+            let _ = self.persist_locked(&mut guard, prof);
+        }
+    }
+
+    /// Builds the interactive 2D Visual Preference Profile map lazily on demand (Section 11).
+    /// Persists the user's profile ONLY if the PCA projection basis was newly fitted or refitted.
+    pub fn visualization(
+        &self,
+        user_scope: &str,
+        utd: &UtdService,
+        ugi: &UgiService,
+        ui_lang: &str,
+        force_refit: bool,
+    ) -> Result<ProfileVisualizationResponse> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let ts = now();
+        let (viz, mutated) = build_profile_visualization(&mut prof, utd, ugi, ui_lang, ts, force_refit);
+        if mutated {
+            let _ = self.persist_locked(&mut guard, prof)?;
+        }
+        Ok(viz)
     }
 }

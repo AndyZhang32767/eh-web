@@ -1352,6 +1352,7 @@ async fn handle(
             let rec_settings = search::saved_recommendation_settings(&cfg);
             let site_hint = body["site"].as_str().map(ToOwned::to_owned);
             let gid_hint = body["gid"].as_str().map(ToOwned::to_owned);
+            let title_hint = body["title"].as_str().map(ToOwned::to_owned);
             let cover_url_hint = body["coverUrl"].as_str().map(ToOwned::to_owned);
             let mut ev: search::ReadingProgressEvent = serde_json::from_value(body)
                 .map_err(|e| error(400, format!("无效的阅读行为数据：{e}")))?;
@@ -1380,9 +1381,16 @@ async fn handle(
                     ev.embedding = Some(cached.vector);
                 }
             }
+            let wid_for_meta = ev.work_id.clone();
             let (outcome, _) =
                 app.user_profiles
                     .record_reading_progress(user_scope, ev, &rec_settings.tuning)?;
+            app.user_profiles.annotate_work_metadata(
+                user_scope,
+                &wid_for_meta,
+                title_hint.as_deref(),
+                site_hint.as_deref(),
+            );
             json!({
                 "ok": true,
                 "outcome": outcome,
@@ -1392,15 +1400,42 @@ async fn handle(
         (&Method::POST, ["profile", "feedback"]) => {
             let user_scope = user.unwrap_or("admin");
             let rec_settings = search::saved_recommendation_settings(&cfg);
+            let title_hint = body["title"].as_str().map(ToOwned::to_owned);
+            let site_hint = body["site"].as_str().map(ToOwned::to_owned);
             let ev: search::ExplicitFeedbackEvent = serde_json::from_value(body)
                 .map_err(|e| error(400, format!("无效的用户反馈数据：{e}")))?;
+            let wid_for_meta = ev.work_id.clone();
             let _ = app
                 .user_profiles
                 .record_explicit_feedback(user_scope, ev, &rec_settings.tuning)?;
+            app.user_profiles.annotate_work_metadata(
+                user_scope,
+                &wid_for_meta,
+                title_hint.as_deref(),
+                site_hint.as_deref(),
+            );
             json!({
                 "ok": true,
                 "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
             })
+        }
+        (&Method::GET, ["profile", "visualization"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let lang_param = q(&query, "lang");
+            let ui_lang = if valid_language(lang_param) {
+                lang_param
+            } else {
+                saved_language(&cfg)
+            };
+            let force_refit = q(&query, "refit") == "1";
+            let viz = app.user_profiles.visualization(
+                user_scope,
+                &app.utd,
+                &app.ugi,
+                ui_lang,
+                force_refit,
+            )?;
+            serde_json::to_value(viz).map_err(|e| error(500, e.to_string()))?
         }
         (&Method::GET, ["profile", "status"]) => {
             let user_scope = user.unwrap_or("admin");

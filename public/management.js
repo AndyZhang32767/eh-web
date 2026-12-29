@@ -2090,6 +2090,9 @@ function viewUserAccount() {
     appearanceSettingsPanel(),
     languageSettingsPanel(),
   ];
+  if (appPermissions?.dynamicProfile && typeof visualProfileMapPanel === 'function') {
+    panels.push(visualProfileMapPanel());
+  }
   if (appPermissions?.dynamicProfile && typeof userProfileCalibrationPanel === 'function') {
     panels.push(userProfileCalibrationPanel());
   }

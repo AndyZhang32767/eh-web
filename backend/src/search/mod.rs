@@ -14,6 +14,7 @@ pub mod pagination;
 pub mod planner;
 pub mod preferences;
 pub mod priority;
+pub mod profile_viz;
 pub mod query;
 pub mod ranking;
 pub mod recommendation;
@@ -58,6 +59,11 @@ pub use recommendation::{
     RecommendationTaskStatus, accumulate_and_publish_hits, append_batch_to_queue,
     compute_next_scheduled_unix_ms, count_due_schedule_slots, normalize_schedule_times,
     refresh_recommendations, saved_recommendation_settings, spawn_recommendation_daemon,
+};
+pub use profile_viz::{
+    InterestHistorySnapshot, PcaProjectionBasis, ProfileVisualizationResponse, SampleImpactRecord,
+    align_pca_procrustes, build_history_snapshot, build_profile_visualization, compute_centroid_384d,
+    fit_pca_basis,
 };
 pub use user_profile::{
     CtrStats, CtrWindowSummary, DriftCounterVector, DynamicUserProfile, DynamicUserProfileService,
