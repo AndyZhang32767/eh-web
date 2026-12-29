@@ -643,9 +643,10 @@ function galleryCard(g, source = null) {
   const category = galleryText(g.category);
   const language = galleryText(g.language);
   const uploader = galleryText(g.uploader);
+  const favVal = g.favorites ?? g.likes;
   const summary = [
     Number.isFinite(g.rating) && g.rating > 0 ? '★ ' + g.rating.toFixed(1) : '',
-    Number.isSafeInteger(g.favorites) ? '♥ ' + g.favorites : '',
+    Number.isSafeInteger(favVal) ? '♥ ' + favVal : '',
     Number.isSafeInteger(g.pages) && g.pages > 0 ? g.pages + ' 页' : '',
   ].filter(Boolean).join('  ');
   const badge = category
@@ -2257,6 +2258,7 @@ async function viewReader(gid, token, params, opts = {}) {
       tags: readerTags,
       authors: readerAuthors,
       language: readerLang,
+      title: info?.title || '',
       coverUrl: info?.thumb || '',
     };
     if (!appAdmin && !appPermissions.dynamicProfile) return;
@@ -2595,6 +2597,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '偏好推荐',
       icon: 'recommend',
       items: [
+        { label: '视觉偏好画像', icon: 'insights', panel: typeof visualProfileMapPanel === 'function' ? visualProfileMapPanel() : null },
         { label: '视觉模型与向量', icon: 'model_training', panel: typeof visualModelSettingsPanel === 'function' ? visualModelSettingsPanel() : null },
         { label: '动态画像与校准', icon: 'psychology', panel: typeof userProfileCalibrationPanel === 'function' ? userProfileCalibrationPanel() : null },
         { label: '推荐刷新与策略', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel() : null },

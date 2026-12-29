@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "340a8b392265e4dcda557f1518a136fe65f1dcd2a212ceeea354a394b9668f48",
-                        "size":  48207,
+                        "sha256":  "d1f54095e82982077b1ca3c5b9dc91f6fcdadb6e8ae7785d64625292b639b0c8",
+                        "size":  48302,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],

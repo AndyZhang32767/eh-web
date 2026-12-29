@@ -323,6 +323,7 @@ function buildCard(item, imgHost) {
     : Array.isArray(item.author) ? String(item.author[0] || '').trim() : '';
   const category = String(item?.category?.title || item?.category_sub?.title || (typeof item?.category === 'string' ? item.category : '') || '18comic').trim();
   const thumb = albumCoverUrl(imgHost, gid, item.image || item.thumb || '');
+  const favCount = countU64(item.likes ?? item.favorite_count ?? item.favorites);
   return {
     gid,
     token: gid,
@@ -333,7 +334,8 @@ function buildCard(item, imgHost) {
     category,
     uploader: author || null,
     rating: null,
-    likes: countU64(item.likes),
+    likes: favCount,
+    favorites: favCount,
   };
 }
 

@@ -479,9 +479,16 @@ impl GallerySummary {
         let category = take_str(&mut obj, "category");
         let language = take_str(&mut obj, "language");
         let uploader = take_str(&mut obj, "uploader");
-        let pages = obj.remove("pages").and_then(|v| v.as_u64());
+        let parse_u64 = |v: Value| -> Option<u64> {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().replace(',', "").parse::<u64>().ok()))
+        };
+        let pages = obj.remove("pages").and_then(parse_u64);
         let rating = obj.remove("rating").and_then(|v| v.as_f64());
-        let favorites = obj.remove("favorites").and_then(|v| v.as_u64());
+        let favorites = obj
+            .remove("favorites")
+            .and_then(parse_u64)
+            .or_else(|| obj.get("likes").cloned().and_then(parse_u64));
         let posted = take_str(&mut obj, "posted");
         Self {
             provider_id: provider_id.to_owned(),

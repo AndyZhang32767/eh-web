@@ -9,8 +9,8 @@
     "description":  "18comic / JMComic 代码插件（JS 源码 + 独立线程安全 jcon.dll ABI v2，tagSearch: fuzzy，内置账号与线路设置 UI Schema），支持 UTD 多词条并发搜索、分流节点测速、多章节阅读下载与账号同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
-    "sha256":  "340a8b392265e4dcda557f1518a136fe65f1dcd2a212ceeea354a394b9668f48",
-    "size":  48207,
+    "sha256":  "d1f54095e82982077b1ca3c5b9dc91f6fcdadb6e8ae7785d64625292b639b0c8",
+    "size":  48302,
     "assets":  [
                    "assets/jm-icon.jpg"
                ],

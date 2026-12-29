@@ -381,9 +381,11 @@ function buildUnifiedWorkCard(ranked, onSplit) {
   // 5. Rating or Favorites (switchable; falls back cleanly without ever fabricating values)
   const hasRating = typeof rep.rating === 'number' && Number.isFinite(rep.rating) && rep.rating > 0;
   const voterCount = typeof rep.ratingCount === 'number' && rep.ratingCount > 0 ? rep.ratingCount : null;
-  const favCount = typeof rep.favorites === 'number' && Number.isFinite(rep.favorites) && rep.favorites >= 0
-    ? rep.favorites
-    : null;
+  const rawFav = rep.favorites ?? rep.likes;
+  const parsedFav = typeof rawFav === 'number'
+    ? rawFav
+    : (typeof rawFav === 'string' && rawFav.trim() !== '' ? Number(rawFav.replace(/,/g, '')) : NaN);
+  const favCount = Number.isFinite(parsedFav) && parsedFav >= 0 ? Math.trunc(parsedFav) : null;
   const fmtFavs = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
   const preferFavs = discoveryState.metricDisplay === 'favorites';
 
@@ -395,7 +397,7 @@ function buildUnifiedWorkCard(ranked, onSplit) {
     metricNode = h('span', { class: 'work-metric work-rating', 'data-no-i18n': 'true', title: favCount !== null ? `收藏数 ♥ ${fmtFavs(favCount)}` : undefined },
       `★ ${rep.rating.toFixed(2)}`,
       voterCount ? h('small', { class: 'muted' }, ` (${voterCount})`) : null);
-  } else if (favCount !== null && favCount > 0) {
+  } else if (favCount !== null) {
     metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: '收藏数' },
       `♥ ${fmtFavs(favCount)}`);
   } else {
