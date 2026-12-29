@@ -455,30 +455,13 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
     Some(cosine_sim(a, b))
 }
 
-/// Extracts normalized tag strings from a `GallerySummary`'s `extra["tags"]` array.
+/// Extracts normalized tag strings from a `GallerySummary`'s `extra["tags"]` field using
+/// the unified Provider Tag parser (compatible with all 5 tag JSON shapes).
 pub fn extract_summary_tags(g: &crate::models::GallerySummary) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(arr) = g.extra.get("tags").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                let t = s.trim();
-                if !t.is_empty() {
-                    out.push(t.to_owned());
-                }
-            } else if let Some(obj) = item.as_object() {
-                let ns = obj.get("namespace").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if !name.is_empty() {
-                    if !ns.is_empty() {
-                        out.push(format!("{ns}:{name}"));
-                    } else {
-                        out.push(name.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    out
+    g.extra
+        .get("tags")
+        .map(crate::search::tag_normalize::parse_provider_tags_value)
+        .unwrap_or_default()
 }
 
 /// Canonicalizes an author or tag string via UTD Concept ID when available, falling back

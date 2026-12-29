@@ -1531,6 +1531,10 @@ function visualModelSettingsPanel() {
           onclick: () => void document.getElementById('visualProfileMap')?.startHistoryImport?.(),
         }, '从阅读历史生成向量'),
         h('button', {
+          id: 'modelRepairTags', type: 'button',
+          onclick: () => void document.getElementById('visualProfileMap')?.repairProfileTags?.(),
+        }, '修复标签数据'),
+        h('button', {
           id: 'modelRefreshMap', type: 'button',
           onclick: () => void document.getElementById('visualProfileMap')?.refreshProfileMap?.(),
         }, '刷新画像图'),

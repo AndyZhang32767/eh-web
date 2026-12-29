@@ -3,11 +3,28 @@ use std::sync::atomic::Ordering;
 use unicode_normalization::UnicodeNormalization;
 
 pub(super) const LIMIT: usize = 12 * 1024 * 1024;
-pub(super) struct Dictionary {
+pub struct Dictionary {
     entries: Vec<Entry>,
     index: HashMap<String, usize>,
     labels: HashMap<String, String>,
     revision: Option<String>,
+}
+impl Dictionary {
+    pub(crate) fn translate_eh_tag(&self, ns: &str, name: &str) -> Option<&str> {
+        let key = format!(
+            "{}:{}",
+            ns.trim().to_ascii_lowercase(),
+            name.trim().to_ascii_lowercase()
+        );
+        self.index
+            .get(&key)
+            .or_else(|| {
+                self.index
+                    .get(&format!("other:{}", name.trim().to_ascii_lowercase()))
+            })
+            .map(|&i| self.entries[i].translation.as_str())
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 struct Entry {
     namespace: &'static str,
@@ -356,7 +373,7 @@ fn build(raw: &Value) -> Result<Dictionary> {
         revision: matches(r"(?i)^[a-f0-9]{7,64}$", sha).then(|| sha.to_owned()),
     })
 }
-fn current(app: &App) -> Option<Arc<Dictionary>> {
+pub(crate) fn current(app: &App) -> Option<Arc<Dictionary>> {
     app.dictionary.lock().unwrap().clone()
 }
 pub(super) fn load(dir: &Path) -> Option<Arc<Dictionary>> {

@@ -12,11 +12,13 @@
 //! - Chronological timeline frames with strict zero-future-leakage guarantees.
 
 use crate::gallery_index::UgiService;
+use crate::search::tag_normalize::{ResolvedEhTag, is_invalid_tag_token, resolve_tag_to_eh};
 use crate::search::user_profile::{
     DynamicUserProfile, FeedbackSample, FeedbackSourceReliability, RecommendationMode, VisualCenter,
     cosine_sim, is_valid_compatible_embedding,
 };
-use crate::utd::{EvidenceKind, UtdService};
+use crate::tags::Dictionary;
+use crate::utd::UtdService;
 use crate::visual::{DINOV2_EMBEDDING_DIM, decode_fp16_vec, encode_fp16_vec, l2_normalize};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -567,6 +569,8 @@ pub struct LocalizedTagSummary {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    #[serde(default)]
+    pub mapped: bool,
     pub score: f64,
     pub reliability: f64,
     /// `"sample" | "cluster" | "recent_shift"`
@@ -733,6 +737,8 @@ pub struct TagDistributionItem {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    #[serde(default)]
+    pub mapped: bool,
     pub weight: f64,
     pub recent_delta: f64,
     pub trend: String, // "rising" | "falling" | "stable"
@@ -743,7 +749,11 @@ pub struct TagDistributionItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagDistributionView {
+    /// Strictly positive high-weight interest tags (`weight > 0`).
     pub top_tags: Vec<TagDistributionItem>,
+    /// Strictly negative / avoided tags (`weight < 0`), kept separate from positive interest tags.
+    #[serde(default)]
+    pub negative_tags: Vec<TagDistributionItem>,
     pub rising_tags: Vec<TagDistributionItem>,
     pub falling_tags: Vec<TagDistributionItem>,
 }
@@ -768,89 +778,45 @@ pub struct ProfileVisualizationResponse {
 }
 
 // ============================================================================
-// UTD Tag Resolution, TF-IDF Cluster Summaries & Visualization Builder
+// Unified EH Tag Resolution, Full-Set TF-IDF Cluster Summaries & Builder
 // ============================================================================
 
-struct CanonicalTagInfo {
-    canonical_key: String,
-    label: String,
-    namespace: Option<String>,
-    reliability: f64,
+/// Shared EH tag lookup helper used by EVERY visualization region (clusters, key impact points,
+/// sample inspector, tag distribution, timeline frames, and movement direction tags).
+fn lookup_eh_tag_cached(
+    cache: &mut HashMap<(String, String), Option<ResolvedEhTag>>,
+    utd: &UtdService,
+    eh_dict: Option<&Dictionary>,
+    provider_id: &str,
+    raw: &str,
+    ui_lang: &str,
+) -> Option<ResolvedEhTag> {
+    if is_invalid_tag_token(raw) {
+        return None;
+    }
+    let p_norm = {
+        let p = provider_id.trim().to_ascii_lowercase();
+        if p.is_empty() || p == "ugi" {
+            "auto".to_owned()
+        } else if p == "ex" {
+            "eh".to_owned()
+        } else {
+            p
+        }
+    };
+    let r_norm = raw.trim().to_ascii_lowercase();
+    let key = (p_norm.clone(), r_norm.clone());
+    cache
+        .entry(key)
+        .or_insert_with(|| resolve_tag_to_eh(utd, eh_dict, &p_norm, &r_norm, ui_lang))
+        .clone()
 }
 
-fn resolve_tag_display(utd: &UtdService, raw: &str, ui_lang: &str) -> CanonicalTagInfo {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return CanonicalTagInfo {
-            canonical_key: String::new(),
-            label: String::new(),
-            namespace: None,
-            reliability: 0.5,
-        };
-    }
-
-    let (ns_opt, name_part) = trimmed
-        .split_once(':')
-        .map(|(n, v)| (Some(n.trim().to_owned()), v.trim().to_owned()))
-        .unwrap_or((None, trimmed.clone()));
-
-    let mut canonical_key = trimmed.clone();
-    let mut reliability = 0.65;
-    let mut resolved_ns = ns_opt.clone();
-    let mut concept_label: Option<String> = None;
-
-    if utd.is_loaded() {
-        let res = utd.resolve("eh", "eh", &trimmed);
-        if let Some(c) = res.concepts.first() {
-            canonical_key = c.id.clone();
-            if !c.namespace.is_empty() {
-                resolved_ns = Some(c.namespace.clone());
-            }
-            let best_kind = c
-                .targets
-                .iter()
-                .map(|t| t.kind)
-                .min_by_key(|k| k.priority())
-                .unwrap_or(EvidenceKind::Source);
-            reliability = match best_kind {
-                EvidenceKind::Reviewed => 1.0,
-                EvidenceKind::Translation => 0.95,
-                EvidenceKind::Source => 0.90,
-                EvidenceKind::Projected => 0.75,
-                EvidenceKind::Candidate => 0.60,
-            };
-            concept_label = match ui_lang {
-                "zh-TW" => c.tw.clone().or_else(|| c.cn.clone()),
-                "en" => (!c.en.is_empty()).then(|| c.en.clone()),
-                _ => c.cn.clone().or_else(|| c.tw.clone()),
-            }
-            .filter(|s| !s.trim().is_empty());
-        }
-    }
-
-    let translated = concept_label.or_else(|| {
-        utd.translate_tag(
-            "eh",
-            resolved_ns.as_deref().unwrap_or("other"),
-            &name_part,
-            ui_lang,
-        )
-        .filter(|s| !s.trim().is_empty())
-    });
-
-    let label = translated.unwrap_or_else(|| {
-        if !name_part.is_empty() {
-            name_part.clone()
-        } else {
-            trimmed.clone()
-        }
-    });
-
-    CanonicalTagInfo {
-        canonical_key,
-        label,
-        namespace: resolved_ns,
-        reliability,
+fn reliability_weight_factor(rel: FeedbackSourceReliability) -> f64 {
+    match rel {
+        FeedbackSourceReliability::Realtime => 1.0,
+        FeedbackSourceReliability::HistoryEstimated => 0.6,
+        FeedbackSourceReliability::Unknown => 0.25,
     }
 }
 
@@ -890,6 +856,7 @@ fn fit_cluster_ellipse(center: (f64, f64), pts: &[(f64, f64)]) -> (f64, f64, f64
 pub fn build_profile_visualization(
     prof: &mut DynamicUserProfile,
     utd: &UtdService,
+    eh_dict: Option<&Dictionary>,
     ugi: &UgiService,
     ui_lang: &str,
     now_ms: u64,
@@ -930,21 +897,21 @@ pub fn build_profile_visualization(
 
     let storage_bytes = serde_json::to_vec(prof).map(|v| v.len()).unwrap_or(0);
 
-    // Compute Tag Distribution even when embeddings are still empty/insufficient!
-    let mut tag_cache: HashMap<String, CanonicalTagInfo> = HashMap::new();
-    let mut get_tag = |raw: &str| -> (String, String, Option<String>, f64) {
-        let key = raw.trim().to_ascii_lowercase();
-        let entry = tag_cache
-            .entry(key.clone())
-            .or_insert_with(|| resolve_tag_display(utd, &key, ui_lang));
-        (
-            entry.canonical_key.clone(),
-            entry.label.clone(),
-            entry.namespace.clone(),
-            entry.reliability,
-        )
+    // Single shared EH tag resolver cache used across ALL regions!
+    let mut tag_cache: HashMap<(String, String), Option<ResolvedEhTag>> = HashMap::new();
+    let mut get_tag = |provider: &str, raw: &str| -> Option<ResolvedEhTag> {
+        lookup_eh_tag_cached(&mut tag_cache, utd, eh_dict, provider, raw, ui_lang)
     };
 
+    // Build canonical weight map by UTD Concept ID / canonical key (so language switches NEVER alter weights!)
+    let mut weight_by_ck: HashMap<String, f64> = HashMap::new();
+    for (raw_k, wt) in &prof.tag_weights {
+        if let Some(info) = get_tag("auto", raw_k) {
+            *weight_by_ck.entry(info.canonical_key).or_insert(0.0) += wt.weight;
+        }
+    }
+
+    // Compute Tag Distribution even when embeddings are still empty/insufficient!
     let tag_distribution = build_tag_distribution(prof, now_ms, &mut get_tag);
 
     // Graceful degradation when < MIN_PCA_SAMPLES real embeddings exist (NEVER fake random coords!)
@@ -1074,6 +1041,8 @@ pub fn build_profile_visualization(
 
     // 2. Project all real samples (same PCA basis for positive/neutral/negative!) & assign nearest positive cluster
     let mut projected_samples: Vec<ProjectedSamplePoint> = Vec::with_capacity(emb_indices.len());
+    // Full UNTRUNCATED standardized tags per projected sample for TF-IDF & causal timeline stats (Section 5)!
+    let mut full_sample_tags: Vec<Vec<LocalizedTagSummary>> = Vec::with_capacity(emb_indices.len());
     let mut cluster_members: HashMap<usize, Vec<usize>> = HashMap::new(); // cluster_idx -> indices into projected_samples
 
     // Compute 384-d centroids now
@@ -1161,38 +1130,49 @@ pub fn build_profile_visualization(
             }
         }
 
-        // Localize work's own tags via UTD
-        let mut own_tags = Vec::new();
+        // Localize work's FULL tag set via unified EH UTD formatter (NO pre-TF-IDF truncation!)
+        let mut full_tags = Vec::new();
         let mut canonical_tags = Vec::new();
         let mut seen_ck = HashSet::new();
         for raw_t in &s.tags {
-            let (ck, label, ns, rel) = get_tag(raw_t);
-            if ck.is_empty() || !seen_ck.insert(ck.clone()) {
+            let Some(info) = get_tag(&source, raw_t) else {
+                continue;
+            };
+            if info.canonical_key.is_empty() || !seen_ck.insert(info.canonical_key.clone()) {
                 continue;
             }
-            canonical_tags.push(ck.clone());
-            let pref_w = prof
-                .tag_weights
-                .get(&raw_t.trim().to_ascii_lowercase())
-                .map(|w| w.weight)
+            canonical_tags.push(info.canonical_key.clone());
+            let pref_w = weight_by_ck
+                .get(&info.canonical_key)
+                .copied()
+                .or_else(|| {
+                    prof.tag_weights
+                        .get(&raw_t.trim().to_ascii_lowercase())
+                        .map(|w| w.weight)
+                })
                 .unwrap_or(0.0);
-            own_tags.push(LocalizedTagSummary {
-                raw: raw_t.clone(),
-                canonical_key: ck,
-                label,
-                namespace: ns,
+            full_tags.push(LocalizedTagSummary {
+                raw: info.native_tag,
+                canonical_key: info.canonical_key,
+                label: info.label,
+                namespace: info.eh_namespace,
+                mapped: info.mapped,
                 score: (pref_w * 100.0).round() / 100.0,
-                reliability: rel,
+                reliability: info.reliability,
                 source_kind: "sample".into(),
             });
         }
-        own_tags.sort_by(|a, b| {
+        full_tags.sort_by(|a, b| {
             b.score
                 .abs()
                 .partial_cmp(&a.score.abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.canonical_key.cmp(&b.canonical_key))
         });
-        own_tags.truncate(8);
+        // Keep full set for TF-IDF & timeline; truncate ONLY for per-sample UI display!
+        let mut own_tags = full_tags.clone();
+        own_tags.truncate(12);
+        full_sample_tags.push(full_tags);
 
         let proj_idx = projected_samples.len();
         if let Some(cidx) = nearest_pos_cluster {
@@ -1231,14 +1211,15 @@ pub fn build_profile_visualization(
     // Mark top key impact points (highest impact + best representative per cluster + high negative)
     mark_key_impact_points(&mut projected_samples, &cluster_members);
 
-    // 3. Build projected clusters with TF-IDF discriminative tags & real distribution ellipses
+    // 3. Build projected clusters with FULL-SET TF-IDF discriminative tags & real distribution ellipses
     let clusters = build_clusters_with_tfidf(
         prof,
         &basis,
         &projected_samples,
+        &full_sample_tags,
         &cluster_members,
+        &weight_by_ck,
         now_ms,
-        &mut get_tag,
     );
 
     // 4. Project historical trajectory & build zero-future-leakage timeline frames
@@ -1246,12 +1227,12 @@ pub fn build_profile_visualization(
         prof,
         &basis,
         &projected_samples,
+        &full_sample_tags,
         current_384.as_deref(),
         long_384.as_deref(),
         &tag_distribution,
         now_ms,
         dim,
-        &mut get_tag,
     );
 
     let centroids = CentroidsView {
@@ -1397,33 +1378,39 @@ fn mark_key_impact_points(
     }
 }
 
-fn build_clusters_with_tfidf<F>(
+#[allow(clippy::too_many_arguments)]
+fn build_clusters_with_tfidf(
     prof: &DynamicUserProfile,
     basis: &PcaProjectionBasis,
     samples: &[ProjectedSamplePoint],
+    full_sample_tags: &[Vec<LocalizedTagSummary>],
     cluster_members: &HashMap<usize, Vec<usize>>,
+    weight_by_ck: &HashMap<String, f64>,
     now_ms: u64,
-    get_tag: &mut F,
-) -> Vec<ProjectedClusterView>
-where
-    F: FnMut(&str) -> (String, String, Option<String>, f64),
-{
+) -> Vec<ProjectedClusterView> {
     let k_clusters = prof.positive_long_centers.len().max(1);
-    // Compute document frequency (how many clusters contain each canonical tag) for TF-IDF!
+    // Compute document frequency & full-set TF-IDF across ALL standardized tags BEFORE display truncation!
+    // Same (work_id, concept_id) is counted AT MOST ONCE per cluster, weighted by decayed interest & reliability.
     let mut df_by_tag: HashMap<String, usize> = HashMap::new();
-    let mut tf_by_cluster: HashMap<usize, HashMap<String, (f64, String)>> = HashMap::new();
+    let mut tf_by_cluster: HashMap<usize, HashMap<String, (f64, LocalizedTagSummary)>> =
+        HashMap::new();
 
     for (&cidx, members) in cluster_members {
         let mut seen_in_c = HashSet::new();
+        let mut seen_work_concept: HashSet<(String, String)> = HashSet::new();
         let tf_map = tf_by_cluster.entry(cidx).or_default();
         for &sidx in members {
             let sp = &samples[sidx];
-            let w = sp.effective_weight.abs().max(0.15);
-            for t in &sp.own_tags {
+            let rel_scale = reliability_weight_factor(sp.source_reliability);
+            let w = sp.effective_weight.abs().max(0.15) * rel_scale;
+            for t in &full_sample_tags[sidx] {
+                if !seen_work_concept.insert((sp.work_id.clone(), t.canonical_key.clone())) {
+                    continue;
+                }
                 seen_in_c.insert(t.canonical_key.clone());
                 let entry = tf_map
                     .entry(t.canonical_key.clone())
-                    .or_insert_with(|| (0.0, t.raw.clone()));
+                    .or_insert_with(|| (0.0, t.clone()));
                 entry.0 += w;
             }
         }
@@ -1437,8 +1424,7 @@ where
                        id: usize,
                        kind: &str,
                        c: &VisualCenter,
-                       members: Option<&[usize]>,
-                       get_tag: &mut F| {
+                       members: Option<&[usize]>| {
         let (cx, cy) = basis.project_point(&c.vector);
         let member_slice = members.unwrap_or(&[]);
         let pts: Vec<(f64, f64)> = member_slice
@@ -1447,33 +1433,28 @@ where
             .collect();
         let (rx, ry, angle) = fit_cluster_ellipse((cx, cy), &pts);
 
-        // TF-IDF discriminative tag selection (2..=4 tags, avoiding generic tags across all clusters)
+        // Full-set TF-IDF discriminative tag selection -> truncate ONLY at final display step!
         let mut rep_tags: Vec<LocalizedTagSummary> = Vec::new();
         if let Some(tf_map) = tf_by_cluster.get(&id).filter(|_| kind == "positive_long") {
             let total_tf: f64 = tf_map.values().map(|(v, _)| *v).sum::<f64>().max(1e-6);
-            for (ck, (tf_raw, raw_str)) in tf_map {
-                let (_, label, ns, rel) = get_tag(raw_str);
+            for (ck, (tf_raw, proto)) in tf_map {
                 let df = *df_by_tag.get(ck).unwrap_or(&1) as f64;
-                // Stronger IDF boost when a tag distinguishes this cluster from others
                 let idf = if k_clusters > 1 {
                     (1.0 + (k_clusters as f64) / (df + 0.35)).ln()
                 } else {
                     1.0
                 };
-                let pref_w = prof
-                    .tag_weights
-                    .get(&raw_str.trim().to_ascii_lowercase())
-                    .map(|w| w.weight)
-                    .unwrap_or(0.0);
+                let pref_w = weight_by_ck.get(ck).copied().unwrap_or(0.0);
                 let pref_boost = 1.0 + (pref_w.clamp(0.0, 20.0) / 20.0) * 0.4;
-                let score = (tf_raw / total_tf) * idf * rel * pref_boost;
+                let score = (tf_raw / total_tf) * idf * proto.reliability * pref_boost;
                 rep_tags.push(LocalizedTagSummary {
-                    raw: raw_str.clone(),
+                    raw: proto.raw.clone(),
                     canonical_key: ck.clone(),
-                    label,
-                    namespace: ns,
+                    label: proto.label.clone(),
+                    namespace: proto.namespace.clone(),
+                    mapped: proto.mapped,
                     score: (score * 1000.0).round() / 1000.0,
-                    reliability: rel,
+                    reliability: proto.reliability,
                     source_kind: "cluster".into(),
                 });
             }
@@ -1481,6 +1462,7 @@ where
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.canonical_key.cmp(&b.canonical_key))
             });
             rep_tags.truncate(4);
         }
@@ -1533,10 +1515,10 @@ where
 
     for (i, c) in prof.positive_long_centers.iter().enumerate() {
         let members = cluster_members.get(&i).map(Vec::as_slice);
-        push_center(&mut out, i, "positive_long", c, members, get_tag);
+        push_center(&mut out, i, "positive_long", c, members);
     }
     for (i, c) in prof.negative_centers.iter().enumerate() {
-        push_center(&mut out, 100 + i, "negative", c, None, get_tag);
+        push_center(&mut out, 100 + i, "negative", c, None);
     }
     out
 }
@@ -1547,21 +1529,26 @@ fn build_tag_distribution<F>(
     get_tag: &mut F,
 ) -> TagDistributionView
 where
-    F: FnMut(&str) -> (String, String, Option<String>, f64),
+    F: FnMut(&str, &str) -> Option<ResolvedEhTag>,
 {
     let recent_cut = now_ms.saturating_sub(14 * 86_400_000);
     let mut recent_sum: HashMap<String, f64> = HashMap::new();
     let mut older_sum: HashMap<String, f64> = HashMap::new();
     let mut work_ids_by_ck: HashMap<String, Vec<String>> = HashMap::new();
-    let mut raw_by_ck: HashMap<String, String> = HashMap::new();
+    let mut proto_by_ck: HashMap<String, ResolvedEhTag> = HashMap::new();
 
     for s in &prof.representative_samples {
+        let prov = s.provider_id.as_deref().unwrap_or("auto");
+        let mut seen_work_ck = HashSet::new();
         for raw_t in &s.tags {
-            let (ck, _, _, _) = get_tag(raw_t);
-            if ck.is_empty() {
+            let Some(info) = get_tag(prov, raw_t) else {
+                continue;
+            };
+            if info.canonical_key.is_empty() || !seen_work_ck.insert(info.canonical_key.clone()) {
                 continue;
             }
-            raw_by_ck.entry(ck.clone()).or_insert_with(|| raw_t.clone());
+            let ck = info.canonical_key.clone();
+            proto_by_ck.entry(ck.clone()).or_insert(info);
             let wids = work_ids_by_ck.entry(ck.clone()).or_default();
             if !wids.contains(&s.work_id) {
                 wids.push(s.work_id.clone());
@@ -1576,10 +1563,14 @@ where
 
     let mut by_ck: HashMap<String, TagDistributionItem> = HashMap::new();
     for (raw_k, wt) in &prof.tag_weights {
-        let (ck, label, ns, _) = get_tag(raw_k);
+        let Some(info) = get_tag("auto", raw_k) else {
+            continue;
+        };
+        let ck = info.canonical_key.clone();
         if ck.is_empty() {
             continue;
         }
+        let resolved = proto_by_ck.get(&ck).unwrap_or(&info);
         let rec = *recent_sum.get(&ck).unwrap_or(&0.0);
         let old = *older_sum.get(&ck).unwrap_or(&0.0);
         let delta = rec - old * 0.25;
@@ -1593,9 +1584,10 @@ where
         let wids = work_ids_by_ck.get(&ck).cloned().unwrap_or_default();
         let entry = by_ck.entry(ck.clone()).or_insert_with(|| TagDistributionItem {
             canonical_key: ck.clone(),
-            raw: raw_by_ck.get(&ck).cloned().unwrap_or_else(|| raw_k.clone()),
-            label,
-            namespace: ns,
+            raw: resolved.native_tag.clone(),
+            label: resolved.label.clone(),
+            namespace: resolved.eh_namespace.clone(),
+            mapped: resolved.mapped,
             weight: 0.0,
             recent_delta: (delta * 100.0).round() / 100.0,
             trend: trend.into(),
@@ -1606,13 +1598,32 @@ where
     }
 
     let all: Vec<TagDistributionItem> = by_ck.into_values().collect();
-    let mut top_tags = all.clone();
+    // Separate positive high-weight tags from negative preference tags (Section 6)!
+    let mut top_tags: Vec<TagDistributionItem> = all
+        .iter()
+        .filter(|t| t.weight > 0.05)
+        .cloned()
+        .collect();
     top_tags.sort_by(|a, b| {
         b.weight
             .partial_cmp(&a.weight)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
     });
     top_tags.truncate(16);
+
+    let mut negative_tags: Vec<TagDistributionItem> = all
+        .iter()
+        .filter(|t| t.weight < -0.05)
+        .cloned()
+        .collect();
+    negative_tags.sort_by(|a, b| {
+        a.weight
+            .partial_cmp(&b.weight)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+    });
+    negative_tags.truncate(12);
 
     let mut rising_tags: Vec<TagDistributionItem> = all
         .iter()
@@ -1623,6 +1634,7 @@ where
         b.recent_delta
             .partial_cmp(&a.recent_delta)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
     });
     rising_tags.truncate(8);
 
@@ -1634,36 +1646,35 @@ where
         a.recent_delta
             .partial_cmp(&b.recent_delta)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
     });
     falling_tags.truncate(8);
 
     TagDistributionView {
         top_tags,
+        negative_tags,
         rising_tags,
         falling_tags,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_trajectory_and_timeline<F>(
+fn build_trajectory_and_timeline(
     prof: &DynamicUserProfile,
     basis: &PcaProjectionBasis,
     samples: &[ProjectedSamplePoint],
+    full_sample_tags: &[Vec<LocalizedTagSummary>],
     live_current_384: Option<&[f32]>,
     live_long_384: Option<&[f32]>,
     tag_dist: &TagDistributionView,
     now_ms: u64,
     dim: usize,
-    get_tag: &mut F,
 ) -> (
     Vec<TrajectoryNode>,
     Vec<TimelineFrame>,
     DirectionVectorView,
     f64,
-)
-where
-    F: FnMut(&str) -> (String, String, Option<String>, f64),
-{
+) {
     // Assemble chronological snapshots (stored FP16 snapshots + synthesized timestamps if legacy profile has none yet)
     let mut snaps: Vec<(
         u64,
@@ -1823,10 +1834,10 @@ where
             });
         }
 
-        // Build strictly causal top tags & key event IDs present at timestamp `*ts` (zero future leakage!)
-        let mut causal_tag_weights: HashMap<String, (f64, String)> = HashMap::new();
+        // Build strictly causal top tags & key event IDs present at timestamp `*ts` using FULL tags!
+        let mut causal_tag_weights: HashMap<String, (f64, LocalizedTagSummary)> = HashMap::new();
         let mut key_ids = Vec::new();
-        for s in samples {
+        for (sidx, s) in samples.iter().enumerate() {
             if s.timestamp_ms > *ts {
                 continue;
             }
@@ -1836,33 +1847,32 @@ where
             let age = ts.saturating_sub(s.timestamp_ms);
             let w = s.raw_weight * time_decay_weight(age, HALF_LIFE_CURRENT_DAYS);
             if w > 0.0 {
-                for t in &s.own_tags {
+                for t in &full_sample_tags[sidx] {
                     let e = causal_tag_weights
                         .entry(t.canonical_key.clone())
-                        .or_insert_with(|| (0.0, t.raw.clone()));
+                        .or_insert_with(|| (0.0, t.clone()));
                     e.0 += w;
                 }
             }
         }
         let mut causal_tags: Vec<LocalizedTagSummary> = causal_tag_weights
             .into_iter()
-            .map(|(ck, (score, raw))| {
-                let (_, label, ns, rel) = get_tag(&raw);
-                LocalizedTagSummary {
-                    raw,
-                    canonical_key: ck,
-                    label,
-                    namespace: ns,
-                    score: (score * 100.0).round() / 100.0,
-                    reliability: rel,
-                    source_kind: "recent_shift".into(),
-                }
+            .map(|(ck, (score, proto))| LocalizedTagSummary {
+                raw: proto.raw,
+                canonical_key: ck,
+                label: proto.label,
+                namespace: proto.namespace,
+                mapped: proto.mapped,
+                score: (score * 100.0).round() / 100.0,
+                reliability: proto.reliability,
+                source_kind: "recent_shift".into(),
             })
             .collect();
         causal_tags.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.canonical_key.cmp(&b.canonical_key))
         });
         causal_tags.truncate(4);
 
@@ -1937,6 +1947,7 @@ where
             canonical_key: t.canonical_key.clone(),
             label: t.label.clone(),
             namespace: t.namespace.clone(),
+            mapped: t.mapped,
             score: t.recent_delta,
             reliability: 0.85,
             source_kind: "recent_shift".into(),

@@ -1599,12 +1599,7 @@ pub async fn rebuild_profile_from_history(
             .and_then(|v| (v > 0).then_some(v as u32));
         let ts = e["time"].as_u64().unwrap_or(0);
 
-        let mut tags: Vec<String> = e["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect();
+        let mut tags = crate::search::tag_normalize::parse_provider_tags_value(&e["tags"]);
         let mut authors: Vec<String> = e["authors"]
             .as_array()
             .into_iter()
@@ -1690,21 +1685,7 @@ pub async fn rebuild_profile_from_history(
                     total_opt = Some(p as u32);
                 }
                 if tags.is_empty() {
-                    if let Some(obj) = gdata["tags"].as_object() {
-                        for (ns, arr) in obj {
-                            for item in arr.as_array().into_iter().flatten() {
-                                if let Some(name) = item.as_str().or_else(|| item["name"].as_str()) {
-                                    tags.push(format!("{ns}:{name}"));
-                                }
-                            }
-                        }
-                    } else if let Some(arr) = gdata["tags"].as_array() {
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                tags.push(s.to_owned());
-                            }
-                        }
-                    }
+                    tags = crate::search::tag_normalize::parse_provider_tags_value(&gdata["tags"]);
                 }
             }
         }

@@ -35,6 +35,7 @@ function visualProfileMapPanel() {
   };
 
   const importHistoryBtn = h('button', { type: 'button', class: 'primary', onclick: () => void startHistoryImport() }, '从阅读历史生成向量');
+  const repairTagsBtn = h('button', { type: 'button', onclick: () => void triggerRepairTags() }, '修复标签数据');
   const rebuildProfileBtn = h('button', { type: 'button', onclick: () => void triggerRebuildProfile() }, '重建用户画像');
   const resetViewBtn = h('button', { type: 'button', onclick: () => resetViewport() }, '重置视角');
   const refitBtn = h('button', { type: 'button', onclick: () => void fetchViz(true, true) }, 'Procrustes 对齐重投影');
@@ -48,6 +49,7 @@ function visualProfileMapPanel() {
     mkToggleChip('trajectory', '历史轨迹'),
     h('span', { class: 'profile-viz-spacer' }),
     importHistoryBtn,
+    repairTagsBtn,
     refreshBtn,
     rebuildProfileBtn,
     refitBtn,
@@ -533,22 +535,23 @@ function visualProfileMapPanel() {
 
     if (toggles.clusterTags) {
       for (const cl of vizData.clusters || []) {
-        if (cl.kind !== 'positive_long' || !(cl.representativeTags || []).length) continue;
+        const cleanRep = validTags(cl.representativeTags);
+        if (cl.kind !== 'positive_long' || !cleanRep.length) continue;
         const [cx, cy] = worldToScreen(cl.x, cl.y, w, hPx);
         if (cx < -20 || cx > w + 20 || cy < -20 || cy > hPx + 20) continue;
-        const text = cl.representativeTags.slice(0, 3).map((t) => t.label).join(' · ');
+        const text = cleanRep.slice(0, 3).map((t) => t.label).join(' · ');
         labelSpecs.push({ ax: cx, ay: cy, text, accent: col.cluster, priority: 100 + cl.weight });
       }
     }
 
     if (toggles.keyPoints) {
       const keyList = visibleSamples
-        .filter((s) => s.isKeyImpact && (s.ownTags || []).length)
+        .filter((s) => s.isKeyImpact && validTags(s.ownTags).length)
         .sort((a, b) => b.impactScore - a.impactScore);
       for (const s of keyList) {
         const [sx, sy] = worldToScreen(s.x, s.y, w, hPx);
         if (sx < 0 || sx > w || sy < 0 || sy > hPx) continue;
-        const text = s.ownTags.slice(0, 3).map((t) => t.label).join(' · ');
+        const text = validTags(s.ownTags).slice(0, 3).map((t) => t.label).join(' · ');
         labelSpecs.push({
           ax: sx,
           ay: sy,
@@ -632,6 +635,15 @@ function visualProfileMapPanel() {
     return best;
   }
 
+  const isCleanTagLabel = (label) => {
+    if (typeof label !== 'string') return false;
+    const t = label.trim();
+    if (!t) return false;
+    const l = t.toLowerCase();
+    return l !== 'null' && l !== 'undefined' && !(l.includes('[object ') && l.includes(']'));
+  };
+  const validTags = (arr) => (Array.isArray(arr) ? arr.filter((t) => t && typeof t === 'object' && isCleanTagLabel(t.label)) : []);
+
   function renderInspector(target) {
     if (!target) return;
     if (target.kind === 'sample') {
@@ -645,12 +657,14 @@ function visualProfileMapPanel() {
         click: '点击',
         history_unknown: '历史（进度未知）',
       };
-      const tagPills = (s.ownTags || []).length
+      const cleanOwn = validTags(s.ownTags);
+      const tagPills = cleanOwn.length
         ? h('div', { class: 'viz-tag-pills' },
-          ...s.ownTags.map((t) => h('button', {
+          ...cleanOwn.map((t) => h('button', {
             type: 'button',
             class: `m3-filter-chip${selectedTagKey === t.canonicalKey ? ' is-active' : ''}`,
             'aria-pressed': String(selectedTagKey === t.canonicalKey),
+            title: t.mapped ? t.canonicalKey : `${t.raw} (未映射)`,
             onclick: () => toggleTagHighlight(t.canonicalKey),
           }, t.label)))
         : h('span', { class: 'muted' }, '暂无标签');
@@ -662,7 +676,7 @@ function visualProfileMapPanel() {
             `影响原因：${(s.impactReasons || []).join('、') || '综合高影响样本'} · 画像移动幅度：${s.shiftMagnitude} · 关联中心：${s.relatedCenterIdx != null ? `#${s.relatedCenterIdx + 1}` : '—'} · 事件：${s.eventId}`))
         : null;
 
-      inspectorBox.replaceChildren(
+      inspectorBox.replaceChildren(...[
         h('div', { class: 'viz-inspector-head' },
           h('strong', { 'data-no-i18n': 'true' }, s.title || s.workId),
           h('div', { class: 'row', style: { gap: '6px' } },
@@ -671,19 +685,22 @@ function visualProfileMapPanel() {
         h('p', { class: 'muted' },
           `反馈：${fbMap[s.feedbackType] || s.feedbackType} · 已读/总页数：${s.pagesViewed ?? '—'}/${s.pages ?? '—'} · 原始权重：${s.rawWeight} · 当前有效权重：${s.effectiveWeight} · 时间：${fmtTime(s.timestampMs)}`),
         extraImpact,
-        h('div', { class: 'viz-inspector-tags' }, h('span', { class: 'muted' }, '作品主要 Tag：'), tagPills));
+        h('div', { class: 'viz-inspector-tags' }, h('span', { class: 'muted' }, '作品主要 Tag：'), tagPills),
+      ].filter(Boolean));
       return;
     }
 
     if (target.kind === 'cluster') {
       const cl = target.data;
       const trendMap = { rising: '近期上升', stable: '保持稳定', fading: '影响减弱' };
-      const tagPills = (cl.representativeTags || []).length
+      const cleanRep = validTags(cl.representativeTags);
+      const tagPills = cleanRep.length
         ? h('div', { class: 'viz-tag-pills' },
-          ...cl.representativeTags.map((t) => h('button', {
+          ...cleanRep.map((t) => h('button', {
             type: 'button',
             class: 'm3-filter-chip',
             'aria-pressed': String(selectedTagKey === t.canonicalKey),
+            title: t.mapped ? t.canonicalKey : `${t.raw} (未映射)`,
             onclick: () => toggleTagHighlight(t.canonicalKey),
           }, `${t.label} (${t.score})`)))
         : h('span', { class: 'muted' }, '暂无代表性标签');
@@ -736,14 +753,16 @@ function visualProfileMapPanel() {
       return;
     }
     const buildSection = (title, items, showDelta = false) => {
-      if (!items?.length) return null;
+      const clean = validTags(items);
+      if (!clean.length) return null;
       return h('div', { class: 'viz-tag-group' },
         h('span', { class: 'muted' }, title),
         h('div', { class: 'viz-tag-pills' },
-          ...items.map((item) => h('button', {
+          ...clean.map((item) => h('button', {
             type: 'button',
             class: 'm3-filter-chip',
             'aria-pressed': String(selectedTagKey === item.canonicalKey),
+            title: item.mapped ? item.canonicalKey : `${item.raw || item.label} (未映射)`,
             onclick: () => toggleTagHighlight(item.canonicalKey),
           }, showDelta
             ? `${item.label} (${item.recentDelta >= 0 ? '+' : ''}${item.recentDelta})`
@@ -754,13 +773,21 @@ function visualProfileMapPanel() {
       ? h('button', { type: 'button', class: 'm3-text-btn', onclick: () => toggleTagHighlight(selectedTagKey) }, '取消标签高亮')
       : null;
 
-    tagDistBox.replaceChildren(
-      h('div', { class: 'viz-tags-head' },
-        h('strong', {}, 'Tag 兴趣分布（点击高亮对应样本，统计关联不代表必然因果）'),
-        clearBtn),
-      buildSection('高权重标签：', td.topTags, false),
+    const sections = [
+      buildSection('高权重正向标签：', td.topTags, false),
+      buildSection('负向偏好标签：', td.negativeTags, false),
       buildSection('近期上升标签：', td.risingTags, true),
-      buildSection('近期下降标签：', td.fallingTags, true));
+      buildSection('近期下降标签：', td.fallingTags, true),
+    ].filter(Boolean);
+
+    const headChildren = [
+      h('strong', {}, 'Tag 兴趣分布（点击高亮对应样本，统计关联不代表必然因果）'),
+      clearBtn,
+    ].filter(Boolean);
+
+    tagDistBox.replaceChildren(
+      h('div', { class: 'viz-tags-head' }, ...headChildren),
+      ...(sections.length ? sections : [h('p', { class: 'muted' }, '暂无有效标签摘要，可点击「修复标签数据」补全历史作品标签。')]));
   }
 
   function renderAll() {
@@ -1141,7 +1168,45 @@ function visualProfileMapPanel() {
     }
   }
 
+  async function triggerRepairTags() {
+    const modelStatus = document.getElementById('modelHistoryStatus');
+    const modelRepairBtn = document.getElementById('modelRepairTags');
+    const showStatus = (message) => {
+      statusMsg.textContent = message;
+      if (modelStatus) modelStatus.textContent = message;
+    };
+    if (repairTagsBtn.disabled) return;
+    repairTagsBtn.disabled = true;
+    if (modelRepairBtn) modelRepairBtn.disabled = true;
+    showStatus('正在检查并清理非法标签、重新获取缺失标签并执行 UTD 标准化（保留已有视觉向量）…');
+    try {
+      const lang = encodeURIComponent(window.i18n?.current || 'zh-CN');
+      const res = await api(`/profile/repair-tags?lang=${lang}`, {
+        method: 'POST',
+        body: {},
+        withSite: false,
+      });
+      if (res.visualization) {
+        vizData = res.visualization;
+        renderAll();
+      } else {
+        await fetchViz(false, true);
+      }
+      const r = res.report || {};
+      const msg = `标签修复完成：检查 ${r.samplesChecked ?? 0} 个样本，清理非法标签 ${r.invalidTagsRemoved ?? 0} 个与异常权重 ${r.invalidWeightKeysRemoved ?? 0} 项，补全作品 ${r.worksRefetched ?? 0} 部，保留视觉向量 ${r.embeddingsPreserved ?? 0} 个，有效标签权重 ${r.validTagWeightsAfter ?? 0} 项。`;
+      showStatus(msg);
+      toast('标签数据修复完成');
+    } catch (e) {
+      showStatus('标签修复失败：' + e.message);
+      toast('修复标签数据失败：' + e.message);
+    } finally {
+      repairTagsBtn.disabled = false;
+      if (modelRepairBtn) modelRepairBtn.disabled = false;
+    }
+  }
+
   root.startHistoryImport = startHistoryImport;
+  root.repairProfileTags = triggerRepairTags;
   root.refreshProfileMap = () => fetchViz(false, true);
   root.rebuildUserProfile = triggerRebuildProfile;
   root.rebuildHistory = startHistoryImport;

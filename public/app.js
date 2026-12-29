@@ -2222,20 +2222,96 @@ async function viewReader(gid, token, params, opts = {}) {
   let lastReportedCount = 0;
   let readerExitedActively = false;
   const readerSessionUid = `rd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-  const extractMetaTags = () => {
-    const raw = info?.tags;
+  const isInvalidTagToken = (s) => {
+    if (typeof s !== 'string') return true;
+    const t = s.trim();
+    if (!t) return true;
+    const l = t.toLowerCase();
+    if (l === 'null' || l === 'undefined' || l === 'nan' || l === 'none') return true;
+    if (l.includes('[object ') && l.includes(']')) return true;
+    if ((l.startsWith('{') && l.endsWith('}')) || (l.startsWith('[') && l.endsWith(']'))) return true;
+    const colon = l.indexOf(':');
+    if (colon >= 0) {
+      const ns = l.slice(0, colon).trim();
+      const val = l.slice(colon + 1).trim();
+      if (!ns || !val || ns === 'null' || ns === 'undefined' || val === 'null' || val === 'undefined') return true;
+    }
+    return false;
+  };
+  const parseProviderTags = (raw) => {
     if (!raw) return [];
-    if (Array.isArray(raw)) return raw.map((t) => String(t).trim()).filter(Boolean).slice(0, 32);
     const out = [];
-    for (const [ns, vals] of Object.entries(raw)) {
-      if (!Array.isArray(vals)) continue;
-      for (const v of vals) {
-        const name = typeof v === 'string' ? v : (v?.name || v?.raw || '');
-        if (name) out.push(ns ? `${ns}:${name}` : name);
+    const seen = new Set();
+    const pushClean = (ns, name) => {
+      if (typeof name !== 'string') return;
+      const nm = name.trim();
+      if (!nm || isInvalidTagToken(nm)) return;
+      let combined = nm;
+      if (!nm.includes(':') && typeof ns === 'string' && ns.trim() && !isInvalidTagToken(ns)) {
+        combined = `${ns.trim()}:${nm}`;
+      }
+      const norm = combined.toLowerCase();
+      if (!isInvalidTagToken(norm) && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    };
+    const pushObj = (obj, groupNs) => {
+      if (!obj || typeof obj !== 'object') return;
+      const name = typeof obj.name === 'string' ? obj.name
+        : (typeof obj.tag === 'string' ? obj.tag : (typeof obj.raw === 'string' ? obj.raw : ''));
+      let ns = (typeof obj.ns === 'string' && obj.ns.trim()) ? obj.ns.trim()
+        : ((typeof obj.namespace === 'string' && obj.namespace.trim()) ? obj.namespace.trim() : (groupNs || ''));
+      if (!ns || ns === 'tag') {
+        if (obj.female === 1 || obj.female === '1' || obj.female === true) ns = 'female';
+        else if (obj.male === 1 || obj.male === '1' || obj.male === true) ns = 'male';
+      }
+      if (name) pushClean(ns, name);
+    };
+    if (typeof raw === 'string') {
+      pushClean('', raw);
+      return out;
+    }
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === 'string') {
+          pushClean('', item);
+        } else if (item && typeof item === 'object') {
+          // Format 4: Grouped array [{ namespace, translation?, tags: [{ name, ns? } | string] }]
+          if (Array.isArray(item.tags)) {
+            const gns = typeof item.namespace === 'string' ? item.namespace.trim()
+              : (typeof item.ns === 'string' ? item.ns.trim() : '');
+            for (const sub of item.tags) {
+              if (typeof sub === 'string') pushClean(gns, sub);
+              else pushObj(sub, gns);
+            }
+          } else {
+            // Format 5: Flat tag object array [{ name, ns?, namespace? }]
+            pushObj(item, '');
+          }
+        }
+      }
+      return out;
+    }
+    if (typeof raw === 'object') {
+      if (Array.isArray(raw.tags) && typeof raw.namespace === 'string') {
+        return parseProviderTags([raw]);
+      }
+      // Format 3: Namespace-keyed object { female: ['schoolgirl', { name: 'elf' }] }
+      for (const [ns, vals] of Object.entries(raw)) {
+        if (typeof vals === 'string') {
+          pushClean(ns, vals);
+        } else if (Array.isArray(vals)) {
+          for (const v of vals) {
+            if (typeof v === 'string') pushClean(ns, v);
+            else pushObj(v, ns);
+          }
+        }
       }
     }
-    return out.slice(0, 32);
+    return out;
   };
+  const extractMetaTags = () => parseProviderTags(info?.tags).slice(0, 64);
   const readerTags = extractMetaTags();
   const readerAuthors = readerTags
     .filter((t) => t.startsWith('artist:'))

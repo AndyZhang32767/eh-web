@@ -23,6 +23,7 @@ pub mod relevance;
 pub mod scheduler;
 pub mod session;
 pub mod streaming;
+pub mod tag_normalize;
 pub mod user_profile;
 
 pub use categories::{
@@ -68,15 +69,21 @@ pub use profile_viz::{
 };
 pub use history_import::{
     CachedGalleryMeta, FailedHistoryItem, HistoryImportManager, HistoryImportStatus,
-    QueuedHistoryItem, normalize_history_entries, stable_history_event_id,
+    QueuedHistoryItem, normalize_history_entries, repair_user_profile_tags,
+    stable_history_event_id,
+};
+pub use tag_normalize::{
+    ResolvedEhTag, is_invalid_tag_token, parse_provider_tags_value, resolve_tag_to_eh,
+    sanitize_tag_list, tags_need_repair_or_backfill,
 };
 pub use user_profile::{
     BackfillApplyOutcome, CtrStats, CtrWindowSummary, DriftCounterVector, DynamicUserProfile,
-    DynamicUserProfileService, ExplicitFeedbackEvent, FeedbackSample, FeedbackSourceReliability,
-    HistoricalProfileSeedItem, HomeTelemetryBatch, InterestCounters, ProfileStatusSummary,
-    ProfileTuningConfig, ReadingProgressEvent, ReadingScoreOutcome, RecommendationMode,
-    StandardizedTagBundle, TelemetryWorkRef, VisualCenter, compute_reading_interest_score,
-    is_valid_compatible_embedding, standardize_tags_with_utd,
+    DynamicUserProfileService, EnrichedTagPatch, ExplicitFeedbackEvent, FeedbackSample,
+    FeedbackSourceReliability, HistoricalProfileSeedItem, HomeTelemetryBatch, InterestCounters,
+    ProfileStatusSummary, ProfileTuningConfig, ReadingProgressEvent, ReadingScoreOutcome,
+    RecommendationMode, StandardizedTagBundle, TagRepairReport, TagRepairTarget, TelemetryWorkRef,
+    VisualCenter, compute_reading_interest_score, is_valid_compatible_embedding,
+    standardize_tags_with_utd,
 };
 pub use relevance::{
     ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,

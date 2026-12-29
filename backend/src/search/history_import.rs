@@ -19,8 +19,12 @@ use crate::gallery_index::cover_url_key;
 use crate::search::profile_viz::MIN_PCA_SAMPLES;
 use crate::search::recommendation::saved_recommendation_settings;
 use crate::search::sanitize_scope;
+use crate::search::tag_normalize::{
+    parse_provider_tags_value, sanitize_tag_list, tags_need_repair_or_backfill,
+};
 use crate::search::user_profile::{
-    HistoricalProfileSeedItem, is_valid_compatible_embedding, standardize_tags_with_utd,
+    EnrichedTagPatch, HistoricalProfileSeedItem, TagRepairReport, is_valid_compatible_embedding,
+    standardize_tags_with_utd,
 };
 use crate::visual::{DINOV2_MODEL_VERSION, DINOV2_PREPROCESS_VERSION};
 use crate::{App, Query, Result, error, now};
@@ -273,13 +277,7 @@ pub fn normalize_history_entries(
             .as_u64()
             .or_else(|| e["pages"].as_u64())
             .and_then(|v| (v > 0).then_some(v as u32));
-        let tags: Vec<String> = e["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
-            .filter(|s| !s.is_empty())
-            .collect();
+        let tags = parse_provider_tags_value(&e["tags"]);
         let authors: Vec<String> = e["authors"]
             .as_array()
             .into_iter()
@@ -377,7 +375,49 @@ impl HistoryImportManager {
 
     fn get_cached_meta(&self, site: &str, gid: &str) -> Option<CachedGalleryMeta> {
         let key = format!("{}:{}", site.trim().to_ascii_lowercase(), gid.trim());
-        self.meta_cache.lock().unwrap().get(&key).cloned()
+        self.meta_cache.lock().unwrap().get(&key).cloned().map(|mut m| {
+            let (clean, _) = sanitize_tag_list(&m.tags);
+            m.tags = clean;
+            m
+        })
+    }
+
+    /// Cleans any invalid tags (`[object Object]`, `null`, etc.) persisted in the local metadata
+    /// cache and checkpoint queues so future backfills re-fetch missing tags cleanly.
+    pub fn purge_invalid_cached_tags(&self) -> usize {
+        let mut cleaned = 0usize;
+        let meta_snapshot = {
+            let mut guard = self.meta_cache.lock().unwrap();
+            for m in guard.values_mut() {
+                let (clean, removed) = sanitize_tag_list(&m.tags);
+                if removed > 0 {
+                    m.tags = clean;
+                    cleaned += removed;
+                }
+            }
+            if cleaned > 0 { Some(guard.clone()) } else { None }
+        };
+        if let Some(snap) = meta_snapshot {
+            let _ = fs::create_dir_all(&self.dir);
+            let _ = crate::save(&self.meta_cache_path(), &snap);
+        }
+
+        let mut jobs = self.jobs.lock().unwrap();
+        for ck in jobs.values_mut() {
+            let mut touched = false;
+            for q in &mut ck.queue {
+                let (clean, removed) = sanitize_tag_list(&q.tags);
+                if removed > 0 {
+                    q.tags = clean;
+                    cleaned += removed;
+                    touched = true;
+                }
+            }
+            if touched {
+                self.persist_checkpoint_locked(ck);
+            }
+        }
+        cleaned
     }
 
     fn put_cached_meta(&self, site: &str, gid: &str, meta: CachedGalleryMeta) {
@@ -1005,53 +1045,31 @@ fn extract_gallery_detail_fields(
         .or_else(|| gdata["total"].as_u64())
         .and_then(|n| (n > 0).then_some(n as u32));
 
-    let mut tags = Vec::new();
+    let tags = parse_provider_tags_value(&gdata["tags"]);
     let mut authors = Vec::new();
-    if let Some(obj) = gdata["tags"].as_object() {
-        for (ns, arr) in obj {
+    for t in &tags {
+        if let Some((ns, val)) = t.split_once(':') {
             let ns_l = ns.trim().to_ascii_lowercase();
-            for item in arr.as_array().into_iter().flatten() {
-                if let Some(name) = item
-                    .as_str()
-                    .or_else(|| item["name"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    tags.push(format!("{ns_l}:{name}"));
-                    if matches!(ns_l.as_str(), "artist" | "group" | "author") {
-                        authors.push(name.to_owned());
-                    } else if ns_l == "language"
-                        && language.is_none()
-                        && !name.eq_ignore_ascii_case("translated")
-                    {
-                        language = Some(name.to_owned());
-                    }
-                }
-            }
-        }
-    } else if let Some(arr) = gdata["tags"].as_array() {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                tags.push(s.to_owned());
-                if let Some((ns, val)) = s.split_once(':') {
-                    let ns_l = ns.trim().to_ascii_lowercase();
-                    let val_t = val.trim();
-                    if matches!(ns_l.as_str(), "artist" | "group" | "author") && !val_t.is_empty() {
-                        authors.push(val_t.to_owned());
-                    } else if ns_l == "language"
-                        && language.is_none()
-                        && !val_t.is_empty()
-                        && !val_t.eq_ignore_ascii_case("translated")
-                    {
-                        language = Some(val_t.to_owned());
-                    }
-                }
+            let val_t = val.trim();
+            if matches!(ns_l.as_str(), "artist" | "group" | "author")
+                && !val_t.is_empty()
+                && !authors.iter().any(|a: &String| a.eq_ignore_ascii_case(val_t))
+            {
+                authors.push(val_t.to_owned());
+            } else if ns_l == "language"
+                && language.is_none()
+                && !val_t.is_empty()
+                && !val_t.eq_ignore_ascii_case("translated")
+            {
+                language = Some(val_t.to_owned());
             }
         }
     }
     if let Some(arr) = gdata["authors"].as_array() {
         for item in arr {
-            if let Some(a) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(a) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !authors.iter().any(|x| x.eq_ignore_ascii_case(a))
+            {
                 authors.push(a.to_owned());
             }
         }
@@ -1156,7 +1174,8 @@ async fn prepare_backfill_item(
         }
     }
 
-    // Independent missingness predicate (FIXED: NEVER skips Provider fetch just because thumb exists!)
+    // Independent missingness predicate (FIXED: NEVER skips Provider fetch just because thumb exists,
+    // AND treats invalid tag lists like `["[object Object]"]` as missing!)
     let needs_provider_meta = |thumb: &str,
                                tags: &[String],
                                authors: &[String],
@@ -1165,7 +1184,7 @@ async fn prepare_backfill_item(
                                tot: &Option<u32>,
                                ttl: &str| {
         thumb.is_empty()
-            || tags.is_empty()
+            || tags_need_repair_or_backfill(tags)
             || authors.is_empty()
             || lang.is_none()
             || cat.is_none()
@@ -1484,4 +1503,211 @@ async fn prepare_backfill_item(
         embedding_computed,
         failure_reason,
     }
+}
+
+/// Dedicated tag integrity repair pipeline for `POST /api/profile/repair-tags` (Sections 2 & 7):
+/// 1. Cleans malformed tags (`[object Object]`, `null`, etc.) from local metadata cache & checkpoints.
+/// 2. Detects samples with invalid or missing tags in the current user's profile.
+/// 3. Re-fetches ONLY missing tags via existing Provider `preview` / `gallery` interfaces
+///    (NEVER re-downloads covers or recomputes DINOv2 embeddings!).
+/// 4. Applies UTD standardization and cleanly recomputes tag weights & summaries while preserving
+///    all existing DINOv2 embeddings, reading progress, CTR windows, calibration history, and feedback.
+pub async fn repair_user_profile_tags(
+    app: &App,
+    user: Option<&str>,
+    user_scope: &str,
+    allowed_sites: &[String],
+) -> Result<TagRepairReport> {
+    let cached_meta_cleaned = app.history_import.purge_invalid_cached_tags();
+
+    // Build lookup map of (work_id -> (site, gid, token)) from current user's history + UGI
+    let hist_val = match user {
+        Some(id) => crate::users::read_record(app, id, "history", serde_json::json!({"entries": []}))
+            .unwrap_or_else(|_| serde_json::json!({"entries": []})),
+        None => app.history.lock().unwrap().clone(),
+    };
+    let mut locator_by_wid: HashMap<String, (String, String, String)> = HashMap::new();
+    for e in hist_val["entries"].as_array().into_iter().flatten() {
+        let site = e["site"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let gid = e["gid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| e["gid"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        if site.is_empty() || gid.is_empty() {
+            continue;
+        }
+        let token = e["token"].as_str().unwrap_or("").trim().to_owned();
+        let wid = e["workId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| app.ugi.lookup_work_id(&site, &gid))
+            .unwrap_or_else(|| format!("{site}:{gid}"));
+        locator_by_wid
+            .entry(wid)
+            .or_insert_with(|| (site, gid, token));
+    }
+
+    let targets = app.user_profiles.detect_tag_repair_targets(user_scope);
+    let mut patches: HashMap<String, EnrichedTagPatch> = HashMap::new();
+    let mut works_refetched = 0usize;
+    let mut works_refetch_failed = 0usize;
+
+    // Fetch missing tags in small concurrent batches (3 at a time), ZERO cover downloads!
+    for chunk in targets.chunks(PIPELINE_BATCH_SIZE) {
+        let mut futs = Vec::with_capacity(chunk.len());
+        for t in chunk {
+            let mut site = t.provider_id.trim().to_ascii_lowercase();
+            let mut gid = t.gallery_id.trim().to_owned();
+            let mut token = String::new();
+            if let Some((hs, hg, ht)) = locator_by_wid.get(&t.work_id) {
+                if site.is_empty() || site == "ugi" {
+                    site = hs.clone();
+                }
+                if gid.is_empty() {
+                    gid = hg.clone();
+                }
+                token = ht.clone();
+            }
+            if (site.is_empty() || gid.is_empty() || token.is_empty())
+                && let Some(work_val) = app.ugi.get_work(&t.work_id)
+                && let Some(first) = work_val["galleries"].as_array().and_then(|a| a.first())
+            {
+                if site.is_empty() || site == "ugi" {
+                    site = first["providerId"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                }
+                if gid.is_empty() {
+                    gid = first["nativeId"].as_str().unwrap_or("").trim().to_owned();
+                }
+                if token.is_empty() {
+                    token = first["token"].as_str().unwrap_or("").trim().to_owned();
+                }
+            }
+            let wid = t.work_id.clone();
+            let allowed = user.is_none() || allowed_sites.iter().any(|a| a == &site);
+            let app_c = app.clone();
+            futs.push(tokio::spawn(async move {
+                if !allowed || site.is_empty() || gid.is_empty() || !app_c.providers.contains(&site) {
+                    return (wid, None, false);
+                }
+                // Check local meta cache first
+                if let Some(cached) = app_c.history_import.get_cached_meta(&site, &gid)
+                    && !cached.tags.is_empty()
+                {
+                    return (
+                        wid,
+                        Some(EnrichedTagPatch {
+                            tags: cached.tags,
+                            authors: cached.authors,
+                            language: cached.language,
+                            category: cached.category,
+                        }),
+                        false,
+                    );
+                }
+                let mut tags = Vec::new();
+                let mut authors = Vec::new();
+                let mut language = None;
+                let mut category = None;
+                let mut had_err = false;
+
+                let empty_q = Query::new();
+                if let Ok(card) = app_c.providers.preview(&app_c, &site, &gid, &empty_q).await {
+                    tags = crate::search::preferences::extract_summary_tags(&card);
+                    if token.is_empty() && !card.token.trim().is_empty() {
+                        token = card.token.trim().to_owned();
+                    }
+                    if category.is_none() {
+                        category = card.category.clone();
+                    }
+                    if language.is_none() {
+                        language = card.language.clone();
+                    }
+                }
+                if tags.is_empty() {
+                    let token_eff = if !token.is_empty() {
+                        token.as_str()
+                    } else if !app_c.providers.token_bound_to_gid(&site) {
+                        ""
+                    } else {
+                        gid.as_str()
+                    };
+                    if !token_eff.is_empty() || !app_c.providers.token_bound_to_gid(&site) {
+                        match app_c.providers.gallery(&app_c, &site, &gid, token_eff, 0).await {
+                            Ok(gal) => {
+                                let (_, _, g_tags, g_authors, g_lang, g_cat, _) =
+                                    extract_gallery_detail_fields(&gal.data);
+                                if !g_tags.is_empty() {
+                                    tags = g_tags;
+                                }
+                                if !g_authors.is_empty() {
+                                    authors = g_authors;
+                                }
+                                if language.is_none() {
+                                    language = g_lang;
+                                }
+                                if category.is_none() {
+                                    category = g_cat;
+                                }
+                            }
+                            Err(_) => {
+                                had_err = true;
+                            }
+                        }
+                    }
+                }
+                if !tags.is_empty() {
+                    let mut meta = app_c
+                        .history_import
+                        .get_cached_meta(&site, &gid)
+                        .unwrap_or_default();
+                    meta.tags = tags.clone();
+                    if meta.authors.is_empty() {
+                        meta.authors = authors.clone();
+                    }
+                    if meta.language.is_none() {
+                        meta.language = language.clone();
+                    }
+                    if meta.category.is_none() {
+                        meta.category = category.clone();
+                    }
+                    meta.updated_at = now();
+                    app_c.history_import.put_cached_meta(&site, &gid, meta);
+                    (
+                        wid,
+                        Some(EnrichedTagPatch {
+                            tags,
+                            authors,
+                            language,
+                            category,
+                        }),
+                        false,
+                    )
+                } else {
+                    (wid, None, had_err)
+                }
+            }));
+        }
+        for h in futs {
+            if let Ok((wid, patch_opt, failed)) = h.await {
+                if let Some(p) = patch_opt {
+                    patches.insert(wid, p);
+                    works_refetched += 1;
+                } else if failed {
+                    works_refetch_failed += 1;
+                }
+            }
+        }
+    }
+
+    let mut report = app
+        .user_profiles
+        .apply_tag_repair(user_scope, &app.utd, &patches)?;
+    report.cached_meta_cleaned = cached_meta_cleaned;
+    report.works_refetched = works_refetched;
+    report.works_refetch_failed = works_refetch_failed;
+    Ok(report)
 }

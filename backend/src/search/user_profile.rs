@@ -22,6 +22,10 @@ use crate::search::profile_viz::{
     build_history_snapshot, build_profile_visualization, compute_centroid_384d, fit_pca_basis,
     vec_distance_384d,
 };
+use crate::search::tag_normalize::{
+    is_invalid_tag_token, sanitize_tag_list, tags_need_repair_or_backfill,
+};
+use crate::tags::Dictionary;
 use crate::utd::{MatchKind, UtdService};
 use crate::visual::{
     DINOV2_EMBEDDING_DIM, DINOV2_MODEL_VERSION, DINOV2_PREPROCESS_VERSION, l2_normalize,
@@ -208,58 +212,68 @@ pub struct StandardizedTagBundle {
 /// Resolves native site tags via UTD without discarding unknown tags or forcing ambiguous tags
 /// onto a single concept. Supports 1-to-many / many-to-many concept mappings and deduplicates
 /// Concept IDs so each concept is weighted at most once per work.
+/// Strictly strips malformed/invalid tags (`[object Object]`, `null`, `undefined`, etc.).
 pub fn standardize_tags_with_utd(
     utd: &UtdService,
     site: &str,
     raw_tags: &[String],
 ) -> StandardizedTagBundle {
+    let (cleaned_input, _) = sanitize_tag_list(raw_tags);
     let mut native_clean: Vec<String> = Vec::new();
     let mut seen_native: HashSet<String> = HashSet::new();
     let mut concept_ids: Vec<String> = Vec::new();
     let mut seen_concepts: HashSet<String> = HashSet::new();
     let mut weighting_tags: Vec<String> = Vec::new();
     let mut seen_weight_keys: HashSet<String> = HashSet::new();
-    let src = if site.trim().is_empty() { "auto" } else { site.trim() };
+    let src = {
+        let s = site.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "ugi" => "auto".to_owned(),
+            "ex" => "eh".to_owned(),
+            _ => s,
+        }
+    };
 
-    for raw in raw_tags {
-        let norm_raw = raw.trim().to_ascii_lowercase();
-        if norm_raw.is_empty() || !seen_native.insert(norm_raw.clone()) {
+    for norm_raw in cleaned_input {
+        if !seen_native.insert(norm_raw.clone()) {
             continue;
         }
         native_clean.push(norm_raw.clone());
 
         if utd.is_loaded() {
-            let res = utd.resolve(src, "eh", &norm_raw);
+            let mut res = utd.resolve(&src, "eh", &norm_raw);
+            if matches!(res.status, MatchKind::Unknown | MatchKind::JmOnly) && src != "auto" {
+                let auto_res = utd.resolve("auto", "eh", &norm_raw);
+                if !matches!(auto_res.status, MatchKind::Unknown) {
+                    res = auto_res;
+                }
+            }
             // Do NOT force ambiguous tags onto a single concept; preserve native tag only.
-            if matches!(res.status, MatchKind::Exact | MatchKind::Variant) && !res.concepts.is_empty() {
-                for c in res.concepts {
-                    if !c.id.is_empty() && seen_concepts.insert(c.id.clone()) {
-                        concept_ids.push(c.id.clone());
-                        let canon = c
-                            .targets
-                            .first()
-                            .map(|t| {
-                                if !t.namespace.trim().is_empty() {
-                                    format!(
-                                        "{}:{}",
-                                        t.namespace.trim().to_ascii_lowercase(),
-                                        t.name.trim().to_ascii_lowercase()
-                                    )
-                                } else {
+            if matches!(res.status, MatchKind::Exact | MatchKind::Variant)
+                && res.concepts.len() == 1
+                && let Some(c) = res.concepts.first()
+                && !c.id.is_empty()
+            {
+                if seen_concepts.insert(c.id.clone()) {
+                    concept_ids.push(c.id.clone());
+                    let canon = c
+                        .targets
+                        .first()
+                        .map(|t| {
+                            if !t.namespace.trim().is_empty() {
+                                format!(
+                                    "{}:{}",
+                                    t.namespace.trim().to_ascii_lowercase(),
                                     t.name.trim().to_ascii_lowercase()
-                                }
-                            })
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                if !c.namespace.is_empty() && !c.en.is_empty() {
-                                    format!("{}:{}", c.namespace.to_ascii_lowercase(), c.en.to_ascii_lowercase())
-                                } else {
-                                    norm_raw.clone()
-                                }
-                            });
-                        if seen_weight_keys.insert(canon.clone()) {
-                            weighting_tags.push(canon);
-                        }
+                                )
+                            } else {
+                                t.name.trim().to_ascii_lowercase()
+                            }
+                        })
+                        .filter(|s| !s.is_empty() && !is_invalid_tag_token(s))
+                        .unwrap_or_else(|| c.id.clone());
+                    if seen_weight_keys.insert(canon.clone()) {
+                        weighting_tags.push(canon);
                     }
                 }
                 continue;
@@ -275,6 +289,43 @@ pub fn standardize_tags_with_utd(
         utd_concept_ids: concept_ids,
         weighting_tags,
     }
+}
+
+/// Metadata identifying a sample whose tags need repair/refetch.
+#[derive(Clone, Debug)]
+pub struct TagRepairTarget {
+    pub work_id: String,
+    pub provider_id: String,
+    pub gallery_id: String,
+    pub title: String,
+    pub has_invalid_tags: bool,
+    pub missing_valid_tags: bool,
+}
+
+/// Refetched tag metadata patch applied onto an existing sample during tag repair
+/// (never touches DINOv2 embeddings, reading progress, CTR, or explicit feedback).
+#[derive(Clone, Debug, Default)]
+pub struct EnrichedTagPatch {
+    pub tags: Vec<String>,
+    pub authors: Vec<String>,
+    pub language: Option<String>,
+    pub category: Option<String>,
+}
+
+/// Summary report returned by `POST /api/profile/repair-tags`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRepairReport {
+    pub samples_checked: usize,
+    pub samples_with_invalid_tags: usize,
+    pub invalid_tags_removed: usize,
+    pub invalid_weight_keys_removed: usize,
+    pub cached_meta_cleaned: usize,
+    pub works_refetched: usize,
+    pub works_refetch_failed: usize,
+    pub samples_repaired: usize,
+    pub embeddings_preserved: usize,
+    pub valid_tag_weights_after: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1575,10 +1626,14 @@ impl DynamicUserProfileService {
 
     fn apply_learning_sample(
         prof: &mut DynamicUserProfile,
-        sample: FeedbackSample,
+        mut sample: FeedbackSample,
         cfg: &ProfileTuningConfig,
         weighting_tags_override: Option<&[String]>,
     ) {
+        // Strictly reject malformed tags (`[object Object]`, `null`, `undefined`, etc.) at write time!
+        let (clean_sample_tags, _) = sanitize_tag_list(&sample.tags);
+        sample.tags = clean_sample_tags;
+
         let ts = sample.timestamp_ms;
         let w = sample.weight;
         let reliability = sample.source_reliability;
@@ -1603,6 +1658,7 @@ impl DynamicUserProfileService {
         let clean_tags: Vec<String> = weighting_tags_override
             .unwrap_or(&sample.tags)
             .iter()
+            .filter(|t| !is_invalid_tag_token(t))
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty() && seen_tag_keys.insert(t.clone()))
             .collect();
@@ -2310,9 +2366,26 @@ impl DynamicUserProfileService {
         let mut guard = self.profiles.lock().unwrap();
         let mut prof = self.load_or_create_locked(&mut guard, user_scope);
 
+        let legacy_key = (!item.provider_id.trim().is_empty() && !item.gallery_id.trim().is_empty())
+            .then(|| format!("{}:{}", item.provider_id.trim().to_ascii_lowercase(), item.gallery_id.trim()));
+        let existing_idx_opt = prof.representative_samples.iter().rposition(|s| {
+            s.work_id == item.work_id
+                || legacy_key.as_deref().is_some_and(|lk| s.work_id.eq_ignore_ascii_case(lk))
+                || (!item.provider_id.trim().is_empty()
+                    && !item.gallery_id.trim().is_empty()
+                    && s.provider_id
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(item.provider_id.trim()))
+                    && s.gallery_id.as_deref() == Some(item.gallery_id.trim()))
+        });
+        let existing_needs_tag_repair = existing_idx_opt.is_some_and(|idx| {
+            tags_need_repair_or_backfill(&prof.representative_samples[idx].tags)
+        });
+
         if !item.event_id.is_empty()
             && prof.has_processed_event(&item.event_id)
             && !item.allow_enrich_if_processed
+            && !existing_needs_tag_repair
         {
             return Ok(BackfillApplyOutcome {
                 skipped_duplicate: true,
@@ -2328,16 +2401,15 @@ impl DynamicUserProfileService {
         let valid_emb = item
             .embedding
             .filter(|e| is_valid_compatible_embedding(e, None, None));
+        let (clean_item_tags, _) = sanitize_tag_list(&item.tags);
+        let (clean_item_weighting, _) = sanitize_tag_list(&item.weighting_tags);
         let mut outcome = BackfillApplyOutcome::default();
 
-        // Priority 1: If a sample for this UGI work_id already exists, enrich missing metadata
+        // Priority 1: If a sample for this UGI work_id already exists, enrich missing/corrupt metadata
         // & missing embedding IN PLACE without adding a duplicate learning event!
-        if let Some(existing_idx) = prof
-            .representative_samples
-            .iter()
-            .rposition(|s| s.work_id == item.work_id)
-        {
+        if let Some(existing_idx) = existing_idx_opt {
             let mut changed = false;
+            let mut had_corrupt_tags = false;
             let mut newly_added_emb: Option<(Vec<f32>, f64)> = None;
             let mut newly_added_tags: Vec<String> = Vec::new();
             let mut newly_added_concepts: Vec<String> = Vec::new();
@@ -2351,6 +2423,22 @@ impl DynamicUserProfileService {
                 existing_weight = s.weight;
                 existing_half_life = s.half_life_days;
                 existing_ts = s.timestamp_ms;
+
+                // Upgrade legacy `site:gid` work_id to unified UGI work_id cleanly
+                if legacy_key.as_deref().is_some_and(|lk| s.work_id.eq_ignore_ascii_case(lk))
+                    && !item.work_id.is_empty()
+                    && s.work_id != item.work_id
+                {
+                    s.work_id = item.work_id.clone();
+                    changed = true;
+                }
+                // Clean any invalid tags (`[object Object]`, `null`, etc.) already stored on this sample!
+                let (sanitized_existing, removed_bad) = sanitize_tag_list(&s.tags);
+                if removed_bad > 0 {
+                    s.tags = sanitized_existing;
+                    had_corrupt_tags = true;
+                    changed = true;
+                }
 
                 if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) && !item.title.trim().is_empty() {
                     s.title = Some(item.title.clone());
@@ -2384,12 +2472,12 @@ impl DynamicUserProfileService {
                     s.pages_viewed = item.pages_viewed;
                     changed = true;
                 }
-                if s.tags.is_empty() && !item.tags.is_empty() {
-                    s.tags = item.tags.clone();
-                    newly_added_tags = if item.weighting_tags.is_empty() {
-                        item.tags.clone()
+                if s.tags.is_empty() && !clean_item_tags.is_empty() {
+                    s.tags = clean_item_tags.clone();
+                    newly_added_tags = if clean_item_weighting.is_empty() {
+                        clean_item_tags.clone()
                     } else {
-                        item.weighting_tags.clone()
+                        clean_item_weighting.clone()
                     };
                     changed = true;
                 }
@@ -2417,6 +2505,15 @@ impl DynamicUserProfileService {
                     newly_added_emb = Some((emb, s.weight));
                     changed = true;
                 }
+            }
+
+            if had_corrupt_tags {
+                // Purge corrupt keys like `[object object]` from profile weight maps immediately!
+                prof.tag_weights.retain(|k, _| !is_invalid_tag_token(k));
+                prof.tag_combo_weights.retain(|k, _| {
+                    k.split('|').all(|part| !is_invalid_tag_token(part))
+                });
+                prof.utd_concept_weights.retain(|k, _| !is_invalid_tag_token(k));
             }
 
             if !item.event_id.is_empty() && !prof.has_processed_event(&item.event_id) {
@@ -2593,7 +2690,7 @@ impl DynamicUserProfileService {
             weight: (effective_applied_w * 1000.0).round() / 1000.0,
             half_life_days: HALF_LIFE_VALID_READ_DAYS,
             timestamp_ms: ts,
-            tags: item.tags,
+            tags: clean_item_tags,
             utd_concept_ids: item.utd_concept_ids,
             authors: item.authors,
             language: item.language,
@@ -2861,6 +2958,207 @@ impl DynamicUserProfileService {
         self.persist_locked(&mut guard, prof)
     }
 
+    /// Scans this user's existing learning samples to locate works with missing or malformed tags
+    /// (e.g. `[object Object]`, `null`, `undefined`, empty) that need Provider tag refetch.
+    pub fn detect_tag_repair_targets(&self, user_scope: &str) -> Vec<TagRepairTarget> {
+        let prof = self.get(user_scope);
+        let mut seen_works = HashSet::new();
+        let mut targets = Vec::new();
+        for s in &prof.representative_samples {
+            if !seen_works.insert(s.work_id.clone()) {
+                continue;
+            }
+            let (clean, removed) = sanitize_tag_list(&s.tags);
+            let has_invalid = removed > 0;
+            let missing_valid = clean.is_empty();
+            if has_invalid || missing_valid {
+                let (prov_fallback, gid_fallback) = s
+                    .work_id
+                    .split_once(':')
+                    .map(|(p, g)| (p.to_owned(), g.to_owned()))
+                    .unwrap_or_default();
+                let provider_id = s
+                    .provider_id
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or(prov_fallback);
+                let gallery_id = s
+                    .gallery_id
+                    .clone()
+                    .filter(|g| !g.trim().is_empty())
+                    .unwrap_or(gid_fallback);
+                targets.push(TagRepairTarget {
+                    work_id: s.work_id.clone(),
+                    provider_id,
+                    gallery_id,
+                    title: s.title.clone().unwrap_or_default(),
+                    has_invalid_tags: has_invalid,
+                    missing_valid_tags: missing_valid,
+                });
+            }
+        }
+        targets
+    }
+
+    /// Cleans all invalid tags & weight keys from the user's profile, applies refetched Provider
+    /// tag patches onto affected samples, re-standardizes tags via UTD, and cleanly recomputes
+    /// `tag_weights`, `utd_concept_weights`, and `tag_combo_weights` from all existing samples
+    /// WITHOUT modifying or deleting any DINOv2 embeddings, reading progress, CTR windows,
+    /// calibration history, drift counters, or explicit feedback!
+    pub fn apply_tag_repair(
+        &self,
+        user_scope: &str,
+        utd: &UtdService,
+        patches: &HashMap<String, EnrichedTagPatch>,
+    ) -> Result<TagRepairReport> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+
+        let mut report = TagRepairReport {
+            samples_checked: prof.representative_samples.len(),
+            embeddings_preserved: prof
+                .representative_samples
+                .iter()
+                .filter(|s| s.embedding.is_some())
+                .count(),
+            ..Default::default()
+        };
+
+        // 1. Count & purge invalid weight keys from existing maps + stable snapshot
+        let old_tw = prof.tag_weights.len();
+        prof.tag_weights.retain(|k, _| !is_invalid_tag_token(k));
+        report.invalid_weight_keys_removed += old_tw.saturating_sub(prof.tag_weights.len());
+
+        let old_cw = prof.tag_combo_weights.len();
+        prof.tag_combo_weights
+            .retain(|k, _| k.split('|').all(|p| !is_invalid_tag_token(p)));
+        report.invalid_weight_keys_removed += old_cw.saturating_sub(prof.tag_combo_weights.len());
+
+        let old_uc = prof.utd_concept_weights.len();
+        prof.utd_concept_weights.retain(|k, _| !is_invalid_tag_token(k));
+        report.invalid_weight_keys_removed += old_uc.saturating_sub(prof.utd_concept_weights.len());
+
+        if let Some(ref mut stable) = prof.last_stable_snapshot {
+            stable.tag_weights.retain(|k, _| !is_invalid_tag_token(k));
+        }
+
+        // 2. Sanitize every sample's tags, apply refetched patches, and re-run UTD standardization
+        let mut weighting_tags_per_sample: Vec<Vec<String>> =
+            Vec::with_capacity(prof.representative_samples.len());
+        for s in &mut prof.representative_samples {
+            let (mut clean, removed) = sanitize_tag_list(&s.tags);
+            let mut repaired_this = false;
+            if removed > 0 {
+                report.samples_with_invalid_tags += 1;
+                report.invalid_tags_removed += removed;
+                repaired_this = true;
+            }
+            if clean.is_empty()
+                && let Some(patch) = patches.get(&s.work_id)
+            {
+                let (patch_clean, _) = sanitize_tag_list(&patch.tags);
+                if !patch_clean.is_empty() {
+                    clean = patch_clean;
+                    repaired_this = true;
+                }
+                if s.authors.is_empty() && !patch.authors.is_empty() {
+                    s.authors = patch.authors.clone();
+                    repaired_this = true;
+                }
+                if s.language.is_none() && patch.language.is_some() {
+                    s.language = patch.language.clone();
+                    repaired_this = true;
+                }
+                if s.category.is_none() && patch.category.is_some() {
+                    s.category = patch.category.clone();
+                    repaired_this = true;
+                }
+            }
+            let src_site = s.provider_id.as_deref().unwrap_or("auto");
+            let std_bundle = standardize_tags_with_utd(utd, src_site, &clean);
+            if s.utd_concept_ids != std_bundle.utd_concept_ids && !std_bundle.utd_concept_ids.is_empty() {
+                repaired_this = true;
+            }
+            s.tags = std_bundle.native_tags;
+            s.utd_concept_ids = std_bundle.utd_concept_ids;
+            weighting_tags_per_sample.push(std_bundle.weighting_tags);
+            if repaired_this {
+                report.samples_repaired += 1;
+            }
+        }
+
+        // 3. Cleanly recompute tag_weights, utd_concept_weights & tag_combo_weights chronologically
+        //    from ALL representative_samples (without altering visual centers, CTR, or valid_sample_count!)
+        let mut order: Vec<usize> = (0..prof.representative_samples.len()).collect();
+        order.sort_by_key(|&i| prof.representative_samples[i].timestamp_ms);
+
+        let mut new_tag_weights: HashMap<String, WeightedTerm> = HashMap::new();
+        let mut new_concept_weights: HashMap<String, WeightedTerm> = HashMap::new();
+        let mut new_combo_weights: HashMap<String, WeightedTerm> = HashMap::new();
+
+        for idx in order {
+            let s = &prof.representative_samples[idx];
+            let w = s.weight;
+            if w.abs() <= 1e-6 {
+                continue;
+            }
+            let ts = s.timestamp_ms;
+            let hl = s.half_life_days;
+            let w_tags = &weighting_tags_per_sample[idx];
+
+            let mut seen_t = HashSet::new();
+            let mut dedup_t = Vec::new();
+            for t in w_tags {
+                let k = t.trim().to_ascii_lowercase();
+                if !k.is_empty() && !is_invalid_tag_token(&k) && seen_t.insert(k.clone()) {
+                    let entry = new_tag_weights.entry(k.clone()).or_default();
+                    let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), hl);
+                    entry.weight = (decayed + w).clamp(-30.0, 50.0);
+                    entry.count += 1;
+                    entry.last_updated_at = ts;
+                    dedup_t.push(k);
+                }
+            }
+
+            let mut seen_c = HashSet::new();
+            for cid in &s.utd_concept_ids {
+                if !cid.is_empty() && !is_invalid_tag_token(cid) && seen_c.insert(cid.clone()) {
+                    let entry = new_concept_weights.entry(cid.clone()).or_default();
+                    let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), hl);
+                    entry.weight = (decayed + w).clamp(-30.0, 50.0);
+                    entry.count += 1;
+                    entry.last_updated_at = ts;
+                }
+            }
+
+            if w > 0.0 && dedup_t.len() >= 2 {
+                let limit = dedup_t.len().min(4);
+                for i in 0..limit {
+                    for j in (i + 1)..limit {
+                        let pair = if dedup_t[i] <= dedup_t[j] {
+                            format!("{}|{}", dedup_t[i], dedup_t[j])
+                        } else {
+                            format!("{}|{}", dedup_t[j], dedup_t[i])
+                        };
+                        let entry = new_combo_weights.entry(pair).or_default();
+                        entry.weight = (entry.weight + w * 0.5).clamp(0.0, 40.0);
+                        entry.count += 1;
+                        entry.last_updated_at = ts;
+                    }
+                }
+            }
+        }
+
+        prof.tag_weights = new_tag_weights;
+        prof.utd_concept_weights = new_concept_weights;
+        prof.tag_combo_weights = new_combo_weights;
+        prof.profile_revision += 1;
+        report.valid_tag_weights_after = prof.tag_weights.len();
+
+        let _ = self.persist_locked(&mut guard, prof)?;
+        Ok(report)
+    }
+
     /// Builds the interactive 2D Visual Preference Profile map lazily on demand (Section 11).
     /// Persists the user's profile ONLY if the PCA projection basis was newly fitted or refitted.
     pub fn visualization(
@@ -2871,10 +3169,24 @@ impl DynamicUserProfileService {
         ui_lang: &str,
         force_refit: bool,
     ) -> Result<ProfileVisualizationResponse> {
+        self.visualization_with_dict(user_scope, utd, None, ugi, ui_lang, force_refit)
+    }
+
+    /// Builds the interactive 2D Visual Preference Profile map with optional EH fallback dictionary.
+    pub fn visualization_with_dict(
+        &self,
+        user_scope: &str,
+        utd: &UtdService,
+        eh_dict: Option<&Dictionary>,
+        ugi: &UgiService,
+        ui_lang: &str,
+        force_refit: bool,
+    ) -> Result<ProfileVisualizationResponse> {
         let mut guard = self.profiles.lock().unwrap();
         let mut prof = self.load_or_create_locked(&mut guard, user_scope);
         let ts = now();
-        let (viz, mutated) = build_profile_visualization(&mut prof, utd, ugi, ui_lang, ts, force_refit);
+        let (viz, mutated) =
+            build_profile_visualization(&mut prof, utd, eh_dict, ugi, ui_lang, ts, force_refit);
         if mutated {
             let _ = self.persist_locked(&mut guard, prof)?;
         }

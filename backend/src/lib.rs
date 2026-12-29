@@ -1357,6 +1357,8 @@ async fn handle(
             let cover_url_hint = body["coverUrl"].as_str().map(ToOwned::to_owned);
             let mut ev: search::ReadingProgressEvent = serde_json::from_value(body)
                 .map_err(|e| error(400, format!("无效的阅读行为数据：{e}")))?;
+            let (clean_tags, _) = search::sanitize_tag_list(&ev.tags);
+            ev.tags = clean_tags;
             if ev.work_id.trim().is_empty()
                 && let (Some(s), Some(g)) = (site_hint.as_deref(), gid_hint.as_deref())
             {
@@ -1403,8 +1405,10 @@ async fn handle(
             let rec_settings = search::saved_recommendation_settings(&cfg);
             let title_hint = body["title"].as_str().map(ToOwned::to_owned);
             let site_hint = body["site"].as_str().map(ToOwned::to_owned);
-            let ev: search::ExplicitFeedbackEvent = serde_json::from_value(body)
+            let mut ev: search::ExplicitFeedbackEvent = serde_json::from_value(body)
                 .map_err(|e| error(400, format!("无效的用户反馈数据：{e}")))?;
+            let (clean_tags, _) = search::sanitize_tag_list(&ev.tags);
+            ev.tags = clean_tags;
             let wid_for_meta = ev.work_id.clone();
             let _ = app
                 .user_profiles
@@ -1429,14 +1433,48 @@ async fn handle(
                 saved_language(&cfg)
             };
             let force_refit = q(&query, "refit") == "1";
-            let viz = app.user_profiles.visualization(
+            let eh_dict = tags::current(app);
+            let viz = app.user_profiles.visualization_with_dict(
                 user_scope,
                 &app.utd,
+                eh_dict.as_deref(),
                 &app.ugi,
                 ui_lang,
                 force_refit,
             )?;
             serde_json::to_value(viz).map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::POST, ["profile", "repair-tags"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let lang_param = q(&query, "lang");
+            let ui_lang = if valid_language(lang_param) {
+                lang_param
+            } else {
+                saved_language(&cfg)
+            };
+            let report = search::history_import::repair_user_profile_tags(
+                app,
+                user,
+                user_scope,
+                &allowed_sites,
+            )
+            .await?;
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let eh_dict = tags::current(app);
+            let viz = app.user_profiles.visualization_with_dict(
+                user_scope,
+                &app.utd,
+                eh_dict.as_deref(),
+                &app.ugi,
+                ui_lang,
+                false,
+            )?;
+            json!({
+                "ok": true,
+                "report": report,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+                "visualization": viz,
+            })
         }
         (&Method::POST, ["profile", "history-import", "start"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -1512,9 +1550,11 @@ async fn handle(
             let _ = app
                 .user_profiles
                 .rebuild_profile_from_existing_samples(user_scope, &rec_settings.tuning)?;
-            let viz = app.user_profiles.visualization(
+            let eh_dict = tags::current(app);
+            let viz = app.user_profiles.visualization_with_dict(
                 user_scope,
                 &app.utd,
+                eh_dict.as_deref(),
                 &app.ugi,
                 ui_lang,
                 false,
