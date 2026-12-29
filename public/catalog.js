@@ -738,20 +738,27 @@ function viewSearchGuide() {
     h('a', { href: 'https://ehwiki.org/wiki/Searching', target: '_blank', rel: 'noopener noreferrer' }, 'EHWiki 完整搜索语法')));
 }
 
-function viewAbout() {
+function aboutPanel({ standalone = false } = {}) {
   const links = [
     ['EH Web 项目仓库', 'https://github.com/AndyZhang32767/eh-web'],
     ['EhViewer_CN_SXJ', 'https://github.com/xiaojieonly/Ehviewer_CN_SXJ'],
     ['EhPanda-Team', 'https://github.com/EhPanda-Team/ehpanda-tag-database'],
     ['EhTagTranslation', 'https://github.com/EhTagTranslation/Database'],
   ];
-  $main.replaceChildren(h('section', { class: 'panel feature-panel' },
-    h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v2.0.0-pre1'),
-    h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
-    h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
-      href, target: '_blank', rel: 'noopener noreferrer',
-    }, label))))));
+  return h('section', {
+    class: standalone ? 'panel feature-panel' : 'panel',
+    id: 'aboutSettings',
+  },
+  h(standalone ? 'h1' : 'h2', {}, '关于 EH Web'),
+  h('p', { class: 'muted' }, '版本 v2.0.0-pre7'),
+  h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
+  h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
+    href, target: '_blank', rel: 'noopener noreferrer',
+  }, label)))));
+}
+
+function viewAbout() {
+  $main.replaceChildren(aboutPanel({ standalone: true }));
 }
 
 function dictionaryPanel(onChange) {

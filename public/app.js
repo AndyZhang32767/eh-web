@@ -2722,6 +2722,14 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
         { label: '用户管理', icon: 'group', panel: userManagementPanel() },
       ],
     },
+    {
+      id: 'about',
+      label: '关于',
+      icon: 'info',
+      buildItems: () => [
+        { label: '关于 EH Web', icon: 'info', panel: aboutPanel() },
+      ],
+    },
   ];
 
   const deepLinkMap = {
@@ -2731,6 +2739,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     ssl: { category: 'network', panelId: 'sslSettings' },
     plugins: { category: 'plugins' },
     recommendations: { category: 'recommendations' },
+    about: { category: 'about', panelId: 'aboutSettings' },
   };
   const initialCategory = deepLinkMap[section]?.category
     || (categories.some((c) => c.id === section) ? section : null);
