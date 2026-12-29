@@ -435,9 +435,20 @@ async fn recall_single_provider(
             raw.insert("sort".into(), s.value.clone());
         }
         let sq = SearchQuery::from_raw(raw);
+        let effective_timeout = if plan.as_ref().is_some_and(|p| p.branches.len() > 1) {
+            timeout.max(Duration::from_secs(22))
+        } else {
+            timeout
+        };
         let res = tokio::time::timeout(
-            timeout,
-            crate::search::execute_planned_search(&app, &pid, &sq, "auto"),
+            effective_timeout,
+            crate::search::execute_planned_search_with_deadline(
+                &app,
+                &pid,
+                &sq,
+                "auto",
+                Some(effective_timeout),
+            ),
         )
         .await;
         match res {
@@ -566,12 +577,22 @@ async fn filter_provider_output(
             }
         }
         if needs_enrich.iter().any(|&b| b) {
+            let eff_budget = if !strict_native {
+                enrich_budget.max(12)
+            } else {
+                enrich_budget
+            };
+            let eff_time = if !strict_native {
+                Duration::from_millis(5500)
+            } else {
+                Duration::from_millis(2200)
+            };
             let enriched = enrich_candidates_budgeted(
                 app,
                 &mut out.galleries,
                 &needs_enrich,
-                enrich_budget,
-                Duration::from_millis(1800),
+                eff_budget,
+                eff_time,
             )
             .await;
             out.request_count += enriched as u64;

@@ -181,8 +181,10 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
         assert!(ui["title"].as_str().is_some_and(|s| !s.is_empty()), "empty auth.ui.title on {id}");
         assert!(ui["style"]["layout"].as_str().is_some(), "missing auth.ui.style.layout on {id}");
         assert!(ui["style"]["dialogWidth"].as_str().is_some(), "missing auth.ui.style.dialogWidth on {id}");
-        if matches!(id, "ht" | "jm" | "nh") {
-            assert_eq!(p["metadata"]["version"], "2.0.0pre4");
+        match id {
+            "jm" => assert_eq!(p["metadata"]["version"], "2.0.0pre5"),
+            "ht" | "nh" => assert_eq!(p["metadata"]["version"], "2.0.0pre4"),
+            _ => {}
         }
         // Verify declared `languageFilterMode` and `categoryStandard` across all 5 providers
         match id {

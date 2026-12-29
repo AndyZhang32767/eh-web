@@ -334,6 +334,7 @@ pub async fn run_fss_search(
         }
     };
 
+    let explicit_timeout = req.timeout_ms.is_some();
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(1_500, 30_000));
 
     // Step 1-4: Plan per-provider queries (UTD + Stage-1 UCM pushdown) & recall concurrently
@@ -386,6 +387,13 @@ pub async fn run_fss_search(
             let mut next_cur: Option<String> = None;
             let mut first_err: Option<ProviderError> = None;
 
+            let branch_count = plan.as_ref().map(|p| p.branches.len()).unwrap_or(1);
+            let effective_timeout = if !explicit_timeout && branch_count > 1 {
+                timeout.max(Duration::from_secs(22))
+            } else {
+                timeout
+            };
+
             for cat_val in branch_cat_vals {
                 let mut raw = HashMap::new();
                 if !query_str.trim().is_empty() {
@@ -412,8 +420,14 @@ pub async fn run_fss_search(
                 }
                 let sq = SearchQuery::from_raw(raw);
                 let res = tokio::time::timeout(
-                    timeout,
-                    crate::search::execute_planned_search(&app, &pid, &sq, "auto"),
+                    effective_timeout + Duration::from_secs(2),
+                    crate::search::execute_planned_search_with_deadline(
+                        &app,
+                        &pid,
+                        &sq,
+                        "auto",
+                        Some(effective_timeout),
+                    ),
                 )
                 .await;
                 match res {
@@ -519,14 +533,20 @@ pub async fn run_fss_search(
             }
         }
 
-        // Enrich at most 4 candidates per provider within a 2.5s budget
+        // Enrich candidates (give non-strict fuzzy providers like JM enough budget so cards
+        // without list-view tags can fetch preview/album tags and enter `confirmed`).
         if needs_enrich.iter().any(|&b| b) {
+            let (enrich_max, enrich_ms) = if strict_native {
+                (4, 2500)
+            } else {
+                (12, 5500)
+            };
             total_enriched += enrich_candidates_budgeted(
                 app,
                 &mut galleries,
                 &needs_enrich,
-                4,
-                Duration::from_millis(2500),
+                enrich_max,
+                Duration::from_millis(enrich_ms),
             )
             .await;
         }

@@ -542,11 +542,12 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     jm_caps.tag_search = Some(TagSearchCapabilities::fuzzy());
 
     // `big breasts` prioritizes bound JM terms (`巨乳` reviewed, `大奶` translation) first,
-    // deduplicates `zh-CN` (`巨乳`), and retains original English tag (`"big breasts"`).
+    // deduplicates `zh-CN` (`巨乳`), and does NOT pollute Chinese JM search with English fallback
+    // when bound native terms already exist.
     let jm_single = plan_query(&utd, "jm", &jm_caps, "big breasts", "auto").unwrap();
     assert_eq!(jm_single.mode, TagSearchType::Fuzzy);
     let jm_qs: Vec<&str> = jm_single.branches.iter().map(|b| b.native_query.as_str()).collect();
-    assert_eq!(jm_qs, vec!["巨乳", "大奶", "\"big breasts\""]);
+    assert_eq!(jm_qs, vec!["巨乳", "大奶"]);
 
     // Artist prioritizes Japanese name (`朝凪`), parody uses Simplified + Traditional (`海贼王`, `海賊王`).
     // Combining `海贼王 artist:asanagi -眼镜` preserves AND (`+`) and Exclude (`-`) across every branch
@@ -974,4 +975,804 @@ fn jcon_dll_v2_is_thread_safe_and_isolates_concurrent_request_contexts() {
     for h in handles {
         h.join().expect("thread panicked");
     }
+}
+
+// ============================================================================
+// Test 15: JM Fuzzy Full Cartesian Product (never cramming same-concept synonyms,
+// emoji stripping, no literal quotes, untranslated fallback)
+// ============================================================================
+#[test]
+fn jm_fuzzy_cartesian_expands_all_tag_variants_without_cramming_or_emoji() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("utd.sqlite");
+    build_fixture_utd_sqlite(&db_path, "v1");
+
+    // Add real-world multi-JM-tag mappings including emoji (`眼镜👓`) & untranslated concept
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        // `female:glasses` -> 3 JM terms (`眼鏡`, `眼镜`, `眼镜👓`) -> cleans/dedups to `["眼鏡", "眼镜"]`
+        conn.execute(
+            "INSERT INTO concept VALUES('female:glasses','female','glasses','眼镜','眼鏡')",
+            [],
+        )
+        .unwrap();
+        for (t, src, orig) in [
+            ("glasses", "ehtag", "glasses"),
+            ("眼镜", "zh-Hans", "眼镜"),
+            ("眼鏡", "zh-Hant", "眼鏡"),
+        ] {
+            conn.execute(
+                "INSERT INTO alias VALUES(?1,?2,'female:glasses',?3,?4)",
+                rusqlite::params![norm(t), fold(t), src, orig],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO native VALUES('eh','female','glasses','female:glasses','source')",
+            [],
+        )
+        .unwrap();
+        for (jm_name, kind) in [
+            ("眼鏡", "reviewed"),
+            ("眼镜", "translation"),
+            ("眼镜👓", "projected"),
+        ] {
+            conn.execute(
+                "INSERT INTO native VALUES('jm','tag',?1,'female:glasses',?2)",
+                rusqlite::params![jm_name, kind],
+            )
+            .unwrap();
+        }
+
+        // `female:unmapped special` -> no JM term and no zh-CN -> falls back to `unmapped special` (unquoted!)
+        conn.execute(
+            "INSERT INTO concept VALUES('female:unmapped special','female','unmapped special',NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO alias VALUES(?1,?2,'female:unmapped special','ehtag','unmapped special')",
+            rusqlite::params![norm("unmapped special"), fold("unmapped special")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native VALUES('eh','female','unmapped special','female:unmapped special','source')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let utd = UtdService::open_dir(dir.path().to_path_buf());
+    let mut jm_caps = SearchCapabilities::default();
+    jm_caps.syntax_mode = "jm".into();
+    let mut jm_ts = TagSearchCapabilities::fuzzy();
+    jm_ts.operators.max_branches = 12;
+    jm_ts.operators.max_terms_per_concept = 4;
+    jm_caps.tag_search = Some(jm_ts);
+
+    // 1. Single EH tag with multiple JM tags -> 2 separate branches (emoji stripped & deduped, never crammed!)
+    let single = plan_query(&utd, "jm", &jm_caps, "female:glasses", "eh").unwrap();
+    let single_qs: Vec<&str> = single.branches.iter().map(|b| b.native_query.as_str()).collect();
+    assert_eq!(single_qs, vec!["眼鏡", "眼镜"]);
+    for q in &single_qs {
+        assert!(!q.contains('👓'), "emoji must be stripped: {q}");
+        assert!(!(q.contains("眼鏡") && q.contains("眼镜")), "must never cram same-concept synonyms: {q}");
+    }
+
+    // 2. Two multi-JM-tag concepts -> full 2 x 2 = 4 Cartesian product!
+    let pair = plan_query(&utd, "jm", &jm_caps, "parody:\"one piece\" female:glasses", "eh").unwrap();
+    let pair_qs: std::collections::HashSet<&str> =
+        pair.branches.iter().map(|b| b.native_query.as_str()).collect();
+    let expected_pair: std::collections::HashSet<&str> = [
+        "+海贼王 +眼鏡",
+        "+海贼王 +眼镜",
+        "+海賊王 +眼鏡",
+        "+海賊王 +眼镜",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(pair_qs, expected_pair, "expected exact 2x2 Cartesian product");
+    for q in &pair_qs {
+        assert!(!(q.contains("海贼王") && q.contains("海賊王")), "crammed parody synonyms: {q}");
+        assert!(!(q.contains("眼鏡") && q.contains("眼镜")), "crammed glasses synonyms: {q}");
+    }
+
+    // 3. Three multi-JM-tag concepts -> full 2 x 2 x 2 = 8 Cartesian product (within maxBranches=12)!
+    let triple = plan_query(
+        &utd,
+        "jm",
+        &jm_caps,
+        "parody:\"one piece\" female:glasses female:\"big breasts\"",
+        "eh",
+    )
+    .unwrap();
+    let triple_qs: std::collections::HashSet<&str> =
+        triple.branches.iter().map(|b| b.native_query.as_str()).collect();
+    assert_eq!(triple_qs.len(), 8, "expected full 2x2x2=8 Cartesian branches, got {:?}", triple_qs);
+    for p in ["海贼王", "海賊王"] {
+        for g in ["眼鏡", "眼镜"] {
+            for b in ["巨乳", "大奶"] {
+                let combo = format!("+{p} +{g} +{b}");
+                assert!(
+                    triple_qs.contains(combo.as_str()),
+                    "missing Cartesian combination {combo} in {:?}",
+                    triple_qs
+                );
+            }
+        }
+    }
+
+    // 4. Untranslated concept falls back cleanly without literal double-quotes on JM
+    let fallback = plan_query(&utd, "jm", &jm_caps, "female:\"unmapped special\"", "eh").unwrap();
+    let fb_qs: Vec<&str> = fallback.branches.iter().map(|b| b.native_query.as_str()).collect();
+    assert_eq!(fb_qs, vec!["unmapped special"]);
+}
+
+// ============================================================================
+// Test 16: End-to-End Unified Search with Mock JM Fuzzy Provider
+// (Cartesian branch dispatch, dedup, preview+grouped tag enrichment -> confirmed,
+// and soft-deadline partial fusion instead of 504 failure)
+// ============================================================================
+#[tokio::test]
+async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_and_handles_soft_deadline() {
+    use eh_web::models::{
+        Gallery, HealthStatus, Page, ProviderHealth, ProviderMetadata, ProviderNavLabels,
+        ProviderTheme, SearchQuery,
+    };
+    use eh_web::providers::capabilities::{ProviderCapabilities, TagConcurrencyConfig};
+    use eh_web::providers::traits::{Provider, ProviderContext};
+    use serde_json::{Map, Value};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct MockJmProvider {
+        received_queries: Arc<Mutex<Vec<String>>>,
+        slow_branch_query: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Provider for MockJmProvider {
+        fn id(&self) -> &'static str {
+            "jm"
+        }
+        fn metadata(&self) -> ProviderMetadata {
+            ProviderMetadata {
+                id: "jm".into(),
+                short_name: "JM".into(),
+                name: "Mock JM".into(),
+                icon: "app.ico".into(),
+                favicon: "app.ico".into(),
+                version: "2.0.0pre5".into(),
+                homepage: "https://mock.jm".into(),
+                theme: ProviderTheme {
+                    default_theme: "modern-dark".into(),
+                    accent_color: "#f59e0b".into(),
+                    surface_tint: None,
+                    classic_theme: None,
+                },
+                nav: ProviderNavLabels {
+                    home: "首页".into(),
+                    popular: "热门".into(),
+                    watched: "订阅".into(),
+                    favorites: "收藏".into(),
+                    watched_href: "#/list?type=watched".into(),
+                },
+                search_bucket: "jm".into(),
+                search_placeholder: "mock jm".into(),
+            }
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            let mut ts = TagSearchCapabilities::fuzzy();
+            ts.operators.max_branches = 12;
+            ts.operators.max_terms_per_concept = 4;
+            ts.concurrency = Some(TagConcurrencyConfig {
+                max_concurrency: 3,
+                min_interval_ms: 40,
+                timeout_ms: 10_000,
+            });
+            let mut sc = SearchCapabilities::default();
+            sc.syntax_mode = "jm".into();
+            sc.tag_search = Some(ts);
+            ProviderCapabilities {
+                search: sc,
+                ..Default::default()
+            }
+        }
+        fn health<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+        ) -> Pin<Box<dyn Future<Output = ProviderHealth> + Send + 'a>> {
+            Box::pin(async {
+                ProviderHealth {
+                    provider_id: "jm".into(),
+                    status: HealthStatus::Healthy,
+                    ok: true,
+                    authenticated: Some(true),
+                    latency_ms: Some(5),
+                    message: "ok".into(),
+                    error: None,
+                    details: Map::new(),
+                }
+            })
+        }
+        fn valid_gallery(&self, gid: &str, _token: &str) -> bool {
+            !gid.is_empty()
+        }
+        fn search<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            query: &'a SearchQuery,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<SearchResult, eh_web::Error>> + Send + 'a>>
+        {
+            let q = query
+                .raw
+                .get("search")
+                .cloned()
+                .unwrap_or_else(|| query.text.clone());
+            let rec = self.received_queries.clone();
+            let slow = self.slow_branch_query.clone();
+            Box::pin(async move {
+                if !q.trim().is_empty() {
+                    rec.lock().unwrap().push(q.clone());
+                }
+                let is_slow = slow.lock().unwrap().as_deref() == Some(q.as_str());
+                if is_slow {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                // Return list-view cards WITHOUT `tags` (exactly like real 18comic EP_SEARCH!),
+                // including shared gid `90001` across all branches to verify cross-branch dedup.
+                let branch_gid = match q.as_str() {
+                    "+海贼王 +眼鏡" => "90011",
+                    "+海贼王 +眼镜" => "90012",
+                    "+海賊王 +眼鏡" => "90013",
+                    "+海賊王 +眼镜" => "90014",
+                    _ => "90099",
+                };
+                let mk = |gid: &str, title: &str, rank: usize| GallerySummary {
+                    provider_id: "jm".into(),
+                    gid: gid.into(),
+                    token: gid.into(),
+                    title: title.into(),
+                    title_jpn: None,
+                    thumb: Some(format!("https://mock.jm/{gid}.jpg")),
+                    category: Some("同人".into()),
+                    language: None,
+                    uploader: Some("author".into()),
+                    pages: Some(24),
+                    rating: Some(4.5),
+                    favorites: Some(120),
+                    posted: None,
+                    native_rank: rank,
+                    extra: Map::new(), // No tags in search list!
+                };
+                Ok(SearchResult {
+                    provider_id: "jm".into(),
+                    galleries: vec![
+                        mk("90001", "Shared Work Across All JM Branches", 0),
+                        mk(branch_gid, &format!("Branch Work {branch_gid}"), 1),
+                    ],
+                    cursor: SearchCursor::default(),
+                    total: Some(2),
+                    notice: None,
+                    extra: Map::new(),
+                })
+            })
+        }
+        fn preview<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            gid: &'a str,
+            _query: &'a eh_web::Query,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<GallerySummary, eh_web::Error>> + Send + 'a>>
+        {
+            let gid = gid.to_owned();
+            Box::pin(async move {
+                let mut extra = Map::new();
+                // Alternate between flat string tags (preview style) and grouped tag objects (gallery style)
+                if gid == "90011" || gid == "90013" {
+                    extra.insert(
+                        "tags".into(),
+                        json!([
+                            { "namespace": "parody", "tags": [{ "name": "海賊王", "ns": "parody" }] },
+                            { "namespace": "tag", "tags": [{ "name": "眼鏡", "ns": "tag" }] }
+                        ]),
+                    );
+                } else {
+                    extra.insert("tags".into(), json!(["parody:海贼王", "tag:眼镜"]));
+                }
+                Ok(GallerySummary {
+                    provider_id: "jm".into(),
+                    gid: gid.clone(),
+                    token: gid,
+                    title: "Enriched JM Album".into(),
+                    title_jpn: None,
+                    thumb: None,
+                    category: Some("同人".into()),
+                    language: None,
+                    uploader: Some("author".into()),
+                    pages: Some(24),
+                    rating: Some(4.5),
+                    favorites: Some(120),
+                    posted: None,
+                    native_rank: 0,
+                    extra,
+                })
+            })
+        }
+        fn gallery<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            gid: &'a str,
+            token: &'a str,
+            _page: u64,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<Gallery, eh_web::Error>> + Send + 'a>>
+        {
+            let gid = gid.to_owned();
+            let token = token.to_owned();
+            Box::pin(async move {
+                Ok(Gallery::from_legacy_value(
+                    "jm",
+                    &gid,
+                    &token,
+                    json!({ "gid": gid, "token": token, "title": "Mock JM", "pages": 24, "tags": [] }),
+                ))
+            })
+        }
+        fn page<'a>(
+            &'a self,
+            _ctx: &'a ProviderContext,
+            _gid: &'a str,
+            _ptoken: &'a str,
+            _page_num: &'a str,
+            _query: &'a eh_web::Query,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<Page, eh_web::Error>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(Page {
+                    provider_id: "jm".into(),
+                    src: String::new(),
+                    raw_url: None,
+                    referer: None,
+                    reload_token: None,
+                    descramble_segments: 0,
+                    data: json!({}),
+                })
+            })
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let db_path = data_dir.path().join("utd.sqlite");
+    build_fixture_utd_sqlite(&db_path, "v1");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO concept VALUES('female:glasses','female','glasses','眼镜','眼鏡')",
+            [],
+        )
+        .unwrap();
+        for (t, src, orig) in [
+            ("glasses", "ehtag", "glasses"),
+            ("眼镜", "zh-Hans", "眼镜"),
+            ("眼鏡", "zh-Hant", "眼鏡"),
+        ] {
+            conn.execute(
+                "INSERT INTO alias VALUES(?1,?2,'female:glasses',?3,?4)",
+                rusqlite::params![norm(t), fold(t), src, orig],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO native VALUES('eh','female','glasses','female:glasses','source')",
+            [],
+        )
+        .unwrap();
+        for (jm_name, kind) in [("眼鏡", "reviewed"), ("眼镜", "translation")] {
+            conn.execute(
+                "INSERT INTO native VALUES('jm','tag',?1,'female:glasses',?2)",
+                rusqlite::params![jm_name, kind],
+            )
+            .unwrap();
+        }
+    }
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let slow_q = Arc::new(Mutex::new(None));
+    let mock_jm = MockJmProvider {
+        received_queries: received.clone(),
+        slow_branch_query: slow_q.clone(),
+    };
+
+    let (tx_addr, rx_addr) = tokio::sync::oneshot::channel();
+    let (tx_ctrl, rx_ctrl) = tokio::sync::oneshot::channel();
+    let (tx_stop, rx_stop) = tokio::sync::oneshot::channel();
+    let d_clone = data_dir.path().to_path_buf();
+    let p_clone = plugin_dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        let _ = eh_web::serve_with_control(
+            d_clone,
+            p_clone,
+            "127.0.0.1",
+            0,
+            move |addr, ctrl| {
+                let _ = tx_addr.send(addr);
+                let _ = tx_ctrl.send(ctrl);
+            },
+            async move {
+                let _ = rx_stop.await;
+            },
+        )
+        .await;
+    });
+    let addr = rx_addr.await.unwrap();
+    let ctrl = rx_ctrl.await.unwrap();
+    ctrl.register_test_provider(mock_jm);
+    let base = format!("http://{addr}");
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let setup = client
+        .post(format!("{base}/api/session/setup"))
+        .json(&json!({ "password": "123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), 200);
+    let cookie: String = setup
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // 1. Streaming unified search (`POST /api/search/sessions`) dispatches all 4 Cartesian branches,
+    //    deduplicates `90001`, enriches via `preview` (both flat & grouped tags), and admits to `confirmed`!
+    let start: Value = client
+        .post(format!("{base}/api/search/sessions"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({
+            "query": "parody:\"one piece\" female:glasses",
+            "providers": ["jm"],
+            "timeoutMs": 10000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = start["sessionId"].as_str().unwrap();
+    let mut snap = start.clone();
+    for _ in 0..40 {
+        if snap["status"].as_str() == Some("completed") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        snap = client
+            .get(format!("{base}/api/search/sessions/{sid}/snapshot"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    assert_eq!(snap["status"].as_str(), Some("completed"));
+    let dispatched: std::collections::HashSet<String> =
+        received.lock().unwrap().iter().cloned().collect();
+    let expected: std::collections::HashSet<String> = [
+        "+海贼王 +眼鏡",
+        "+海贼王 +眼镜",
+        "+海賊王 +眼鏡",
+        "+海賊王 +眼镜",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(dispatched, expected, "must dispatch all 4 Cartesian branches separately");
+
+    let confirmed = snap["confirmed"].as_array().unwrap();
+    assert_eq!(
+        confirmed.len(),
+        5,
+        "expected all 5 unique works (90001 deduped + 90011..90014) confirmed after enrichment, got {}",
+        confirmed.len()
+    );
+    let unique_gids: std::collections::HashSet<&str> = confirmed
+        .iter()
+        .filter_map(|w| w["cluster"]["representative"]["gid"].as_str())
+        .collect();
+    assert_eq!(unique_gids.len(), 5, "zero duplicate gids allowed");
+
+    // 2. Soft-deadline partial fusion: 1 straggler branch sleeps 10s, 3 branches finish fast ->
+    //    `execute_planned_search_with_deadline` cancels straggler and STILL fuses the 3 succeeded branches!
+    received.lock().unwrap().clear();
+    *slow_q.lock().unwrap() = Some("+海賊王 +眼镜".to_owned());
+    let fss: Value = client
+        .post(format!("{base}/api/search/fss"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({
+            "query": "parody:\"one piece\" female:glasses",
+            "providers": ["jm"],
+            "timeoutMs": 1800
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jm_st = fss["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["providerId"] == "jm")
+        .unwrap();
+    assert_eq!(jm_st["ok"], true, "partial branches must succeed instead of 504: {jm_st}");
+    assert!(
+        fss["confirmed"].as_array().unwrap().len() >= 3,
+        "must return fused results from completed branches: {}",
+        fss["confirmed"].as_array().unwrap().len()
+    );
+
+    let _ = tx_stop.send(());
+    let _ = server.await;
+}
+
+// ============================================================================
+// Live Verification (ignored by default): Real UTD + Real JM Plugin + Real FSS
+// Run via: cargo test --test utd_and_search live_verify_jm_unified_search -- --ignored --nocapture
+// ============================================================================
+#[tokio::test]
+#[ignore]
+async fn live_verify_jm_unified_search() {
+    use eh_web::providers::capabilities::SearchCapabilities;
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    let real_utd = PathBuf::from(r"C:\Users\AndyZhang123\AppData\Local\EH Web\data\utd.sqlite");
+    assert!(real_utd.is_file(), "real utd.sqlite missing at {}", real_utd.display());
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let plugin_dir = tempfile::tempdir().unwrap();
+
+    // Copy real utd.sqlite (or hardlink if same volume) into isolated tempdir so user data is untouched
+    let dst_utd = data_dir.path().join("utd.sqlite");
+    if std::fs::hard_link(&real_utd, &dst_utd).is_err() {
+        std::fs::copy(&real_utd, &dst_utd).unwrap();
+    }
+
+    // Copy updated repo plugin/jm into isolated plugin_dir
+    let repo_jm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("plugin")
+        .join("jm");
+    let dst_jm = plugin_dir.path().join("jm");
+    std::fs::create_dir_all(dst_jm.join("assets")).unwrap();
+    std::fs::create_dir_all(dst_jm.join("bin").join("windows-x64")).unwrap();
+    std::fs::copy(repo_jm.join("manifest.json"), dst_jm.join("manifest.json")).unwrap();
+    std::fs::copy(repo_jm.join("plugin.js"), dst_jm.join("plugin.js")).unwrap();
+    std::fs::copy(
+        repo_jm.join("bin").join("windows-x64").join("jcon.dll"),
+        dst_jm.join("bin").join("windows-x64").join("jcon.dll"),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(repo_jm.join("assets")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::copy(&p, dst_jm.join("assets").join(p.file_name().unwrap())).unwrap();
+        }
+    }
+
+    // Do not pre-write config.json; server initializes default config (proxy=http://127.0.0.1:10808)
+    // and we configure jm.apiDomain via API after admin setup.
+
+    // 1. Inspect real UTD + planner output for multi-JM-tag EH queries
+    let utd = UtdService::open_dir(data_dir.path().to_path_buf());
+    assert!(utd.is_loaded(), "real UTD failed to load");
+
+    let (tx_addr, rx_addr) = oneshot::channel();
+    let (tx_stop, rx_stop) = oneshot::channel();
+    let d_clone = data_dir.path().to_path_buf();
+    let p_clone = plugin_dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        let _ = eh_web::serve_with_plugin_dir(
+            d_clone,
+            p_clone,
+            "127.0.0.1",
+            0,
+            false,
+            move |addr| {
+                let _ = tx_addr.send(addr);
+            },
+            async move {
+                let _ = rx_stop.await;
+            },
+        )
+        .await;
+    });
+    let addr = tokio::time::timeout(Duration::from_secs(10), rx_addr)
+        .await
+        .expect("server start timeout")
+        .expect("server addr");
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .unwrap();
+
+    let setup = client
+        .post(format!("{base}/api/session/setup"))
+        .json(&json!({ "password": "123456" }))
+        .send()
+        .await
+        .unwrap();
+    let setup_status = setup.status();
+    let cookie: String = setup
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let setup_body = setup.text().await.unwrap_or_default();
+    assert_eq!(setup_status, 200, "setup failed: {setup_body}");
+
+    // Configure JM apiDomain via provider config endpoint
+    let jm_cfg = client
+        .post(format!("{base}/api/providers/jm/config"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({ "apiDomain": "www.cdnbtd.me" }))
+        .send()
+        .await
+        .unwrap();
+    println!("POST /api/providers/jm/config -> HTTP {}", jm_cfg.status());
+
+    // Fetch live JM capabilities from running server
+    let provs: Value = client
+        .get(format!("{base}/api/providers?all=1"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jm_prov = provs["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "jm")
+        .expect("jm provider loaded");
+    let jm_caps: SearchCapabilities =
+        serde_json::from_value(jm_prov["capabilities"]["search"].clone()).unwrap();
+
+    println!("=== LIVE JM CAPABILITIES ===");
+    println!("{}", serde_json::to_string_pretty(&jm_caps.tag_search).unwrap());
+
+    // 2. Probe direct raw JM search syntax (legacy mode bypasses planner so we test exact 18comic syntax!)
+    println!("\n=== RAW 18COMIC SYNTAX PROBE ===");
+    for raw_q in [
+        "眼镜",
+        "眼鏡",
+        "glasses",
+        "+绝区零 +眼镜",
+        "+絕區零 +眼鏡",
+        "+zenless zone zero +glasses",
+        "+巨乳 +全彩",
+    ] {
+        let resp = client
+            .get(format!("{base}/api/list"))
+            .query(&[("site", "jm"), ("search", raw_q), ("mode", "legacy")])
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(json!({}));
+        let count = body["galleries"].as_array().map(|a| a.len()).unwrap_or(0);
+        let first_title = body["galleries"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|g| g["title"].as_str())
+            .unwrap_or("-");
+        println!("raw_q={raw_q:?} -> HTTP {status}, count={count}, first={first_title:?}");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+
+    // 3. Test real Unified Search (streaming session) for multi-JM-tag EH queries
+    let queries = [
+        "female:glasses",
+        "parody:\"zenless zone zero\"",
+        "parody:\"zenless zone zero\" female:glasses",
+        "female:\"big breasts\" other:\"full color\"",
+    ];
+
+    println!("\n=== REAL PLANNER + UNIFIED STREAMING SEARCH (JM) ===");
+    for q in queries {
+        let plan = plan_query(&utd, "jm", &jm_caps, q, "eh").unwrap();
+        let branch_qs: Vec<&str> = plan.branches.iter().map(|b| b.native_query.as_str()).collect();
+        println!("\n--- Query: {q} ---");
+        println!("Planned branches ({}): {:?}", branch_qs.len(), branch_qs);
+        println!("Limitations: {:?}", plan.limitations);
+
+        let start: Value = client
+            .post(format!("{base}/api/search/sessions"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({
+                "query": q,
+                "providers": ["jm"],
+                "timeoutMs": 25000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = start["sessionId"].as_str().expect("sessionId");
+        let mut final_snap = start.clone();
+        for _ in 0..70 {
+            let status = final_snap["status"].as_str().unwrap_or("");
+            if status == "completed" || status == "cancelled" || status == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            final_snap = client
+                .get(format!("{base}/api/search/sessions/{sid}/snapshot"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        }
+        let items = final_snap["confirmed"].as_array().cloned().unwrap_or_default();
+        let possible = final_snap["possibleMatches"].as_array().cloned().unwrap_or_default();
+        let pstatus = final_snap["providerStatuses"].as_array().cloned().unwrap_or_default();
+        let mut gids = std::collections::HashSet::new();
+        let mut dup_gids = 0usize;
+        for it in &items {
+            if let Some(g) = it["cluster"]["representative"]["gid"].as_str() {
+                if !gids.insert(g.to_string()) {
+                    dup_gids += 1;
+                }
+            }
+        }
+        println!(
+            "Session status={:?}, confirmed={}, possible={}, dup_gids={}, providerStatuses={}",
+            final_snap["status"].as_str(),
+            items.len(),
+            possible.len(),
+            dup_gids,
+            serde_json::to_string(&pstatus).unwrap()
+        );
+        for (i, it) in items.iter().take(5).enumerate() {
+            let rep = &it["cluster"]["representative"];
+            println!(
+                "  confirmed[{i}]: gid={:?} title={:?} tags={:?}",
+                rep["gid"].as_str(),
+                rep["title"].as_str(),
+                rep["tags"]
+            );
+        }
+        for (i, it) in possible.iter().take(3).enumerate() {
+            let rep = &it["cluster"]["representative"];
+            println!(
+                "  possible[{i}]:  gid={:?} title={:?} tags={:?}",
+                rep["gid"].as_str(),
+                rep["title"].as_str(),
+                rep["tags"]
+            );
+        }
+    }
+
+    let _ = tx_stop.send(());
+    let _ = server.await;
 }

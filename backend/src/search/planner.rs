@@ -812,8 +812,9 @@ fn build_branches(
     limitations: &mut Vec<String>,
 ) -> Vec<SearchBranch> {
     let ops = &ts.operators;
-    let max_branches = ops.max_branches.clamp(1, 16);
-    let quote_spaces = ts.search_type == TagSearchType::Fuzzy;
+    let max_branches = ops.max_branches.clamp(1, 24);
+    // Fuzzy keyword sites like JM (`18comic`) treat `"` as a literal character, NOT a phrase quote!
+    let quote_spaces = ts.search_type != TagSearchType::Fuzzy;
 
     // Collect excluded terms (always attached to every branch when exclude is supported).
     let mut exclude_parts = Vec::new();
@@ -912,35 +913,28 @@ fn build_branches(
     }
 
     // Multi-branch expansion (fuzzy mode, or sites without native OR, or `(A1 OR A2) AND (B1 OR B2)`):
-    // 1. Expand AND groups via bounded Cartesian product (preserving exact AND semantics!).
-    let mut and_combos: Vec<(Vec<String>, Vec<String>, Vec<EvidenceKind>)> =
-        vec![(Vec::new(), Vec::new(), Vec::new())];
+    // 1. Expand AND groups via priority-ordered Cartesian product (`T1 × T2 × ... × Tk`) so
+    //    every EH tag with multiple JM terms produces separate clean combinations — NEVER cramming
+    //    synonym variants of the same concept into one single query string!
+    let mut and_combos: Vec<(usize, Vec<String>, Vec<String>, Vec<EvidenceKind>)> =
+        vec![(0, Vec::new(), Vec::new(), Vec::new())];
     let mut truncated = false;
+    // Allow generating up to `max_branches * 4` intermediate combinations before rank-sorting,
+    // so higher-priority combinations across ALL variants of every tag are preserved fairly!
+    let intermediate_cap = (max_branches * 4).max(48);
 
     for g in &and_groups {
         let mut next_combos = Vec::new();
-        for (parts, matched, ev) in &and_combos {
-            for term in &g.expanded_terms {
-                if next_combos.len() >= max_branches {
-                    truncated = true;
-                    break;
-                }
+        for (rank_sum, parts, matched, ev) in &and_combos {
+            for (t_idx, term) in g.expanded_terms.iter().enumerate() {
                 let mut np = parts.clone();
-                let op = if and_groups.len() > 1 || !exclude_parts.is_empty() {
-                    QueryOperator::And
+                let formatted = if ts.search_type == TagSearchType::Fuzzy
+                    && and_groups.len() == 1
+                    && or_groups.is_empty()
+                {
+                    term.trim().replace('"', "")
                 } else {
-                    QueryOperator::And
-                };
-                // For single-term fuzzy search with no excludes, keep bare term if and_prefix is "+"?
-                // Using `+term` only when multiple AND conditions exist keeps single-keyword JM search clean!
-                let formatted = if ts.search_type == TagSearchType::Fuzzy && and_groups.len() == 1 && or_groups.is_empty() {
-                    if term.contains(char::is_whitespace) && !term.contains('"') {
-                        format!("\"{term}\"")
-                    } else {
-                        term.clone()
-                    }
-                } else {
-                    format_term_with_op(term, op, ops, quote_spaces)
+                    format_term_with_op(term, QueryOperator::And, ops, quote_spaces)
                 };
                 np.push(formatted);
 
@@ -953,19 +947,29 @@ fn build_branches(
                         ne.push(*e);
                     }
                 }
-                next_combos.push((np, nm, ne));
+                next_combos.push((rank_sum + t_idx, np, nm, ne));
             }
-            if truncated {
-                break;
-            }
+        }
+        // Sort by combined priority rank ascending so top-ranked combinations across all tags come first!
+        next_combos.sort_by_key(|(r, _, _, _)| *r);
+        if next_combos.len() > intermediate_cap {
+            next_combos.truncate(intermediate_cap);
+            truncated = true;
         }
         and_combos = next_combos;
     }
 
-    // 2. Append OR groups as independent union branches (each OR term combined with any AND combo or standalone).
+    if and_combos.len() > max_branches {
+        and_combos.truncate(max_branches);
+        truncated = true;
+    }
+
+    // 2. Append OR groups as independent union branches.
     let mut raw_branches: Vec<(Vec<String>, Vec<String>, Vec<EvidenceKind>)> = Vec::new();
     if !and_groups.is_empty() {
-        raw_branches.extend(and_combos);
+        for (_, parts, matched, ev) in and_combos {
+            raw_branches.push((parts, matched, ev));
+        }
     }
     for g in &or_groups {
         for term in &g.expanded_terms {
@@ -974,11 +978,7 @@ fn build_branches(
                 break;
             }
             let formatted = if ts.search_type == TagSearchType::Fuzzy {
-                if term.contains(char::is_whitespace) && !term.contains('"') {
-                    format!("\"{term}\"")
-                } else {
-                    term.clone()
-                }
+                term.trim().replace('"', "")
             } else {
                 format_term_with_op(term, QueryOperator::And, ops, quote_spaces)
             };

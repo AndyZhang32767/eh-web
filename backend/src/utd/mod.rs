@@ -675,7 +675,8 @@ impl UtdService {
         let mut seen: HashSet<String> = HashSet::new();
 
         let mut push_term = |out: &mut Vec<FuzzyTerm>, term: &str, language: &str, kind: EvidenceKind, ns: &str| {
-            let trimmed = term.trim();
+            let cleaned = strip_search_decorations(term);
+            let trimmed = cleaned.trim();
             if trimmed.is_empty() || out.len() >= cap {
                 return;
             }
@@ -722,33 +723,39 @@ impl UtdService {
 
         // 3. Namespace-aware multilingual terms from resolved concepts
         for c in &res.concepts {
-            let before = out.len();
+            let mut matched_for_concept = c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate)
+                || res.jm_entries.iter().any(|e| e.ids.contains(&c.id));
             let langs = preferred_languages_for_namespace(&c.namespace, lang_prefs);
             for lang in langs {
                 match lang.as_str() {
                     "zh-CN" | "cn" => {
                         if let Some(ref cn) = c.cn {
+                            matched_for_concept = true;
                             push_term(&mut out, cn, "zh-CN", EvidenceKind::Translation, &c.namespace);
                         }
                     }
                     "zh-TW" | "tw" => {
                         if let Some(ref tw) = c.tw {
+                            matched_for_concept = true;
                             push_term(&mut out, tw, "zh-TW", EvidenceKind::Translation, &c.namespace);
                         }
                     }
                     "ja" | "jp" => {
                         if let Some(ref ja) = c.ja {
+                            matched_for_concept = true;
                             push_term(&mut out, ja, "ja", EvidenceKind::Projected, &c.namespace);
                         }
                     }
                     "en" => {
+                        matched_for_concept = true;
                         push_term(&mut out, &c.en, "en", EvidenceKind::Source, &c.namespace);
                     }
                     _ => {}
                 }
             }
-            // Fallback: original English key as candidate if nothing matched for this concept
-            if out.len() == before && !c.en.is_empty() {
+            // Fallback: original English key as candidate ONLY when this concept produced
+            // no bound native term and no preferred-language label at all.
+            if !matched_for_concept && !c.en.is_empty() {
                 push_term(&mut out, &c.en, "en", EvidenceKind::Candidate, &c.namespace);
             }
         }
@@ -897,6 +904,27 @@ impl UtdService {
         )
         .ok()
     }
+}
+
+/// Strips emoji, variation selectors, and zero-width joiners that appear in some EhTagTranslation
+/// / UTD labels (e.g. `精灵🧝‍♀️`, `眼镜👓`) so fuzzy site search (such as JM) never fails on emoji!
+fn strip_search_decorations(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            // Exclude ZWJ, variation selectors, combining enclosing keycap, and emoji blocks
+            !matches!(
+                cp,
+                0x200D
+                    | 0xFE0E..=0xFE0F
+                    | 0x20E3
+                    | 0x2600..=0x27BF
+                    | 0x1F000..=0x1FAFF
+            )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 pub fn default_fuzzy_language_prefs(ns: &str) -> Vec<String> {

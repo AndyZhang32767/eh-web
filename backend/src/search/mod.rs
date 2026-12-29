@@ -140,6 +140,19 @@ pub async fn execute_planned_search(
     query: &SearchQuery,
     source_site: &str,
 ) -> Result<SearchResult> {
+    execute_planned_search_with_deadline(app, provider_id, query, source_site, None).await
+}
+
+/// Same as `execute_planned_search`, with an optional soft deadline so multi-branch providers
+/// (like JM Cartesian fuzzy expansion) cancel straggling branches gracefully and STILL fuse
+/// and return all branches that already completed before the deadline!
+pub async fn execute_planned_search_with_deadline(
+    app: &App,
+    provider_id: &str,
+    query: &SearchQuery,
+    source_site: &str,
+    deadline: Option<Duration>,
+) -> Result<SearchResult> {
     let explicit_mode = query.raw.get("mode").map(String::as_str);
     let global_legacy = app.config()["search"]["mode"].as_str() == Some("legacy");
     if explicit_mode == Some("legacy") || (explicit_mode.is_none() && global_legacy) {
@@ -232,6 +245,17 @@ pub async fn execute_planned_search(
         }
     }
 
+    // Soft deadline cancellation: fires slightly before outer timeout so completed branches are fused!
+    let cancel_rx = deadline.map(|d| {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let soft = d.saturating_sub(Duration::from_millis(700)).max(Duration::from_secs(2));
+        tokio::spawn(async move {
+            tokio::time::sleep(soft).await;
+            let _ = tx.send(true);
+        });
+        rx
+    });
+
     let mut base_query = query.clone();
     for (k, v) in &plan.advanced_params {
         base_query.raw.entry(k.clone()).or_insert_with(|| v.clone());
@@ -245,7 +269,7 @@ pub async fn execute_planned_search(
             plan.branches,
             incoming_multi.as_ref(),
             cfg,
-            None,
+            cancel_rx,
             move |native_query, cursor| {
                 let app = app_clone.clone();
                 let pid = pid_owned.clone();

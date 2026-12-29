@@ -9,7 +9,7 @@
 //!    expand recall only when admitted candidates fall short, stopping cleanly at budget.
 //! 4. Tracking lightweight per-provider latency, tag result counts, and cache hit rates.
 
-use crate::providers::capabilities::{SearchCapabilities, TagSearchType};
+use crate::providers::capabilities::SearchCapabilities;
 use crate::search::planner::{
     ProviderQueryPlan, QueryOperator, ResolvedTag, SearchBranch, SearchBranchCursor,
     effective_tag_search, plan_query,
@@ -109,9 +109,9 @@ pub struct SearchBudget {
 impl Default for SearchBudget {
     fn default() -> Self {
         Self {
-            max_branches_per_provider: 4,
-            max_latency_ms: 12_000,
-            max_enrichment_requests: 4,
+            max_branches_per_provider: 12,
+            max_latency_ms: 20_000,
+            max_enrichment_requests: 8,
             min_candidates_target: 12,
         }
     }
@@ -239,20 +239,27 @@ pub fn optimize_query_plan(
         .map(|(i, _)| base_plan.resolved_tags[*i].expanded_terms.len().max(1))
         .fold(1usize, |acc, n| acc.saturating_mul(n));
 
-    let max_by_latency = ((budget.max_latency_ms as f64) / avg_lat.max(250.0))
-        .floor()
-        .max(1.0) as usize;
+    // Multi-branch searches run concurrently with staggered starts (`min_interval_ms`, default 1s),
+    // so N branches take roughly `single_branch_lat + (N - 1) * stagger_ms` rather than `N * avg_lat`.
+    let stagger_ms = ts
+        .concurrency
+        .as_ref()
+        .map(|c| c.min_interval_ms.max(250) as f64)
+        .unwrap_or(1_000.0);
+    let single_est = avg_lat.clamp(400.0, 3_500.0);
+    let max_by_latency = (((budget.max_latency_ms as f64) - single_est).max(0.0) / stagger_ms)
+        .floor() as usize
+        + 1;
+    let provider_branch_cap = ts.operators.max_branches.clamp(1, 24);
     let branch_cap = budget
         .max_branches_per_provider
-        .min(max_by_latency.max(2))
-        .clamp(1, 8);
+        .min(provider_branch_cap)
+        .min(max_by_latency.max(4))
+        .clamp(1, 24);
 
-    // If Cartesian expansion would blow past budget on a fuzzy/non-OR provider with >=2 AND tags,
-    // recall using the highest-selectivity anchor tag's synonyms (+ any exclude terms) and verify
-    // the remaining lower-selectivity tags locally!
-    if positive_tags.len() >= 2
-        && (raw_cartesian > branch_cap || ts.search_type == TagSearchType::Fuzzy && raw_cartesian > 3)
-    {
+    // Only drop to anchor+local-verify when Cartesian product genuinely exceeds the branch cap!
+    // Never discard multi-tag Cartesian combinations when they fit within `branch_cap`.
+    if positive_tags.len() >= 2 && raw_cartesian > branch_cap {
         let anchor_idx = positive_tags[0].0;
         let anchor_tag = &base_plan.resolved_tags[anchor_idx];
         let local_verify_tags: Vec<String> = positive_tags[1..]

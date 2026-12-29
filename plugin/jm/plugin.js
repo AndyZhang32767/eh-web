@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0pre4';
+const VERSION = '2.0.0pre5';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -938,7 +938,7 @@ globalThis.plugin = {
               exact: false,
               andPrefix: '+',
               excludePrefix: '-',
-              maxBranches: 6,
+              maxBranches: 12,
               maxTermsPerConcept: 4,
             },
             concurrency: {
@@ -1144,6 +1144,16 @@ globalThis.plugin = {
         const card = buildCard(album, imgHost);
         if (!card) throw httpError(502, 'Invalid JM album');
         if (isPhoto) card.token = gid;
+        // Include album native tags/authors/works/actors on preview so unified search
+        // can verify fuzzy tag recall in 1 single fast request (no chapter image fetch)!
+        const cardTags = [];
+        for (const [field, ns] of [['author', 'artist'], ['works', 'parody'], ['actors', 'character'], ['tags', 'tag']]) {
+          const list = (Array.isArray(album?.[field]) ? album[field] : [])
+            .map((v) => String(v || '').trim())
+            .filter(Boolean);
+          for (const name of list) cardTags.push(`${ns}:${name}`);
+        }
+        if (cardTags.length) card.tags = cardTags;
         return card;
       }
       case 'gallery':
