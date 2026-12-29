@@ -2054,6 +2054,12 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(
+                dir.path().to_path_buf(),
+            )),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
             recommendations: Arc::new(search::RecommendationService::open_dir(
                 dir.path().to_path_buf(),
@@ -2181,6 +2187,12 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(data_dir.path().to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(data_dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(data_dir.path().to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
             recommendations: Arc::new(search::RecommendationService::open_dir(
                 data_dir.path().to_path_buf(),

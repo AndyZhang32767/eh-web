@@ -31,18 +31,24 @@ use crate::search::relevance::{
     RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage, SortMode, rank_works,
 };
 use crate::search::session::saved_fss_settings;
+use crate::search::user_profile::{
+    DynamicUserProfile, DynamicUserProfileService, ProfileTuningConfig, RecommendationMode,
+};
+use crate::visual::{DINOV2_MODEL_VERSION, DINOV2_PREPROCESS_VERSION};
 use crate::{App, Result, error, now};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const DEFAULT_POOL_SIZE: usize = 48;
+const DEFAULT_POOL_SIZE: usize = 200;
 const DEFAULT_STARTUP_MIN_INTERVAL_SECS: u64 = 900; // 15 minutes
+const MAX_RECALL_REQUESTS_PER_ROUND: usize = 12;
 
 /// Section 28.2 initial candidate recall proportions (budget only — reallocated when unavailable).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +88,10 @@ pub struct RecommendationSettings {
     pub min_startup_interval_secs: u64,
     #[serde(default = "default_pool_size")]
     pub pool_size: usize,
+    #[serde(default)]
+    pub visual_enabled: bool,
+    #[serde(default)]
+    pub tuning: ProfileTuningConfig,
 }
 
 fn default_true() -> bool {
@@ -105,6 +115,8 @@ impl Default for RecommendationSettings {
             schedule_times: default_schedule_times(),
             min_startup_interval_secs: DEFAULT_STARTUP_MIN_INTERVAL_SECS,
             pool_size: DEFAULT_POOL_SIZE,
+            visual_enabled: false,
+            tuning: ProfileTuningConfig::default(),
         }
     }
 }
@@ -144,9 +156,227 @@ pub fn saved_recommendation_settings(cfg: &Value) -> RecommendationSettings {
     } else {
         normalized
     };
-    s.pool_size = s.pool_size.clamp(12, 120);
+    s.tuning.clamp();
+    s.pool_size = s.tuning.queue_limit;
     s.min_startup_interval_secs = s.min_startup_interval_secs.clamp(60, 86_400);
     s
+}
+
+/// Per-query branch execution history persisted to prevent repeating identical queries and to
+/// prioritize high-yield, low-duplication, low-latency branches (Section 7.2).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecQueryHistoryEntry {
+    pub query_fingerprint: String,
+    pub query: String,
+    pub provider_id: String,
+    pub channel: String,
+    pub last_searched_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub recalled: u64,
+    pub valid_hits: u64,
+    pub dup_rate: f64,
+    pub avg_latency_ms: f64,
+    pub run_count: u64,
+}
+
+impl RecQueryHistoryEntry {
+    pub fn yield_score(&self, now_ms: u64) -> f64 {
+        let hit_rate = if self.recalled > 0 {
+            (self.valid_hits as f64) / (self.recalled as f64)
+        } else {
+            0.5
+        };
+        let freshness = ((now_ms.saturating_sub(self.last_searched_at) as f64) / 3_600_000.0)
+            .clamp(0.0, 24.0)
+            / 24.0;
+        let latency_penalty = (self.avg_latency_ms / 5_000.0).clamp(0.0, 1.0) * 0.2;
+        let cursor_bonus = if self.cursor.is_some() { 0.15 } else { 0.0 };
+        (hit_rate * 0.55 + (1.0 - self.dup_rate) * 0.25 + freshness * 0.20 + cursor_bonus
+            - latency_penalty)
+            .clamp(0.0, 1.5)
+    }
+}
+
+/// Per-user cumulative recommendation queue state & checkpoint buffer (Section 8).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecUserQueueState {
+    pub pending_hit_buffer: Vec<RankedWorkResult>,
+    pub query_history: HashMap<String, RecQueryHistoryEntry>,
+    pub total_batches_published: u64,
+    pub total_popped: u64,
+    pub last_round_requests: u64,
+    pub last_round_hit_rate: f64,
+    pub last_round_dup_rate: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PublishBatchOutcome {
+    pub queue: Vec<RankedWorkResult>,
+    pub remaining_buffer: Vec<RankedWorkResult>,
+    pub published_count: usize,
+    pub popped_count: usize,
+    pub merged_existing_count: usize,
+}
+
+/// Prepends `new_batch` to the front of `existing` recommendation queue, deduplicating by Work ID
+/// (merging editions/sources in-place without consuming extra quota) and popping oldest excess
+/// items from the tail once `queue_limit` is exceeded (Section 8.1).
+pub fn append_batch_to_queue(
+    mut existing: Vec<RankedWorkResult>,
+    new_batch: Vec<RankedWorkResult>,
+    queue_limit: usize,
+) -> (Vec<RankedWorkResult>, usize, usize) {
+    let limit = queue_limit.max(1);
+    let mut existing_pos: HashMap<String, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (w.cluster.work_id.clone(), i))
+        .collect();
+
+    let mut fresh_front: Vec<RankedWorkResult> = Vec::new();
+    let mut seen_new: HashSet<String> = HashSet::new();
+    let mut merged_existing = 0usize;
+
+    for incoming in new_batch {
+        let wid = incoming.cluster.work_id.clone();
+        if !seen_new.insert(wid.clone()) {
+            continue;
+        }
+        if let Some(&pos) = existing_pos.get(&wid) {
+            // Merge new sources/editions in-place WITHOUT taking another queue slot!
+            let ex = &mut existing[pos];
+            let mut changed = false;
+            for s in &incoming.cluster.sources {
+                if !ex.cluster.sources.contains(s) {
+                    ex.cluster.sources.push(s.clone());
+                    changed = true;
+                }
+            }
+            for ed in &incoming.cluster.editions {
+                if !ex
+                    .cluster
+                    .editions
+                    .iter()
+                    .any(|e| e.edition_id == ed.edition_id)
+                {
+                    ex.cluster.editions.push(ed.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                merged_existing += 1;
+            }
+            continue;
+        }
+        fresh_front.push(incoming);
+    }
+
+    // Newest batch at the front; older items shift toward the tail
+    let mut combined = Vec::with_capacity(fresh_front.len() + existing.len());
+    combined.extend(fresh_front);
+    combined.extend(existing);
+    existing_pos.clear();
+
+    let popped = if combined.len() > limit {
+        let drop_n = combined.len() - limit;
+        combined.truncate(limit);
+        drop_n
+    } else {
+        0
+    };
+    (combined, popped, merged_existing)
+}
+
+/// Cumulative Embedding/Recommendation hit accumulator (Section 8.2):
+/// - Combines carried-over `pending_buffer` with `new_valid_hits` (deduplicating by Work ID &
+///   skipping items already present in `existing_queue`).
+/// - Once cumulative hits >= `target_hits` (default 20), publishes top `batch_size` (20) items to
+///   the front of `existing_queue` (popping tail past `queue_limit`) and preserves any surplus
+///   (e.g. 22 - 20 = 2) in `remaining_buffer` for the next round!
+/// - If hits < `target_hits` and `!force_publish_partial`, checkpoints all accumulated hits in
+///   `remaining_buffer` without modifying `existing_queue` so the next run resumes cleanly!
+pub fn accumulate_and_publish_hits(
+    existing_queue: Vec<RankedWorkResult>,
+    pending_buffer: Vec<RankedWorkResult>,
+    new_valid_hits: Vec<RankedWorkResult>,
+    target_hits: usize,
+    batch_size: usize,
+    queue_limit: usize,
+    force_publish_partial: bool,
+) -> PublishBatchOutcome {
+    let existing_ids: HashSet<String> = existing_queue
+        .iter()
+        .map(|w| w.cluster.work_id.clone())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut pool = Vec::new();
+    let mut updates_for_existing = Vec::new();
+
+    for item in pending_buffer.into_iter().chain(new_valid_hits) {
+        let wid = item.cluster.work_id.clone();
+        if existing_ids.contains(&wid) {
+            updates_for_existing.push(item);
+            continue;
+        }
+        if seen.insert(wid) {
+            pool.push(item);
+        }
+    }
+
+    // Apply any multi-source edition updates for items already in the queue
+    let (queue_updated, _, merged_existing) =
+        append_batch_to_queue(existing_queue, updates_for_existing, queue_limit);
+
+    let need = target_hits.max(1);
+    let publish_n = batch_size.max(1);
+
+    if pool.len() < need && !force_publish_partial {
+        return PublishBatchOutcome {
+            queue: queue_updated,
+            remaining_buffer: pool,
+            published_count: 0,
+            popped_count: 0,
+            merged_existing_count: merged_existing,
+        };
+    }
+
+    // Order accumulated candidates by score descending before publishing top `publish_n`
+    pool.sort_by(|a, b| {
+        b.score
+            .total
+            .partial_cmp(&a.score.total)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cluster.work_id.cmp(&b.cluster.work_id))
+    });
+
+    let take_n = pool.len().min(publish_n);
+    let remaining_buffer = pool.split_off(take_n);
+    let to_publish = pool;
+    let published_count = to_publish.len();
+
+    let (final_queue, popped_count, merged2) =
+        append_batch_to_queue(queue_updated, to_publish, queue_limit);
+
+    PublishBatchOutcome {
+        queue: final_queue,
+        remaining_buffer,
+        published_count,
+        popped_count,
+        merged_existing_count: merged_existing + merged2,
+    }
+}
+
+fn query_fingerprint(provider_id: &str, channel: &str, query: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(provider_id.as_bytes());
+    h.update(b"|");
+    h.update(channel.as_bytes());
+    h.update(b"|");
+    h.update(query.trim().to_ascii_lowercase().as_bytes());
+    hex::encode(&h.finalize()[..12])
 }
 
 /// Lightweight persisted per-user recommendation snapshot (Section 35).
@@ -193,6 +423,7 @@ impl Default for RecommendationTaskStatus {
 pub struct RecommendationService {
     cache_dir: PathBuf,
     snapshots: Mutex<HashMap<String, RecommendationSnapshot>>,
+    queue_states: Mutex<HashMap<String, RecUserQueueState>>,
     statuses: Mutex<HashMap<String, RecommendationTaskStatus>>,
     running: Mutex<HashSet<String>>,
 }
@@ -221,6 +452,7 @@ impl RecommendationService {
         let svc = Self {
             cache_dir,
             snapshots: Mutex::new(HashMap::new()),
+            queue_states: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
         };
@@ -232,6 +464,38 @@ impl RecommendationService {
     fn snapshot_path(&self, user_scope: &str) -> PathBuf {
         self.cache_dir
             .join(format!("rec_snapshot_{}.json", sanitize_scope(user_scope)))
+    }
+
+    fn queue_state_path(&self, user_scope: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("rec_state_{}.json", sanitize_scope(user_scope)))
+    }
+
+    pub fn get_queue_state(&self, user_scope: &str) -> RecUserQueueState {
+        let scope = sanitize_scope(user_scope);
+        {
+            let guard = self.queue_states.lock().unwrap();
+            if let Some(st) = guard.get(&scope) {
+                return st.clone();
+            }
+        }
+        let loaded: RecUserQueueState = fs::read(self.queue_state_path(&scope))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.queue_states
+            .lock()
+            .unwrap()
+            .insert(scope, loaded.clone());
+        loaded
+    }
+
+    pub fn save_queue_state(&self, user_scope: &str, state: RecUserQueueState) -> Result<()> {
+        let scope = sanitize_scope(user_scope);
+        fs::create_dir_all(&self.cache_dir)?;
+        crate::save(&self.queue_state_path(&scope), &state)?;
+        self.queue_states.lock().unwrap().insert(scope, state);
+        Ok(())
     }
 
     fn preload_snapshots(&self) {
@@ -369,9 +633,10 @@ impl RecommendationService {
         dir_size(&self.cache_dir)
     }
 
-    /// Clears cached recommendation snapshots while keeping durable user preferences untouched.
+    /// Clears cached recommendation snapshots while keeping durable user preferences & profiles untouched.
     pub fn clear_cache(&self) {
         self.snapshots.lock().unwrap().clear();
+        self.queue_states.lock().unwrap().clear();
         if self.cache_dir.is_dir() {
             let _ = fs::remove_dir_all(&self.cache_dir);
         }
@@ -595,8 +860,11 @@ async fn run_recommendation_pipeline(
     let rec_settings = saved_recommendation_settings(&cfg);
     let fss_cfg = saved_fss_settings(&cfg);
     let profile = app.preferences.get_profile(user_scope);
+    let dyn_profile = app.user_profiles.get(user_scope);
     let signals = derive_user_signals(app, user);
-    let is_cold_start = !profile.has_explicit_preferences() && !signals.has_history_or_favorites;
+    let is_cold_start = !profile.has_explicit_preferences()
+        && !signals.has_history_or_favorites
+        && dyn_profile.valid_sample_count == 0;
 
     let enabled_providers: Vec<String> = allowed_sites
         .iter()
@@ -627,33 +895,119 @@ async fn run_recommendation_pipeline(
         unknown_policy: UnknownCategoryPolicy::Exclude,
     };
 
-    // Build recall queries across the 6 Section 28.2 channels (reallocated automatically for cold start)
-    let mut recall_jobs: Vec<(String, String, HashMap<String, String>)> = Vec::new();
+    let mut q_state = app.recommendations.get_queue_state(user_scope);
+    let prev_snap = app.recommendations.get_snapshot(user_scope);
+    let existing_queue = prev_snap
+        .as_ref()
+        .map(|s| s.items.clone())
+        .unwrap_or_default();
+    let existing_work_ids: HashSet<String> = existing_queue
+        .iter()
+        .map(|w| w.cluster.work_id.clone())
+        .collect();
 
-    if !is_cold_start {
-        // Channel 1 (30%): Preferred tags & tag combos
-        for tag in profile.preferred_tags.iter().take(2) {
-            for pid in enabled_providers.iter().take(3) {
-                let mut raw = HashMap::new();
-                raw.insert("search".into(), tag.clone());
-                recall_jobs.push(("tag_combo".into(), pid.clone(), raw));
+    // Section 7.1 & 7.2: Build diverse multi-branch active FSS recall queries from user profile
+    // (long-term tags, rising recent tags, tag combos, authors, metadata tags from visual-liked
+    // works — NEVER fabricating nonexistent tags from raw visual vectors!).
+    let mut planned_branches: Vec<(String, String, String, HashMap<String, String>)> = Vec::new();
+    let mut seen_branch_fps: HashSet<String> = HashSet::new();
+    let mut push_branch = |channel: &str, pid: &str, query_str: &str, mut raw: HashMap<String, String>| {
+        let fp = query_fingerprint(pid, channel, query_str);
+        if !seen_branch_fps.insert(fp.clone()) {
+            return;
+        }
+        // Resume saved pagination cursor if this query branch already has unused pages!
+        if let Some(hist) = q_state.query_history.get(&fp)
+            && let Some(ref cur) = hist.cursor
+            && !cur.is_empty()
+        {
+            raw.insert("next".into(), cur.clone());
+        }
+        planned_branches.push((fp, channel.to_owned(), pid.to_owned(), raw));
+    };
+
+    let use_personalized_recall = dyn_profile.personalization_enabled
+        && dyn_profile.mode == RecommendationMode::Personalized;
+
+    // 1. Dynamic profile high-weight UTD tags + rising recent tags
+    let mut active_tags: Vec<(String, f64)> = dyn_profile
+        .tag_weights
+        .iter()
+        .filter(|(t, w)| w.weight > 0.3 && !profile.blocked_tags.contains(t))
+        .map(|(t, w)| (t.clone(), w.weight))
+        .collect();
+    for t in &profile.preferred_tags {
+        if !profile.blocked_tags.contains(t) && !active_tags.iter().any(|(x, _)| x == t) {
+            active_tags.push((t.clone(), 4.0));
+        }
+    }
+    // Also collect verified metadata tags from positive visual samples (never raw vectors!)
+    for sample in dyn_profile.representative_samples.iter().rev().take(30) {
+        if sample.weight > 0.5 && sample.embedding.is_some() {
+            for t in sample.tags.iter().take(2) {
+                let clean = t.trim().to_ascii_lowercase();
+                if !clean.is_empty()
+                    && !profile.blocked_tags.contains(&clean)
+                    && !active_tags.iter().any(|(x, _)| x == &clean)
+                {
+                    active_tags.push((clean, sample.weight * 0.6));
+                }
             }
         }
-        // Channel 2 (20%): Liked / subscribed / frequently-read authors
-        let mut top_authors: Vec<String> = profile
+    }
+    active_tags.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if !is_cold_start || use_personalized_recall {
+        for (tag, _) in active_tags.iter().take(3) {
+            for pid in enabled_providers.iter().take(2) {
+                let mut raw = HashMap::new();
+                raw.insert("search".into(), tag.clone());
+                push_branch("tag_combo", pid, tag, raw);
+            }
+        }
+
+        // 2. High-affinity tag combinations (`tag_a tag_b`)
+        let mut combos: Vec<(&String, f64)> = dyn_profile
+            .tag_combo_weights
+            .iter()
+            .filter(|(_, w)| w.weight > 0.4)
+            .map(|(k, w)| (k, w.weight))
+            .collect();
+        combos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (pair, _) in combos.into_iter().take(2) {
+            let query_pair = pair.replace('|', " ");
+            for pid in enabled_providers.iter().take(2) {
+                let mut raw = HashMap::new();
+                raw.insert("search".into(), query_pair.clone());
+                push_branch("tag_combo", pid, &query_pair, raw);
+            }
+        }
+
+        // 3. Favorite / frequently-read authors
+        let mut top_authors: Vec<(String, f64)> = dyn_profile
+            .author_weights
+            .iter()
+            .filter(|(a, w)| w.weight > 0.3 && !profile.disliked_authors.contains(a))
+            .map(|(a, w)| (a.clone(), w.weight))
+            .collect();
+        for a in profile
             .subscribed_authors
             .iter()
             .chain(profile.liked_authors.iter())
-            .cloned()
-            .collect();
-        if top_authors.is_empty() {
-            let mut derived: Vec<(&String, &u32)> = signals.author_work_counts.iter().collect();
-            derived.sort_by(|a, b| b.1.cmp(a.1));
-            for (k, _) in derived.into_iter().take(2) {
-                top_authors.push(k.clone());
+        {
+            if !profile.disliked_authors.contains(a) && !top_authors.iter().any(|(x, _)| x == a) {
+                top_authors.push((a.clone(), 4.5));
             }
         }
-        for author in top_authors.iter().take(2) {
+        if top_authors.is_empty() {
+            for (k, &c) in &signals.author_work_counts {
+                if !profile.disliked_authors.contains(k) {
+                    top_authors.push((k.clone(), f64::from(c)));
+                }
+            }
+        }
+        top_authors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (author, _) in top_authors.iter().take(2) {
             let q_author = if author.contains(':') {
                 author.clone()
             } else {
@@ -662,58 +1016,89 @@ async fn run_recommendation_pipeline(
             for pid in enabled_providers.iter().take(2) {
                 let mut raw = HashMap::new();
                 raw.insert("search".into(), q_author.clone());
-                recall_jobs.push(("favorite_authors".into(), pid.clone(), raw));
+                push_branch("favorite_authors", pid, &q_author, raw);
             }
         }
     }
 
-    // Channel 4 & 5 & 6 (Cold-start & active exploration):
-    // Home (recent / new works), Popular (5% cap), and diverse cross-site candidates
+    // 4. Exploration, new arrivals & popular fallback (always keeps exploration budget!)
     for pid in &enabled_providers {
         let caps = app.providers.capabilities(pid);
         let mut raw_home = HashMap::new();
         raw_home.insert("type".into(), "home".into());
-        recall_jobs.push(("new_exploration".into(), pid.clone(), raw_home));
+        push_branch("new_exploration", pid, "__home__", raw_home);
 
         if caps.as_ref().is_some_and(|c| c.catalog.popular) {
             let mut raw_pop = HashMap::new();
             raw_pop.insert("type".into(), "popular".into());
-            recall_jobs.push(("popular".into(), pid.clone(), raw_pop));
+            push_branch("popular", pid, "__popular__", raw_pop);
         }
     }
 
-    // Cap total recall jobs so background refresh never floods providers
-    recall_jobs.truncate(12);
+    // Rank query branches by historical yield, freshness, low duplication & cursor availability!
+    let now_ms = now();
+    planned_branches.sort_by(|a, b| {
+        let sa = q_state
+            .query_history
+            .get(&a.0)
+            .map(|h| h.yield_score(now_ms))
+            .unwrap_or(1.1); // Unexplored branch gets slight novelty bonus!
+        let sb = q_state
+            .query_history
+            .get(&b.0)
+            .map(|h| h.yield_score(now_ms))
+            .unwrap_or(1.1);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    planned_branches.truncate(MAX_RECALL_REQUESTS_PER_ROUND);
 
     let mut raw_candidates: Vec<(String, GallerySummary, Vec<String>)> = Vec::new();
     let mut seen_gallery = HashSet::new();
+    let mut total_recalled = 0u64;
+    let mut total_dups = 0u64;
+    let mut requests_made = 0u64;
 
-    // Execute recall in small chunks, yielding cooperatively if an active search starts!
     let mut futs = FuturesUnordered::new();
-    for (channel, pid, raw_map) in recall_jobs {
+    for (fp, channel, pid, raw_map) in planned_branches {
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
         }
+        requests_made += 1;
+        let query_label = raw_map
+            .get("search")
+            .or_else(|| raw_map.get("type"))
+            .cloned()
+            .unwrap_or_default();
         let app_c = app.clone();
         futs.push(async move {
+            let q_t0 = Instant::now();
             let sq = SearchQuery::from_raw(raw_map);
             let res = tokio::time::timeout(
                 Duration::from_secs(12),
                 crate::search::execute_planned_search(&app_c, &pid, &sq, "auto"),
             )
             .await;
-            (channel, pid, res)
+            (fp, channel, pid, query_label, q_t0.elapsed().as_millis() as u64, res)
         });
     }
 
-    while let Some((channel, pid, res)) = futs.next().await {
+    while let Some((fp, channel, pid, query_label, latency_ms, res)) = futs.next().await {
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
         }
         if let Ok(Ok(sr)) = res {
             let caps = app.providers.capabilities(&pid);
+            let mut branch_recalled = 0u64;
+            let mut branch_valid = 0u64;
+            let mut branch_dups = 0u64;
             for g in sr.galleries {
+                branch_recalled += 1;
+                total_recalled += 1;
                 if !seen_gallery.insert((g.provider_id.clone(), g.gid.clone())) {
+                    branch_dups += 1;
+                    total_dups += 1;
                     continue;
                 }
                 let cat_res = resolve_gallery_category(&g, caps.as_ref().map(|c| &c.catalog));
@@ -730,12 +1115,51 @@ async fn run_recommendation_pipeline(
                     .iter()
                     .map(|c| c.as_str().to_owned())
                     .collect();
+                branch_valid += 1;
                 raw_candidates.push((channel.clone(), g, canon_cats));
             }
+            let hist = q_state
+                .query_history
+                .entry(fp.clone())
+                .or_insert_with(|| RecQueryHistoryEntry {
+                    query_fingerprint: fp,
+                    query: query_label,
+                    provider_id: pid,
+                    channel,
+                    ..Default::default()
+                });
+            hist.last_searched_at = now();
+            hist.cursor = sr.cursor.next;
+            hist.recalled += branch_recalled;
+            hist.valid_hits += branch_valid;
+            hist.run_count += 1;
+            let cur_dup = if branch_recalled > 0 {
+                (branch_dups as f64) / (branch_recalled as f64)
+            } else {
+                0.0
+            };
+            hist.dup_rate = 0.6 * hist.dup_rate + 0.4 * cur_dup;
+            hist.avg_latency_ms = if hist.run_count == 1 {
+                latency_ms as f64
+            } else {
+                0.7 * hist.avg_latency_ms + 0.3 * (latency_ms as f64)
+            };
         }
     }
 
-    // Map each `(provider_id, gid)` to its recall channel
+    // Keep query history bounded
+    if q_state.query_history.len() > 200 {
+        let mut entries: Vec<(String, u64)> = q_state
+            .query_history
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_searched_at))
+            .collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        for (old_k, _) in entries.into_iter().take(50) {
+            q_state.query_history.remove(&old_k);
+        }
+    }
+
     let channel_map: HashMap<(String, String), String> = raw_candidates
         .iter()
         .map(|(ch, g, _)| ((g.provider_id.clone(), g.gid.clone()), ch.clone()))
@@ -748,6 +1172,10 @@ async fn run_recommendation_pipeline(
 
     let read_keys = collect_read_keys(app, user);
     let download_titles = collect_download_keys(app);
+    let visual_active = rec_settings.visual_enabled
+        && app.visual.is_ready()
+        && dyn_profile.personalization_blend() > 0.0;
+    let p_blend = dyn_profile.personalization_blend();
 
     let mut rankables: Vec<RankableWork> = Vec::new();
     let mut channel_by_work: HashMap<String, String> = HashMap::new();
@@ -760,7 +1188,7 @@ async fn run_recommendation_pipeline(
             .cloned()
             .unwrap_or_else(|| "high_quality_long_tail".into());
 
-        // Strict block rules enforcement — NEVER bypassed by exploration or cold start!
+        // Strict block rules enforcement BEFORE visual scoring — NEVER bypassed!
         let tag_eval = evaluate_tag_fit(&app.utd, &profile, &signals, &cl, 0.72, &[]);
         let auth_eval = evaluate_author_preference(&app.utd, &profile, &signals, &cl);
         if tag_eval.blocked || auth_eval.blocked {
@@ -768,9 +1196,49 @@ async fn run_recommendation_pipeline(
         }
 
         let lang_eval = evaluate_language_and_reading_cost(&profile, &cl);
-        let vis_eval = app
-            .preferences
-            .evaluate_visual_style(user_scope, &profile, None);
+
+        // Reuse cached FP16 visual embedding if available (zero duplicate inference!)
+        let visual_score_opt: Option<f64> = if visual_active {
+            let content_id = rep
+                .thumb
+                .as_deref()
+                .map(crate::gallery_index::cover_url_key)
+                .unwrap_or_else(|| format!("{}:{}", rep.provider_id, rep.gid));
+            if let Some(entry) = app.cache_mgr.get_visual_embedding(
+                &content_id,
+                DINOV2_MODEL_VERSION,
+                DINOV2_PREPROCESS_VERSION,
+                true,
+            ) {
+                let (vs, known) = DynamicUserProfileService::score_visual_for_profile(
+                    &dyn_profile,
+                    &entry.vector,
+                );
+                // Smoothly blend with neutral 0.5 during initial personalized ramp
+                known.then_some(0.5 * (1.0 - p_blend) + vs * p_blend)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Blend dynamic learned tag/author affinities smoothly according to mode (`p_blend`)
+        let dyn_tag_boost = compute_dynamic_tag_affinity(&dyn_profile, &cl);
+        let dyn_auth_boost = compute_dynamic_author_affinity(&dyn_profile, &cl);
+        let combined_tag_combo = match (tag_eval.other_tag_combo_known, dyn_tag_boost) {
+            (true, Some(dt)) => Some((1.0 - p_blend * 0.5) * tag_eval.other_tag_combo_fit + (p_blend * 0.5) * dt),
+            (true, None) => Some(tag_eval.other_tag_combo_fit),
+            (false, Some(dt)) if p_blend > 0.0 => Some(0.5 * (1.0 - p_blend) + dt * p_blend),
+            _ => None,
+        };
+        let combined_author = match (auth_eval.known, dyn_auth_boost) {
+            (true, Some(da)) => Some((1.0 - p_blend * 0.5) * auth_eval.score + (p_blend * 0.5) * da),
+            (true, None) => Some(auth_eval.score),
+            (false, Some(da)) if p_blend > 0.0 => Some(0.5 * (1.0 - p_blend) + da * p_blend),
+            _ => None,
+        };
+
         let pw = app.providers.search_weight(&cfg, &rep.provider_id);
         let exp = app.exposure.get(user_scope, &cl.work_id);
         let is_read = exp.as_ref().is_some_and(|e| e.last_read_at.is_some())
@@ -789,7 +1257,6 @@ async fn run_recommendation_pipeline(
         let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
         let raw_rating = rep.rating;
 
-        // Tag/author channel candidates get a gentle recall confidence hint without overriding score
         let channel_rel = match channel.as_str() {
             "tag_combo" => 0.85,
             "favorite_authors" => 0.82,
@@ -804,11 +1271,9 @@ async fn run_recommendation_pipeline(
             tag_relevance: (0.6 * tag_eval.target_tag_fit + 0.4 * channel_rel).clamp(0.0, 1.0),
             relevance_rank_signal: None,
             provider_weight: pw,
-            visual_style_score: vis_eval.known.then_some(vis_eval.score),
-            other_tag_combo_score: tag_eval
-                .other_tag_combo_known
-                .then_some(tag_eval.other_tag_combo_fit),
-            author_pref_score: auth_eval.known.then_some(auth_eval.score),
+            visual_style_score: visual_score_opt,
+            other_tag_combo_score: combined_tag_combo,
+            author_pref_score: combined_author,
             language_cost_score: lang_eval.known.then_some(lang_eval.score),
             exploration_value: None,
             raw_rating,
@@ -834,35 +1299,244 @@ async fn run_recommendation_pipeline(
         decay_alpha: fss_cfg["decayAlpha"].as_f64().unwrap_or(0.35),
         decay_tau_days: fss_cfg["decayTauDays"].as_f64().unwrap_or(30.0),
         exact_title_query: false,
-        max_top_popular_ratio: 0.30, // Cold-start & For-You keep top popular share diversified!
+        max_top_popular_ratio: 0.30,
         mmr_lambda: 0.74,
     };
 
-    let mut ranked = rank_works(rankables, now(), &ranking_cfg);
-    ranked.truncate(rec_settings.pool_size);
+    let mut ranked_new = rank_works(rankables, now(), &ranking_cfg);
+    for item in &mut ranked_new {
+        if let Some(ch) = channel_by_work.get(&item.cluster.work_id) {
+            item.score.pool = ch.clone();
+        }
+    }
+
+    let new_unique_hits = ranked_new
+        .iter()
+        .filter(|w| !existing_work_ids.contains(&w.cluster.work_id))
+        .count();
+
+    // Section 8.1 & 8.2: Cumulative Hit Buffer + 20-Item Prepend Pop Queue (never overwrites!)
+    // On an empty initial queue (cold start or small test corpus), publish partial results so
+    // the homepage renders immediately; when a queue already exists, accumulate cleanly!
+    let force_partial = existing_queue.is_empty();
+    let outcome = accumulate_and_publish_hits(
+        existing_queue,
+        std::mem::take(&mut q_state.pending_hit_buffer),
+        ranked_new,
+        rec_settings.tuning.embedding_hit_target,
+        rec_settings.tuning.batch_size,
+        rec_settings.tuning.queue_limit,
+        force_partial,
+    );
+
+    q_state.pending_hit_buffer = outcome.remaining_buffer;
+    q_state.last_round_requests = requests_made;
+    q_state.last_round_hit_rate = if total_recalled > 0 {
+        (new_unique_hits as f64) / (total_recalled as f64)
+    } else {
+        0.0
+    };
+    q_state.last_round_dup_rate = if total_recalled > 0 {
+        (total_dups as f64) / (total_recalled as f64)
+    } else {
+        0.0
+    };
+    if outcome.published_count > 0 {
+        q_state.total_batches_published += 1;
+        q_state.total_popped += outcome.popped_count as u64;
+        if dyn_profile.mode == RecommendationMode::Personalized {
+            app.user_profiles.note_personalized_batch_published(user_scope);
+        }
+    }
+    let _ = app.recommendations.save_queue_state(user_scope, q_state);
 
     let mut channel_counts: HashMap<String, usize> = HashMap::new();
     let mut provider_counts: HashMap<String, usize> = HashMap::new();
-    for item in &mut ranked {
-        if let Some(ch) = channel_by_work.get(&item.cluster.work_id) {
-            item.score.pool = ch.clone();
-            *channel_counts.entry(ch.clone()).or_insert(0) += 1;
-        }
+    for item in &outcome.queue {
+        *channel_counts.entry(item.score.pool.clone()).or_insert(0) += 1;
         *provider_counts
             .entry(item.cluster.representative.provider_id.clone())
             .or_insert(0) += 1;
     }
 
     Ok(RecommendationSnapshot {
-        version: 1,
+        version: 2,
         user_scope: user_scope.to_owned(),
         generated_at: now(),
         is_cold_start,
-        items: ranked,
+        items: outcome.queue,
         channel_counts,
         provider_counts,
         duration_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+fn compute_dynamic_tag_affinity(
+    prof: &DynamicUserProfile,
+    cl: &crate::gallery_index::UgiWorkCluster,
+) -> Option<f64> {
+    if prof.tag_weights.is_empty() {
+        return None;
+    }
+    let tags: Vec<String> = cl
+        .representative
+        .extra
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .collect();
+    if tags.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut hits = 0usize;
+    for t in &tags {
+        if let Some(wt) = prof.tag_weights.get(t) {
+            sum += wt.weight;
+            hits += 1;
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    let avg = sum / (hits as f64);
+    Some((0.5 + (avg / 8.0).tanh() * 0.5).clamp(0.0, 1.0))
+}
+
+fn compute_dynamic_author_affinity(
+    prof: &DynamicUserProfile,
+    cl: &crate::gallery_index::UgiWorkCluster,
+) -> Option<f64> {
+    if prof.author_weights.is_empty() || cl.authors.is_empty() {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for a in &cl.authors {
+        let low = a.trim().to_ascii_lowercase();
+        if let Some(wt) = prof.author_weights.get(&low) {
+            let s = (0.5 + (wt.weight / 8.0).tanh() * 0.5).clamp(0.0, 1.0);
+            best = Some(best.map_or(s, |p| p.max(s)));
+        }
+    }
+    best
+}
+
+/// First-startup initial profile bootstrap from EH Web's own reading history (NEVER third-party
+/// imports!). If the user has no dynamic profile yet AND has existing local reading history,
+/// extracts tags/authors/language/pages + cached cover embeddings (when visual model is ready)
+/// to seed the initial profile. If no history exists, skips cleanly.
+pub async fn bootstrap_initial_profile_from_history(
+    app: &App,
+    user: Option<&str>,
+    user_scope: &str,
+) -> usize {
+    let existing = app.user_profiles.get(user_scope);
+    if existing.valid_sample_count > 0 || !existing.representative_samples.is_empty() {
+        return 0;
+    }
+
+    let hist_val = match user {
+        Some(id) => crate::users::read_record(app, id, "history", json!({"entries":[]}))
+            .unwrap_or_else(|_| json!({"entries":[]})),
+        None => app.history.lock().unwrap().clone(),
+    };
+    let entries = hist_val["entries"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        return 0;
+    }
+
+    let cfg = app.config();
+    let rec_settings = saved_recommendation_settings(&cfg);
+    let tuning = rec_settings.tuning;
+    let visual_ready = rec_settings.visual_enabled && app.visual.is_ready();
+    let mut seen_works = HashSet::new();
+    let mut bootstrapped = 0usize;
+
+    for e in entries.into_iter().take(120) {
+        let site = e["site"].as_str().unwrap_or("eh").trim();
+        let gid = e["gid"].as_str().unwrap_or("").trim();
+        let title = e["title"].as_str().unwrap_or("").trim();
+        if gid.is_empty() || title.is_empty() {
+            continue;
+        }
+        let page = e["page"].as_u64().unwrap_or(0) as u32;
+        let total = e["total"].as_u64().unwrap_or(0) as u32;
+        if page == 0 {
+            continue;
+        }
+        let work_id = app
+            .ugi
+            .lookup_work_id(site, gid)
+            .unwrap_or_else(|| format!("{site}:{gid}"));
+        if !seen_works.insert(work_id.clone()) {
+            continue;
+        }
+
+        let mut parsed = crate::gallery_index::title_parser::parse_title(title);
+        crate::gallery_index::title_parser::enrich_with_utd(&mut parsed, &app.utd);
+        let authors = parsed.artists.clone();
+        let language = parsed.language.clone();
+        let tags: Vec<String> = e["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+
+        // Lookup or extract FP16 visual embedding from existing cached cover if visual model is ready
+        let thumb_url = e["thumb"].as_str().unwrap_or("").trim();
+        let mut embedding: Option<Vec<f32>> = None;
+        if visual_ready && !thumb_url.is_empty() {
+            let cid = crate::gallery_index::cover_url_key(thumb_url);
+            if let Some(cached) = app.cache_mgr.get_visual_embedding(
+                &cid,
+                DINOV2_MODEL_VERSION,
+                DINOV2_PREPROCESS_VERSION,
+                true,
+            ) {
+                embedding = Some(cached.vector);
+            } else if let Some((cover_bytes, _)) = crate::cache::read_cover_with_mode(app, thumb_url, true)
+                && let Ok(vec) = app.visual.embed_bytes(cover_bytes).await
+            {
+                let max_bytes = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
+                let ext = crate::cache::external_used_bytes(app);
+                let _ = app.cache_mgr.put_visual_embedding(
+                    &cid,
+                    DINOV2_MODEL_VERSION,
+                    DINOV2_PREPROCESS_VERSION,
+                    vec.clone(),
+                    ext,
+                    max_bytes,
+                );
+                embedding = Some(vec);
+            }
+        }
+
+        let capped_pages = if total > 0 { page.min(total) } else { page };
+        let viewed_pages: Vec<u32> = (1..=capped_pages).collect();
+        let ev = crate::search::ReadingProgressEvent {
+            event_id: Some(format!("boot_hist:{work_id}")),
+            work_id,
+            total_pages: total,
+            viewed_pages,
+            active_exit: false,
+            tags,
+            authors,
+            language,
+            embedding,
+        };
+        if app
+            .user_profiles
+            .record_reading_progress(user_scope, ev, &tuning)
+            .is_ok()
+        {
+            bootstrapped += 1;
+        }
+    }
+
+    bootstrapped
 }
 
 /// Spawns the non-blocking startup & daily scheduled background recommendation daemon (Section 29).
@@ -875,6 +1549,9 @@ pub fn spawn_recommendation_daemon(app: App) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Brief yield so HTTP server & desktop window finish initializing first
         tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // 0. First-startup initial profile bootstrap from existing EH Web history (skips if none)
+        let _ = bootstrap_initial_profile_from_history(&app, None, "admin").await;
 
         // 1. Startup async refresh check for admin scope (does not block anything)
         {

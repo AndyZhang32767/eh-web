@@ -15,6 +15,7 @@ mod ssl;
 mod tags;
 mod users;
 pub mod utd;
+pub mod visual;
 
 use axum::{
     Router,
@@ -181,6 +182,8 @@ pub struct StateData {
     ugi: Arc<gallery_index::UgiService>,
     exposure: Arc<search::ExposureService>,
     preferences: Arc<search::PreferenceService>,
+    user_profiles: Arc<search::DynamicUserProfileService>,
+    visual: Arc<visual::VisualEmbedderService>,
     priority: Arc<search::TaskPriorityCoordinator>,
     recommendations: Arc<search::RecommendationService>,
     search_sessions: Arc<search::SearchSessionStore>,
@@ -1134,15 +1137,26 @@ async fn handle(
             let snapshot = app.recommendations.get_snapshot(user_scope);
             let status = app.recommendations.status(user_scope, &rec_settings);
             let profile = app.preferences.get_profile(user_scope);
+            let prof_summary = app
+                .user_profiles
+                .status_summary(user_scope, &rec_settings.tuning);
             let signals = search::derive_user_signals(app, user);
-            let is_cold_start =
-                !profile.has_explicit_preferences() && !signals.has_history_or_favorites;
+            let is_cold_start = !profile.has_explicit_preferences()
+                && !signals.has_history_or_favorites
+                && prof_summary.valid_sample_count == 0;
             // If no snapshot yet and not already running, kick off progressive background fill
             if snapshot.is_none() && !app.recommendations.is_running(user_scope) {
                 let app_bg = app.clone();
                 let u_owned = user.map(ToOwned::to_owned);
+                let scope_owned = user_scope.to_owned();
                 let sites_owned = allowed_sites.clone();
                 tokio::spawn(async move {
+                    let _ = search::recommendation::bootstrap_initial_profile_from_history(
+                        &app_bg,
+                        u_owned.as_deref(),
+                        &scope_owned,
+                    )
+                    .await;
                     let _ = search::refresh_recommendations(
                         &app_bg,
                         u_owned.as_deref(),
@@ -1158,6 +1172,9 @@ async fn handle(
                 "isColdStart": is_cold_start,
                 "onboardingCompleted": profile.onboarding_completed,
                 "settings": rec_settings,
+                "profileMode": prof_summary.mode,
+                "personalizationActive": prof_summary.mode == search::RecommendationMode::Personalized && prof_summary.personalization_enabled,
+                "profileStatus": prof_summary,
             })
         }
         (&Method::POST, ["recommendations", "refresh"]) => {
@@ -1172,10 +1189,16 @@ async fn handle(
                 )
                 .await?;
                 let rec_settings = search::saved_recommendation_settings(&cfg);
+                let prof_summary = app
+                    .user_profiles
+                    .status_summary(user_scope, &rec_settings.tuning);
                 json!({
                     "ok": true,
                     "snapshot": snap,
                     "status": app.recommendations.status(user_scope, &rec_settings),
+                    "profileMode": prof_summary.mode,
+                    "personalizationActive": prof_summary.mode == search::RecommendationMode::Personalized && prof_summary.personalization_enabled,
+                    "profileStatus": prof_summary,
                 })
             } else {
                 let already = app.recommendations.is_running(user_scope);
@@ -1225,10 +1248,175 @@ async fn handle(
                 next.schedule_times = normalized;
             }
             if let Some(v) = body.get("poolSize").and_then(Value::as_u64) {
-                next.pool_size = (v as usize).clamp(12, 120);
+                next.tuning.queue_limit = (v as usize).clamp(next.tuning.batch_size, 1000);
+                next.pool_size = next.tuning.queue_limit;
+            }
+            if let Some(v) = body.get("visualEnabled").and_then(Value::as_bool) {
+                next.visual_enabled = v;
+            }
+            if let Some(t_val) = body.get("tuning")
+                && let Ok(mut parsed) =
+                    serde_json::from_value::<search::ProfileTuningConfig>(t_val.clone())
+            {
+                parsed.clamp();
+                next.pool_size = parsed.queue_limit;
+                next.tuning = parsed;
             }
             app.patch(json!({ "recommendation": next }))?;
             search::recommendation::settings_response(app, user.unwrap_or("admin"))
+        }
+        (&Method::POST, ["recommendations", "telemetry"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let batch: search::HomeTelemetryBatch = serde_json::from_value(body)
+                .map_err(|e| error(400, format!("无效的推荐遥测数据：{e}")))?;
+            let (settled, _) = app.user_profiles.record_home_telemetry(
+                user_scope,
+                batch,
+                &rec_settings.tuning,
+            )?;
+            json!({
+                "ok": true,
+                "settledWindow": settled,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::POST, ["reading", "progress"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let site_hint = body["site"].as_str().map(ToOwned::to_owned);
+            let gid_hint = body["gid"].as_str().map(ToOwned::to_owned);
+            let cover_url_hint = body["coverUrl"].as_str().map(ToOwned::to_owned);
+            let mut ev: search::ReadingProgressEvent = serde_json::from_value(body)
+                .map_err(|e| error(400, format!("无效的阅读行为数据：{e}")))?;
+            if ev.work_id.trim().is_empty()
+                && let (Some(s), Some(g)) = (site_hint.as_deref(), gid_hint.as_deref())
+            {
+                ev.work_id = app
+                    .ugi
+                    .lookup_work_id(s, g)
+                    .unwrap_or_else(|| format!("{s}:{g}"));
+            }
+            if ev.work_id.trim().is_empty() {
+                return Err(error(400, "缺少作品标识"));
+            }
+            // Attach cached FP16 cover embedding automatically if available (zero duplicate inference!)
+            if ev.embedding.is_none()
+                && let Some(ref curl) = cover_url_hint
+            {
+                let cid = gallery_index::cover_url_key(curl);
+                if let Some(cached) = app.cache_mgr.get_visual_embedding(
+                    &cid,
+                    visual::DINOV2_MODEL_VERSION,
+                    visual::DINOV2_PREPROCESS_VERSION,
+                    false,
+                ) {
+                    ev.embedding = Some(cached.vector);
+                }
+            }
+            let (outcome, _) =
+                app.user_profiles
+                    .record_reading_progress(user_scope, ev, &rec_settings.tuning)?;
+            json!({
+                "ok": true,
+                "outcome": outcome,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::POST, ["profile", "feedback"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let ev: search::ExplicitFeedbackEvent = serde_json::from_value(body)
+                .map_err(|e| error(400, format!("无效的用户反馈数据：{e}")))?;
+            let _ = app
+                .user_profiles
+                .record_explicit_feedback(user_scope, ev, &rec_settings.tuning)?;
+            json!({
+                "ok": true,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::GET, ["profile", "status"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let qs = app.recommendations.get_queue_state(user_scope);
+            json!({
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+                "visualModel": app.visual.status(),
+                "queueState": {
+                    "pendingHits": qs.pending_hit_buffer.len(),
+                    "totalBatches": qs.total_batches_published,
+                    "totalPopped": qs.total_popped,
+                    "lastRoundRequests": qs.last_round_requests,
+                    "lastRoundHitRate": qs.last_round_hit_rate,
+                    "lastRoundDupRate": qs.last_round_dup_rate,
+                },
+            })
+        }
+        (&Method::GET, ["profile", "export"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let json_str = app.user_profiles.export_json(user_scope)?;
+            json!({
+                "ok": true,
+                "filename": format!("eh-web-profile-{user_scope}.json"),
+                "profile": serde_json::from_str::<Value>(&json_str).unwrap_or(json!({})),
+            })
+        }
+        (&Method::POST, ["profile", "recalibrate"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let deep = body["deep"].as_bool().unwrap_or(true);
+            let _ = app.user_profiles.recalibrate_now(user_scope, deep)?;
+            json!({
+                "ok": true,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::POST, ["profile", "reset"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let _ = app.user_profiles.reset_profile(user_scope)?;
+            json!({
+                "ok": true,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::POST, ["profile", "toggle"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let enabled = body["enabled"].as_bool().unwrap_or(true);
+            let _ = app
+                .user_profiles
+                .set_personalization_enabled(user_scope, enabled)?;
+            json!({
+                "ok": true,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+            })
+        }
+        (&Method::GET, ["visual", "model"]) => {
+            json!(app.visual.status())
+        }
+        (&Method::POST, ["visual", "model", "download"]) => {
+            if user.is_some() {
+                return Err(error(403, "仅管理员可下载视觉模型"));
+            }
+            let client = app.client()?;
+            let st = app.visual.download_model_and_runtime(&client).await?;
+            json!({ "ok": true, "model": st })
+        }
+        (&Method::POST, ["visual", "model", "delete"]) => {
+            if user.is_some() {
+                return Err(error(403, "仅管理员可删除视觉模型"));
+            }
+            let st = app.visual.delete_model()?;
+            json!({ "ok": true, "model": st })
+        }
+        (&Method::POST, ["visual", "model", "unload"]) => {
+            if user.is_some() {
+                return Err(error(403, "仅管理员可释放视觉模型内存"));
+            }
+            let unloaded = app.visual.unload();
+            json!({ "ok": true, "unloaded": unloaded, "model": app.visual.status() })
         }
         (&Method::GET, ["preferences", "profile"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -1981,6 +2169,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     }
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
     let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
+    let user_profiles = Arc::new(search::DynamicUserProfileService::open_dir(data_dir.clone()));
+    let visual = Arc::new(visual::VisualEmbedderService::open_dir(data_dir.clone()));
     let priority = Arc::new(search::TaskPriorityCoordinator::default());
     let recommendations = Arc::new(search::RecommendationService::open_dir(data_dir.clone()));
     let search_sessions = Arc::new(search::SearchSessionStore::new());
@@ -2012,6 +2202,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         ugi,
         exposure,
         preferences,
+        user_profiles,
+        visual,
         priority,
         recommendations,
         search_sessions,
@@ -2060,6 +2252,11 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let rec_daemon = search::spawn_recommendation_daemon(app.clone());
     let cache_sweeper = cache::spawn_watermark_sweeper(app.clone());
+    let visual_worker = app.visual.start_background_worker(
+        app.cache_mgr.clone(),
+        app.priority.clone(),
+        app.clone(),
+    );
     let provider_tasks = app.providers.spawn_background_tasks(&app);
     let result = axum::serve(
         listener,
@@ -2070,6 +2267,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     worker.abort();
     rec_daemon.abort();
     cache_sweeper.abort();
+    visual_worker.abort();
     app.cache_mgr.flush();
     for task in provider_tasks {
         task.abort();
@@ -2184,6 +2382,12 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(
+                dir.path().to_path_buf(),
+            )),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
             recommendations: Arc::new(search::RecommendationService::open_dir(
                 dir.path().to_path_buf(),
