@@ -13,7 +13,8 @@
 
 use crate::gallery_index::UgiService;
 use crate::search::user_profile::{
-    DynamicUserProfile, FeedbackSample, RecommendationMode, VisualCenter, cosine_sim,
+    DynamicUserProfile, FeedbackSample, FeedbackSourceReliability, RecommendationMode, VisualCenter,
+    cosine_sim, is_valid_compatible_embedding,
 };
 use crate::utd::{EvidenceKind, UtdService};
 use crate::visual::{DINOV2_EMBEDDING_DIM, decode_fp16_vec, encode_fp16_vec, l2_normalize};
@@ -107,6 +108,9 @@ pub struct InterestHistorySnapshot {
     pub marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_label: Option<String>,
+    /// Distinguishes realtime-recorded trajectory points from history-estimated trajectory points.
+    #[serde(default)]
+    pub source_reliability: FeedbackSourceReliability,
 }
 
 /// Recorded pre/post impact of an actual feedback event on the user's 384-d interest centroid.
@@ -530,6 +534,7 @@ pub fn build_history_snapshot(
     ts: u64,
     marker: Option<&str>,
     marker_label: Option<&str>,
+    source_reliability: FeedbackSourceReliability,
 ) -> InterestHistorySnapshot {
     let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
     let instant = compute_centroid_384d(&prof.representative_samples, ts, HALF_LIFE_INSTANT_DAYS, dim);
@@ -546,6 +551,7 @@ pub fn build_history_snapshot(
         long_fp16_b64: long.as_deref().map(encode_fp16_b64),
         marker: marker.map(ToOwned::to_owned),
         marker_label: marker_label.map(ToOwned::to_owned),
+        source_reliability,
     }
 }
 
@@ -575,9 +581,12 @@ pub struct ProjectedSamplePoint {
     pub title: String,
     pub source: String,
     pub feedback_type: String,
+    pub source_reliability: FeedbackSourceReliability,
     pub polarity: String, // "positive" | "negative" | "neutral"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages_viewed: Option<u32>,
     pub raw_weight: f64,
     pub effective_weight: f64,
     pub decayed_alpha: f64,
@@ -652,6 +661,7 @@ pub struct TrajectoryNode {
     pub y: f64,
     pub alpha: f64,
     pub mode: RecommendationMode,
+    pub source_reliability: FeedbackSourceReliability,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -666,6 +676,7 @@ pub struct TimelineFrame {
     pub sample_count: usize,
     pub valid_sample_count: u64,
     pub mode: RecommendationMode,
+    pub source_reliability: FeedbackSourceReliability,
     pub drift_overall: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<Point2D>,
@@ -886,15 +897,22 @@ pub fn build_profile_visualization(
 ) -> (ProfileVisualizationResponse, bool) {
     let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
 
-    // Collect all real samples that carry valid 384-d embeddings (positive + neutral + negative!)
+    // Collect all real samples that carry valid compatible 384-d embeddings (positive + neutral + negative!)
     let emb_indices: Vec<usize> = prof
         .representative_samples
         .iter()
         .enumerate()
         .filter_map(|(idx, s)| {
             s.embedding
-                .as_ref()
-                .filter(|e| e.len() == dim)
+                .as_deref()
+                .filter(|e| {
+                    e.len() == dim
+                        && is_valid_compatible_embedding(
+                            e,
+                            s.embedding_model_version.as_deref(),
+                            s.embedding_preprocess_version.as_deref(),
+                        )
+                })
                 .map(|_| idx)
         })
         .collect();
@@ -1187,8 +1205,10 @@ pub fn build_profile_visualization(
             title,
             source,
             feedback_type: s.kind.clone(),
+            source_reliability: s.source_reliability,
             polarity: polarity.into(),
             pages: s.pages,
+            pages_viewed: s.pages_viewed,
             raw_weight: (s.weight * 1000.0).round() / 1000.0,
             effective_weight: (eff_weight * 1000.0).round() / 1000.0,
             decayed_alpha: (0.28 + 0.72 * decay).clamp(0.25, 1.0),
@@ -1645,8 +1665,17 @@ where
     F: FnMut(&str) -> (String, String, Option<String>, f64),
 {
     // Assemble chronological snapshots (stored FP16 snapshots + synthesized timestamps if legacy profile has none yet)
-    let mut snaps: Vec<(u64, Option<Vec<f32>>, usize, u64, RecommendationMode, u32, Option<String>, Option<String>)> =
-        Vec::new();
+    let mut snaps: Vec<(
+        u64,
+        Option<Vec<f32>>,
+        usize,
+        u64,
+        RecommendationMode,
+        u32,
+        Option<String>,
+        Option<String>,
+        FeedbackSourceReliability,
+    )> = Vec::new();
 
     if !prof.history_snapshots.is_empty() {
         for hs in &prof.history_snapshots {
@@ -1664,8 +1693,11 @@ where
                 hs.drift_overall,
                 hs.marker.clone(),
                 hs.marker_label.clone(),
+                hs.source_reliability,
             ));
         }
+        // Keep timeline strictly chronological!
+        snaps.sort_by_key(|s| s.0);
     } else {
         // Synthesize strictly causal historical frames from existing sample timestamps (no future leakage!)
         let mut times: Vec<u64> = samples.iter().map(|s| s.timestamp_ms).collect();
@@ -1675,8 +1707,23 @@ where
         for (idx, &t) in times.iter().enumerate() {
             if idx % step == 0 || idx + 1 == times.len() {
                 let c = compute_centroid_384d(&prof.representative_samples, t, HALF_LIFE_CURRENT_DAYS, dim);
-                let cnt = samples.iter().filter(|s| s.timestamp_ms <= t).count();
-                snaps.push((t, c, cnt, cnt as u64, prof.mode, 0, None, None));
+                let causal_samples: Vec<&ProjectedSamplePoint> =
+                    samples.iter().filter(|s| s.timestamp_ms <= t).collect();
+                let cnt = causal_samples.len();
+                let rel = if causal_samples
+                    .iter()
+                    .any(|s| s.source_reliability == FeedbackSourceReliability::Realtime)
+                {
+                    FeedbackSourceReliability::Realtime
+                } else if causal_samples
+                    .iter()
+                    .any(|s| s.source_reliability == FeedbackSourceReliability::HistoryEstimated)
+                {
+                    FeedbackSourceReliability::HistoryEstimated
+                } else {
+                    FeedbackSourceReliability::Unknown
+                };
+                snaps.push((t, c, cnt, cnt as u64, prof.mode, 0, None, None, rel));
             }
         }
     }
@@ -1687,6 +1734,19 @@ where
             .last()
             .is_none_or(|last| now_ms > last.0.saturating_add(1000) || last.2 != prof.representative_samples.len());
         if need_live {
+            let live_rel = if samples
+                .iter()
+                .any(|s| s.source_reliability == FeedbackSourceReliability::Realtime)
+            {
+                FeedbackSourceReliability::Realtime
+            } else if samples
+                .iter()
+                .any(|s| s.source_reliability == FeedbackSourceReliability::HistoryEstimated)
+            {
+                FeedbackSourceReliability::HistoryEstimated
+            } else {
+                FeedbackSourceReliability::Unknown
+            };
             snaps.push((
                 now_ms,
                 Some(live_c.to_vec()),
@@ -1696,6 +1756,7 @@ where
                 prof.drift_counters.overall,
                 None,
                 None,
+                live_rel,
             ));
         }
     }
@@ -1707,7 +1768,7 @@ where
     let mut timeline = Vec::new();
     let total_snaps = snaps.len().max(1);
 
-    for (idx, (ts, cur_opt, scnt, vcnt, mode, drift, marker, marker_label)) in
+    for (idx, (ts, cur_opt, scnt, vcnt, mode, drift, marker, marker_label, source_reliability)) in
         snaps.iter().enumerate()
     {
         let mut frame_dx = 0.0;
@@ -1756,6 +1817,7 @@ where
                 y,
                 alpha: (0.20 + 0.80 * progress).clamp(0.20, 1.0),
                 mode: *mode,
+                source_reliability: *source_reliability,
                 marker: marker.clone(),
                 marker_label: marker_label.clone(),
             });
@@ -1815,6 +1877,7 @@ where
             sample_count: *scnt,
             valid_sample_count: *vcnt,
             mode: *mode,
+            source_reliability: *source_reliability,
             drift_overall: *drift,
             current: cur_pt,
             direction_visible: frame_dir_vis,

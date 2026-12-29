@@ -1592,8 +1592,11 @@ pub async fn rebuild_profile_from_history(
         let gid = e["gid"].as_str().unwrap_or("").trim().to_owned();
         let token = e["token"].as_str().unwrap_or("").trim().to_owned();
         let mut title = e["title"].as_str().unwrap_or("").trim().to_owned();
-        let page = e["page"].as_u64().unwrap_or(1) as u32;
-        let total = e["total"].as_u64().unwrap_or(u64::from(page)) as u32;
+        let page_opt = e["page"].as_u64().and_then(|v| (v > 0).then_some(v as u32));
+        let mut total_opt = e["total"]
+            .as_u64()
+            .or_else(|| e["pages"].as_u64())
+            .and_then(|v| (v > 0).then_some(v as u32));
         let ts = e["time"].as_u64().unwrap_or(0);
 
         let mut tags: Vec<String> = e["tags"]
@@ -1602,50 +1605,89 @@ pub async fn rebuild_profile_from_history(
             .flatten()
             .filter_map(|v| v.as_str().map(ToOwned::to_owned))
             .collect();
+        let mut authors: Vec<String> = e["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        let mut language = e["language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut category = e["category"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
-        // Step 1: Trace cover URL from history -> UGI -> provider preview -> gallery metadata
+        // Step 1: Independently resolve missing cover, tags, authors, language, category & total pages
+        // (FIXED: never skips Provider preview/detail just because thumb_url already exists!)
         let mut thumb_url = e["thumb"].as_str().unwrap_or("").trim().to_owned();
-        if thumb_url.is_empty()
-            && let Some(work_val) = app.ugi.get_work(&work_id)
-            && let Some(t) = work_val["galleries"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter().find_map(|g| {
-                        g["thumb"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                })
-        {
-            thumb_url = t.to_owned();
-        }
-        if (thumb_url.is_empty() || tags.is_empty()) && app.providers.contains(&site) {
-            let empty_q = crate::Query::new();
-            if thumb_url.is_empty()
-                && let Ok(card) = app.providers.preview(app, &site, &gid, &empty_q).await
+        if let Some(work_val) = app.ugi.get_work(&work_id) {
+            if title.is_empty()
+                && let Some(t) = work_val["canonicalTitle"].as_str().map(str::trim).filter(|s| !s.is_empty())
             {
-                if let Some(t) = card.thumb.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                title = t.to_owned();
+            }
+            if total_opt.is_none()
+                && let Some(p) = work_val["galleries"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find_map(|g| g["pages"].as_u64().filter(|&n| n > 0)))
+            {
+                total_opt = Some(p as u32);
+            }
+        }
+        let needs_meta = |tu: &str, tg: &[String], cat: &Option<String>, tot: &Option<u32>| {
+            tu.is_empty() || tg.is_empty() || cat.is_none() || tot.is_none()
+        };
+        if needs_meta(&thumb_url, &tags, &category, &total_opt) && app.providers.contains(&site) {
+            let empty_q = crate::Query::new();
+            if let Ok(card) = app.providers.preview(app, &site, &gid, &empty_q).await {
+                if thumb_url.is_empty()
+                    && let Some(t) = card.thumb.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
                     thumb_url = t.to_owned();
                 }
                 if title.is_empty() && !card.title.trim().is_empty() {
                     title = card.title.clone();
                 }
+                if category.is_none() && card.category.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    category = card.category.clone();
+                }
+                if language.is_none() && card.language.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+                    language = card.language.clone();
+                }
+                if total_opt.is_none() && let Some(p) = card.pages.filter(|&n| n > 0) {
+                    total_opt = Some(p as u32);
+                }
                 if tags.is_empty() {
                     tags = crate::search::preferences::extract_summary_tags(&card);
                 }
             }
-            if thumb_url.is_empty()
-                && !token.is_empty()
+            if needs_meta(&thumb_url, &tags, &category, &total_opt)
+                && (!token.is_empty() || !app.providers.token_bound_to_gid(&site))
                 && let Ok(gdata) = crate::gallery_data(app, &site, &gid, &token, 0).await
             {
-                if let Some(t) = gdata["cover"]
-                    .as_str()
-                    .or_else(|| gdata["thumb"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if thumb_url.is_empty()
+                    && let Some(t) = gdata["cover"]
+                        .as_str()
+                        .or_else(|| gdata["thumb"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                 {
                     thumb_url = t.to_owned();
+                }
+                if category.is_none()
+                    && let Some(c) = gdata["category"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    category = Some(c.to_owned());
+                }
+                if total_opt.is_none()
+                    && let Some(p) = gdata["pages"].as_u64().filter(|&n| n > 0)
+                {
+                    total_opt = Some(p as u32);
                 }
                 if tags.is_empty() {
                     if let Some(obj) = gdata["tags"].as_object() {
@@ -1711,18 +1753,32 @@ pub async fn rebuild_profile_from_history(
 
         let mut parsed = crate::gallery_index::title_parser::parse_title(&title);
         crate::gallery_index::title_parser::enrich_with_utd(&mut parsed, &app.utd);
+        if authors.is_empty() {
+            authors = parsed.artists;
+        }
+        if language.is_none() {
+            language = parsed.language;
+        }
+        let std_tags = crate::search::user_profile::standardize_tags_with_utd(&app.utd, &site, &tags);
 
         seeds.push(crate::search::user_profile::HistoricalProfileSeedItem {
+            event_id: crate::search::history_import::stable_history_event_id(&site, &gid, ts),
             work_id,
             title,
             provider_id: site,
-            pages_viewed: page,
-            total_pages: total,
+            gallery_id: gid,
+            category,
+            cover_url: (!thumb_url.is_empty()).then_some(thumb_url),
+            pages_viewed: page_opt,
+            total_pages: total_opt,
             timestamp_ms: ts,
-            tags,
-            authors: parsed.artists,
-            language: parsed.language,
+            tags: std_tags.native_tags,
+            utd_concept_ids: std_tags.utd_concept_ids,
+            weighting_tags: std_tags.weighting_tags,
+            authors,
+            language,
             embedding,
+            allow_enrich_if_processed: false,
         });
     }
 

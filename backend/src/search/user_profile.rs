@@ -22,8 +22,10 @@ use crate::search::profile_viz::{
     build_history_snapshot, build_profile_visualization, compute_centroid_384d, fit_pca_basis,
     vec_distance_384d,
 };
-use crate::utd::UtdService;
-use crate::visual::{DINOV2_EMBEDDING_DIM, DINOV2_MODEL_VERSION, l2_normalize};
+use crate::utd::{MatchKind, UtdService};
+use crate::visual::{
+    DINOV2_EMBEDDING_DIM, DINOV2_MODEL_VERSION, DINOV2_PREPROCESS_VERSION, l2_normalize,
+};
 use crate::{Result, error, now};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -84,6 +86,8 @@ pub struct ProfileTuningConfig {
     pub light_calibration_interval: u64,
     #[serde(default = "def_deep_cal")]
     pub deep_calibration_interval: u64,
+    #[serde(default = "def_history_conf")]
+    pub history_estimated_confidence: f64,
 }
 
 fn def_batch_size() -> usize { 20 }
@@ -98,6 +102,7 @@ fn def_ctr_window() -> u64 { 100 }
 fn def_drift_rollback() -> u32 { 3 }
 fn def_light_cal() -> u64 { 20 }
 fn def_deep_cal() -> u64 { 200 }
+fn def_history_conf() -> f64 { 0.6 }
 
 impl Default for ProfileTuningConfig {
     fn default() -> Self {
@@ -114,6 +119,7 @@ impl Default for ProfileTuningConfig {
             drift_rollback_threshold: def_drift_rollback(),
             light_calibration_interval: def_light_cal(),
             deep_calibration_interval: def_deep_cal(),
+            history_estimated_confidence: def_history_conf(),
         }
     }
 }
@@ -136,6 +142,138 @@ impl ProfileTuningConfig {
         self.deep_calibration_interval = self
             .deep_calibration_interval
             .clamp(self.light_calibration_interval, 2000);
+        self.history_estimated_confidence = self.history_estimated_confidence.clamp(0.1, 1.0);
+    }
+}
+
+/// Data source reliability tier distinguishing live reader tracking from legacy history estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FeedbackSourceReliability {
+    /// Measured in real time by the 2.0 reader (unique viewed pages, dwell time, active exit) or explicit feedback.
+    Realtime,
+    /// Inferred from legacy reading history (`page` / `total`); weighted by `history_estimated_confidence` (default 0.6).
+    HistoryEstimated,
+    /// Missing valid progress data; stored for visual/metadata completeness without strong pos/neg learning weight.
+    Unknown,
+}
+
+impl Default for FeedbackSourceReliability {
+    fn default() -> Self {
+        Self::Realtime
+    }
+}
+
+/// Validates that an embedding vector matches the current DINOv2 model, preprocessing version,
+/// dimension (384), finite values, and non-zero L2 norm.
+pub fn is_valid_compatible_embedding(
+    vec: &[f32],
+    model_version: Option<&str>,
+    preprocess_version: Option<&str>,
+) -> bool {
+    if vec.len() != DINOV2_EMBEDDING_DIM {
+        return false;
+    }
+    if let Some(mv) = model_version
+        && !mv.is_empty()
+        && mv != DINOV2_MODEL_VERSION
+    {
+        return false;
+    }
+    if let Some(pv) = preprocess_version
+        && !pv.is_empty()
+        && pv != DINOV2_PREPROCESS_VERSION
+    {
+        return false;
+    }
+    let mut norm_sq = 0.0f64;
+    for &x in vec {
+        if !x.is_finite() {
+            return false;
+        }
+        norm_sq += f64::from(x) * f64::from(x);
+    }
+    norm_sq.is_finite() && norm_sq > 1e-8
+}
+
+/// Standardized tag bundle preserving native tags, deduplicated UTD Concept IDs,
+/// and per-work concept-deduplicated tags for preference weighting.
+#[derive(Clone, Debug, Default)]
+pub struct StandardizedTagBundle {
+    pub native_tags: Vec<String>,
+    pub utd_concept_ids: Vec<String>,
+    pub weighting_tags: Vec<String>,
+}
+
+/// Resolves native site tags via UTD without discarding unknown tags or forcing ambiguous tags
+/// onto a single concept. Supports 1-to-many / many-to-many concept mappings and deduplicates
+/// Concept IDs so each concept is weighted at most once per work.
+pub fn standardize_tags_with_utd(
+    utd: &UtdService,
+    site: &str,
+    raw_tags: &[String],
+) -> StandardizedTagBundle {
+    let mut native_clean: Vec<String> = Vec::new();
+    let mut seen_native: HashSet<String> = HashSet::new();
+    let mut concept_ids: Vec<String> = Vec::new();
+    let mut seen_concepts: HashSet<String> = HashSet::new();
+    let mut weighting_tags: Vec<String> = Vec::new();
+    let mut seen_weight_keys: HashSet<String> = HashSet::new();
+    let src = if site.trim().is_empty() { "auto" } else { site.trim() };
+
+    for raw in raw_tags {
+        let norm_raw = raw.trim().to_ascii_lowercase();
+        if norm_raw.is_empty() || !seen_native.insert(norm_raw.clone()) {
+            continue;
+        }
+        native_clean.push(norm_raw.clone());
+
+        if utd.is_loaded() {
+            let res = utd.resolve(src, "eh", &norm_raw);
+            // Do NOT force ambiguous tags onto a single concept; preserve native tag only.
+            if matches!(res.status, MatchKind::Exact | MatchKind::Variant) && !res.concepts.is_empty() {
+                for c in res.concepts {
+                    if !c.id.is_empty() && seen_concepts.insert(c.id.clone()) {
+                        concept_ids.push(c.id.clone());
+                        let canon = c
+                            .targets
+                            .first()
+                            .map(|t| {
+                                if !t.namespace.trim().is_empty() {
+                                    format!(
+                                        "{}:{}",
+                                        t.namespace.trim().to_ascii_lowercase(),
+                                        t.name.trim().to_ascii_lowercase()
+                                    )
+                                } else {
+                                    t.name.trim().to_ascii_lowercase()
+                                }
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if !c.namespace.is_empty() && !c.en.is_empty() {
+                                    format!("{}:{}", c.namespace.to_ascii_lowercase(), c.en.to_ascii_lowercase())
+                                } else {
+                                    norm_raw.clone()
+                                }
+                            });
+                        if seen_weight_keys.insert(canon.clone()) {
+                            weighting_tags.push(canon);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        // Unmapped or ambiguous native tag: retain independently (never treated as negative).
+        if seen_weight_keys.insert(norm_raw.clone()) {
+            weighting_tags.push(norm_raw);
+        }
+    }
+    StandardizedTagBundle {
+        native_tags: native_clean,
+        utd_concept_ids: concept_ids,
+        weighting_tags,
     }
 }
 
@@ -219,20 +357,36 @@ pub struct FeedbackSample {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
-    pub kind: String, // "read" | "like" | "favorite" | "dislike" | "click" | "short_complete"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    pub kind: String, // "read" | "like" | "favorite" | "dislike" | "click" | "short_complete" | "history_unknown"
+    #[serde(default)]
+    pub source_reliability: FeedbackSourceReliability,
     pub weight: f64,
     pub half_life_days: f64,
     pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utd_concept_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages_viewed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_preprocess_version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -298,6 +452,8 @@ pub struct DynamicUserProfile {
     pub negative_centers: Vec<VisualCenter>,
 
     pub tag_weights: HashMap<String, WeightedTerm>,
+    #[serde(default)]
+    pub utd_concept_weights: HashMap<String, WeightedTerm>,
     pub tag_combo_weights: HashMap<String, WeightedTerm>,
     pub author_weights: HashMap<String, WeightedTerm>,
     pub language_weights: HashMap<String, f64>,
@@ -355,6 +511,7 @@ impl DynamicUserProfile {
             positive_short_centers: Vec::new(),
             negative_centers: Vec::new(),
             tag_weights: HashMap::new(),
+            utd_concept_weights: HashMap::new(),
             tag_combo_weights: HashMap::new(),
             author_weights: HashMap::new(),
             language_weights: HashMap::new(),
@@ -542,16 +699,34 @@ pub fn compute_reading_interest_score(
 
 #[derive(Clone, Debug)]
 pub struct HistoricalProfileSeedItem {
+    pub event_id: String,
     pub work_id: String,
     pub title: String,
     pub provider_id: String,
-    pub pages_viewed: u32,
-    pub total_pages: u32,
+    pub gallery_id: String,
+    pub category: Option<String>,
+    pub cover_url: Option<String>,
+    pub pages_viewed: Option<u32>,
+    pub total_pages: Option<u32>,
     pub timestamp_ms: u64,
     pub tags: Vec<String>,
+    pub utd_concept_ids: Vec<String>,
+    pub weighting_tags: Vec<String>,
     pub authors: Vec<String>,
     pub language: Option<String>,
     pub embedding: Option<Vec<f32>>,
+    /// Set to `true` during `retry-failed` to enrich a previously partial sample in place
+    /// without ever duplicating learning weights or incrementing `valid_sample_count`.
+    pub allow_enrich_if_processed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillApplyOutcome {
+    pub added_new_sample: bool,
+    pub enriched_existing_sample: bool,
+    pub skipped_duplicate: bool,
+    pub updated_visual_centers: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1184,6 +1359,10 @@ impl DynamicUserProfileService {
         if let Some(eid) = ev.event_id.filter(|s| !s.is_empty()) {
             prof.record_event_id(eid.clone());
             if applied_delta.abs() > 1e-6 && prof.personalization_enabled {
+                let has_valid_emb = ev
+                    .embedding
+                    .as_deref()
+                    .is_some_and(|e| is_valid_compatible_embedding(e, None, None));
                 Self::apply_learning_sample(
                     &mut prof,
                     FeedbackSample {
@@ -1191,24 +1370,38 @@ impl DynamicUserProfileService {
                         work_id: ev.work_id,
                         title: None,
                         provider_id: None,
+                        gallery_id: None,
+                        category: None,
+                        cover_url: None,
                         kind: if outcome.is_short_completion {
                             "short_complete".into()
                         } else {
                             "read".into()
                         },
+                        source_reliability: FeedbackSourceReliability::Realtime,
                         weight: applied_delta,
                         half_life_days: HALF_LIFE_VALID_READ_DAYS,
                         timestamp_ms: ts,
                         tags: ev.tags,
+                        utd_concept_ids: Vec::new(),
                         authors: ev.authors,
                         language: ev.language,
                         pages: (total_pages > 0).then_some(total_pages),
-                        embedding: ev.embedding,
+                        pages_viewed: (unique_count > 0).then_some(unique_count),
+                        embedding: if has_valid_emb { ev.embedding } else { None },
+                        embedding_model_version: has_valid_emb.then(|| DINOV2_MODEL_VERSION.into()),
+                        embedding_preprocess_version: has_valid_emb
+                            .then(|| DINOV2_PREPROCESS_VERSION.into()),
                     },
                     cfg,
+                    None,
                 );
             }
         } else if applied_delta.abs() > 1e-6 && prof.personalization_enabled {
+            let has_valid_emb = ev
+                .embedding
+                .as_deref()
+                .is_some_and(|e| is_valid_compatible_embedding(e, None, None));
             Self::apply_learning_sample(
                 &mut prof,
                 FeedbackSample {
@@ -1216,17 +1409,31 @@ impl DynamicUserProfileService {
                     work_id: ev.work_id,
                     title: None,
                     provider_id: None,
-                    kind: "read".into(),
+                    gallery_id: None,
+                    category: None,
+                    cover_url: None,
+                    kind: if outcome.is_short_completion {
+                        "short_complete".into()
+                    } else {
+                        "read".into()
+                    },
+                    source_reliability: FeedbackSourceReliability::Realtime,
                     weight: applied_delta,
                     half_life_days: HALF_LIFE_VALID_READ_DAYS,
                     timestamp_ms: ts,
                     tags: ev.tags,
+                    utd_concept_ids: Vec::new(),
                     authors: ev.authors,
                     language: ev.language,
                     pages: (total_pages > 0).then_some(total_pages),
-                    embedding: ev.embedding,
+                    pages_viewed: (unique_count > 0).then_some(unique_count),
+                    embedding: if has_valid_emb { ev.embedding } else { None },
+                    embedding_model_version: has_valid_emb.then(|| DINOV2_MODEL_VERSION.into()),
+                    embedding_preprocess_version: has_valid_emb
+                        .then(|| DINOV2_PREPROCESS_VERSION.into()),
                 },
                 cfg,
+                None,
             );
         }
 
@@ -1294,6 +1501,10 @@ impl DynamicUserProfileService {
         prof.record_event_id(eid.clone());
 
         if applied.abs() > 1e-6 && prof.personalization_enabled {
+            let has_valid_emb = ev
+                .embedding
+                .as_deref()
+                .is_some_and(|e| is_valid_compatible_embedding(e, None, None));
             Self::apply_learning_sample(
                 &mut prof,
                 FeedbackSample {
@@ -1301,17 +1512,27 @@ impl DynamicUserProfileService {
                     work_id: ev.work_id,
                     title: None,
                     provider_id: None,
+                    gallery_id: None,
+                    category: None,
+                    cover_url: None,
                     kind: ev.action,
+                    source_reliability: FeedbackSourceReliability::Realtime,
                     weight: applied,
                     half_life_days: half_life,
                     timestamp_ms: ts,
                     tags: ev.tags,
+                    utd_concept_ids: Vec::new(),
                     authors: ev.authors,
                     language: ev.language,
                     pages: ev.pages,
-                    embedding: ev.embedding,
+                    pages_viewed: None,
+                    embedding: if has_valid_emb { ev.embedding } else { None },
+                    embedding_model_version: has_valid_emb.then(|| DINOV2_MODEL_VERSION.into()),
+                    embedding_preprocess_version: has_valid_emb
+                        .then(|| DINOV2_PREPROCESS_VERSION.into()),
                 },
                 cfg,
+                None,
             );
         }
 
@@ -1324,6 +1545,7 @@ impl DynamicUserProfileService {
         ts: u64,
         marker: Option<&str>,
         marker_label: Option<&str>,
+        source_reliability: FeedbackSourceReliability,
         force: bool,
     ) {
         let should_push = force
@@ -1336,7 +1558,7 @@ impl DynamicUserProfileService {
         if !should_push {
             return;
         }
-        let snap = build_history_snapshot(prof, ts, marker, marker_label);
+        let snap = build_history_snapshot(prof, ts, marker, marker_label, source_reliability);
         if snap.current_fp16_b64.is_none() && marker.is_none() {
             return;
         }
@@ -1355,9 +1577,11 @@ impl DynamicUserProfileService {
         prof: &mut DynamicUserProfile,
         sample: FeedbackSample,
         cfg: &ProfileTuningConfig,
+        weighting_tags_override: Option<&[String]>,
     ) {
         let ts = sample.timestamp_ms;
         let w = sample.weight;
+        let reliability = sample.source_reliability;
         let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
         let pre_centroid =
             compute_centroid_384d(&prof.representative_samples, ts, HALF_LIFE_CURRENT_DAYS, dim);
@@ -1365,18 +1589,37 @@ impl DynamicUserProfileService {
         let pre_neg_centers = prof.negative_centers.len();
         let sample_event_id = sample.event_id.clone();
         let sample_work_id = sample.work_id.clone();
-        let sample_has_emb = sample.embedding.as_ref().is_some_and(|e| e.len() == dim);
+        let sample_has_emb = sample.embedding.as_deref().is_some_and(|e| {
+            is_valid_compatible_embedding(
+                e,
+                sample.embedding_model_version.as_deref(),
+                sample.embedding_preprocess_version.as_deref(),
+            )
+        });
         let sample_emb_clone = sample.embedding.clone();
 
-        // Update UTD tags & tag-combo weights
-        let clean_tags: Vec<String> = sample
-            .tags
+        // Update UTD tags & tag-combo weights (deduplicated per work so same concept is never double-counted)
+        let mut seen_tag_keys = HashSet::new();
+        let clean_tags: Vec<String> = weighting_tags_override
+            .unwrap_or(&sample.tags)
             .iter()
             .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && seen_tag_keys.insert(t.clone()))
             .collect();
         for t in &clean_tags {
             let entry = prof.tag_weights.entry(t.clone()).or_default();
+            let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), sample.half_life_days);
+            entry.weight = (decayed + w).clamp(-30.0, 50.0);
+            entry.count += 1;
+            entry.last_updated_at = ts;
+        }
+        // Weight each unique UTD Concept ID at most once per work!
+        let mut seen_concepts = HashSet::new();
+        for cid in &sample.utd_concept_ids {
+            if cid.is_empty() || !seen_concepts.insert(cid.clone()) {
+                continue;
+            }
+            let entry = prof.utd_concept_weights.entry(cid.clone()).or_default();
             let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), sample.half_life_days);
             entry.weight = (decayed + w).clamp(-30.0, 50.0);
             entry.count += 1;
@@ -1401,9 +1644,10 @@ impl DynamicUserProfileService {
         }
 
         // Update UTD-unified author weights
+        let mut seen_authors = HashSet::new();
         for a in &sample.authors {
             let clean = a.trim().to_ascii_lowercase();
-            if clean.is_empty() {
+            if clean.is_empty() || !seen_authors.insert(clean.clone()) {
                 continue;
             }
             let entry = prof.author_weights.entry(clean).or_default();
@@ -1431,10 +1675,8 @@ impl DynamicUserProfileService {
             }
         }
 
-        // Update Spherical K-Means visual centers if cover embedding is present!
-        if let Some(ref emb) = sample.embedding
-            && emb.len() == prof.embedding_dim
-        {
+        // Update Spherical K-Means visual centers if cover embedding is present & valid!
+        if sample_has_emb && let Some(ref emb) = sample.embedding {
             if w > 0.0 {
                 let pos_count = prof
                     .representative_samples
@@ -1445,7 +1687,7 @@ impl DynamicUserProfileService {
                 let max_c = target_positive_centers(pos_count);
                 update_spherical_centers(&mut prof.positive_long_centers, emb, w, max_c, ts);
                 update_spherical_centers(&mut prof.positive_short_centers, emb, w, max_c.min(4), ts);
-            } else {
+            } else if w < 0.0 {
                 update_spherical_centers(
                     &mut prof.negative_centers,
                     emb,
@@ -1530,7 +1772,7 @@ impl DynamicUserProfileService {
                 related_center_idx,
                 reasons,
             });
-            Self::push_history_snapshot(prof, ts, None, None, created_new_center);
+            Self::push_history_snapshot(prof, ts, None, None, reliability, created_new_center);
         }
     }
 
@@ -1572,13 +1814,27 @@ impl DynamicUserProfileService {
                     prof.pca_basis = Some(fresh);
                 }
             }
-            Self::push_history_snapshot(prof, ts, Some("deep_calibration"), Some("深度画像校准"), true);
+            Self::push_history_snapshot(
+                prof,
+                ts,
+                Some("deep_calibration"),
+                Some("深度画像校准"),
+                FeedbackSourceReliability::Realtime,
+                true,
+            );
         } else {
             maintain_centers(&mut prof.positive_long_centers, ts, MAX_POSITIVE_CENTERS);
             maintain_centers(&mut prof.positive_short_centers, ts, 4);
             maintain_centers(&mut prof.negative_centers, ts, MAX_NEGATIVE_CENTERS);
             prof.samples_since_light_cal = 0;
-            Self::push_history_snapshot(prof, ts, Some("calibration"), Some("轻量画像校准"), true);
+            Self::push_history_snapshot(
+                prof,
+                ts,
+                Some("calibration"),
+                Some("轻量画像校准"),
+                FeedbackSourceReliability::Realtime,
+                true,
+            );
         }
         prof.last_calibrated_at = Some(ts);
         prof.profile_revision += 1;
@@ -1595,6 +1851,7 @@ impl DynamicUserProfileService {
                         ts,
                         Some("mode_switch"),
                         Some("切换至个性化画像推荐"),
+                        FeedbackSourceReliability::Realtime,
                         true,
                     );
                 }
@@ -1613,6 +1870,7 @@ impl DynamicUserProfileService {
                         ts,
                         Some("mode_switch"),
                         Some("恢复个性化画像推荐"),
+                        FeedbackSourceReliability::Realtime,
                         true,
                     );
                 }
@@ -1850,6 +2108,7 @@ impl DynamicUserProfileService {
                         ts,
                         Some("rollback_recovery"),
                         Some("CTR 偏低触发画像回退至恢复模式"),
+                        FeedbackSourceReliability::Realtime,
                         true,
                     );
                 } else {
@@ -1858,6 +2117,7 @@ impl DynamicUserProfileService {
                         ts,
                         Some("drift_warning"),
                         Some("检测到推荐 CTR 偏低并平滑校准"),
+                        FeedbackSourceReliability::Realtime,
                         true,
                     );
                 }
@@ -2011,9 +2271,467 @@ impl DynamicUserProfileService {
         }
     }
 
+    /// Looks up a valid compatible embedding already stored in this user's learning samples
+    /// for `work_id` (Stage 1 of the 4-stage embedding reuse priority).
+    pub fn lookup_existing_sample_embedding(&self, user_scope: &str, work_id: &str) -> Option<Vec<f32>> {
+        let prof = self.get(user_scope);
+        prof.representative_samples
+            .iter()
+            .rev()
+            .find(|s| s.work_id == work_id)
+            .and_then(|s| {
+                let emb = s.embedding.as_deref()?;
+                is_valid_compatible_embedding(
+                    emb,
+                    s.embedding_model_version.as_deref(),
+                    s.embedding_preprocess_version.as_deref(),
+                )
+                .then(|| emb.to_vec())
+            })
+    }
+
+    /// Incrementally ingests or enriches a single historical reading record WITHOUT resetting
+    /// existing explicit feedback, favorites, CTR calibration windows, drift counters,
+    /// history snapshots, or recommendation mode (Sections 4, 5, 6, 7).
+    ///
+    /// Guarantees:
+    /// - Idempotent by `item.event_id`: repeated invocations never inflate counts or weights.
+    /// - Enriches existing samples matching `item.work_id` in place (adding missing embedding
+    ///   or tags/authors/language/category/cover) rather than duplicating learning events.
+    /// - Scales `HISTORY_ESTIMATED` weights by `cfg.history_estimated_confidence` (default 0.6).
+    /// - Stores `UNKNOWN` progress items (missing valid `page` or `total`) with weight `0.0`
+    ///   without generating strong positive/negative feedback or inflating `valid_sample_count`.
+    pub fn ingest_history_backfill_item(
+        &self,
+        user_scope: &str,
+        item: HistoricalProfileSeedItem,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<BackfillApplyOutcome> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+
+        if !item.event_id.is_empty()
+            && prof.has_processed_event(&item.event_id)
+            && !item.allow_enrich_if_processed
+        {
+            return Ok(BackfillApplyOutcome {
+                skipped_duplicate: true,
+                ..Default::default()
+            });
+        }
+
+        let ts = if item.timestamp_ms > 0 {
+            item.timestamp_ms
+        } else {
+            now()
+        };
+        let valid_emb = item
+            .embedding
+            .filter(|e| is_valid_compatible_embedding(e, None, None));
+        let mut outcome = BackfillApplyOutcome::default();
+
+        // Priority 1: If a sample for this UGI work_id already exists, enrich missing metadata
+        // & missing embedding IN PLACE without adding a duplicate learning event!
+        if let Some(existing_idx) = prof
+            .representative_samples
+            .iter()
+            .rposition(|s| s.work_id == item.work_id)
+        {
+            let mut changed = false;
+            let mut newly_added_emb: Option<(Vec<f32>, f64)> = None;
+            let mut newly_added_tags: Vec<String> = Vec::new();
+            let mut newly_added_concepts: Vec<String> = Vec::new();
+            let mut newly_added_authors: Vec<String> = Vec::new();
+            let existing_weight;
+            let existing_half_life;
+            let existing_ts;
+
+            {
+                let s = &mut prof.representative_samples[existing_idx];
+                existing_weight = s.weight;
+                existing_half_life = s.half_life_days;
+                existing_ts = s.timestamp_ms;
+
+                if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) && !item.title.trim().is_empty() {
+                    s.title = Some(item.title.clone());
+                    changed = true;
+                }
+                if s.provider_id.as_deref().is_none_or(|p| p.trim().is_empty()) && !item.provider_id.trim().is_empty() {
+                    s.provider_id = Some(item.provider_id.clone());
+                    changed = true;
+                }
+                if s.gallery_id.is_none() && !item.gallery_id.trim().is_empty() {
+                    s.gallery_id = Some(item.gallery_id.clone());
+                    changed = true;
+                }
+                if s.category.is_none() && item.category.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    s.category = item.category.clone();
+                    changed = true;
+                }
+                if s.cover_url.is_none() && item.cover_url.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                    s.cover_url = item.cover_url.clone();
+                    changed = true;
+                }
+                if s.language.is_none() && item.language.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+                    s.language = item.language.clone();
+                    changed = true;
+                }
+                if s.pages.is_none() && item.total_pages.is_some_and(|p| p > 0) {
+                    s.pages = item.total_pages;
+                    changed = true;
+                }
+                if s.pages_viewed.is_none() && item.pages_viewed.is_some_and(|p| p > 0) {
+                    s.pages_viewed = item.pages_viewed;
+                    changed = true;
+                }
+                if s.tags.is_empty() && !item.tags.is_empty() {
+                    s.tags = item.tags.clone();
+                    newly_added_tags = if item.weighting_tags.is_empty() {
+                        item.tags.clone()
+                    } else {
+                        item.weighting_tags.clone()
+                    };
+                    changed = true;
+                }
+                if s.utd_concept_ids.is_empty() && !item.utd_concept_ids.is_empty() {
+                    s.utd_concept_ids = item.utd_concept_ids.clone();
+                    newly_added_concepts = item.utd_concept_ids.clone();
+                    changed = true;
+                }
+                if s.authors.is_empty() && !item.authors.is_empty() {
+                    s.authors = item.authors.clone();
+                    newly_added_authors = item.authors.clone();
+                    changed = true;
+                }
+                let needs_emb = s.embedding.as_deref().is_none_or(|e| {
+                    !is_valid_compatible_embedding(
+                        e,
+                        s.embedding_model_version.as_deref(),
+                        s.embedding_preprocess_version.as_deref(),
+                    )
+                });
+                if needs_emb && let Some(emb) = valid_emb {
+                    s.embedding = Some(emb.clone());
+                    s.embedding_model_version = Some(DINOV2_MODEL_VERSION.into());
+                    s.embedding_preprocess_version = Some(DINOV2_PREPROCESS_VERSION.into());
+                    newly_added_emb = Some((emb, s.weight));
+                    changed = true;
+                }
+            }
+
+            if !item.event_id.is_empty() && !prof.has_processed_event(&item.event_id) {
+                prof.record_event_id(item.event_id);
+            }
+
+            if changed {
+                // Backfill tag/author weights ONLY for fields that were previously empty on this sample
+                if existing_weight.abs() > 1e-6 && prof.personalization_enabled {
+                    for t in &newly_added_tags {
+                        let k = t.trim().to_ascii_lowercase();
+                        if !k.is_empty() {
+                            let entry = prof.tag_weights.entry(k).or_default();
+                            let decayed = entry.weight
+                                * decay_factor(existing_ts.saturating_sub(entry.last_updated_at), existing_half_life);
+                            entry.weight = (decayed + existing_weight).clamp(-30.0, 50.0);
+                            entry.count += 1;
+                            entry.last_updated_at = entry.last_updated_at.max(existing_ts);
+                        }
+                    }
+                    for cid in &newly_added_concepts {
+                        if !cid.is_empty() {
+                            let entry = prof.utd_concept_weights.entry(cid.clone()).or_default();
+                            let decayed = entry.weight
+                                * decay_factor(existing_ts.saturating_sub(entry.last_updated_at), existing_half_life);
+                            entry.weight = (decayed + existing_weight).clamp(-30.0, 50.0);
+                            entry.count += 1;
+                            entry.last_updated_at = entry.last_updated_at.max(existing_ts);
+                        }
+                    }
+                    for a in &newly_added_authors {
+                        let k = a.trim().to_ascii_lowercase();
+                        if !k.is_empty() {
+                            let entry = prof.author_weights.entry(k).or_default();
+                            let decayed = entry.weight
+                                * decay_factor(existing_ts.saturating_sub(entry.last_updated_at), existing_half_life);
+                            entry.weight = (decayed + existing_weight).clamp(-30.0, 50.0);
+                            entry.count += 1;
+                            entry.last_updated_at = entry.last_updated_at.max(existing_ts);
+                        }
+                    }
+                    if let Some((emb, w)) = newly_added_emb {
+                        if w > 0.0 {
+                            let pos_count = prof
+                                .representative_samples
+                                .iter()
+                                .filter(|s| s.weight > 0.0 && s.embedding.is_some())
+                                .count();
+                            let max_c = target_positive_centers(pos_count);
+                            update_spherical_centers(
+                                &mut prof.positive_long_centers,
+                                &emb,
+                                w,
+                                max_c,
+                                existing_ts,
+                            );
+                            update_spherical_centers(
+                                &mut prof.positive_short_centers,
+                                &emb,
+                                w,
+                                max_c.min(4),
+                                existing_ts,
+                            );
+                            outcome.updated_visual_centers = true;
+                        } else if w < 0.0 {
+                            update_spherical_centers(
+                                &mut prof.negative_centers,
+                                &emb,
+                                w.abs(),
+                                MAX_NEGATIVE_CENTERS,
+                                existing_ts,
+                            );
+                            outcome.updated_visual_centers = true;
+                        }
+                    }
+                }
+                prof.profile_revision += 1;
+                outcome.enriched_existing_sample = true;
+                let _ = self.persist_locked(&mut guard, prof)?;
+            } else {
+                outcome.skipped_duplicate = true;
+                let _ = self.persist_locked(&mut guard, prof)?;
+            }
+            return Ok(outcome);
+        }
+
+        // Priority 2: New work_id not yet present in representative_samples
+        if !item.event_id.is_empty() {
+            prof.record_event_id(item.event_id.clone());
+        }
+
+        // Determine reliability tier (Section 4):
+        // Missing valid page OR missing valid total -> UNKNOWN (no strong pos/neg feedback!)
+        let (reliability, read_outcome, applied_w, kind) = match (item.pages_viewed, item.total_pages) {
+            (Some(p), Some(tot)) if p > 0 && tot > 0 => {
+                let ro = compute_reading_interest_score(p, tot, true, cfg);
+                let conf = cfg.history_estimated_confidence.clamp(0.1, 1.0);
+                let raw_scaled = (ro.interest_score * conf).clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+                let k = if ro.is_short_completion {
+                    "short_complete"
+                } else {
+                    "read"
+                };
+                (FeedbackSourceReliability::HistoryEstimated, Some(ro), raw_scaled, k)
+            }
+            _ => (FeedbackSourceReliability::Unknown, None, 0.0, "history_unknown"),
+        };
+
+        // Respect existing work_read_states (e.g., if realtime reader already counted this work,
+        // do NOT double-count valid_sample_count or exceed per-work contribution cap!)
+        let already_in_read_state = prof.work_read_states.contains_key(&item.work_id);
+        let mut effective_applied_w = applied_w;
+
+        if let Some(ref ro) = read_outcome {
+            let ws = prof
+                .work_read_states
+                .entry(item.work_id.clone())
+                .or_insert_with(|| WorkReadState {
+                    work_id: item.work_id.clone(),
+                    total_pages: item.total_pages.unwrap_or(0),
+                    ..Default::default()
+                });
+            if already_in_read_state {
+                // Already learned (e.g. via live reading); cap incremental delta safely
+                let next_c = (ws.cumulative_contribution + applied_w * 0.25)
+                    .clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+                effective_applied_w = next_c - ws.cumulative_contribution;
+                ws.cumulative_contribution = next_c;
+            } else {
+                let p = item.pages_viewed.unwrap_or(0);
+                ws.total_pages = item.total_pages.unwrap_or(0);
+                ws.unique_pages_viewed = (1..=p.min(1000)).collect();
+                ws.valid_read_sessions = u32::from(ro.is_valid_sample);
+                ws.completed = ro.completed;
+                ws.counted_as_valid_sample = ro.is_valid_sample;
+                ws.last_interest_score = ro.interest_score;
+                ws.cumulative_contribution = applied_w;
+                ws.last_updated_at = ts;
+            }
+            let newly_valid = ro.is_valid_sample && !already_in_read_state;
+            let newly_short = ro.is_short_completion && !already_in_read_state;
+            let _ = ws;
+
+            if newly_valid {
+                prof.valid_sample_count += 1;
+                prof.interest_counts.valid_read_works += 1;
+            }
+            if newly_short {
+                prof.interest_counts.short_read_completions += 1;
+            }
+        }
+
+        let has_emb = valid_emb.is_some();
+        let eid = if item.event_id.is_empty() {
+            format!("hist_bf_{}_{}", item.work_id, ts)
+        } else {
+            item.event_id
+        };
+        let weighting_tags = if item.weighting_tags.is_empty() {
+            None
+        } else {
+            Some(item.weighting_tags)
+        };
+        let sample = FeedbackSample {
+            event_id: eid,
+            work_id: item.work_id,
+            title: (!item.title.trim().is_empty()).then_some(item.title),
+            provider_id: (!item.provider_id.trim().is_empty()).then_some(item.provider_id),
+            gallery_id: (!item.gallery_id.trim().is_empty()).then_some(item.gallery_id),
+            category: item.category.filter(|c| !c.trim().is_empty()),
+            cover_url: item.cover_url.filter(|c| !c.trim().is_empty()),
+            kind: kind.into(),
+            source_reliability: reliability,
+            weight: (effective_applied_w * 1000.0).round() / 1000.0,
+            half_life_days: HALF_LIFE_VALID_READ_DAYS,
+            timestamp_ms: ts,
+            tags: item.tags,
+            utd_concept_ids: item.utd_concept_ids,
+            authors: item.authors,
+            language: item.language,
+            pages: item.total_pages.filter(|&p| p > 0),
+            pages_viewed: item.pages_viewed.filter(|&p| p > 0),
+            embedding: valid_emb,
+            embedding_model_version: has_emb.then(|| DINOV2_MODEL_VERSION.into()),
+            embedding_preprocess_version: has_emb.then(|| DINOV2_PREPROCESS_VERSION.into()),
+        };
+
+        if effective_applied_w.abs() > 1e-6 && prof.personalization_enabled {
+            Self::apply_learning_sample(&mut prof, sample, cfg, weighting_tags.as_deref());
+            outcome.added_new_sample = true;
+            outcome.updated_visual_centers = has_emb;
+        } else if has_emb || !sample.tags.is_empty() || sample.title.is_some() {
+            // Neutral (6..12p) or UNKNOWN progress: retain visual & metadata sample without
+            // distorting preference weights or positive/negative visual centers.
+            if prof.representative_samples.len() >= MAX_REPRESENTATIVE_SAMPLES {
+                prof.representative_samples.remove(0);
+            }
+            prof.representative_samples.push(sample);
+            prof.profile_revision += 1;
+            outcome.added_new_sample = true;
+            if has_emb {
+                Self::push_history_snapshot(&mut prof, ts, None, None, reliability, false);
+            }
+        }
+
+        Self::check_mode_transition(&mut prof, cfg, ts);
+        let _ = self.persist_locked(&mut guard, prof)?;
+        Ok(outcome)
+    }
+
+    /// Rebuilds the user's interest weights, visual centers, clusters, trajectory, and PCA basis
+    /// from ALL existing complete learning samples (both `REALTIME` and `HISTORY_ESTIMATED`),
+    /// preserving CTR stats, drift counters, last stable snapshot, and processed event IDs.
+    ///
+    /// Atomic protection (Section 7): if no valid compatible visual embeddings exist, returns an
+    /// error and leaves the currently persisted user profile completely untouched!
+    pub fn rebuild_profile_from_existing_samples(
+        &self,
+        user_scope: &str,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let prev = self.load_or_create_locked(&mut guard, user_scope);
+
+        let valid_emb_count = prev
+            .representative_samples
+            .iter()
+            .filter(|s| {
+                s.embedding.as_deref().is_some_and(|e| {
+                    is_valid_compatible_embedding(
+                        e,
+                        s.embedding_model_version.as_deref(),
+                        s.embedding_preprocess_version.as_deref(),
+                    )
+                })
+            })
+            .count();
+        if prev.representative_samples.is_empty() || valid_emb_count == 0 {
+            return Err(error(
+                400,
+                "当前缺少可用于重建画像的有效视觉向量样本，已保留原画像",
+            ));
+        }
+
+        let scope = sanitize_scope(user_scope);
+        let mut fresh = DynamicUserProfile::new(&scope);
+        fresh.personalization_enabled = prev.personalization_enabled;
+        // Preserve CTR calibration records, drift state, stable snapshot, and idempotency log!
+        fresh.ctr_stats = prev.ctr_stats.clone();
+        fresh.drift_counters = prev.drift_counters.clone();
+        fresh.last_stable_snapshot = prev.last_stable_snapshot.clone();
+        fresh.processed_event_ids = prev.processed_event_ids.clone();
+        fresh.work_read_states = prev.work_read_states.clone();
+        fresh.valid_sample_count = prev.valid_sample_count;
+        fresh.interest_counts = InterestCounters {
+            valid_read_works: prev.interest_counts.valid_read_works,
+            short_read_completions: prev.interest_counts.short_read_completions,
+            likes: prev.interest_counts.likes,
+            favorites: prev.interest_counts.favorites,
+            dislikes: prev.interest_counts.dislikes,
+            clicks: prev.interest_counts.clicks,
+            total_learning_samples: 0,
+        };
+        fresh.mode = prev.mode;
+        fresh.personalized_batches_done = prev.personalized_batches_done;
+        fresh.recovery_started_at = prev.recovery_started_at;
+        fresh.recovery_valid_samples = prev.recovery_valid_samples;
+        fresh.profile_revision = prev.profile_revision.saturating_add(1);
+
+        // Replay ALL existing representative samples strictly oldest -> newest!
+        let mut ordered = prev.representative_samples.clone();
+        ordered.sort_by_key(|s| s.timestamp_ms);
+        let mut latest_ts = now();
+        for s in ordered {
+            latest_ts = latest_ts.max(s.timestamp_ms);
+            if s.weight.abs() > 1e-6 {
+                Self::apply_learning_sample(&mut fresh, s, cfg, None);
+            } else {
+                let rel = s.source_reliability;
+                let ts = s.timestamp_ms;
+                let has_emb = s.embedding.is_some();
+                if fresh.representative_samples.len() >= MAX_REPRESENTATIVE_SAMPLES {
+                    fresh.representative_samples.remove(0);
+                }
+                fresh.representative_samples.push(s);
+                if has_emb {
+                    Self::push_history_snapshot(&mut fresh, ts, None, None, rel, false);
+                }
+            }
+        }
+
+        // Deep Spherical K-Means recalibration + Procrustes-aligned PCA refit against previous basis
+        fresh.pca_basis = prev.pca_basis.clone();
+        Self::run_calibration_locked(&mut fresh, true, latest_ts);
+        if fresh.pca_basis.is_none() {
+            let embs: Vec<&[f32]> = fresh
+                .representative_samples
+                .iter()
+                .filter_map(|s| {
+                    s.embedding
+                        .as_deref()
+                        .filter(|e| is_valid_compatible_embedding(e, None, None))
+                })
+                .collect();
+            if let Some(basis) = fit_pca_basis(&embs, 1, latest_ts) {
+                fresh.pca_basis = Some(basis);
+            }
+        }
+        Self::check_mode_transition(&mut fresh, cfg, latest_ts);
+        self.persist_locked(&mut guard, fresh)
+    }
+
     /// Completely REPLACES this user's existing dynamic profile by replaying reading history
     /// strictly in chronological order from OLDEST to NEWEST (`timestamp_ms ASC`).
-    /// Never modifies or deletes reading history, favorites, or downloads.
+    /// Retained for compatibility and unit tests; new UI flows use incremental backfill + explicit rebuild.
     pub fn replace_from_chronological_history(
         &self,
         user_scope: &str,
@@ -2028,7 +2746,6 @@ impl DynamicUserProfileService {
 
         // Strictly oldest -> newest!
         items.sort_by_key(|it| it.timestamp_ms);
-        let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
         let mut latest_ts = now();
 
         for (idx, item) in items.into_iter().enumerate() {
@@ -2039,95 +2756,99 @@ impl DynamicUserProfileService {
             };
             latest_ts = latest_ts.max(ts);
 
-            let effective_viewed = item.pages_viewed.max(1);
-            let outcome = compute_reading_interest_score(
-                effective_viewed,
-                item.total_pages,
-                true,
-                cfg,
-            );
+            let (reliability, outcome_opt, applied_w, kind) =
+                match (item.pages_viewed, item.total_pages) {
+                    (Some(p), Some(tot)) if p > 0 && tot > 0 => {
+                        let o = compute_reading_interest_score(p, tot, true, cfg);
+                        let conf = cfg.history_estimated_confidence.clamp(0.1, 1.0);
+                        let w = (o.interest_score * conf)
+                            .clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+                        let k = if o.is_short_completion {
+                            "short_complete"
+                        } else {
+                            "read"
+                        };
+                        (FeedbackSourceReliability::HistoryEstimated, Some(o), w, k)
+                    }
+                    _ => (FeedbackSourceReliability::Unknown, None, 0.0, "history_unknown"),
+                };
 
-            let eid = format!("hist_rebuild_{}_{}_{}", item.work_id, ts, idx);
+            let eid = if item.event_id.is_empty() {
+                format!("hist_rebuild_{}_{}_{}", item.work_id, ts, idx)
+            } else {
+                item.event_id
+            };
             prof.record_event_id(eid.clone());
 
-            let unique_pages: Vec<u32> = (1..=effective_viewed.min(1000)).collect();
-            let applied_w = outcome
-                .interest_score
-                .clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+            if let Some(ref outcome) = outcome_opt {
+                let effective_viewed = item.pages_viewed.unwrap_or(1).max(1);
+                let unique_pages: Vec<u32> = (1..=effective_viewed.min(1000)).collect();
+                prof.work_read_states.insert(
+                    item.work_id.clone(),
+                    WorkReadState {
+                        work_id: item.work_id.clone(),
+                        total_pages: item.total_pages.unwrap_or(0),
+                        unique_pages_viewed: unique_pages,
+                        valid_read_sessions: u32::from(outcome.is_valid_sample),
+                        completed: outcome.completed,
+                        counted_as_valid_sample: outcome.is_valid_sample,
+                        counted_in_recovery: false,
+                        last_interest_score: outcome.interest_score,
+                        cumulative_contribution: applied_w,
+                        last_updated_at: ts,
+                    },
+                );
 
-            prof.work_read_states.insert(
-                item.work_id.clone(),
-                WorkReadState {
-                    work_id: item.work_id.clone(),
-                    total_pages: item.total_pages,
-                    unique_pages_viewed: unique_pages,
-                    valid_read_sessions: u32::from(outcome.is_valid_sample),
-                    completed: outcome.completed,
-                    counted_as_valid_sample: outcome.is_valid_sample,
-                    counted_in_recovery: false,
-                    last_interest_score: outcome.interest_score,
-                    cumulative_contribution: applied_w,
-                    last_updated_at: ts,
-                },
-            );
-
-            if outcome.is_valid_sample {
-                prof.valid_sample_count += 1;
-                prof.interest_counts.valid_read_works += 1;
+                if outcome.is_valid_sample {
+                    prof.valid_sample_count += 1;
+                    prof.interest_counts.valid_read_works += 1;
+                }
+                if outcome.is_short_completion {
+                    prof.interest_counts.short_read_completions += 1;
+                }
             }
-            if outcome.is_short_completion {
-                prof.interest_counts.short_read_completions += 1;
-            }
 
-            let kind = if outcome.is_short_completion {
-                "short_complete"
+            let valid_emb = item
+                .embedding
+                .filter(|e| is_valid_compatible_embedding(e, None, None));
+            let has_emb = valid_emb.is_some();
+            let weighting_tags = if item.weighting_tags.is_empty() {
+                None
             } else {
-                "read"
+                Some(item.weighting_tags)
             };
-            let has_emb = item.embedding.as_ref().is_some_and(|e| e.len() == dim);
+
+            let sample = FeedbackSample {
+                event_id: eid,
+                work_id: item.work_id,
+                title: (!item.title.trim().is_empty()).then_some(item.title),
+                provider_id: (!item.provider_id.trim().is_empty()).then_some(item.provider_id),
+                gallery_id: (!item.gallery_id.trim().is_empty()).then_some(item.gallery_id),
+                category: item.category.filter(|c| !c.trim().is_empty()),
+                cover_url: item.cover_url.filter(|c| !c.trim().is_empty()),
+                kind: kind.into(),
+                source_reliability: reliability,
+                weight: (applied_w * 1000.0).round() / 1000.0,
+                half_life_days: HALF_LIFE_VALID_READ_DAYS,
+                timestamp_ms: ts,
+                tags: item.tags,
+                utd_concept_ids: item.utd_concept_ids,
+                authors: item.authors,
+                language: item.language,
+                pages: item.total_pages.filter(|&p| p > 0),
+                pages_viewed: item.pages_viewed.filter(|&p| p > 0),
+                embedding: valid_emb,
+                embedding_model_version: has_emb.then(|| DINOV2_MODEL_VERSION.into()),
+                embedding_preprocess_version: has_emb.then(|| DINOV2_PREPROCESS_VERSION.into()),
+            };
 
             if applied_w.abs() > 1e-6 {
-                Self::apply_learning_sample(
-                    &mut prof,
-                    FeedbackSample {
-                        event_id: eid,
-                        work_id: item.work_id,
-                        title: (!item.title.trim().is_empty()).then_some(item.title),
-                        provider_id: (!item.provider_id.trim().is_empty())
-                            .then_some(item.provider_id),
-                        kind: kind.into(),
-                        weight: applied_w,
-                        half_life_days: HALF_LIFE_VALID_READ_DAYS,
-                        timestamp_ms: ts,
-                        tags: item.tags,
-                        authors: item.authors,
-                        language: item.language,
-                        pages: (item.total_pages > 0).then_some(item.total_pages),
-                        embedding: item.embedding,
-                    },
-                    cfg,
-                );
+                Self::apply_learning_sample(&mut prof, sample, cfg, weighting_tags.as_deref());
             } else if has_emb {
-                // Neutral read (6..12p) with a real cover embedding: preserve for neutral visual dot
-                // without distorting positive/negative preference centers!
                 if prof.representative_samples.len() >= MAX_REPRESENTATIVE_SAMPLES {
                     prof.representative_samples.remove(0);
                 }
-                prof.representative_samples.push(FeedbackSample {
-                    event_id: eid,
-                    work_id: item.work_id,
-                    title: (!item.title.trim().is_empty()).then_some(item.title),
-                    provider_id: (!item.provider_id.trim().is_empty()).then_some(item.provider_id),
-                    kind: "read".into(),
-                    weight: 0.0,
-                    half_life_days: HALF_LIFE_VALID_READ_DAYS,
-                    timestamp_ms: ts,
-                    tags: item.tags,
-                    authors: item.authors,
-                    language: item.language,
-                    pages: (item.total_pages > 0).then_some(item.total_pages),
-                    embedding: item.embedding,
-                });
+                prof.representative_samples.push(sample);
             }
 
             Self::check_mode_transition(&mut prof, cfg, ts);
