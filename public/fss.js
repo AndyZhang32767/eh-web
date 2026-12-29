@@ -1,27 +1,31 @@
 'use strict';
-/* Federated Search System (FSS) Frontend Module:
- * - Unified multi-provider search view (`#/fss`) with Legacy Search live switch
- * - Universal Category Mapping (UCM) 3-state chips (any / include / exclude)
- * - Work-level deduplicated cards + Editions/Galleries modal + manual UGI split
- * - Separate Confirmed vs Possible Matches & Provider Coverage/Optimization status
- * - Session cache restoration (scroll + loaded pages + filters) & display-only exposure reporting
- * - Admin FSS / Ranking / Exploration / Exposure settings panel
+/* Unified Discovery (For You + Progressive Streaming Search) Frontend Module:
+ * - Default Home (`#/` / `#/for-you`) shows personalized Recommendations with 2-tab switch (推荐 / 搜索)
+ * - Progressive Streaming Search via SSE (`/api/search/stream/:id`) + automatic polling fallback
+ * - 3-Zone Position Stability: visible & scrolled-past cards NEVER jump on background updates;
+ *   merges & metadata updates apply in-place; higher-ranked arrivals trigger a non-intrusive pill
+ * - Unified 6-Field Work Card (Thumbnail, Title, Source icon+name, UCM Category pill, Rating, Pages)
+ *   for both desktop grid and compact list layout, zero debug/score jargon
+ * - Original EH-style category color pills (`.cat.c-*` + `.m3-filter-chip`) for unified UCM filtering
+ * - Recommendation Schedule, User Preferences, and Search/Ranking Settings panels for Management UI
  */
 
 const UCM_CATEGORIES = [
-  { id: 'doujinshi', label: '同人志' },
-  { id: 'manga', label: '漫画' },
-  { id: 'artist_cg', label: '画师 CG' },
-  { id: 'game_cg', label: '游戏 CG' },
-  { id: 'western', label: '欧美' },
-  { id: 'non_h', label: '全年龄' },
-  { id: 'image_set', label: '图片集' },
-  { id: 'cosplay', label: 'Cosplay' },
-  { id: 'asian_porn', label: '亚洲成人' },
-  { id: 'misc', label: '其他' },
+  { id: 'doujinshi', label: 'Doujinshi', zhLabel: '同人志', cssClass: 'c-doujinshi' },
+  { id: 'manga', label: 'Manga', zhLabel: '漫画', cssClass: 'c-manga' },
+  { id: 'artist_cg', label: 'Artist CG', zhLabel: '画师 CG', cssClass: 'c-artistcg' },
+  { id: 'game_cg', label: 'Game CG', zhLabel: '游戏 CG', cssClass: 'c-gamecg' },
+  { id: 'western', label: 'Western', zhLabel: '欧美', cssClass: 'c-western' },
+  { id: 'non_h', label: 'Non-H', zhLabel: '全年龄', cssClass: 'c-nonh' },
+  { id: 'image_set', label: 'Image Set', zhLabel: '图片集', cssClass: 'c-imageset' },
+  { id: 'cosplay', label: 'Cosplay', zhLabel: 'Cosplay', cssClass: 'c-cosplay' },
+  { id: 'asian_porn', label: 'Asian Porn', zhLabel: '亚洲成人', cssClass: 'c-asianporn' },
+  { id: 'misc', label: 'Misc', zhLabel: '其他', cssClass: 'c-misc' },
 ];
 
-const FSS_SORT_MODES = [
+const UCM_CAT_BY_ID = new Map(UCM_CATEGORIES.map((c) => [c.id, c]));
+
+const SEARCH_SORT_MODES = [
   { value: 'balanced', label: '综合排序' },
   { value: 'relevance', label: '相关性优先' },
   { value: 'latest', label: '最新发布' },
@@ -29,30 +33,50 @@ const FSS_SORT_MODES = [
   { value: 'explore', label: '探索模式' },
 ];
 
-const fssClientState = {
-  lastSessionId: null,
+const discoveryState = {
+  activeTab: 'for-you', // 'for-you' | 'search'
+  // Progressive search state
+  activeSessionId: null,
+  activeEventSource: null,
+  pollTimer: null,
+  lastSeq: 0,
   lastQuery: '',
   lastSortMode: 'balanced',
   lastProviders: null,
   lastCategoryStates: null, // Map<id, 'any'|'include'|'exclude'>
   lastUnknownPolicy: 'exclude',
-  lastResponse: null,
-  allConfirmed: [],
-  allPossible: [],
+  confirmed: [],
+  possible: [],
+  providerStatuses: new Map(),
+  hasMore: false,
+  searchStatus: 'idle', // 'idle' | 'running' | 'completed' | 'cancelled'
+  searchMetrics: null,
+  pendingHigherItems: [],
   scrollY: 0,
+  // Recommendation state
+  recSnapshot: null,
+  recPendingSnapshot: null,
+  recPollTimer: null,
   settings: null,
 };
 
 async function loadFssSettings(force = false) {
-  if (!force && fssClientState.settings) return fssClientState.settings;
+  if (!force && discoveryState.settings) return discoveryState.settings;
   try {
-    fssClientState.settings = await api('/search/settings', { withSite: false });
+    discoveryState.settings = await api('/search/settings', { withSite: false });
   } catch {
-    fssClientState.settings = {
+    discoveryState.settings = {
       mode: 'federated',
       defaultExcludedCategories: ['cosplay', 'misc', 'image_set'],
       unknownCategoryPolicy: 'exclude',
-      rankingWeights: { tagRelevance: 0.65, quality: 0.10, recency: 0.10, popularity: 0.05, exposureFreshness: 0.10 },
+      rankingWeights: {
+        targetTagFit: 0.30, coverVisualStyle: 0.20, otherTagCombo: 0.15,
+        authorPreference: 0.15, bayesianQuality: 0.10, languageReadingCost: 0.10,
+      },
+      recommendationWeights: {
+        coverVisualStyle: 0.25, tagComboPreference: 0.25, authorPreference: 0.20,
+        bayesianQuality: 0.15, languageReadingCost: 0.10, explorationValue: 0.05,
+      },
       exploration: { highRelevance: 0.60, recent: 0.20, longTail: 0.20 },
       personalizationEnabled: true,
       decayAlpha: 0.35,
@@ -60,7 +84,7 @@ async function loadFssSettings(force = false) {
       maxConcurrency: 3,
     };
   }
-  return fssClientState.settings;
+  return discoveryState.settings;
 }
 
 function defaultCategoryStateMap(settings) {
@@ -72,6 +96,63 @@ function defaultCategoryStateMap(settings) {
     map.set(cat.id, excluded.has(cat.id) ? 'exclude' : 'any');
   }
   return map;
+}
+
+function stopActiveSearchStream(cancelRemote = false) {
+  if (discoveryState.activeEventSource) {
+    try { discoveryState.activeEventSource.close(); } catch { /* ignore */ }
+    discoveryState.activeEventSource = null;
+  }
+  if (discoveryState.pollTimer) {
+    clearTimeout(discoveryState.pollTimer);
+    discoveryState.pollTimer = null;
+  }
+  if (cancelRemote && discoveryState.activeSessionId && discoveryState.searchStatus === 'running') {
+    const sid = discoveryState.activeSessionId;
+    void api(`/search/sessions/${encodeURIComponent(sid)}/cancel`, { method: 'POST', body: {}, withSite: false }).catch(() => {});
+  }
+}
+
+function stopRecBackgroundWatch() {
+  if (discoveryState.recPollTimer) {
+    clearInterval(discoveryState.recPollTimer);
+    discoveryState.recPollTimer = null;
+  }
+}
+
+function resolveCanonicalCategoryInfo(cluster) {
+  const rep = cluster?.representative || {};
+  const firstEd = (cluster?.editions || [])[0];
+  const firstGal = firstEd?.galleries?.find((g) => g.providerId === rep.providerId && g.nativeId === rep.gid)
+    || firstEd?.galleries?.[0];
+  const canonId = firstGal?.canonicalCategories?.[0] || '';
+  if (canonId && UCM_CAT_BY_ID.has(canonId)) {
+    const c = UCM_CAT_BY_ID.get(canonId);
+    return { label: c.zhLabel, cssClass: c.cssClass };
+  }
+  if (rep.category) {
+    const raw = String(rep.category).trim().toLowerCase().replace(/[\s_-]+/g, '');
+    const map = {
+      doujinshi: 'doujinshi', doujin: 'doujinshi', manga: 'manga', artistcg: 'artist_cg',
+      gamecg: 'game_cg', western: 'western', nonh: 'non_h', imageset: 'image_set',
+      cosplay: 'cosplay', asianporn: 'asian_porn', misc: 'misc',
+    };
+    const matched = UCM_CAT_BY_ID.get(map[raw]);
+    if (matched) return { label: matched.zhLabel, cssClass: matched.cssClass };
+    return { label: rep.category, cssClass: catClass(rep.category) };
+  }
+  return { label: '未知分类', cssClass: 'c-misc' };
+}
+
+function resolveProviderBadgeInfo(providerId) {
+  const id = String(providerId || 'eh').toLowerCase();
+  const meta = window.ProviderRegistry?.meta?.(id);
+  return {
+    id,
+    name: meta?.shortName || meta?.name || id.toUpperCase(),
+    fullName: meta?.name || id.toUpperCase(),
+    icon: meta?.icon || meta?.favicon || 'app.ico',
+  };
 }
 
 function openWorkEditionsDialog(ranked, onSplit) {
@@ -94,12 +175,13 @@ function openWorkEditionsDialog(ranked, onSplit) {
     ].filter(Boolean).join(' · ');
 
     const rows = (ed.galleries || []).map((g) => {
+      const pInfo = resolveProviderBadgeInfo(g.providerId);
       const openHref = `#/g/${encodeURIComponent(g.nativeId)}/${encodeURIComponent(g.token || g.nativeId)}?source=${encodeURIComponent(g.providerId)}`;
       const meta = [
-        g.providerId.toUpperCase(),
-        g.pages ? `${g.pages} 页` : null,
+        pInfo.fullName,
+        g.pages ? `${g.pages} 页` : '页数 —',
         g.categoryNative || null,
-        g.rating ? `★ ${Number(g.rating).toFixed(2)}` : null,
+        g.rating ? `★ ${Number(g.rating).toFixed(2)}` : '暂无评分',
       ].filter(Boolean).join(' · ');
 
       const splitBtn = (appAdmin && totalGalleries > 1)
@@ -107,7 +189,7 @@ function openWorkEditionsDialog(ranked, onSplit) {
           type: 'button',
           class: 'm3-text-btn',
           onclick: async () => {
-            if (!await m3Confirm(`将「${g.title}」(${g.providerId.toUpperCase()}) 拆分为独立作品？拆分后系统不再将其与同组画廊自动合并。`, {
+            if (!await m3Confirm(`将「${g.title}」(${pInfo.name}) 拆分为独立作品？拆分后系统不再自动合并。`, {
               title: '拆分错误合并', confirmText: '拆分', danger: true,
             })) return;
             try {
@@ -148,7 +230,7 @@ function openWorkEditionsDialog(ranked, onSplit) {
   dialog.append(
     h('div', { class: 'auth-dialog-header' },
       h('div', {},
-        h('h2', { 'data-no-i18n': 'true' }, cl.canonicalTitle || cl.representative?.title || '作品详情'),
+        h('h2', { 'data-no-i18n': 'true' }, cl.canonicalTitle || cl.representative?.title || '作品来源'),
         cl.authors?.length ? h('p', { class: 'auth-dialog-sub', 'data-no-i18n': 'true' }, `作者：${cl.authors.join(', ')}`) : null),
       h('button', { type: 'button', class: 'm3-text-btn auth-close-btn', 'aria-label': '关闭', onclick: close }, '✕')),
     ...editionNodes,
@@ -158,121 +240,153 @@ function openWorkEditionsDialog(ranked, onSplit) {
   dialog.showModal();
 }
 
-function buildWorkCard(ranked, onSplit) {
-  const cl = ranked.cluster;
+/**
+ * Unified 6-Field Work Card (Section 31):
+ * 1. Thumbnail (actual cover, lazy load, graceful fallback)
+ * 2. Title (full title of current edition)
+ * 3. Source (real provider icon + name from ProviderRegistry; extra sources badge if multi-source)
+ * 4. Category (UCM canonical category with original `.cat.c-*` color pill)
+ * 5. Rating (star + value + voter count when present; "暂无评分" when absent — never fabricated)
+ * 6. Pages (actual pages of current edition; "—" when absent — never fabricated)
+ */
+function buildUnifiedWorkCard(ranked, onSplit) {
+  const cl = ranked.cluster || {};
   const rep = cl.representative || {};
-  const sc = ranked.score || {};
-  const editionsCount = (cl.editions || []).length;
-  const galleriesCount = (cl.editions || []).reduce((acc, ed) => acc + (ed.galleries?.length || 0), 0);
-  const primaryHref = `#/g/${encodeURIComponent(rep.gid || '')}/${encodeURIComponent(rep.token || rep.gid || '')}?source=${encodeURIComponent(rep.providerId || 'eh')}`;
-  const thumbSrc = rep.thumb ? `/api/image?url=${encodeURIComponent(rep.thumb)}&site=${encodeURIComponent(rep.providerId || 'eh')}&cover=1` : '';
+  const pInfo = resolveProviderBadgeInfo(rep.providerId);
+  const catInfo = resolveCanonicalCategoryInfo(cl);
+  const sources = Array.isArray(cl.sources) && cl.sources.length ? cl.sources : [pInfo.id];
+  const extraSourcesCount = Math.max(0, sources.length - 1);
+  const totalGalleries = (cl.editions || []).reduce((acc, ed) => acc + (ed.galleries?.length || 0), 0);
+  const primaryHref = `#/g/${encodeURIComponent(rep.gid || '')}/${encodeURIComponent(rep.token || rep.gid || '')}?source=${encodeURIComponent(pInfo.id)}`;
 
-  const badges = [
-    ...(cl.sources || []).map((sid) => h('span', { class: 'fss-badge fss-badge-source', 'data-no-i18n': 'true' }, sid.toUpperCase())),
-    ...(cl.languages || []).slice(0, 3).map((lg) => h('span', { class: 'fss-badge', 'data-no-i18n': 'true' }, lg)),
-    editionsCount > 1 || galleriesCount > 1
-      ? h('span', { class: 'fss-badge fss-badge-editions' }, `${galleriesCount} 版本`)
-      : null,
-    ranked.hasLocalDownload ? h('span', { class: 'fss-badge fss-badge-ok' }, '已下载') : null,
-    ranked.isRead ? h('span', { class: 'fss-badge fss-badge-read' }, '已读') : null,
-    ranked.tagMatchStatus === 'possible'
-      ? h('span', { class: 'fss-badge fss-badge-warn' }, '可能相关')
-      : h('span', { class: 'fss-badge fss-badge-ok' }, '已确认'),
-  ].filter(Boolean);
-
-  const scoreTip = `综合 ${(Number(sc.total || 0) * 100).toFixed(0)} · 相关 ${(Number(sc.tagRelevance || 0) * 100).toFixed(0)}% · 质量 ${(Number(sc.quality || 0) * 100).toFixed(0)}% · 池 ${sc.pool || '-'}`;
-
-  const cover = h('a', {
-    class: 'fss-work-cover',
+  const coverWrap = h('a', {
+    class: 'thumb work-card-thumb',
     href: primaryHref,
-    onclick: () => { fssClientState.scrollY = window.scrollY; },
-  },
-  thumbSrc
-    ? h('img', { src: thumbSrc, alt: '', loading: 'lazy', decoding: 'async' })
-    : h('div', { class: 'fss-cover-placeholder' }, (rep.providerId || 'EH').toUpperCase()));
+    onclick: () => { discoveryState.scrollY = window.scrollY; },
+  });
+  if (rep.thumb) {
+    const thumbImg = h('img', {
+      src: img(rep.thumb, 0, 'cover'),
+      alt: '',
+      loading: 'lazy',
+      decoding: 'async',
+    });
+    thumbImg.addEventListener('error', () => {
+      thumbImg.replaceWith(h('div', { class: 'work-cover-fallback', 'data-no-i18n': 'true' }, pInfo.name));
+    }, { once: true });
+    coverWrap.append(thumbImg);
+  } else {
+    coverWrap.append(h('div', { class: 'work-cover-fallback', 'data-no-i18n': 'true' }, pInfo.name));
+  }
+  if (ranked.hasLocalDownload) {
+    coverWrap.append(h('span', { class: 'work-status-pill is-downloaded' }, '已下载'));
+  } else if (ranked.isRead) {
+    coverWrap.append(h('span', { class: 'work-status-pill is-read' }, '已读'));
+  }
 
-  const editionsBtn = h('button', {
-    type: 'button',
-    class: 'm3-text-btn fss-versions-btn',
-    onclick: () => openWorkEditionsDialog(ranked, onSplit),
-  }, galleriesCount > 1 ? `查看全部 ${galleriesCount} 个来源` : '来源详情');
+  // 3. Source (real icon + name + multi-source trigger)
+  const sourceBadge = h('span', { class: 'work-source-chip', 'data-no-i18n': 'true', title: pInfo.fullName },
+    h('img', { class: 'work-source-icon', src: pInfo.icon, width: 14, height: 14, alt: '' }),
+    h('span', {}, pInfo.name));
 
-  return h('article', { class: 'fss-work-card', 'data-work-id': cl.workId, title: scoreTip },
-    cover,
-    h('div', { class: 'fss-work-body' },
-      h('a', {
-        class: 'fss-work-title',
-        href: primaryHref,
-        'data-no-i18n': 'true',
-        onclick: () => { fssClientState.scrollY = window.scrollY; },
-      }, cl.canonicalTitle || rep.title || '(无标题)'),
-      cl.authors?.length
-        ? h('p', { class: 'fss-work-author muted', 'data-no-i18n': 'true' }, cl.authors.join(' / '))
-        : null,
-      h('div', { class: 'fss-work-badges' }, ...badges),
-      h('div', { class: 'fss-work-foot' },
-        h('span', { class: 'muted fss-work-meta', 'data-no-i18n': 'true' }, [
-          rep.pages ? `${rep.pages}P` : null,
-          rep.rating ? `★${Number(rep.rating).toFixed(2)}` : null,
-        ].filter(Boolean).join(' · ')),
-        editionsBtn)));
+  const multiSourceBtn = (extraSourcesCount > 0 || totalGalleries > 1)
+    ? h('button', {
+      type: 'button',
+      class: 'work-more-sources-btn',
+      title: '查看所有可用来源与版本',
+      onclick: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openWorkEditionsDialog(ranked, onSplit);
+      },
+    }, extraSourcesCount > 0 ? `+${extraSourcesCount} 来源` : `${totalGalleries} 版本`)
+    : null;
+
+  // 4. Category (original `.cat.c-*` pill)
+  const categoryPill = h('span', { class: `cat ${catInfo.cssClass}` }, catInfo.label);
+
+  // 5. Rating (star + value + voter count if genuinely reported; "暂无评分" if missing)
+  const hasRating = typeof rep.rating === 'number' && Number.isFinite(rep.rating) && rep.rating > 0;
+  const voterCount = typeof rep.ratingCount === 'number' && rep.ratingCount > 0 ? rep.ratingCount : null;
+  const ratingNode = hasRating
+    ? h('span', { class: 'work-rating', 'data-no-i18n': 'true' },
+      `★ ${rep.rating.toFixed(2)}`,
+      voterCount ? h('small', { class: 'muted' }, ` (${voterCount})`) : null)
+    : h('span', { class: 'work-rating is-empty muted' }, '暂无评分');
+
+  // 6. Pages (actual pages of current edition; "—" if missing)
+  const hasPages = typeof rep.pages === 'number' && Number.isFinite(rep.pages) && rep.pages > 0;
+  const pagesNode = h('span', { class: 'work-pages muted', 'data-no-i18n': hasPages ? 'true' : undefined },
+    hasPages ? `${rep.pages} 页` : '—');
+
+  // 2. Title (full title of current edition)
+  const fullTitle = rep.title || cl.canonicalTitle || '(无标题)';
+  const titleLink = h('a', {
+    class: 'title work-card-title',
+    href: primaryHref,
+    title: fullTitle,
+    'data-no-i18n': 'true',
+    onclick: () => { discoveryState.scrollY = window.scrollY; },
+  }, fullTitle);
+
+  return h('article', { class: 'card work-card', 'data-work-id': cl.workId || '' },
+    coverWrap,
+    h('div', { class: 'body work-card-body' },
+      titleLink,
+      h('div', { class: 'work-card-row work-card-meta-top' },
+        categoryPill,
+        sourceBadge,
+        multiSourceBtn),
+      h('div', { class: 'work-card-row work-card-meta-bottom' },
+        ratingNode,
+        pagesNode)));
 }
 
-async function viewFederatedSearch(params = new URLSearchParams()) {
-  const version = routeVersion;
-  const fssSettings = await loadFssSettings();
-  if (version !== routeVersion) return;
+/**
+ * Updates an already-rendered Work card IN-PLACE (Zone 1 & Zone 2 stability):
+ * replaces only inner content without moving its DOM index or disturbing scroll position.
+ */
+function patchWorkCardInPlace(gridEl, ranked, onSplit) {
+  const wid = ranked?.cluster?.workId;
+  if (!wid || !gridEl) return false;
+  const existing = gridEl.querySelector(`article.work-card[data-work-id="${CSS.escape(wid)}"]`);
+  if (!existing) return false;
+  // Never replace if user is actively hovering/focusing a button inside this card
+  if (existing.contains(document.activeElement)) return true;
+  const fresh = buildUnifiedWorkCard(ranked, onSplit);
+  existing.replaceWith(fresh);
+  return true;
+}
 
-  const urlQuery = params.get('q');
-  const urlSid = params.get('sid');
-  const enabledProviders = (window.ProviderRegistry?.enabled() || []).filter((p) => allowedSites.includes(p.id));
-  const allEnabledIds = enabledProviders.map((p) => p.id);
+/**
+ * Unified Advanced Search Filter Drawer (original EH-style `.cat.c-*` color chips +
+ * 3-state include/exclude toggle + multi-provider selection + sort mode).
+ */
+function buildUnifiedFilterDrawer(opts) {
+  const {
+    enabledProviders,
+    selectedProviders,
+    catStates,
+    getUnknownPolicy,
+    setUnknownPolicy,
+    getSortMode,
+    setSortMode,
+    fssSettings,
+    onApply,
+  } = opts;
 
-  let selectedProviders = new Set(
-    Array.isArray(fssClientState.lastProviders) && fssClientState.lastProviders.length
-      ? fssClientState.lastProviders.filter((id) => allEnabledIds.includes(id))
-      : allEnabledIds,
-  );
-  if (!selectedProviders.size) selectedProviders = new Set(allEnabledIds);
+  const sortSelect = h('select', { class: 'unified-sort-select', 'aria-label': '排序方式' },
+    ...SEARCH_SORT_MODES.map((m) => h('option', { value: m.value, selected: getSortMode() === m.value }, m.label)));
+  sortSelect.addEventListener('change', () => setSortMode(sortSelect.value));
 
-  const catStates = fssClientState.lastCategoryStates
-    ? new Map(fssClientState.lastCategoryStates)
-    : defaultCategoryStateMap(fssSettings);
-  let unknownPolicy = fssClientState.lastUnknownPolicy || fssSettings.unknownCategoryPolicy || 'exclude';
-  let sortMode = fssClientState.lastSortMode || 'balanced';
+  const unknownSelect = h('select', { class: 'unified-unknown-select', 'aria-label': '未知分类策略' },
+    h('option', { value: 'exclude', selected: getUnknownPolicy() === 'exclude' }, '未知分类：排除（严格）'),
+    h('option', { value: 'separate', selected: getUnknownPolicy() === 'separate' }, '未知分类：移至待核验区'),
+    h('option', { value: 'include', selected: getUnknownPolicy() === 'include' }, '未知分类：允许展示'));
+  unknownSelect.addEventListener('change', () => setUnknownPolicy(unknownSelect.value));
 
-  const queryInput = h('input', {
-    type: 'search',
-    class: 'fss-query-input',
-    placeholder: '跨站统一搜索（支持中文/繁中/日文/英文标签、AND/OR/-排除）',
-    value: urlQuery !== null ? urlQuery : (fssClientState.lastQuery || ''),
-  });
-  const sortSelect = h('select', { class: 'fss-sort-select', 'aria-label': '排序方式' },
-    ...FSS_SORT_MODES.map((m) => h('option', { value: m.value, selected: sortMode === m.value }, m.label)));
-  sortSelect.addEventListener('change', () => { sortMode = sortSelect.value; });
-
-  const unknownSelect = h('select', { class: 'fss-unknown-select', 'aria-label': '未知分类策略' },
-    h('option', { value: 'exclude', selected: unknownPolicy === 'exclude' }, '未知分类：排除（严格）'),
-    h('option', { value: 'separate', selected: unknownPolicy === 'separate' }, '未知分类：移至待核验区'),
-    h('option', { value: 'include', selected: unknownPolicy === 'include' }, '未知分类：允许展示'));
-  unknownSelect.addEventListener('change', () => { unknownPolicy = unknownSelect.value; });
-
-  const modeSwitchBtn = h('button', {
-    type: 'button',
-    class: 'm3-text-btn',
-    onclick: async () => {
-      const q = queryInput.value.trim();
-      const dest = q ? `/list?type=home&mode=legacy&search=${encodeURIComponent(q)}` : '/list?type=home&mode=legacy';
-      toast('已切换至单站旧版搜索模式（保留当前搜索条件）');
-      go(dest);
-    },
-  }, '切换为旧版单站搜索');
-
-  const searchBtn = h('button', { type: 'submit', class: 'primary' }, '联邦搜索');
-  const refreshBtn = h('button', { type: 'button', onclick: () => void runSearch(1, true) }, '刷新');
-
-  // Provider multi-select chips
   const providerChips = enabledProviders.map((p) => {
+    const pInfo = resolveProviderBadgeInfo(p.id);
     const chip = h('button', {
       type: 'button',
       class: 'm3-filter-chip',
@@ -288,214 +402,685 @@ async function viewFederatedSearch(params = new URLSearchParams()) {
       },
     },
     h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }),
-    h('span', { class: 'm3-chip-label', 'data-no-i18n': 'true' }, `${p.metadata?.shortName || p.id.toUpperCase()} · ${p.metadata?.name || p.id}`));
+    h('img', { class: 'work-source-icon', src: pInfo.icon, width: 14, height: 14, alt: '' }),
+    h('span', { class: 'm3-chip-label', 'data-no-i18n': 'true' }, pInfo.name));
     return chip;
   });
 
-  // 3-state UCM category chips: any -> include -> exclude -> any
-  const ucmChipEls = new Map();
-  const syncUcmChip = (id) => {
-    const el = ucmChipEls.get(id);
-    if (!el) return;
-    const st = catStates.get(id) || 'any';
-    el.dataset.state = st;
-    const prefix = st === 'include' ? '+ ' : st === 'exclude' ? '− ' : '';
-    const base = UCM_CATEGORIES.find((c) => c.id === id)?.label || id;
-    el.textContent = `${prefix}${base}`;
+  // Restore original EH-style category chips (`.m3-filter-chip.cat-chip.c-*`) with 3-state toggle!
+  const catButtons = new Map();
+  const syncCatBtn = (cat) => {
+    const btn = catButtons.get(cat.id);
+    if (!btn) return;
+    const st = catStates.get(cat.id) || 'any';
+    btn.dataset.ucmState = st;
+    btn.setAttribute('aria-pressed', String(st === 'include'));
+    const labelEl = btn.querySelector('.m3-chip-label');
+    if (labelEl) {
+      const prefix = st === 'include' ? '+ ' : st === 'exclude' ? '− ' : '';
+      labelEl.textContent = `${prefix}${cat.zhLabel}`;
+    }
   };
-  const ucmChips = UCM_CATEGORIES.map((c) => {
+  const catChips = UCM_CATEGORIES.map((cat) => {
     const btn = h('button', {
       type: 'button',
-      class: 'ucm-chip',
-      'data-cat': c.id,
+      class: `m3-filter-chip cat-chip ${cat.cssClass} ucm-orig-chip`,
+      'data-cat': cat.id,
+      title: '单击循环：不限 / +包含 / −排除',
       onclick() {
-        const cur = catStates.get(c.id) || 'any';
+        const cur = catStates.get(cat.id) || 'any';
         const next = cur === 'any' ? 'include' : cur === 'include' ? 'exclude' : 'any';
-        catStates.set(c.id, next);
-        syncUcmChip(c.id);
+        catStates.set(cat.id, next);
+        syncCatBtn(cat);
       },
-    });
-    ucmChipEls.set(c.id, btn);
-    syncUcmChip(c.id);
+    },
+    h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }),
+    h('span', { class: 'm3-chip-label' }, cat.zhLabel));
+    catButtons.set(cat.id, btn);
+    syncCatBtn(cat);
     return btn;
   });
 
-  const resetCatsBtn = h('button', {
+  const resetBtn = h('button', {
     type: 'button',
     class: 'm3-text-btn',
     onclick() {
       const def = defaultCategoryStateMap(fssSettings);
-      for (const [k, v] of def.entries()) {
-        catStates.set(k, v);
-        syncUcmChip(k);
+      for (const cat of UCM_CATEGORIES) {
+        catStates.set(cat.id, def.get(cat.id) || 'any');
+        syncCatBtn(cat);
       }
-      unknownPolicy = fssSettings.unknownCategoryPolicy || 'exclude';
-      unknownSelect.value = unknownPolicy;
+      setUnknownPolicy(fssSettings.unknownCategoryPolicy || 'exclude');
+      unknownSelect.value = getUnknownPolicy();
     },
   }, '恢复默认分类');
 
-  const statusBar = h('div', { class: 'fss-status-bar' });
-  const providerSummary = h('div', { class: 'fss-provider-status-row' });
-  const confirmedSection = h('section', { class: 'fss-results-section' });
-  const possibleSection = h('section', { class: 'fss-results-section', hidden: true });
-  const loadMoreBtn = h('button', { type: 'button', class: 'primary', hidden: true }, '加载下一页');
+  const applyBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: () => {
+      panel.hidden = true;
+      document.getElementById('filterToggle')?.setAttribute('aria-expanded', 'false');
+      onApply?.();
+    },
+  }, '应用筛选并搜索');
 
-  function renderResults(resp, append = false) {
-    if (!append) {
-      fssClientState.allConfirmed = [...(resp.confirmed || [])];
-      fssClientState.allPossible = [...(resp.possibleMatches || [])];
-    } else {
-      const seenC = new Set(fssClientState.allConfirmed.map((x) => x.cluster.workId));
-      for (const item of resp.confirmed || []) {
-        if (!seenC.has(item.cluster.workId)) fssClientState.allConfirmed.push(item);
+  const panel = h('section', { class: 'search-filters panel unified-filters', id: 'searchFilters', hidden: true },
+    h('div', { class: 'search-filters-inner' },
+      h('div', { class: 'filter-section' },
+        h('span', { class: 'filter-heading' }, '分类筛选（单击循环：不限 / +包含 / −排除）'),
+        h('div', { class: 'filters' }, ...catChips)),
+      h('div', { class: 'filter-section' },
+        h('span', { class: 'filter-heading' }, '来源站点'),
+        h('div', { class: 'filters' }, ...providerChips)),
+      h('div', { class: 'filter-section filter-values' },
+        h('label', {}, '排序方式', sortSelect),
+        h('label', {}, '未知分类处理', unknownSelect)),
+      h('div', { class: 'row filter-actions' }, resetBtn, applyBtn)));
+
+  return panel;
+}
+
+/**
+ * Skippable Cold-Start Preference Card (Section 28.3) — never asks to import third-party history.
+ */
+function buildColdStartCard(onSaved) {
+  const tagInput = h('input', {
+    type: 'text',
+    placeholder: '喜欢的标签（逗号分隔，如：纯爱, 兽耳, 校园）',
+  });
+  const langSelect = h('select', {},
+    h('option', { value: 'chinese' }, '优先中文'),
+    h('option', { value: 'japanese' }, '优先日语'),
+    h('option', { value: 'english' }, '优先英语'));
+  const saveBtn = h('button', { type: 'submit', class: 'primary' }, '保存偏好并更新推荐');
+  const skipBtn = h('button', {
+    type: 'button',
+    class: 'm3-text-btn',
+    onclick: async () => {
+      try {
+        const res = await api('/preferences/profile', { withSite: false });
+        const prof = res.profile || {};
+        prof.onboardingCompleted = true;
+        await api('/preferences/profile', { method: 'POST', body: prof, withSite: false });
+      } catch { /* ignore */ }
+      card.remove();
+    },
+  }, '跳过');
+
+  const form = h('form', { class: 'cold-start-form' },
+    tagInput,
+    langSelect,
+    h('div', { class: 'row' }, saveBtn, skipBtn));
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    saveBtn.disabled = true;
+    try {
+      const res = await api('/preferences/profile', { withSite: false });
+      const prof = res.profile || {};
+      const tags = tagInput.value.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+      prof.preferredTags = tags;
+      prof.preferredLanguages = [langSelect.value];
+      prof.onboardingCompleted = true;
+      await api('/preferences/profile', { method: 'POST', body: prof, withSite: false });
+      toast('偏好已保存，正在为你更新推荐');
+      card.remove();
+      onSaved?.();
+    } catch (e) {
+      toast('保存失败：' + e.message);
+      saveBtn.disabled = false;
+    }
+  });
+
+  const card = h('section', { class: 'panel cold-start-card' },
+    h('div', { class: 'cold-start-head' },
+      h('strong', {}, '定制你的专属推荐（可随时跳过）'),
+      h('span', { class: 'muted' }, '选择常看标签与首选语言，系统将为你混合展示高质量与多元候选。')),
+    form);
+  return card;
+}
+
+/**
+ * Main Unified Discovery Home (`#/` / `#/for-you` / `#/search`).
+ * Defaults to 推荐 (For You), with clean 2-tab switch to 搜索 (Search).
+ */
+async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchParams()) {
+  const version = routeVersion;
+  stopRecBackgroundWatch();
+  const fssSettings = await loadFssSettings();
+  if (version !== routeVersion) return;
+
+  const urlQuery = params.get('q');
+  const activeTab = (initialTab === 'search' || (urlQuery && urlQuery.trim())) ? 'search' : 'for-you';
+  discoveryState.activeTab = activeTab;
+
+  const enabledProviders = (window.ProviderRegistry?.enabled() || []).filter((p) => allowedSites.includes(p.id));
+  const allEnabledIds = enabledProviders.map((p) => p.id);
+
+  let selectedProviders = new Set(
+    Array.isArray(discoveryState.lastProviders) && discoveryState.lastProviders.length
+      ? discoveryState.lastProviders.filter((id) => allEnabledIds.includes(id))
+      : allEnabledIds,
+  );
+  if (!selectedProviders.size) selectedProviders = new Set(allEnabledIds);
+
+  const catStates = discoveryState.lastCategoryStates
+    ? new Map(discoveryState.lastCategoryStates)
+    : defaultCategoryStateMap(fssSettings);
+  let unknownPolicy = discoveryState.lastUnknownPolicy || fssSettings.unknownCategoryPolicy || 'exclude';
+  let sortMode = discoveryState.lastSortMode || 'balanced';
+
+  const tabForYou = h('button', {
+    type: 'button',
+    role: 'tab',
+    class: `discovery-tab${activeTab === 'for-you' ? ' active' : ''}`,
+    'aria-selected': String(activeTab === 'for-you'),
+    onclick: () => {
+      if (location.hash !== '#/for-you') go('/for-you');
+      else void viewDiscoveryHome('for-you', new URLSearchParams());
+    },
+  }, '推荐');
+
+  const tabSearch = h('button', {
+    type: 'button',
+    role: 'tab',
+    class: `discovery-tab${activeTab === 'search' ? ' active' : ''}`,
+    'aria-selected': String(activeTab === 'search'),
+    onclick: () => {
+      const q = discoveryState.lastQuery || '';
+      go(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
+    },
+  }, '搜索');
+
+  const recRefreshBtn = h('button', {
+    type: 'button',
+    class: 'm3-text-btn',
+    hidden: activeTab !== 'for-you',
+  }, '刷新推荐');
+
+  const topTabsBar = h('div', { class: 'discovery-header-bar' },
+    h('div', { class: 'discovery-tabs', role: 'tablist', 'aria-label': '首页模式' }, tabForYou, tabSearch),
+    h('div', { class: 'discovery-header-actions' }, recRefreshBtn));
+
+  const filterDrawer = buildUnifiedFilterDrawer({
+    enabledProviders,
+    selectedProviders,
+    catStates,
+    getUnknownPolicy: () => unknownPolicy,
+    setUnknownPolicy: (v) => { unknownPolicy = v; },
+    getSortMode: () => sortMode,
+    setSortMode: (v) => { sortMode = v; },
+    fssSettings,
+    onApply: () => {
+      const q = (typeof searchTokens !== 'undefined' ? searchTokens.value() : '').trim() || discoveryState.lastQuery || '';
+      discoveryState.lastCategoryStates = new Map(catStates);
+      discoveryState.lastUnknownPolicy = unknownPolicy;
+      discoveryState.lastSortMode = sortMode;
+      discoveryState.lastProviders = [...selectedProviders];
+      if (activeTab !== 'search') {
+        go(q ? `/search?q=${encodeURIComponent(q)}&run=1` : '/search?run=1');
+      } else {
+        void startProgressiveSearch(q, true);
       }
-      const seenP = new Set(fssClientState.allPossible.map((x) => x.cluster.workId));
-      for (const item of resp.possibleMatches || []) {
-        if (!seenP.has(item.cluster.workId)) fssClientState.allPossible.push(item);
+    },
+  });
+
+  const filterBtn = document.getElementById('filterToggle');
+  if (filterBtn) {
+    filterBtn.setAttribute('aria-controls', filterDrawer.id);
+    filterBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  const updateBanner = h('div', { class: 'discovery-update-pill', hidden: true });
+  const statusLine = h('div', { class: 'discovery-status-bar' });
+  const providerPills = h('div', { class: 'fss-provider-status-row', hidden: activeTab !== 'search' });
+  const coldStartSlot = h('div', {});
+  const resultsGrid = h('div', {
+    class: `grid unified-work-grid${state.galleryLayout === 'list' ? ' as-list' : ''}`,
+    id: 'galleryResults',
+  });
+  const possibleWrap = h('section', { class: 'fss-results-section', hidden: true });
+  const loadMoreBtn = h('button', { type: 'button', class: 'primary', hidden: true }, '加载更多');
+  const sentinel = h('div', { class: 'discovery-sentinel', 'aria-hidden': 'true' });
+
+  const shell = h('div', { class: 'discovery-shell' },
+    topTabsBar,
+    filterDrawer,
+    coldStartSlot,
+    updateBanner,
+    statusLine,
+    providerPills,
+    resultsGrid,
+    possibleWrap,
+    h('div', { class: 'row fss-more-row' }, loadMoreBtn),
+    sentinel);
+  $main.replaceChildren(shell);
+
+  // =========================================================================
+  // TAB 1: 推荐 (For You)
+  // =========================================================================
+  if (activeTab === 'for-you') {
+    stopActiveSearchStream(false);
+    const renderRecSnapshot = (snap, statusObj, isColdStart, onboardingDone) => {
+      if (version !== routeVersion) return;
+      discoveryState.recSnapshot = snap;
+      const items = snap?.items || [];
+      coldStartSlot.replaceChildren();
+      if (isColdStart && !onboardingDone) {
+        coldStartSlot.append(buildColdStartCard(() => void triggerRecRefresh()));
+      }
+      if (!items.length) {
+        if (statusObj?.state === 'running') {
+          statusLine.replaceChildren(h('span', { class: 'muted' }, '正在后台为你准备个性化推荐，请稍候…'));
+          resultsGrid.replaceChildren(loading());
+        } else {
+          statusLine.replaceChildren(h('span', { class: 'muted' }, '暂无推荐内容，可点击右上角「刷新推荐」或直接搜索。'));
+          resultsGrid.replaceChildren();
+        }
+        return;
+      }
+      const updatedStr = snap?.generatedAt ? new Date(snap.generatedAt).toLocaleTimeString() : '';
+      statusLine.replaceChildren(
+        h('span', { class: 'muted' }, `为你推荐 ${items.length} 部作品${updatedStr ? ` · 更新于 ${updatedStr}` : ''}`));
+      const onSplit = () => void triggerRecRefresh();
+      resultsGrid.replaceChildren(...items.map((item) => buildUnifiedWorkCard(item, onSplit)));
+
+      // Record impressions ONLY for rendered cards
+      const wids = items.slice(0, 24).map((x) => x.cluster?.workId).filter(Boolean);
+      if (wids.length) {
+        void api('/search/exposure', { method: 'POST', body: { workIds: wids }, withSite: false }).catch(() => {});
+      }
+    };
+
+    const triggerRecRefresh = async () => {
+      recRefreshBtn.disabled = true;
+      recRefreshBtn.textContent = '刷新中…';
+      try {
+        const res = await api('/recommendations/refresh?wait=1', { method: 'POST', body: { wait: true }, withSite: false });
+        if (version !== routeVersion) return;
+        if (res.snapshot) {
+          const curGen = discoveryState.recSnapshot?.generatedAt || 0;
+          // If user is scrolled down browsing old recommendations, show non-intrusive banner!
+          if (curGen > 0 && window.scrollY > 240 && res.snapshot.generatedAt !== curGen) {
+            discoveryState.recPendingSnapshot = res.snapshot;
+            showRecUpdateBanner(res.snapshot, res.status);
+          } else {
+            renderRecSnapshot(res.snapshot, res.status, res.snapshot.isColdStart, true);
+            toast('推荐内容已更新');
+          }
+        }
+      } catch (e) {
+        toast('刷新失败：' + e.message);
+      } finally {
+        recRefreshBtn.disabled = false;
+        recRefreshBtn.textContent = '刷新推荐';
+      }
+    };
+
+    const showRecUpdateBanner = (nextSnap, nextStatus) => {
+      updateBanner.hidden = false;
+      updateBanner.replaceChildren(
+        h('span', {}, '有新的推荐内容'),
+        h('button', {
+          type: 'button',
+          class: 'm3-text-btn',
+          onclick: () => {
+            updateBanner.hidden = true;
+            discoveryState.recPendingSnapshot = null;
+            renderRecSnapshot(nextSnap, nextStatus, nextSnap.isColdStart, true);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          },
+        }, '点击更新'));
+    };
+
+    recRefreshBtn.onclick = () => void triggerRecRefresh();
+
+    try {
+      const data = await api('/recommendations', { withSite: false });
+      if (version !== routeVersion) return;
+      renderRecSnapshot(data.snapshot, data.status, data.isColdStart, data.onboardingCompleted);
+
+      // Gently poll for background/scheduled recommendation updates without disrupting scroll!
+      discoveryState.recPollTimer = setInterval(async () => {
+        if (version !== routeVersion || document.hidden) return;
+        try {
+          const fresh = await api('/recommendations', { withSite: false });
+          if (version !== routeVersion) return;
+          const prevGen = discoveryState.recSnapshot?.generatedAt || 0;
+          const nextGen = fresh.snapshot?.generatedAt || 0;
+          if (!prevGen && nextGen > 0) {
+            renderRecSnapshot(fresh.snapshot, fresh.status, fresh.isColdStart, fresh.onboardingCompleted);
+          } else if (prevGen > 0 && nextGen > prevGen) {
+            discoveryState.recPendingSnapshot = fresh.snapshot;
+            showRecUpdateBanner(fresh.snapshot, fresh.status);
+          }
+        } catch { /* ignore background poll errors */ }
+      }, 8000);
+    } catch (e) {
+      if (version === routeVersion) {
+        statusLine.replaceChildren(h('p', { class: 'error' }, `加载推荐失败：${e.message}`));
       }
     }
+    return;
+  }
 
-    fssClientState.lastResponse = resp;
-    fssClientState.lastSessionId = resp.sessionId;
+  // =========================================================================
+  // TAB 2: 搜索 (Progressive Streaming Search with 3-Zone Position Stability)
+  // =========================================================================
+  const onSplit = () => void startProgressiveSearch(discoveryState.lastQuery, true);
 
-    const cacheTag = resp.fromCache ? ' · 会话缓存恢复' : '';
-    const utdTag = resp.utdVersion ? ` · UTD v${resp.utdVersion}` : '';
-    statusBar.replaceChildren(
-      h('span', { class: 'muted' },
-        `已确认 ${fssClientState.allConfirmed.length} 部 · 可能相关 ${fssClientState.allPossible.length} 部 · 耗时 ${resp.latencyMs} ms${utdTag}${cacheTag}`));
-
-    providerSummary.replaceChildren(...(resp.providers || []).map((ps) => {
-      const cls = ps.ok ? 'provider-badge is-ok' : 'provider-badge is-err';
-      const optNote = ps.optimization?.strategy && ps.optimization.strategy !== 'native_single_query'
-        ? ` [${ps.optimization.strategy}]`
-        : '';
-      const text = ps.ok
-        ? `${ps.providerId.toUpperCase()}：召回 ${ps.recalled} / 确认 ${ps.admitted}${ps.possible ? ` / 待核验 ${ps.possible}` : ''} (${ps.latencyMs}ms)${optNote}`
-        : `${ps.providerId.toUpperCase()}：失败 (${ps.error?.message || '超时'})`;
-      const title = (ps.limitations || []).join('\n');
-      return h('span', { class: cls, title: title || undefined, 'data-no-i18n': 'true' }, text);
+  function renderProviderBadges() {
+    const list = [...discoveryState.providerStatuses.values()];
+    providerPills.hidden = list.length === 0;
+    providerPills.replaceChildren(...list.map((ps) => {
+      const pInfo = resolveProviderBadgeInfo(ps.providerId);
+      const cls = ps.pending ? 'provider-badge' : (ps.ok ? 'provider-badge is-ok' : 'provider-badge is-err');
+      const text = ps.pending
+        ? `${pInfo.name}：检索中…`
+        : (ps.ok ? `${pInfo.name}：${ps.admitted} 部 (${ps.latencyMs}ms)` : `${pInfo.name}：失败`);
+      return h('span', { class: cls, 'data-no-i18n': 'true', title: ps.error?.message || '' }, text);
     }));
+  }
 
-    const onSplit = () => void runSearch(1, true);
-    confirmedSection.replaceChildren(
-      h('h3', { class: 'fss-section-heading' }, `已确认匹配 (${fssClientState.allConfirmed.length})`),
-      fssClientState.allConfirmed.length
-        ? h('div', { class: 'fss-work-grid' }, ...fssClientState.allConfirmed.map((item) => buildWorkCard(item, onSplit)))
-        : h('p', { class: 'muted' }, '当前条件下暂无已确认匹配的作品。'));
+  function renderPossibleSection() {
+    possibleWrap.hidden = discoveryState.possible.length === 0;
+    if (possibleWrap.hidden) return;
+    possibleWrap.replaceChildren(
+      h('h3', { class: 'fss-section-heading' }, `可能相关 / 待核验 (${discoveryState.possible.length})`),
+      h('p', { class: 'muted' }, '以下作品缺少完整标签或分类信息，未混入正式匹配结果。'),
+      h('div', { class: `grid unified-work-grid${state.galleryLayout === 'list' ? ' as-list' : ''}` },
+        ...discoveryState.possible.map((item) => buildUnifiedWorkCard(item, onSplit))));
+  }
 
-    possibleSection.hidden = fssClientState.allPossible.length === 0;
-    if (!possibleSection.hidden) {
-      possibleSection.replaceChildren(
-        h('h3', { class: 'fss-section-heading' }, `可能相关 / 待核验 (${fssClientState.allPossible.length})`),
-        h('p', { class: 'muted' }, '以下作品缺少完整标签或分类元数据，未混入正式匹配结果。'),
-        h('div', { class: 'fss-work-grid' }, ...fssClientState.allPossible.map((item) => buildWorkCard(item, onSplit))));
-    }
+  function updateSearchStatusLine() {
+    const c = discoveryState.confirmed.length;
+    const p = discoveryState.possible.length;
+    const m = discoveryState.searchMetrics;
+    const stateLabel = discoveryState.searchStatus === 'running'
+      ? '正在持续获取更多来源…'
+      : discoveryState.searchStatus === 'cancelled'
+        ? '已取消'
+        : '搜索完成';
+    const timing = m?.firstScreenMs != null ? ` · 首屏 ${m.firstScreenMs}ms` : '';
+    statusLine.replaceChildren(
+      h('span', { class: 'muted' }, `已确认 ${c} 部${p ? ` · 待核验 ${p} 部` : ''} · ${stateLabel}${timing}`));
+    loadMoreBtn.hidden = !discoveryState.hasMore || discoveryState.searchStatus === 'running';
+  }
 
-    loadMoreBtn.hidden = !resp.hasMore;
-    loadMoreBtn.onclick = () => void runSearch((resp.page || 1) + 1, false, true);
+  function showHigherRankedPill() {
+    updateBanner.hidden = false;
+    updateBanner.replaceChildren(
+      h('span', {}, '有新的相关结果'),
+      h('button', {
+        type: 'button',
+        class: 'm3-text-btn',
+        onclick: () => {
+          updateBanner.hidden = true;
+          // User explicitly requested top re-sort -> sort confirmed list by score descending
+          discoveryState.confirmed.sort((a, b) => (b.score?.total || 0) - (a.score?.total || 0));
+          resultsGrid.replaceChildren(...discoveryState.confirmed.map((it) => buildUnifiedWorkCard(it, onSplit)));
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        },
+      }, '刷新排序到顶部'));
+  }
 
-    // Record display impressions ONLY for actually rendered Work cards!
-    const displayedIds = (resp.confirmed || []).map((x) => x.cluster?.workId).filter(Boolean);
-    if (displayedIds.length && !resp.fromCache) {
-      void api('/search/exposure', { method: 'POST', body: { workIds: displayedIds }, withSite: false }).catch(() => {});
+  /**
+   * Processes one sequenced stream event with strict `seq` deduplication & 3-Zone Stability:
+   * - Zone 1 (scrolled past) & Zone 2 (in viewport): NEVER reordered; only in-place updates!
+   * - Zone 3 (new arrivals appended below viewport): smoothly appended without moving visible cards.
+   */
+  function applyStreamEvent(ev) {
+    if (!ev || ev.sessionId !== discoveryState.activeSessionId) return;
+    if (typeof ev.seq === 'number' && ev.seq <= discoveryState.lastSeq) return;
+    discoveryState.lastSeq = ev.seq || discoveryState.lastSeq;
+    const p = ev.payload || {};
+
+    switch (ev.event) {
+      case 'provider_started':
+        if (p.providerId) {
+          discoveryState.providerStatuses.set(p.providerId, { providerId: p.providerId, pending: true, ok: true });
+          renderProviderBadges();
+        }
+        break;
+      case 'provider_completed':
+      case 'provider_failed':
+        if (p.providerId) {
+          discoveryState.providerStatuses.set(p.providerId, { ...p, pending: false });
+          renderProviderBadges();
+        }
+        break;
+      case 'initial_results': {
+        const items = p.confirmed || [];
+        const poss = p.possibleMatches || [];
+        discoveryState.confirmed = [...items];
+        discoveryState.possible = [...poss];
+        if (!discoveryState.searchMetrics) discoveryState.searchMetrics = {};
+        if (p.firstScreenMs != null) discoveryState.searchMetrics.firstScreenMs = p.firstScreenMs;
+        resultsGrid.replaceChildren(...items.map((it) => buildUnifiedWorkCard(it, onSplit)));
+        renderPossibleSection();
+        updateSearchStatusLine();
+        const wids = items.map((x) => x.cluster?.workId).filter(Boolean);
+        if (wids.length) {
+          void api('/search/exposure', { method: 'POST', body: { workIds: wids }, withSite: false }).catch(() => {});
+        }
+        break;
+      }
+      case 'batch_results': {
+        const existingIds = new Set(discoveryState.confirmed.map((x) => x.cluster?.workId));
+        const newConfirmed = (p.confirmed || []).filter((it) => it?.cluster?.workId && !existingIds.has(it.cluster.workId));
+        if (newConfirmed.length) {
+          // Append strictly to Zone 3 (bottom of grid) so Zone 1 & Zone 2 card positions NEVER shift!
+          const frag = document.createDocumentFragment();
+          for (const it of newConfirmed) {
+            discoveryState.confirmed.push(it);
+            frag.append(buildUnifiedWorkCard(it, onSplit));
+          }
+          resultsGrid.append(frag);
+          if (p.hasHigherRanked && resultsGrid.children.length > 6) {
+            showHigherRankedPill();
+          }
+          const wids = newConfirmed.map((x) => x.cluster?.workId).filter(Boolean);
+          if (wids.length) {
+            void api('/search/exposure', { method: 'POST', body: { workIds: wids }, withSite: false }).catch(() => {});
+          }
+        }
+        const existingPoss = new Set(discoveryState.possible.map((x) => x.cluster?.workId));
+        let possChanged = false;
+        for (const it of p.possibleMatches || []) {
+          if (it?.cluster?.workId && !existingPoss.has(it.cluster.workId)) {
+            discoveryState.possible.push(it);
+            possChanged = true;
+          }
+        }
+        if (possChanged) renderPossibleSection();
+        updateSearchStatusLine();
+        break;
+      }
+      case 'work_merged':
+      case 'item_updated': {
+        if (p.item && p.workId) {
+          const idx = discoveryState.confirmed.findIndex((x) => x.cluster?.workId === p.workId);
+          if (idx >= 0) discoveryState.confirmed[idx] = p.item;
+          patchWorkCardInPlace(resultsGrid, p.item, onSplit);
+        }
+        break;
+      }
+      case 'search_completed':
+        discoveryState.searchStatus = 'completed';
+        discoveryState.hasMore = Boolean(p.hasMore);
+        if (p.metrics) discoveryState.searchMetrics = p.metrics;
+        stopActiveSearchStream(false);
+        if (!discoveryState.confirmed.length && !discoveryState.possible.length) {
+          resultsGrid.replaceChildren(h('p', { class: 'muted' }, '当前条件下暂无匹配结果，可尝试放宽分类或更换关键词。'));
+        }
+        updateSearchStatusLine();
+        break;
+      case 'search_cancelled':
+        discoveryState.searchStatus = 'cancelled';
+        stopActiveSearchStream(false);
+        updateSearchStatusLine();
+        break;
+      default:
+        break;
     }
   }
 
-  async function runSearch(page = 1, forceRefresh = false, append = false) {
+  function startPollingFallback(sid) {
+    if (discoveryState.pollTimer) clearTimeout(discoveryState.pollTimer);
+    const tick = async () => {
+      if (version !== routeVersion || discoveryState.activeSessionId !== sid) return;
+      try {
+        const res = await api(`/search/sessions/${encodeURIComponent(sid)}/events?after=${discoveryState.lastSeq}`, { withSite: false });
+        if (version !== routeVersion || discoveryState.activeSessionId !== sid) return;
+        for (const ev of res.events || []) applyStreamEvent(ev);
+        discoveryState.hasMore = Boolean(res.hasMore);
+        if (res.status === 'running') {
+          discoveryState.pollTimer = setTimeout(tick, 350);
+        }
+      } catch {
+        if (version === routeVersion && discoveryState.activeSessionId === sid && discoveryState.searchStatus === 'running') {
+          discoveryState.pollTimer = setTimeout(tick, 800);
+        }
+      }
+    };
+    discoveryState.pollTimer = setTimeout(tick, 200);
+  }
+
+  function connectSessionStream(sid) {
+    stopActiveSearchStream(false);
+    if (typeof EventSource === 'function') {
+      const es = new EventSource(`/api/search/stream/${encodeURIComponent(sid)}?after=${discoveryState.lastSeq}`);
+      discoveryState.activeEventSource = es;
+      const eventNames = [
+        'session_created', 'provider_started', 'initial_results', 'batch_results',
+        'item_updated', 'work_merged', 'provider_completed', 'provider_failed',
+        'search_completed', 'search_cancelled',
+      ];
+      for (const name of eventNames) {
+        es.addEventListener(name, (msg) => {
+          if (version !== routeVersion || discoveryState.activeSessionId !== sid) {
+            es.close();
+            return;
+          }
+          try { applyStreamEvent(JSON.parse(msg.data)); } catch { /* ignore malformed frame */ }
+        });
+      }
+      es.onerror = () => {
+        if (discoveryState.activeEventSource === es) {
+          es.close();
+          discoveryState.activeEventSource = null;
+        }
+        if (version === routeVersion && discoveryState.activeSessionId === sid && discoveryState.searchStatus === 'running') {
+          startPollingFallback(sid);
+        }
+      };
+    } else {
+      startPollingFallback(sid);
+    }
+  }
+
+  async function startProgressiveSearch(queryStr, forceNew = true) {
+    stopActiveSearchStream(true);
     const include = [];
     const exclude = [];
     for (const [id, st] of catStates.entries()) {
       if (st === 'include') include.push(id);
       else if (st === 'exclude') exclude.push(id);
     }
-    const query = queryInput.value.trim();
+    const qClean = String(queryStr || '').trim();
     const providers = [...selectedProviders];
-    fssClientState.lastQuery = query;
-    fssClientState.lastSortMode = sortMode;
-    fssClientState.lastProviders = providers;
-    fssClientState.lastCategoryStates = new Map(catStates);
-    fssClientState.lastUnknownPolicy = unknownPolicy;
-
-    searchBtn.disabled = true;
-    loadMoreBtn.disabled = true;
-    if (!append) statusBar.replaceChildren(h('span', { class: 'muted' }, '正在执行跨站联邦搜索与 UGI 聚合…'));
+    discoveryState.lastQuery = qClean;
+    discoveryState.lastSortMode = sortMode;
+    discoveryState.lastProviders = providers;
+    discoveryState.lastCategoryStates = new Map(catStates);
+    discoveryState.lastUnknownPolicy = unknownPolicy;
+    discoveryState.confirmed = [];
+    discoveryState.possible = [];
+    discoveryState.providerStatuses.clear();
+    discoveryState.lastSeq = 0;
+    discoveryState.searchStatus = 'running';
+    discoveryState.hasMore = false;
+    discoveryState.searchMetrics = null;
+    updateBanner.hidden = true;
+    possibleWrap.hidden = true;
+    resultsGrid.replaceChildren(loading());
+    updateSearchStatusLine();
 
     try {
-      const resp = await api('/search/fss', {
+      const started = await api('/search/sessions', {
         method: 'POST',
         body: {
-          query,
+          query: qClean,
           providers,
           categories: { include, exclude, unknownPolicy },
           sortMode,
-          sessionId: append ? fssClientState.lastSessionId : (forceRefresh ? null : fssClientState.lastSessionId),
-          page,
           pageSize: 24,
-          forceRefresh,
+          forceRefresh: forceNew,
         },
         withSite: false,
       });
       if (version !== routeVersion) return;
-      renderResults(resp, append);
+      discoveryState.activeSessionId = started.sessionId;
+      connectSessionStream(started.sessionId);
     } catch (e) {
       if (version !== routeVersion) return;
-      statusBar.replaceChildren(h('p', { class: 'error' }, `联邦搜索失败：${e.message}（可点击上方切换为旧版单站搜索）`));
-    } finally {
-      searchBtn.disabled = false;
-      loadMoreBtn.disabled = false;
+      discoveryState.searchStatus = 'completed';
+      resultsGrid.replaceChildren(errorBox(e, () => void startProgressiveSearch(qClean, true)));
+      updateSearchStatusLine();
     }
   }
 
-  const form = h('form', { class: 'panel fss-search-panel' },
-    h('div', { class: 'fss-header-row' },
-      h('h2', {}, '联邦搜索 (FSS)'),
-      modeSwitchBtn),
-    h('div', { class: 'fss-query-row' }, queryInput, sortSelect, searchBtn, refreshBtn),
-    h('div', { class: 'fss-filter-group' },
-      h('span', { class: 'fss-filter-label' }, '来源站点'),
-      h('div', { class: 'filters' }, ...providerChips)),
-    h('div', { class: 'fss-filter-group' },
-      h('span', { class: 'fss-filter-label' }, '统一分类（单击循环：不限 / +包含 / −排除）'),
-      h('div', { class: 'filters' }, ...ucmChips, resetCatsBtn)),
-    h('div', { class: 'fss-filter-group fss-inline-row' }, unknownSelect));
-
-  form.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    void runSearch(1, true);
-  });
-
-  const shell = h('div', { class: 'fss-shell' },
-    form,
-    statusBar,
-    providerSummary,
-    confirmedSection,
-    possibleSection,
-    h('div', { class: 'row fss-more-row' }, loadMoreBtn));
-  $main.replaceChildren(shell);
-
-  // Restore existing cached session cleanly without re-firing provider requests!
-  if (urlSid) {
+  loadMoreBtn.onclick = async () => {
+    const sid = discoveryState.activeSessionId;
+    if (!sid) return;
+    loadMoreBtn.disabled = true;
     try {
-      const restored = await api(`/search/fss/${encodeURIComponent(urlSid)}`, { withSite: false });
-      if (version === routeVersion) {
-        renderResults(restored, false);
-        requestAnimationFrame(() => window.scrollTo(0, fssClientState.scrollY || 0));
-        return;
+      const res = await api(`/search/sessions/${encodeURIComponent(sid)}/more`, { method: 'POST', body: {}, withSite: false });
+      discoveryState.hasMore = Boolean(res.hasMore);
+      if (res.fetching || res.delivered > 0) {
+        startPollingFallback(sid);
       }
-    } catch { /* fall through */ }
-  }
-  if (fssClientState.lastResponse && (urlQuery === null || urlQuery === fssClientState.lastQuery)) {
-    renderResults(fssClientState.lastResponse, false);
-    requestAnimationFrame(() => window.scrollTo(0, fssClientState.scrollY || 0));
-  } else if (urlQuery) {
-    void runSearch(1, true);
+    } catch (e) {
+      toast('加载更多失败：' + e.message);
+    } finally {
+      loadMoreBtn.disabled = false;
+      updateSearchStatusLine();
+    }
+  };
+
+  // Restore previous search session cleanly without re-running queries!
+  const forceRun = params.get('run') === '1';
+  if (!forceRun && discoveryState.activeSessionId && (urlQuery === null || urlQuery.trim() === discoveryState.lastQuery) && discoveryState.confirmed.length) {
+    resultsGrid.replaceChildren(...discoveryState.confirmed.map((it) => buildUnifiedWorkCard(it, onSplit)));
+    renderProviderBadges();
+    renderPossibleSection();
+    updateSearchStatusLine();
+    if (discoveryState.searchStatus === 'running') connectSessionStream(discoveryState.activeSessionId);
+    requestAnimationFrame(() => window.scrollTo(0, discoveryState.scrollY || 0));
+  } else if (urlQuery !== null || forceRun) {
+    if (typeof searchTokens !== 'undefined' && urlQuery !== null) {
+      searchTokens.set(urlQuery);
+      window.syncEhSearchUi?.();
+    }
+    void startProgressiveSearch(urlQuery || '', true);
+  } else {
+    statusLine.replaceChildren(h('span', { class: 'muted' }, '在上方搜索框输入关键词、作者或标签即可开始跨站搜索。'));
   }
 }
 
+// Keep alias for backward compatibility with `#/fss` bookmarks
+async function viewFederatedSearch(params = new URLSearchParams()) {
+  return viewDiscoveryHome('search', params);
+}
+
+/**
+ * Search & Sorting Settings panel for Management UI (no technical FSS jargon).
+ */
 function fssSettingsPanel() {
   const modeSel = h('select', { id: 'fssModeSelect' },
-    h('option', { value: 'federated' }, '联邦搜索 (FSS · 默认)'),
-    h('option', { value: 'legacy' }, '旧版单站搜索 (Legacy)'));
+    h('option', { value: 'federated' }, '新版统一搜索（默认）'),
+    h('option', { value: 'legacy' }, '旧版单站搜索'));
   const unknownSel = h('select', { id: 'fssUnknownPolicy' },
     h('option', { value: 'exclude' }, '排除未知分类（严格）'),
     h('option', { value: 'separate' }, '移入待核验区'),
@@ -509,15 +1094,15 @@ function fssSettingsPanel() {
     ...UCM_CATEGORIES.map((c) => {
       const cb = h('input', { type: 'checkbox', value: c.id });
       exclBoxes.set(c.id, cb);
-      return h('label', { class: 'checkbox-label user-site-option' }, cb, h('span', {}, c.label));
+      return h('label', { class: 'checkbox-label user-site-option' }, cb, h('span', {}, c.zhLabel));
     }));
 
   const saveBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存搜索设置');
-  const clearExpBtn = h('button', { type: 'button' }, '清理个性化曝光记录');
+  const clearExpBtn = h('button', { type: 'button' }, '清理曝光记录');
   const status = h('p', { class: 'muted', role: 'status' });
 
   const form = h('form', { class: 'form' },
-    h('label', { for: 'fssModeSelect' }, '默认搜索机制', modeSel),
+    h('label', { for: 'fssModeSelect' }, '默认搜索模式', modeSel),
     h('label', { for: 'fssUnknownPolicy' }, '未知分类处理策略', unknownSel),
     h('fieldset', { class: 'user-sites-fieldset' },
       h('legend', {}, '全局默认排除分类（单次搜索可覆盖）'),
@@ -526,7 +1111,7 @@ function fssSettingsPanel() {
     h('div', { class: 'filter-values' },
       h('label', {}, '衰减强度 α (0–0.75)', alphaInput),
       h('label', {}, '恢复周期 τ（天）', tauInput),
-      h('label', {}, '最大搜索并发数 (1–8)', concInput)),
+      h('label', {}, '最大并发数 (1–8)', concInput)),
     status,
     h('div', { class: 'row' }, saveBtn, clearExpBtn));
 
@@ -563,8 +1148,8 @@ function fssSettingsPanel() {
         },
         withSite: false,
       });
-      fssClientState.settings = saved;
-      status.textContent = '联邦搜索与排序设置已保存。';
+      discoveryState.settings = saved;
+      status.textContent = '搜索与排序设置已保存。';
       toast('搜索设置已保存');
     } catch (e) {
       status.textContent = e.message;
@@ -578,7 +1163,7 @@ function fssSettingsPanel() {
     clearExpBtn.disabled = true;
     try {
       await api('/search/exposure/clear', { method: 'POST', body: { all: true }, withSite: false });
-      toast('已清理个性化曝光记录');
+      toast('已清理曝光记录');
     } catch (e) {
       toast('清理失败：' + e.message);
     } finally {
@@ -587,7 +1172,171 @@ function fssSettingsPanel() {
   });
 
   return h('section', { class: 'panel', id: 'fssSettings' },
-    h('h2', {}, '联邦搜索与排序设置'),
-    h('p', { class: 'muted' }, '配置默认搜索模式（联邦 / 旧版）、UCM 全局默认排除分类、曝光衰减参数与搜索并发数。'),
+    h('h2', {}, '搜索与排序设置'),
+    h('p', { class: 'muted' }, '配置默认搜索模式、全局默认排除分类、曝光衰减恢复周期与搜索并发数。'),
     form);
+}
+
+/**
+ * Recommendation Schedule & Preference Settings panel for Management UI (Sections 29.2 & 30).
+ */
+function recommendationSettingsPanel() {
+  const startupCheck = h('input', { type: 'checkbox' });
+  const schedCheck = h('input', { type: 'checkbox' });
+  const timesInput = h('input', { type: 'text', placeholder: '08:00, 12:00, 18:00, 22:00' });
+  const saveBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存定时设置');
+  const refreshNowBtn = h('button', { type: 'button' }, '立即刷新推荐');
+  const infoText = h('p', { class: 'muted' }, '正在加载推荐状态…');
+  const status = h('p', { class: 'muted', role: 'status' });
+
+  const renderInfo = (data) => {
+    const s = data?.settings || {};
+    const st = data?.status || {};
+    startupCheck.checked = s.refreshOnStartup !== false;
+    schedCheck.checked = s.scheduleEnabled !== false;
+    timesInput.value = (s.scheduleTimes || ['08:00', '12:00', '18:00', '22:00']).join(', ');
+    const lastStr = st.lastSuccessAt ? new Date(st.lastSuccessAt).toLocaleString() : '尚未生成';
+    const nextStr = st.nextScheduledAt ? new Date(st.nextScheduledAt).toLocaleString() : '已关闭';
+    const stateMap = { idle: '空闲', running: '后台刷新中', failed: '上次刷新失败（保留旧快照）' };
+    infoText.textContent = `任务状态：${stateMap[st.state] || st.state || '空闲'} · 上次成功：${lastStr} · 下次预计：${nextStr}`;
+    saveBtn.disabled = false;
+  };
+
+  void api('/recommendations/settings', { withSite: false }).then(renderInfo).catch((e) => {
+    infoText.textContent = e.message;
+  });
+
+  const form = h('form', { class: 'form' },
+    infoText,
+    h('label', { class: 'checkbox-label' }, startupCheck, '启动后端时自动在后台刷新推荐（先展示已有快照，不阻塞启动）'),
+    h('label', { class: 'checkbox-label' }, schedCheck, '启用每日定时后台刷新（使用服务端本地时区）'),
+    h('label', {}, '每日刷新时刻（HH:MM，逗号分隔，可设多个）', timesInput),
+    status,
+    h('div', { class: 'row' }, saveBtn, refreshNowBtn));
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    saveBtn.disabled = true;
+    status.textContent = '';
+    const scheduleTimes = timesInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    try {
+      const updated = await api('/recommendations/settings', {
+        method: 'POST',
+        body: {
+          refreshOnStartup: startupCheck.checked,
+          scheduleEnabled: schedCheck.checked,
+          scheduleTimes,
+        },
+        withSite: false,
+      });
+      renderInfo(updated);
+      status.textContent = '推荐刷新设置已保存。';
+      toast('推荐定时设置已保存');
+    } catch (e) {
+      status.textContent = e.message;
+      saveBtn.disabled = false;
+    }
+  });
+
+  refreshNowBtn.addEventListener('click', async () => {
+    refreshNowBtn.disabled = true;
+    status.textContent = '正在执行推荐刷新…';
+    try {
+      await api('/recommendations/refresh?wait=1', { method: 'POST', body: { wait: true }, withSite: false });
+      const latest = await api('/recommendations/settings', { withSite: false });
+      renderInfo(latest);
+      status.textContent = '推荐快照已更新。';
+      toast('推荐快照已更新');
+    } catch (e) {
+      status.textContent = '刷新失败：' + e.message;
+    } finally {
+      refreshNowBtn.disabled = false;
+    }
+  });
+
+  // Durable Preference & Optional Visual Style section
+  const prefTagsInput = h('input', { type: 'text', placeholder: '如：female:kemonomimi, 纯爱' });
+  const blockTagsInput = h('input', { type: 'text', placeholder: '如：male:guro, scat' });
+  const likedAuthorsInput = h('input', { type: 'text', placeholder: '喜欢的作者名（逗号分隔）' });
+  const dislikedAuthorsInput = h('input', { type: 'text', placeholder: '屏蔽的作者名（逗号分隔）' });
+  const idealMinInput = h('input', { type: 'number', min: 1, max: 2000, step: 1 });
+  const idealMaxInput = h('input', { type: 'number', min: 1, max: 5000, step: 1 });
+  const visualCheck = h('input', { type: 'checkbox' });
+  const visualInfo = h('p', { class: 'muted' });
+  const savePrefBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存个人偏好');
+  const clearVisualBtn = h('button', { type: 'button' }, '清除视觉偏好与向量缓存');
+  const prefStatus = h('p', { class: 'muted', role: 'status' });
+
+  let loadedProfile = null;
+  void api('/preferences/profile', { withSite: false }).then((res) => {
+    loadedProfile = res.profile || {};
+    prefTagsInput.value = (loadedProfile.preferredTags || []).join(', ');
+    blockTagsInput.value = (loadedProfile.blockedTags || []).join(', ');
+    likedAuthorsInput.value = (loadedProfile.likedAuthors || []).join(', ');
+    dislikedAuthorsInput.value = (loadedProfile.dislikedAuthors || []).join(', ');
+    idealMinInput.value = loadedProfile.idealPageMin ?? 16;
+    idealMaxInput.value = loadedProfile.idealPageMax ?? 80;
+    visualCheck.checked = Boolean(loadedProfile.visualStyleEnabled);
+    visualInfo.textContent = res.visualModelAvailable
+      ? `本地视觉模型：${res.visualModelName}（已启用）`
+      : '本地视觉模型未安装：当前已自动降级为中性先验，不会对作品扣分或上传封面。';
+    savePrefBtn.disabled = false;
+  }).catch(() => { savePrefBtn.disabled = false; });
+
+  const prefForm = h('form', { class: 'form' },
+    h('label', {}, '偏好标签（逗号分隔）', prefTagsInput),
+    h('label', {}, '屏蔽标签（严格过滤，不进入推荐与探索）', blockTagsInput),
+    h('label', {}, '喜欢的作者（逗号分隔）', likedAuthorsInput),
+    h('label', {}, '屏蔽的作者（逗号分隔）', dislikedAuthorsInput),
+    h('div', { class: 'filter-values' },
+      h('label', {}, '理想页数下限', idealMinInput),
+      h('label', {}, '理想页数上限', idealMaxInput)),
+    h('label', { class: 'checkbox-label' }, visualCheck, '启用本地封面画风分析（可选，不调用云端 API）'),
+    visualInfo,
+    prefStatus,
+    h('div', { class: 'row' }, savePrefBtn, clearVisualBtn));
+
+  prefForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    savePrefBtn.disabled = true;
+    const splitCsv = (v) => String(v || '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+    const next = {
+      ...(loadedProfile || {}),
+      preferredTags: splitCsv(prefTagsInput.value),
+      blockedTags: splitCsv(blockTagsInput.value),
+      likedAuthors: splitCsv(likedAuthorsInput.value),
+      dislikedAuthors: splitCsv(dislikedAuthorsInput.value),
+      idealPageMin: Number(idealMinInput.value) || 16,
+      idealPageMax: Number(idealMaxInput.value) || 80,
+      visualStyleEnabled: visualCheck.checked,
+      onboardingCompleted: true,
+    };
+    try {
+      const saved = await api('/preferences/profile', { method: 'POST', body: next, withSite: false });
+      loadedProfile = saved.profile;
+      prefStatus.textContent = '个人偏好与屏蔽规则已持久化保存（清理缓存不受影响）。';
+      toast('个人偏好已保存');
+    } catch (e) {
+      prefStatus.textContent = e.message;
+    } finally {
+      savePrefBtn.disabled = false;
+    }
+  });
+
+  clearVisualBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('清除视觉偏好中心与封面 Embedding 向量缓存？标签与作者偏好不受影响。', { title: '清除视觉数据', confirmText: '清除', danger: true })) return;
+    try {
+      await api('/preferences/visual/clear', { method: 'POST', body: {}, withSite: false });
+      toast('已清除视觉偏好与向量缓存');
+    } catch (e) {
+      toast('清除失败：' + e.message);
+    }
+  });
+
+  return h('section', { class: 'panel', id: 'recommendationSettings' },
+    h('h2', {}, '推荐刷新与个人偏好'),
+    h('h3', { class: 'panel-subhead' }, '后台定时刷新'),
+    form,
+    h('h3', { class: 'panel-subhead' }, '个人偏好、屏蔽与本地画风'),
+    prefForm);
 }

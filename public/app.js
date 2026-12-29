@@ -325,6 +325,23 @@ function renderSiteSwitch() {
   syncSiteSwitchPillEnds();
 }
 
+function syncHeaderChrome(isLegacy) {
+  const legacyLink = document.querySelector('[data-nav="legacy"]');
+  if (legacyLink) {
+    legacyLink.textContent = isLegacy ? '返回新版' : '回到旧版';
+    legacyLink.setAttribute('href', isLegacy ? '#/for-you' : '#/list?type=home&mode=legacy');
+  }
+  document.querySelectorAll('.legacy-nav-only').forEach((el) => {
+    if (!isLegacy) el.hidden = true;
+  });
+  const siteSwitch = document.getElementById('siteSwitch');
+  if (siteSwitch) siteSwitch.hidden = !isLegacy;
+  const searchEl = document.getElementById('searchInput');
+  if (searchEl && !isLegacy) {
+    searchEl.placeholder = '搜索标题、作者或标签';
+  }
+}
+
 function updateSiteButtons(defaultSite) {
   const container = document.getElementById('siteSwitch');
   if (container && !container.childElementCount) renderSiteSwitch();
@@ -338,43 +355,47 @@ function updateSiteButtons(defaultSite) {
     b.setAttribute('aria-pressed', String(allowed && b.dataset.site === cur));
   });
   syncSiteSwitchPillEnds();
-  const icon = meta?.icon || 'app.ico';
-  const brandName = (cur === 'eh' || cur === 'ex') ? 'EH Web' : (meta?.name || 'EH Web');
-  const homeLabel = meta?.nav?.home || '首页';
+  // Top-left icon and title stay permanently fixed to EH Web (Requirement 1)
   for (const id of ['brandIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
-    if (el && el.getAttribute('src') !== icon) el.setAttribute('src', icon);
+    if (el && el.getAttribute('src') !== 'app.ico') el.setAttribute('src', 'app.ico');
   }
   for (const id of ['brandLabel', 'drawerLabel']) {
     const el = document.getElementById(id);
-    if (el) el.textContent = brandName;
+    if (el) el.textContent = 'EH Web';
   }
   const brandLink = document.querySelector('.topbar .brand');
-  if (brandLink) brandLink.setAttribute('aria-label', `${brandName} ${homeLabel}`);
-  const homeDrawer = document.querySelector('[data-nav="home"]');
-  if (homeDrawer) homeDrawer.textContent = homeLabel;
-  const popularNav = document.querySelector('[data-nav="popular"]');
-  if (popularNav) {
-    popularNav.hidden = cap?.catalog?.popular === false;
-    popularNav.textContent = meta?.nav?.popular || '热门';
-    popularNav.setAttribute('href', '#/list?type=popular');
+  if (brandLink) {
+    brandLink.setAttribute('href', '#/for-you');
+    brandLink.setAttribute('aria-label', 'EH Web 首页');
   }
-  const watchedNav = document.querySelector('[data-nav="watched"]');
-  if (watchedNav) {
-    const hasWatched = Boolean(cap?.catalog?.watched || cap?.catalog?.random);
-    const adminBlocked = !appAdmin && Boolean(cap?.subscription?.adminOnly);
-    watchedNav.hidden = !hasWatched || adminBlocked;
-    watchedNav.textContent = meta?.nav?.watched || '订阅';
-    watchedNav.setAttribute('href', meta?.nav?.watchedHref || '#/list?type=watched');
+  const { path } = parseHash();
+  const isLegacy = path === '/list' || path === '/random';
+  syncHeaderChrome(isLegacy);
+  if (isLegacy) {
+    const popularNav = document.querySelector('[data-nav="popular"]');
+    if (popularNav) {
+      popularNav.hidden = cap?.catalog?.popular === false;
+      popularNav.textContent = meta?.nav?.popular || '热门';
+      popularNav.setAttribute('href', '#/list?type=popular');
+    }
+    const watchedNav = document.querySelector('[data-nav="watched"]');
+    if (watchedNav) {
+      const hasWatched = Boolean(cap?.catalog?.watched || cap?.catalog?.random);
+      const adminBlocked = !appAdmin && Boolean(cap?.subscription?.adminOnly);
+      watchedNav.hidden = !hasWatched || adminBlocked;
+      watchedNav.textContent = meta?.nav?.watched || '订阅';
+      watchedNav.setAttribute('href', meta?.nav?.watchedHref || '#/list?type=watched');
+    }
+    if (meta?.searchPlaceholder && searchInput) {
+      searchInput.placeholder = meta.searchPlaceholder;
+    }
   }
   const favNav = document.querySelector('[data-nav="favorites"]');
   if (favNav) {
     favNav.hidden = cap?.favorites?.supported === false;
     favNav.textContent = meta?.nav?.favorites || '收藏';
     favNav.setAttribute('href', '#/list?type=favorites');
-  }
-  if (meta?.searchPlaceholder && searchInput) {
-    searchInput.placeholder = meta.searchPlaceholder;
   }
   requestAnimationFrame(() => syncNavIndicator(false));
 }
@@ -2444,7 +2465,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
           setSettings: (next) => { settings = next; },
           onAccountChanged: () => { resetStatus(); },
         }) },
-        { label: '联邦搜索与排序', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
+        { label: '推荐刷新与偏好', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel() : null },
+        { label: '搜索与排序设置', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
         { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
         { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
         { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
@@ -2466,7 +2488,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
       label: '网络与存储',
       icon: 'hub',
       items: [
-        { label: '图片缓存', icon: 'storage', panel: cacheSettingsPanel() },
+        { label: '缓存管理', icon: 'storage', panel: cacheSettingsPanel() },
         { label: '网络设置', icon: 'lan', panel: networkSettingsPanel },
         { label: '下载设置', icon: 'download', panel: downloadSettingsPanel() },
         { label: '远程访问', icon: 'devices', panel: remoteAccessPanel() },
@@ -2692,7 +2714,7 @@ async function viewRandom(opts = {}) {
 }
 
 function normalizeHash(raw) {
-  if (!raw || raw === '#' || raw === '#/') return '#/list?type=home';
+  if (!raw || raw === '#' || raw === '#/') return '#/for-you';
   const body = raw.startsWith('#') ? raw.slice(1) : raw;
   const [path, qs] = body.split('?');
   if (!qs) return '#' + path;
@@ -2703,8 +2725,13 @@ function normalizeHash(raw) {
 }
 
 function navKeyFor(parts, params) {
-  return parts[0] === 'random' ? 'watched'
-    : parts[0] === 'list' ? (params.get('type') || 'home') : parts[0] === 'tags' ? 'admin' : parts[0] || 'home';
+  if (!parts.length || parts[0] === 'for-you' || parts[0] === 'search' || parts[0] === 'fss') return 'home';
+  if (parts[0] === 'random') return 'watched';
+  if (parts[0] === 'list') {
+    const t = params.get('type') || 'home';
+    return t === 'home' ? 'legacy' : t;
+  }
+  return parts[0] === 'tags' ? 'admin' : parts[0];
 }
 
 function setActiveNav(navKey, animate = true) {
@@ -2809,16 +2836,18 @@ async function route(opts = {}) {
   filterToggle.removeAttribute('aria-controls');
   filterToggle.removeAttribute('data-active');
   const navKey = navKeyFor(parts, params);
+  updateSiteButtons(serverDefaultSite);
   setActiveNav(navKey, true);
   baseRoute = { hash: destHash, site, navKey };
   window.scrollTo(0, 0);
 
-  if (parts[0] === 'fss') return viewFederatedSearch(params);
+  if (!parts.length || parts[0] === 'for-you') return viewDiscoveryHome('for-you', params);
+  if (parts[0] === 'search' || parts[0] === 'fss') return viewDiscoveryHome('search', params);
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'paste') {
     const entries = pasteEntries(destHash);
-    return entries ? viewPaste(entries) : go('/list?type=home');
+    return entries ? viewPaste(entries) : go('/for-you');
   }
   if (parts[0] === 'history') return viewHistory();
   if (parts[0] === 'downloads') return viewDownloads();
@@ -2828,7 +2857,7 @@ async function route(opts = {}) {
   if (parts[0] === 'admin') {
     return appAdmin ? viewAdmin(routeVersion, params.get('section'), opts) : viewUserAccount();
   }
-  return viewList(new URLSearchParams({ type: 'home' }));
+  return viewDiscoveryHome('for-you', new URLSearchParams());
 }
 
 document.getElementById('searchForm').addEventListener('submit', (ev) => {
@@ -2839,6 +2868,16 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   if (searchForm.contains(document.activeElement)) document.activeElement.blur();
   window.syncEhSearchUi?.();
   const current = parseHash();
+  const inLegacyList = current.path === '/list' && current.params.get('type') !== 'favorites';
+  if (!inLegacyList) {
+    const dest = q ? `/search?q=${encodeURIComponent(q)}&run=1` : '/search?run=1';
+    if (location.hash === '#' + dest) {
+      route({ forceBase: true });
+    } else {
+      go(dest);
+    }
+    return;
+  }
   const query = new URLSearchParams({ type: 'home' });
   let filterSource = current.path === '/list' ? current.params : null;
   if (!filterSource && baseRoute?.hash.startsWith('#/list?')) {

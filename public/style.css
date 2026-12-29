@@ -3939,3 +3939,143 @@ dialog.m3-dialog {
   .mytag-list li { flex-wrap: wrap; }
   .mytag-options { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
 }
+
+/* ============================================================================
+ * Unified Discovery Home (For You + Progressive Search) & 6-Field Work Cards
+ * ============================================================================ */
+.discovery-shell { display: grid; gap: 14px; }
+.discovery-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.discovery-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container-high);
+  border: 1px solid var(--outline-variant);
+}
+.discovery-tab {
+  min-height: 36px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--shape-full);
+  background: transparent;
+  color: var(--secondary-text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+.discovery-tab:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+.discovery-tab.active {
+  background: var(--primary);
+  color: var(--on-primary, #fff);
+}
+.discovery-status-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.discovery-update-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  border-radius: var(--shape-full);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  border: 1px solid var(--outline-variant);
+  font-size: 13px;
+  font-weight: 500;
+}
+.cold-start-card { display: grid; gap: 10px; }
+.cold-start-head { display: grid; gap: 4px; }
+.cold-start-form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; }
+@media (max-width: 640px) {
+  .cold-start-form { grid-template-columns: 1fr; }
+}
+
+/* Unified 6-Field Work Card (Desktop Grid & Mobile/Compact List) */
+.work-card .work-card-thumb { position: relative; }
+.work-cover-fallback {
+  width: 100%;
+  height: 100%;
+  min-height: 180px;
+  display: grid;
+  place-items: center;
+  background: var(--surface-container-highest);
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 15px;
+}
+.work-status-pill {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 7px;
+  border-radius: var(--shape-full);
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--fg);
+  border: 1px solid var(--outline-variant);
+}
+.work-status-pill.is-downloaded { background: color-mix(in srgb, var(--success) 22%, var(--surface)); color: var(--success); }
+.work-card-body { display: grid; gap: 6px; align-content: start; }
+.work-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.work-card-meta-top { justify-content: flex-start; }
+.work-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container-high);
+  border: 1px solid var(--outline-variant);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.4;
+}
+.work-source-icon { width: 14px; height: 14px; border-radius: 3px; object-fit: contain; flex: 0 0 14px; }
+.work-more-sources-btn {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--shape-full);
+  border: 1px solid var(--outline);
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.work-more-sources-btn:hover { background: var(--hover); }
+.work-rating { font-size: 12px; font-weight: 600; color: var(--accent-ink, var(--primary)); font-variant-numeric: tabular-nums; }
+.work-rating.is-empty { font-weight: 400; color: var(--muted); }
+.work-pages { font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* Original EH-style UCM Category Chips with 3-state (any / include / exclude) */
+.ucm-orig-chip[data-ucm-state="include"] {
+  box-shadow: 0 0 0 2px var(--primary);
+  font-weight: 600;
+}
+.ucm-orig-chip[data-ucm-state="exclude"] {
+  opacity: 0.52;
+  text-decoration: line-through;
+  border-color: var(--error);
+}
+.unified-filters .filter-actions { justify-content: flex-end; margin-top: 8px; }
+
+/* Global Dynamic Cache Management Colors */
+.cache-seg-visual { background: #14b8a6; }
+.cache-scheduler-meta { font-size: 12px; margin: 4px 0 0; }
+

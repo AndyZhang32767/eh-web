@@ -201,8 +201,10 @@ function cacheSettingsPanel() {
   const segCover = h('div', { class: 'cache-meter-seg cache-seg-cover' });
   const segPath = h('div', { class: 'cache-meter-seg cache-seg-path' });
   const segUgi = h('div', { class: 'cache-meter-seg cache-seg-ugi' });
+  const segVisual = h('div', { class: 'cache-meter-seg cache-seg-visual' });
   const segSearch = h('div', { class: 'cache-meter-seg cache-seg-search' });
-  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, segImage, segCover, segPath, segUgi, segSearch);
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' },
+    segImage, segCover, segPath, segUgi, segVisual, segSearch);
   const makeLegendRow = (cls, label) => {
     const val = h('span', { class: 'cache-legend-val', 'data-no-i18n': 'true' }, '0 B');
     const row = h('div', { class: 'cache-legend-item' },
@@ -215,18 +217,23 @@ function cacheSettingsPanel() {
   const legCover = makeLegendRow('cache-seg-cover', '封面缓存');
   const legPath = makeLegendRow('cache-seg-path', '路径缓存');
   const legUgi = makeLegendRow('cache-seg-ugi', 'UGI 作品索引（软上限 64 MB）');
-  const legSearch = makeLegendRow('cache-seg-search', '搜索会话缓存');
+  const legVisual = makeLegendRow('cache-seg-visual', '视觉 Embedding 缓存');
+  const legSearch = makeLegendRow('cache-seg-search', '搜索与推荐缓存');
   const legFree = makeLegendRow('cache-seg-free', '剩余空间');
   const legendGrid = h('div', { class: 'cache-legend-grid' },
-    legImage.row, legCover.row, legPath.row, legUgi.row, legSearch.row, legFree.row);
+    legImage.row, legCover.row, legPath.row, legUgi.row, legVisual.row, legSearch.row, legFree.row);
   const usageRow = h('div', { class: 'cache-usage-head' },
-    h('span', { class: 'muted' }, '全局缓存占用（含 UGI 索引与搜索缓存）'),
+    h('span', { class: 'muted' }, '全局动态缓存占用（各类缓存共享全局空间）'),
     usageText);
+  const schedulerLine = h('p', { class: 'muted cache-scheduler-meta' });
+  const protectedLine = h('p', { class: 'muted cache-scheduler-meta' });
+  const modelLine = h('p', { class: 'muted cache-scheduler-meta' });
   const ugiWarn = h('p', { class: 'error', hidden: true });
   const reclaimNote = h('p', { class: 'muted' });
   const status = h('p', { role: 'status', class: 'muted' });
   const form = h('form', { class: 'form' },
-    h('div', { class: 'cache-usage-box' }, usageRow, meter, legendGrid, reclaimNote, ugiWarn),
+    h('div', { class: 'cache-usage-box' },
+      usageRow, meter, legendGrid, schedulerLine, protectedLine, modelLine, reclaimNote, ugiWarn),
     h('label', {}, '全局缓存空间上限（MB，默认 768，0 为关闭图片缓存）', maxMb),
     status,
     h('div', { class: 'row' }, save, clearUgiBtn, clearBtn));
@@ -240,8 +247,16 @@ function cacheSettingsPanel() {
     const covBytes = Number(data?.coverBytes) || 0;
     const pathBytes = Number(data?.pathBytes) || 0;
     const ugiBytes = Number(data?.ugiBytes) || 0;
-    const searchBytes = Number(data?.searchCacheBytes) || 0;
+    const ugiLogical = Number(data?.ugiLogicalBytes) || 0;
+    const ugiFreelist = Number(data?.ugiFreelistBytes) || 0;
+    const visBytes = Number(data?.visualEmbeddingBytes ?? data?.visualCacheBytes) || 0;
+    const visCount = Number(data?.visualEmbeddingCount) || 0;
+    const searchBytes = (Number(data?.searchCacheBytes) || 0) + (Number(data?.recSnapshotBytes) || 0);
     const reclaimBytes = Number(data?.reclaimableBytes) || 0;
+    const protBytes = Number(data?.protectedBytes) || 0;
+    const pinBytes = Number(data?.pinnedBytes) || 0;
+    const resvBytes = Number(data?.reservedBytes) || 0;
+    const modelBytes = Number(data?.modelWeightsBytes) || 0;
     const total = Number(data?.maxBytes) || 0;
     const freeBytes = Math.max(0, total > 0 ? (Number(data?.freeBytes) ?? (total - used)) : 0);
     const mb = Number(data?.maxMb);
@@ -264,6 +279,7 @@ function cacheSettingsPanel() {
     setSeg(segCover, covBytes);
     setSeg(segPath, pathBytes);
     setSeg(segUgi, ugiBytes);
+    setSeg(segVisual, visBytes);
     setSeg(segSearch, searchBytes);
 
     const fmtDetail = (bytes, extra = '') => {
@@ -275,15 +291,34 @@ function cacheSettingsPanel() {
     const paths = Number(data?.paths) || 0;
     const ugiProt = Number(data?.ugiProtectedWorks) || 0;
     const ugiTemp = Number(data?.ugiTemporaryWorks) || 0;
-    legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders}` : '');
-    legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers}` : '');
-    legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths}` : '');
-    legUgi.val.textContent = fmtDetail(ugiBytes, ` · 受保护 ${ugiProt} / 临时 ${ugiTemp}`);
+    legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders} 项` : '');
+    legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers} 项` : '');
+    legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths} 项` : '');
+    legUgi.val.textContent = fmtDetail(
+      ugiBytes,
+      ` · 逻辑 ${formatCacheBytes(ugiLogical)}${ugiFreelist ? ` / 空闲页 ${formatCacheBytes(ugiFreelist)}` : ''} · 受保护 ${ugiProt} / 临时 ${ugiTemp}`,
+    );
+    legVisual.val.textContent = fmtDetail(visBytes, visCount ? ` · ${visCount} 项` : '');
     legSearch.val.textContent = fmtDetail(searchBytes);
     legFree.val.textContent = fmtDetail(freeBytes);
-    reclaimNote.textContent = `当前可释放空间：${formatCacheBytes(reclaimBytes)}（清理缓存不会删除阅读历史、收藏、下载文件及受保护的作品关联）`;
-    ugiWarn.hidden = !data?.ugiOverSoftCap;
-    if (data?.ugiOverSoftCap) {
+
+    const sched = data?.scheduler || {};
+    const stateLabels = {
+      normal: '正常（水位 85% / 95%）',
+      above_high: '高水位整理中（≥95%）',
+      protected_over_cap: '受保护数据超出上限',
+      disabled: '图片缓存已关闭（0 MB）',
+    };
+    schedulerLine.textContent = `动态调度状态：${stateLabels[sched.state] || '正常'} · 试用队列 ${sched.probationCount ?? 0} / 高价值队列 ${sched.protectedCount ?? 0} · 累计淘汰 ${sched.totalEvictions ?? 0} 项`;
+    protectedLine.textContent = `受保护空间：${formatCacheBytes(protBytes)}（含活跃任务 Pin ${formatCacheBytes(pinBytes)}） · 待写入预留：${formatCacheBytes(resvBytes)}`;
+    modelLine.textContent = `模型权重独立占用：${formatCacheBytes(modelBytes)}（独立管理，不计入临时缓存上限）`;
+    reclaimNote.textContent = `当前可释放空间：${formatCacheBytes(reclaimBytes)}（清理缓存不会删除阅读历史、收藏、下载文件、个人偏好及受保护的作品关联）`;
+
+    const overCap = Boolean(data?.protectedOverGlobalCap || data?.ugiOverSoftCap);
+    ugiWarn.hidden = !overCap;
+    if (data?.protectedOverGlobalCap) {
+      ugiWarn.textContent = '提示：受保护数据已超过当前全局缓存上限，系统不会删除历史/收藏/下载或活跃保护数据以满足上限。';
+    } else if (data?.ugiOverSoftCap) {
       ugiWarn.textContent = '提示：受保护的作品身份数据已超过 UGI 64 MB 软上限，系统不会破坏历史/收藏/下载关联。';
     }
 
@@ -307,7 +342,7 @@ function cacheSettingsPanel() {
 
   void refresh(true);
 
-  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '图片缓存'), form);
+  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '缓存管理'), form);
   const timer = setInterval(() => {
     if (!panel.isConnected) {
       clearInterval(timer);

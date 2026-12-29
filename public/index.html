@@ -16,7 +16,7 @@
 <body>
   <a class="skip" href="#main">跳到主要内容</a>
   <header class="topbar" id="topbar" hidden>
-    <a class="brand" href="#/list?type=home" aria-label="EH Web 首页" title="首页">
+    <a class="brand" href="#/for-you" aria-label="EH Web 首页" title="EH Web">
       <img id="brandIcon" src="app.ico" width="28" height="28" alt="">
       <span id="brandLabel">EH Web</span>
     </a>
@@ -30,15 +30,15 @@
         <span id="drawerLabel">EH Web</span>
       </div>
       <nav aria-label="主导航">
-        <a href="#/list?type=home" data-nav="home" class="drawer-only">首页</a>
-        <a href="#/fss" data-nav="fss">联邦搜索</a>
-        <a href="#/list?type=popular" data-nav="popular">热门</a>
-        <a href="#/list?type=watched" data-nav="watched">订阅</a>
+        <a href="#/for-you" data-nav="home" class="drawer-only">推荐</a>
+        <a href="#/list?type=home&mode=legacy" data-nav="legacy">回到旧版</a>
+        <a href="#/list?type=popular" data-nav="popular" class="legacy-nav-only" hidden>热门</a>
+        <a href="#/list?type=watched" data-nav="watched" class="legacy-nav-only" hidden>订阅</a>
         <a href="#/list?type=favorites" data-nav="favorites">收藏</a>
-        <a href="#/history" data-nav="history">历史</a>
         <a href="#/downloads" data-nav="downloads">下载</a>
+        <a href="#/history" data-nav="history">历史</a>
         <a href="#/admin" data-nav="admin">管理</a>
-        <a href="#/about" data-nav="about">关于</a>
+        <a href="#/about" data-nav="about" class="drawer-only">关于</a>
         <a href="#/search-guide" data-nav="search-guide" class="drawer-only">搜索指引</a>
       </nav>
       <div class="nav-controls" id="navControls">
@@ -50,13 +50,13 @@
       <div class="search-query">
         <span class="search-leading-icon" aria-hidden="true"></span>
         <div id="searchTokens" class="search-tokens" aria-label="已确认标签">
-          <input id="searchInput" type="search" maxlength="500" placeholder="标题或中文标签" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-controls="searchSuggestions">
+          <input id="searchInput" type="search" maxlength="500" placeholder="搜索标题、作者或标签" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-controls="searchSuggestions">
         </div>
         <button type="submit" class="icon-button search-submit" aria-label="搜索" title="搜索"><span aria-hidden="true"></span></button>
       </div>
-      <button type="button" class="icon-button paste-search" id="pasteSearch" aria-label="识别剪贴板" title="识别剪贴板"><span aria-hidden="true"></span></button>
-      <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="分类与筛选" title="分类与筛选"><span aria-hidden="true"></span></button>
-      <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="当前为卡片，切换到列表"><span class="icon-layer icon-cards" aria-hidden="true"></span><span class="icon-layer icon-list" aria-hidden="true"></span></button>
+      <button type="button" class="icon-button paste-search" id="pasteSearch" aria-label="识别链接" title="识别链接"><span aria-hidden="true"></span></button>
+      <button type="button" class="icon-button filter-toggle" id="filterToggle" aria-expanded="false" aria-label="高级搜索" title="高级搜索"><span aria-hidden="true"></span></button>
+      <button type="button" id="layoutToggle" class="icon-button layout-switch" aria-label="切换显示"><span class="icon-layer icon-cards" aria-hidden="true"></span><span class="icon-layer icon-list" aria-hidden="true"></span></button>
       <ul id="searchSuggestions" class="suggestions" aria-label="标签建议" hidden></ul>
     </form>
   </header>
