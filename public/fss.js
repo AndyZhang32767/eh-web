@@ -183,39 +183,72 @@ function resolveProviderBadgeInfo(providerId) {
 
 function openWorkEditionsDialog(ranked, onSplit) {
   const cl = ranked.cluster;
-  const dialog = h('dialog', { class: 'panel m3-dialog fss-editions-dialog', 'aria-label': cl.canonicalTitle || '作品版本' });
+  const workTitle = cl.canonicalTitle || cl.representative?.title || '作品来源';
+  const editions = (cl.editions || []).filter((ed) => ed.galleries?.length);
+  const galleries = editions.flatMap((ed) => ed.galleries);
+  const sourceCount = new Set(galleries.map((g) => resolveProviderBadgeInfo(g.providerId).id)).size;
+  const preferred = galleries.find((g) =>
+    String(g.providerId).toLowerCase() === String(cl.representative?.providerId).toLowerCase()
+      && String(g.nativeId) === String(cl.representative?.gid)) || galleries[0];
+  let selected = preferred;
+  const dialog = h('dialog', { class: 'panel m3-dialog fss-editions-dialog', 'aria-label': '作品版本' });
   const close = () => {
     if (!dialog.open) return;
     dialog.close();
     if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 240);
     else dialog.remove();
   };
-
-  const totalGalleries = (cl.editions || []).reduce((acc, ed) => acc + (ed.galleries?.length || 0), 0);
-  const editionNodes = (cl.editions || []).map((ed, idx) => {
-    const edTitle = [
-      `版本 ${idx + 1}`,
-      ed.language ? ed.language.toUpperCase() : null,
-      ed.translator || null,
-      ed.releaseType || null,
-    ].filter(Boolean).join(' · ');
-
-    const rows = (ed.galleries || []).map((g) => {
+  const openSelected = () => {
+    if (!selected) return;
+    const g = selected;
+    const path = `/g/${encodeURIComponent(g.nativeId)}/${encodeURIComponent(g.token || g.nativeId)}?source=${encodeURIComponent(g.providerId)}`;
+    close();
+    go(path);
+  };
+  const languageLabel = (language) => {
+    const raw = String(language || '').trim();
+    // CN/chinese do not distinguish writing systems in UGI; don't invent one.
+    const labels = {
+      cn: '中文', zh: '中文', chinese: '中文', 'zh-cn': '简体中文', 'zh-tw': '繁体中文',
+      us: '英语', en: '英语', eng: '英语', english: '英语', jp: '日语', ja: '日语', japanese: '日语',
+      kr: '韩语', ko: '韩语', korean: '韩语', unknown: '未知语言',
+    };
+    return labels[raw.toLowerCase()] || raw || '未知语言';
+  };
+  const editionNodes = editions.map((ed) => {
+    const rows = ed.galleries.map((g) => {
       const pInfo = resolveProviderBadgeInfo(g.providerId);
-      const openHref = `#/g/${encodeURIComponent(g.nativeId)}/${encodeURIComponent(g.token || g.nativeId)}?source=${encodeURIComponent(g.providerId)}`;
-      const meta = [
-        pInfo.fullName,
-        g.pages ? `${g.pages} 页` : '页数 —',
-        g.categoryNative || null,
-        g.rating ? `★ ${Number(g.rating).toFixed(2)}` : '暂无评分',
-      ].filter(Boolean).join(' · ');
+      const title = g.title || workTitle;
+      const radio = h('input', {
+        type: 'radio', name: 'fss-edition-choice', class: 'fss-edition-radio',
+        checked: g === preferred, 'aria-label': `${title} · ${pInfo.fullName}`, 'data-no-i18n': 'true',
+        onchange: () => { if (radio.checked) selected = g; },
+      });
+      const cover = h('span', { class: 'fss-edition-cover', 'aria-hidden': 'true' });
+      const fallback = () => cover.replaceChildren(h('span', { class: 'fss-edition-cover-fallback', 'data-no-i18n': 'true' }, pInfo.name));
+      if (g.thumb) {
+        const thumbnail = h('img', { src: img(g.thumb, 0, 'cover'), alt: '', loading: 'lazy', decoding: 'async' });
+        thumbnail.addEventListener('error', fallback, { once: true });
+        cover.append(thumbnail);
+      } else {
+        fallback();
+      }
+      const providerIcon = h('img', { class: 'work-source-icon', src: pInfo.icon, width: 14, height: 14, alt: '' });
+      providerIcon.addEventListener('error', () => {
+        if (!providerIcon.src.endsWith('/app.ico')) providerIcon.src = 'app.ico';
+        else providerIcon.hidden = true;
+      });
+      const rating = typeof g.rating === 'number' && Number.isFinite(g.rating) && g.rating > 0
+        ? `★ ${g.rating.toFixed(2)}` : '暂无评分';
 
-      const splitBtn = (appAdmin && totalGalleries > 1)
-        ? h('button', {
-          type: 'button',
-          class: 'm3-text-btn',
+      const details = h('div', { class: 'fss-edition-details', hidden: true },
+        h('div', { class: 'fss-edition-original-title', 'data-no-i18n': 'true' }, title));
+      if (g.categoryNative) details.append(h('span', { class: 'muted', 'data-no-i18n': 'true' }, g.categoryNative));
+      if (appAdmin && galleries.length > 1) {
+        details.append(h('button', {
+          type: 'button', class: 'm3-text-btn',
           onclick: async () => {
-            if (!await m3Confirm(`将「${g.title}」(${pInfo.name}) 拆分为独立作品？拆分后系统不再自动合并。`, {
+            if (!await m3Confirm(`将「${title}」(${pInfo.name}) 拆分为独立作品？拆分后系统不再自动合并。`, {
               title: '拆分错误合并', confirmText: '拆分', danger: true,
             })) return;
             try {
@@ -231,37 +264,51 @@ function openWorkEditionsDialog(ranked, onSplit) {
               toast('拆分失败：' + e.message);
             }
           },
-        }, '拆分')
-        : null;
-
+        }, '拆分'));
+      }
+      const more = h('button', {
+        type: 'button', class: 'm3-text-btn fss-edition-more', 'aria-label': '更多操作',
+        title: '更多操作', 'aria-expanded': 'false',
+        onclick: () => {
+          details.hidden = !details.hidden;
+          more.setAttribute('aria-expanded', String(!details.hidden));
+        },
+      }, '⋮');
       return h('div', { class: 'fss-edition-gallery-row' },
-        h('div', { class: 'fss-edition-gallery-info' },
-          h('strong', { 'data-no-i18n': 'true' }, g.title),
-          h('span', { class: 'muted', 'data-no-i18n': 'true' }, meta)),
-        h('div', { class: 'fss-edition-gallery-actions' },
-          h('a', {
-            class: 'primary fss-open-btn',
-            href: openHref,
-            onclick: () => close(),
-          }, '打开阅读'),
-          splitBtn));
+        h('label', { class: 'fss-edition-choice' },
+          cover,
+          h('div', { class: 'fss-edition-gallery-info' },
+            h('strong', { class: 'fss-edition-title', 'data-no-i18n': 'true', title }, title),
+            h('span', { class: 'fss-edition-source', 'data-no-i18n': 'true' }, providerIcon, pInfo.fullName),
+            h('span', { class: 'fss-edition-meta muted' },
+              h('span', {}, Number.isFinite(g.pages) && g.pages > 0 ? `${g.pages} 页` : '页数 —'),
+              h('span', { 'aria-hidden': 'true' }, '·'),
+              h('span', {}, rating))),
+          radio),
+        more,
+        details);
     });
-
-    return h('div', { class: 'fss-edition-group' },
-      h('h3', { class: 'panel-subhead', 'data-no-i18n': 'true' }, edTitle),
+    return h('section', { class: 'fss-edition-group' },
+      h('h3', { class: 'fss-edition-group-head' },
+        h('span', { class: 'fss-edition-language' }, languageLabel(ed.language)),
+        ed.releaseType ? h('span', { class: 'fss-edition-release', 'data-no-i18n': 'true' }, ed.releaseType) : null,
+        ed.translator ? h('span', { class: 'fss-edition-translator muted', 'data-no-i18n': 'true' }, ed.translator) : null),
       ...rows);
   });
-
   dialog.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
   dialog.append(
-    h('div', { class: 'auth-dialog-header' },
-      h('div', {},
-        h('h2', { 'data-no-i18n': 'true' }, cl.canonicalTitle || cl.representative?.title || '作品来源'),
-        cl.authors?.length ? h('p', { class: 'auth-dialog-sub', 'data-no-i18n': 'true' }, `作者：${cl.authors.join(', ')}`) : null),
-      h('button', { type: 'button', class: 'm3-text-btn auth-close-btn', 'aria-label': '关闭', onclick: close }, '✕')),
-    ...editionNodes,
-    h('div', { class: 'm3-dialog-actions' },
-      h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '关闭')));
+    h('header', { class: 'fss-editions-header' },
+      h('div', { class: 'fss-editions-heading' },
+        h('h2', { 'data-no-i18n': 'true' }, workTitle),
+        cl.authors?.length ? h('p', { class: 'fss-editions-author muted' },
+          h('span', {}, '作者：'), h('span', { 'data-no-i18n': 'true' }, cl.authors.join(', '))) : null,
+        h('p', { class: 'fss-editions-count muted' }, `${editions.length} 个版本 · ${sourceCount} 个站点`)),
+      h('button', { type: 'button', class: 'm3-text-btn fss-editions-close', 'aria-label': '关闭', onclick: close }, '✕')),
+    h('div', { class: 'fss-editions-body' }, editionNodes.length ? editionNodes : h('p', { class: 'muted' }, '暂无可用版本')),
+    h('footer', { class: 'm3-dialog-actions fss-editions-actions' },
+      h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'),
+      h('button', { type: 'button', class: 'primary', disabled: !selected, onclick: openSelected },
+        '打开阅读', h('span', { 'aria-hidden': 'true' }, '→'))));
   document.body.append(dialog);
   dialog.showModal();
 }

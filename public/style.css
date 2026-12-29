@@ -1872,18 +1872,108 @@ button.btn-download-invalid:not(:disabled):hover {
 .fss-work-foot { display: flex; align-items: center; justify-content: space-between; margin-top: auto; gap: 6px; }
 .fss-work-meta { font-size: 12px; }
 .fss-versions-btn { font-size: 12px; padding: 2px 8px; min-height: 28px; }
-.fss-editions-dialog { width: min(640px, calc(100vw - 24px)); max-height: min(84vh, 720px); overflow-y: auto; }
-.fss-edition-group { margin: 10px 0; }
-.fss-edition-gallery-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 8px 10px; border-radius: var(--shape-sm);
-  background: var(--panel2); border: 1px solid var(--outline-variant); margin-top: 6px;
+/* Work > Edition > Gallery picker: scoped so the generic M3 Basic Dialog cannot
+ * override its width and the shared work-card layout stays unchanged. */
+dialog.m3-dialog.fss-editions-dialog {
+  width: min(600px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(84vh, 720px);
+  max-height: min(84dvh, 720px);
+  padding: 0;
+  overflow: hidden;
 }
-.fss-edition-gallery-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 220px; }
-.fss-edition-gallery-actions { display: flex; align-items: center; gap: 8px; }
-.fss-open-btn {
-  display: inline-flex; align-items: center; padding: 4px 12px; border-radius: var(--shape-full);
-  text-decoration: none; font-size: 12px; font-weight: 600;
+dialog.m3-dialog.fss-editions-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.fss-editions-header {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 20px 24px 14px;
+  border-bottom: 1px solid var(--outline-variant);
+}
+.fss-editions-heading { min-width: 0; }
+.fss-editions-dialog .fss-editions-heading h2 {
+  margin: 0; font-size: 19px; line-height: 1.35; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.fss-editions-author, .fss-editions-count { margin: 4px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.fss-editions-author {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.fss-editions-dialog button.fss-editions-close {
+  flex: none; width: 40px; min-height: 40px; padding: 0; font-size: 16px;
+}
+.fss-editions-body {
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 24px 16px;
+}
+.fss-edition-group { display: grid; gap: 6px; margin: 14px 0 0; }
+.fss-edition-group-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px;
+  margin: 0 0 2px; font-size: 14px; line-height: 1.4; font-weight: 600;
+}
+.fss-edition-language { overflow-wrap: anywhere; }
+.fss-edition-release {
+  background: var(--control); color: var(--accent-ink); font-size: 11px; font-weight: 500;
+  padding: 2px 7px; border-radius: var(--shape-sm); overflow-wrap: anywhere;
+}
+.fss-edition-translator { font-size: 12px; font-weight: 400; overflow-wrap: anywhere; }
+.fss-edition-gallery-row {
+  position: relative; min-width: 0; display: flex; flex-direction: column;
+  border-radius: var(--shape-md); background: var(--panel2); border: 1px solid var(--outline-variant);
+}
+.fss-edition-gallery-row:has(.fss-edition-radio:checked) {
+  background: color-mix(in srgb, var(--primary) 10%, var(--panel));
+  border-color: var(--primary);
+}
+.fss-edition-gallery-row:has(.fss-edition-radio:focus-visible) {
+  outline: 2px solid var(--focus); outline-offset: 2px;
+}
+.fss-edition-choice {
+  display: grid; grid-template-columns: 76px minmax(0, 1fr) 32px; align-items: center;
+  gap: 12px; padding: 10px; cursor: pointer; min-width: 0;
+}
+.fss-edition-cover {
+  display: block; width: 100%; aspect-ratio: 3 / 4;
+  background: var(--surface-container-highest); border-radius: var(--shape-sm); overflow: hidden;
+}
+.fss-edition-cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.fss-edition-cover-fallback {
+  display: grid; place-items: center; height: 100%; color: var(--muted); font-size: 12px; font-weight: 600;
+  overflow-wrap: anywhere; text-align: center;
+}
+.fss-edition-gallery-info { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.fss-edition-title {
+  font-size: 14px; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.fss-edition-source { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.fss-edition-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
+.fss-edition-radio { grid-column: 3; align-self: end; justify-self: center; width: 18px; height: 18px; margin: 0 0 6px; cursor: pointer; }
+.fss-editions-dialog button.fss-edition-more {
+  position: absolute; top: 5px; right: 5px; width: 42px; min-height: 40px; padding: 0; font-size: 22px;
+  color: var(--muted);
+}
+.fss-edition-details {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 10px 10px;
+  padding: 10px; border-radius: var(--shape-sm); background: var(--panel); font-size: 12px;
+}
+.fss-edition-original-title { width: 100%; overflow-wrap: anywhere; }
+.fss-edition-details button { margin-left: auto; }
+.fss-editions-dialog .fss-editions-actions {
+  align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 24px;
+  border-top: 1px solid var(--outline-variant); background: var(--panel);
+}
+.fss-editions-dialog .fss-editions-actions button {
+  box-sizing: border-box; height: 40px; min-height: 40px; padding: 0 16px;
+  align-items: center; justify-content: center; white-space: nowrap;
+}
+@media (max-width: 480px) {
+  .fss-editions-header { padding: 16px 16px 12px; }
+  .fss-editions-body { padding: 2px 16px 12px; }
+  .fss-editions-dialog .fss-editions-actions { padding: 12px 16px; }
+  .fss-edition-choice { grid-template-columns: 64px minmax(0, 1fr) 32px; gap: 9px; padding: 8px; }
+  .fss-editions-dialog button.fss-edition-more { top: 3px; right: 3px; }
+  .fss-edition-title { font-size: 13px; }
 }
 .fss-more-row { justify-content: center; margin-top: 6px; }
 .provider-mgmt-info { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 240px; }
