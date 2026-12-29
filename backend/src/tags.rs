@@ -452,6 +452,12 @@ async fn download_locked(app: &App) -> Result<Value> {
     let proxy = string(&config["proxy"]);
     let source = saved_tag_source(&config);
     let language = saved_language(&config);
+    if source == "utd" {
+        let client = app.utd_client()?;
+        let mut s = app.utd.download_and_install(&client, None).await?;
+        s["language"] = json!(language);
+        return Ok(s);
+    }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(30));
@@ -459,11 +465,6 @@ async fn download_locked(app: &App) -> Result<Value> {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let client = builder.build()?;
-    if source == "utd" {
-        let mut s = app.utd.download_and_install(&client, None).await?;
-        s["language"] = json!(language);
-        return Ok(s);
-    }
     for url in download_urls(source, language) {
         let Ok(reply) = client
             .get(*url)

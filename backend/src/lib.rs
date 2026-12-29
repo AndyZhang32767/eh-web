@@ -289,6 +289,19 @@ impl StateData {
         *cache = Some((proxy.to_owned(), client.clone()));
         Ok(client)
     }
+
+    /// HTTP client for UTD release check & download: follows limited redirects (required for
+    /// GitHub Release 302 asset redirects) while honoring EH Web's configured proxy and leaving
+    /// `app.client()` (EH/EX no-redirect policy) untouched.
+    pub(crate) fn utd_client(&self) -> Result<reqwest::Client> {
+        let config = self.config();
+        let proxy = string(&config["proxy"]);
+        let client = http_client_builder(proxy)?
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(client)
+    }
 }
 
 // Only use the proxy saved in Network settings. An empty value means direct access,
@@ -2103,7 +2116,7 @@ async fn handle(
         (&Method::POST, ["tags", "dictionary", "import"]) => tags::install(app, body).await?,
         (&Method::GET, ["tags", "utd", "status"]) => app.utd.status_json(),
         (&Method::GET, ["tags", "utd", "check"]) => {
-            let client = app.client()?;
+            let client = app.utd_client()?;
             app.utd.check_remote_version(&client, None).await?
         }
         (&Method::GET, ["tags", "utd", "resolve"]) => {

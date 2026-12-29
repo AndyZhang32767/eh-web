@@ -1783,3 +1783,339 @@ async fn live_verify_jm_unified_search() {
     let _ = tx_stop.send(());
     let _ = server.await;
 }
+
+// ============================================================================
+// Test 17: UTD 302 Redirect + v0.3.0 Schema (no jm_projection, with jm_observed)
+// + Legacy Schema Compat + "全彩" EH/NH/JM Regression
+// ============================================================================
+#[tokio::test]
+async fn utd_check_and_update_follow_redirects_and_support_v030_and_legacy_schemas() {
+    let fixture_dir = tempfile::tempdir().unwrap();
+
+    // 1. Legacy UTD (< v0.3.0): has `jm_projection`, no `jm_observed`
+    let legacy_path = fixture_dir.path().join("legacy.sqlite");
+    let _legacy_sha = build_fixture_utd_sqlite(&legacy_path, "legacy");
+    let legacy_dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&legacy_path, legacy_dir.path().join("utd.sqlite")).unwrap();
+    let legacy_utd = UtdService::open_dir(legacy_dir.path().to_path_buf());
+    assert!(legacy_utd.is_loaded(), "legacy UTD DB with jm_projection must still open");
+    let legacy_ja = legacy_utd.resolve("auto", "eh", "あさなぎ");
+    assert_eq!(legacy_ja.concepts[0].ja.as_deref(), Some("朝凪"));
+
+    // 2. UTD v0.3.0 schema: `concept`, `alias`, `native`, `jm_term`, `jm_observed` — NO `jm_projection`!
+    let v030_path = fixture_dir.path().join("v030.sqlite");
+    {
+        let conn = Connection::open(&v030_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE concept(id TEXT PRIMARY KEY, ns TEXT, en TEXT, cn TEXT, tw TEXT);
+            CREATE TABLE alias(term TEXT, folded TEXT, id TEXT, source TEXT, original TEXT);
+            CREATE TABLE native(site TEXT, ns TEXT, name TEXT, id TEXT, kind TEXT);
+            CREATE TABLE jm_term(ns TEXT, name TEXT, translation TEXT, spelling TEXT, label TEXT, sources TEXT,
+                                 PRIMARY KEY(ns, name, translation));
+            CREATE TABLE jm_observed(ns TEXT, name TEXT, count INTEGER, PRIMARY KEY(ns, name));
+            CREATE INDEX lookup ON alias(term);
+            CREATE INDEX simplified ON alias(folded);
+            CREATE INDEX reverse_map ON native(site, ns, name);
+            CREATE INDEX forward_map ON native(id, site);
+            ",
+        )
+        .unwrap();
+
+        // `other:full color` (`全彩`) mapped across EH, NH, JM
+        conn.execute(
+            "INSERT INTO concept VALUES('other:full color','other','full color','全彩','全彩')",
+            [],
+        )
+        .unwrap();
+        for (t, src, orig) in [
+            ("full color", "ehtag", "full color"),
+            ("全彩", "zh-Hans", "全彩"),
+        ] {
+            conn.execute(
+                "INSERT INTO alias VALUES(?1,?2,'other:full color',?3,?4)",
+                rusqlite::params![norm(t), fold(t), src, orig],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO native VALUES('eh','other','full color','other:full color','source')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native VALUES('nh','tag','full color','other:full color','projected')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native VALUES('jm','tag','全彩','other:full color','reviewed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jm_term VALUES('tag','全彩','全彩',?1,?1,'[\"jm:reviewed\"]')",
+            rusqlite::params![fold("全彩")],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO jm_observed VALUES('tag','全彩',5000)", [])
+            .unwrap();
+
+        // Artist with Japanese alias (no `jm_projection` table -> must fall back to `alias`!)
+        conn.execute(
+            "INSERT INTO concept VALUES('artist:asanagi','artist','asanagi','朝凪','朝凪')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO alias VALUES(?1,?2,'artist:asanagi','ehpanda:ja','朝凪')",
+            rusqlite::params![norm("あさなぎ"), fold("あさなぎ")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native VALUES('eh','artist','asanagi','artist:asanagi','source')",
+            [],
+        )
+        .unwrap();
+    }
+    let v030_bytes = Arc::new(std::fs::read(&v030_path).unwrap());
+    let v030_sha = {
+        let mut h = Sha256::new();
+        h.update(&*v030_bytes);
+        hex::encode(h.finalize())
+    };
+    let manifest = Arc::new(
+        json!({ "version": "0.3.0", "concepts": 2, "files": { "utd.sqlite": v030_sha } }).to_string(),
+    );
+
+    let app = Router::new()
+        .route(
+            "/latest/manifest.json",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/assets/manifest.json")],
+                )
+            }),
+        )
+        .route(
+            "/latest/utd.sqlite",
+            get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/assets/utd.sqlite")],
+                )
+            }),
+        )
+        .route(
+            "/assets/manifest.json",
+            get({
+                let m = manifest.clone();
+                move || async move { (*m).clone() }
+            }),
+        )
+        .route(
+            "/assets/utd.sqlite",
+            get({
+                let b = v030_bytes.clone();
+                move || async move { (*b).clone() }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}/latest");
+
+    // 3. No-redirect client fails with 302, while limited(10) redirect client succeeds
+    let no_redir_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let err_302 = legacy_utd
+        .check_remote_version(&no_redir_client, Some(&base))
+        .await
+        .expect_err("no-redirect client should fail on 302");
+    assert!(
+        err_302.to_string().contains("302"),
+        "expected 302 error, got {err_302}"
+    );
+
+    let redir_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .unwrap();
+    let chk = legacy_utd
+        .check_remote_version(&redir_client, Some(&base))
+        .await
+        .expect("redirect client must read manifest.json across 302");
+    assert_eq!(chk["remoteVersion"], "0.3.0");
+    assert_eq!(chk["updateAvailable"], true);
+
+    // 4. Upgrade legacy DB -> v0.3.0 across 302 redirect succeeds & queries work without jm_projection
+    let installed = legacy_utd
+        .download_and_install(&redir_client, Some(&base))
+        .await
+        .expect("v0.3.0 without jm_projection must install cleanly");
+    assert_eq!(installed["version"], "0.3.0");
+
+    // Verify `alias` Japanese fallback still works without `jm_projection`
+    let ja_fallback = legacy_utd.resolve("auto", "eh", "あさなぎ");
+    assert_eq!(ja_fallback.concepts[0].ja.as_deref(), Some("朝凪"));
+
+    // Regress "全彩" across EH, NH, JM
+    let eh_res = legacy_utd.resolve("auto", "eh", "全彩");
+    assert_eq!(eh_res.concepts[0].id, "other:full color");
+    assert_eq!(eh_res.concepts[0].targets[0].namespace, "other");
+    assert_eq!(eh_res.concepts[0].targets[0].name, "full color");
+
+    let nh_res = legacy_utd.resolve("auto", "nh", "全彩");
+    assert_eq!(nh_res.concepts[0].id, "other:full color");
+    assert_eq!(nh_res.concepts[0].targets[0].namespace, "tag");
+    assert_eq!(nh_res.concepts[0].targets[0].name, "full color");
+
+    let jm_res = legacy_utd.resolve("auto", "jm", "全彩");
+    assert_eq!(jm_res.concepts[0].id, "other:full color");
+    assert!(
+        jm_res.concepts[0].targets.iter().any(|t| t.name == "全彩")
+            || jm_res.jm_entries.iter().any(|e| e.name == "全彩")
+    );
+
+    server.abort();
+}
+
+// ============================================================================
+// Live Verification (ignored by default): Real GitHub Release 302 Redirect,
+// Real UTD v0.3.0 Install, Legacy DB Open, and "全彩" EH/NH/JM Regression
+// Run via: cargo test --test utd_and_search live_verify_utd_v030 -- --ignored --nocapture
+// ============================================================================
+#[tokio::test]
+#[ignore]
+async fn live_verify_utd_v030_github_redirect_install_and_quancai() {
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    // 1. Verify existing legacy UTD DB on disk still opens cleanly
+    let real_legacy = PathBuf::from(r"C:\Users\AndyZhang123\AppData\Local\EH Web\data\utd.sqlite");
+    if real_legacy.is_file() {
+        let legacy_tmp = tempfile::tempdir().unwrap();
+        let dst = legacy_tmp.path().join("utd.sqlite");
+        if std::fs::hard_link(&real_legacy, &dst).is_err() {
+            std::fs::copy(&real_legacy, &dst).unwrap();
+        }
+        let legacy_svc = UtdService::open_dir(legacy_tmp.path().to_path_buf());
+        assert!(legacy_svc.is_loaded(), "existing legacy utd.sqlite must still open");
+        let legacy_q = legacy_svc.resolve("auto", "eh", "全彩");
+        println!(
+            "Legacy DB open OK: concepts={}, 全彩 -> {:?}",
+            legacy_svc.meta().map(|m| m.concepts).unwrap_or(0),
+            legacy_q.concepts.first().map(|c| &c.id)
+        );
+    }
+
+    // 2. Spin up isolated real server (default proxy http://127.0.0.1:10808) and hit REAL GitHub Release
+    let data_dir = tempfile::tempdir().unwrap();
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let (tx_addr, rx_addr) = oneshot::channel();
+    let (tx_stop, rx_stop) = oneshot::channel();
+    let d_clone = data_dir.path().to_path_buf();
+    let p_clone = plugin_dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        let _ = eh_web::serve_with_plugin_dir(
+            d_clone,
+            p_clone,
+            "127.0.0.1",
+            0,
+            false,
+            move |addr| {
+                let _ = tx_addr.send(addr);
+            },
+            async move {
+                let _ = rx_stop.await;
+            },
+        )
+        .await;
+    });
+    let addr = tokio::time::timeout(Duration::from_secs(10), rx_addr)
+        .await
+        .expect("server start timeout")
+        .expect("server addr");
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .unwrap();
+
+    let setup = client
+        .post(format!("{base}/api/session/setup"))
+        .json(&json!({ "password": "123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), 200);
+    let cookie: String = setup
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // 2a. GET /api/tags/utd/check (must follow GitHub Release 302 redirect and read manifest.json!)
+    let chk_resp = client
+        .get(format!("{base}/api/tags/utd/check"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    let chk_status = chk_resp.status();
+    let chk: Value = chk_resp.json().await.unwrap();
+    println!("GET /api/tags/utd/check -> HTTP {chk_status}: {chk}");
+    assert_eq!(chk_status, 200, "UTD check failed: {chk}");
+    assert!(
+        chk["remoteVersion"].as_str().is_some_and(|v| !v.is_empty()),
+        "missing remoteVersion: {chk}"
+    );
+
+    // 2b. POST /api/tags/dictionary/update (downloads & installs real UTD v0.3.0!)
+    let upd_resp = client
+        .post(format!("{base}/api/tags/dictionary/update"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let upd_status = upd_resp.status();
+    let upd: Value = upd_resp.json().await.unwrap();
+    println!("POST /api/tags/dictionary/update -> HTTP {upd_status}: {upd}");
+    assert_eq!(upd_status, 200, "UTD v0.3.0 install failed: {upd}");
+    assert_eq!(upd["loaded"], true);
+
+    // 2c. Regress "全彩" across EH, NH, JM on freshly installed UTD v0.3.0
+    for target in ["eh", "nh", "jm"] {
+        let res: Value = client
+            .get(format!("{base}/api/tags/utd/resolve"))
+            .query(&[("from", "auto"), ("to", target), ("q", "全彩")])
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        println!("Resolve 全彩 -> {target}: {res}");
+        assert!(
+            !res["concepts"].as_array().unwrap().is_empty(),
+            "expected concept for 全彩 on {target}"
+        );
+    }
+
+    let _ = tx_stop.send(());
+    let _ = server.await;
+}

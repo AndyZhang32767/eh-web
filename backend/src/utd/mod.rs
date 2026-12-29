@@ -1,7 +1,7 @@
 //! Native Rust SQLite client and lifecycle manager for the Universal Tag Database (UTD).
 //!
 //! - Uses bundled SQLite (`rusqlite`) with zero Python or external runtime dependencies.
-//! - Queries UTD's `concept`, `alias`, `native`, `jm_term`, and `jm_projection` tables offline.
+//! - Queries UTD's `concept`, `alias`, `native`, `jm_term`, and optional `jm_observed` / legacy `jm_projection` tables offline.
 //! - Downloads `manifest.json` + `utd.sqlite` from UTD GitHub Releases with streaming disk write,
 //!   SHA-256 verification, `PRAGMA integrity_check`, atomic file swap, and rollback on failure.
 
@@ -220,6 +220,7 @@ pub struct UtdMeta {
 struct UtdState {
     conn: Option<Connection>,
     meta: Option<UtdMeta>,
+    has_jm_projection: bool,
 }
 
 pub struct UtdService {
@@ -235,6 +236,7 @@ impl UtdService {
             state: Mutex::new(UtdState {
                 conn: None,
                 meta: None,
+                has_jm_projection: false,
             }),
             update_lock: tokio::sync::Mutex::new(()),
         };
@@ -317,8 +319,10 @@ impl UtdService {
         meta.jm_terms = jm_terms;
 
         let mut guard = self.state.lock().unwrap();
+        let has_jm_projection = table_exists(&conn, "jm_projection");
         guard.conn = Some(conn);
         guard.meta = Some(meta);
+        guard.has_jm_projection = has_jm_projection;
         Ok(true)
     }
 
@@ -458,6 +462,7 @@ impl UtdService {
             if let Err(e) = fs::rename(&live_path, &bak_path) {
                 // Reopen previous DB on failure
                 if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
+                    guard.has_jm_projection = table_exists(&conn, "jm_projection");
                     guard.conn = Some(conn);
                     guard.meta = prev_meta;
                 }
@@ -477,6 +482,7 @@ impl UtdService {
         match swap_result {
             Ok(conn) => {
                 let _ = fs::remove_file(&bak_path);
+                guard.has_jm_projection = table_exists(&conn, "jm_projection");
                 guard.conn = Some(conn);
                 guard.meta = Some(meta);
                 Ok(())
@@ -488,6 +494,7 @@ impl UtdService {
                 if had_live && bak_path.is_file() {
                     let _ = fs::rename(&bak_path, &live_path);
                     if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
+                        guard.has_jm_projection = table_exists(&conn, "jm_projection");
                         guard.conn = Some(conn);
                         guard.meta = prev_meta;
                     }
@@ -623,9 +630,10 @@ impl UtdService {
         };
 
         // 7. Build concepts + target mappings (preserving evidence kinds & lossy flags)
+        let has_jm_projection = guard.has_jm_projection;
         let mut concepts = Vec::with_capacity(matches.len());
         for uid in &matches {
-            if let Some(concept) = load_concept_with_targets(conn, uid, dst) {
+            if let Some(concept) = load_concept_with_targets(conn, uid, dst, has_jm_projection) {
                 concepts.push(concept);
             }
         }
@@ -989,7 +997,12 @@ fn query_ids<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> BT
     rows.flatten().collect()
 }
 
-fn load_concept_with_targets(conn: &Connection, uid: &str, target_site: &str) -> Option<UtdConcept> {
+fn load_concept_with_targets(
+    conn: &Connection,
+    uid: &str,
+    target_site: &str,
+    has_jm_projection: bool,
+) -> Option<UtdConcept> {
     let (ns, en, cn, tw): (String, String, Option<String>, Option<String>) = conn
         .query_row(
             "SELECT ns, en, cn, tw FROM concept WHERE id = ?1",
@@ -998,23 +1011,28 @@ fn load_concept_with_targets(conn: &Connection, uid: &str, target_site: &str) ->
         )
         .ok()?;
 
-    // Look up Japanese projection/alias if present (primarily for `artist` from EhPanda ja.json)
-    let ja: Option<String> = conn
-        .query_row(
+    // Look up Japanese projection/alias if present:
+    // - Legacy UTD (< v0.3.0): check `jm_projection` first (e.g. EhPanda ja.json), then fall back to `alias`.
+    // - UTD v0.3.0+ (`jm_projection` removed): directly use `alias` fallback.
+    let ja: Option<String> = if has_jm_projection {
+        conn.query_row(
             "SELECT name FROM jm_projection WHERE id = ?1 AND language = 'ja'
              ORDER BY CASE WHEN source LIKE '%ehpanda%' THEN 0 ELSE 1 END LIMIT 1",
             params![uid],
             |r| r.get::<_, String>(0),
         )
         .ok()
-        .or_else(|| {
-            conn.query_row(
-                "SELECT original FROM alias WHERE id = ?1 AND source LIKE '%ja%' LIMIT 1",
-                params![uid],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-        });
+    } else {
+        None
+    }
+    .or_else(|| {
+        conn.query_row(
+            "SELECT original FROM alias WHERE id = ?1 AND source LIKE '%ja%' LIMIT 1",
+            params![uid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    });
 
     let mut targets = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
@@ -1194,6 +1212,16 @@ fn query_jm_entries(
     map.into_values().collect()
 }
 
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
 fn open_and_verify_sqlite(path: &Path, full_integrity: bool) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -1210,15 +1238,10 @@ fn open_and_verify_sqlite(path: &Path, full_integrity: bool) -> Result<Connectio
         }
     }
 
-    for table in ["concept", "alias", "native", "jm_term", "jm_projection"] {
-        let exists: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                params![table],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if exists == 0 {
+    // Core tables required across both legacy UTD (< v0.3.0 with `jm_projection`)
+    // and UTD v0.3.0+ (`jm_observed`, without `jm_projection`).
+    for table in ["concept", "alias", "native", "jm_term"] {
+        if !table_exists(&conn, table) {
             return Err(error(502, format!("UTD 数据库缺少必要数据表：{table}")));
         }
     }
