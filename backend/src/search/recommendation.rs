@@ -20,7 +20,7 @@
 use crate::models::{GallerySummary, SearchQuery};
 use crate::search::categories::{
     CanonicalCategory, CategoryDecision, CategoryFilter, UnknownCategoryPolicy,
-    evaluate_category_filter_for_provider, resolve_gallery_category,
+    evaluate_category_filter_for_provider, plan_native_category_pushdown, resolve_gallery_category,
 };
 use crate::search::preferences::{
     derive_user_signals, evaluate_author_preference, evaluate_language_and_reading_cost,
@@ -846,13 +846,19 @@ async fn run_recommendation_pipeline(
         return Err(error(503, "暂无可用的来源站点"));
     }
 
-    // Build UCM category exclusion filter from user's durable preference profile
+    // Build UCM category filter from user's durable preference profile (`included_categories` + `excluded_categories`)
+    let included_cats: Vec<CanonicalCategory> = profile
+        .included_categories
+        .iter()
+        .filter_map(|s| CanonicalCategory::from_str_loose(s))
+        .collect();
     let mut excluded_cats: Vec<CanonicalCategory> = profile
         .excluded_categories
         .iter()
         .filter_map(|s| CanonicalCategory::from_str_loose(s))
         .collect();
-    if excluded_cats.is_empty()
+    if included_cats.is_empty()
+        && excluded_cats.is_empty()
         && let Some(arr) = fss_cfg["defaultExcludedCategories"].as_array()
     {
         excluded_cats = arr
@@ -861,7 +867,7 @@ async fn run_recommendation_pipeline(
             .collect();
     }
     let cat_filter = CategoryFilter {
-        include: Vec::new(),
+        include: included_cats,
         exclude: excluded_cats,
         unknown_policy: UnknownCategoryPolicy::Exclude,
     };
@@ -872,10 +878,18 @@ async fn run_recommendation_pipeline(
         .as_ref()
         .map(|s| s.items.clone())
         .unwrap_or_default();
-    existing_queue.retain(|i: &RankedWorkResult| super::admission::eligible(&i.cluster, &cfg));
+    let cat_passes_work = |w: &RankedWorkResult| -> bool {
+        let caps = app.providers.capabilities(&w.cluster.representative.provider_id);
+        let res = resolve_gallery_category(&w.cluster.representative, caps.as_ref().map(|c| &c.catalog));
+        evaluate_category_filter_for_provider(caps.as_ref().map(|c| &c.catalog), &res, &cat_filter)
+            == CategoryDecision::Pass
+    };
+    existing_queue.retain(|i: &RankedWorkResult| {
+        super::admission::eligible(&i.cluster, &cfg) && cat_passes_work(i)
+    });
     q_state
         .pending_hit_buffer
-        .retain(|i| super::admission::eligible(&i.cluster, &cfg));
+        .retain(|i| super::admission::eligible(&i.cluster, &cfg) && cat_passes_work(i));
     let existing_work_ids: HashSet<String> = existing_queue
         .iter()
         .map(|w| w.cluster.work_id.clone())
@@ -1054,9 +1068,18 @@ async fn run_recommendation_pipeline(
     let mut requests_made = 0u64;
 
     let mut futs = FuturesUnordered::new();
-    for (fp, channel, pid, raw_map) in planned_branches {
+    for (fp, channel, pid, mut raw_map) in planned_branches {
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
+        }
+        // Push down user's recommendation category filter natively (e.g. EH/EX `cats` bitmask)
+        if raw_map.get("type").map(String::as_str) != Some("popular")
+            && let Some(caps) = app.providers.capabilities(&pid)
+        {
+            let pushdown = plan_native_category_pushdown(&caps.catalog, &cat_filter);
+            if let (Some(param), Some(val)) = (pushdown.param_name, pushdown.branch_values.first()) {
+                raw_map.entry(param).or_insert_with(|| val.clone());
+            }
         }
         requests_made += 1;
         let query_label = raw_map
@@ -1150,6 +1173,26 @@ async fn run_recommendation_pipeline(
         entries.sort_by_key(|(_, ts)| *ts);
         for (old_k, _) in entries.into_iter().take(50) {
             q_state.query_history.remove(&old_k);
+        }
+    }
+
+    // JM list responses only carry the viewer's liked flag. Fetch a bounded sample
+    // across the recall channels before clustering and applying the quality gate.
+    let missing: Vec<_> = raw_candidates.iter().enumerate()
+        .filter_map(|(i, (_, g, _))| super::filtering::needs_likes(g).then_some(i))
+        .collect();
+    if !missing.is_empty() {
+        if priority >= TaskPriority::BackgroundRecommendation {
+            app.priority.wait_if_preempted(priority, None).await;
+        }
+        let n = missing.len().min(super::filtering::LIKE_BATCH);
+        let indices: Vec<_> = (0..n).map(|i| missing[i * missing.len() / n]).collect();
+        let mut cards: Vec<_> = indices.iter().map(|&i| raw_candidates[i].1.clone()).collect();
+        super::filtering::enrich_candidates_budgeted(
+            app, &mut cards, &vec![true; n], n, Duration::from_millis(5500),
+        ).await;
+        for (i, card) in indices.into_iter().zip(cards) {
+            raw_candidates[i].1 = card;
         }
     }
 

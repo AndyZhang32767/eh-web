@@ -51,6 +51,8 @@ pub struct UserPreferenceProfile {
     /// `"any" | "single" | "collection" | "serial"`
     #[serde(default = "default_any")]
     pub format_preference: String,
+    #[serde(default)]
+    pub included_categories: Vec<String>,
     #[serde(default = "default_excluded_categories")]
     pub excluded_categories: Vec<String>,
     #[serde(default)]
@@ -96,6 +98,7 @@ impl Default for UserPreferenceProfile {
             ideal_page_max: default_ideal_page_max(),
             translation_preference: default_any(),
             format_preference: default_any(),
+            included_categories: Vec::new(),
             excluded_categories: default_excluded_categories(),
             onboarding_completed: false,
             visual_style_enabled: false,
@@ -127,6 +130,7 @@ impl UserPreferenceProfile {
         clean_vec(&mut self.disliked_authors);
         clean_vec(&mut self.preferred_languages);
         clean_vec(&mut self.acceptable_languages);
+        clean_vec(&mut self.included_categories);
         clean_vec(&mut self.excluded_categories);
         for combo in &mut self.tag_combos {
             clean_vec(combo);

@@ -98,7 +98,7 @@ function defaultCategoryStateMap(settings) {
     : ['cosplay', 'misc', 'image_set']);
   const map = new Map();
   for (const cat of UCM_CATEGORIES) {
-    map.set(cat.id, excluded.has(cat.id) ? 'exclude' : 'any');
+    map.set(cat.id, excluded.has(cat.id) ? 'off' : 'on');
   }
   return map;
 }
@@ -390,7 +390,9 @@ function buildUnifiedWorkCard(ranked, onSplit) {
   // 5. Rating or Favorites (switchable; falls back cleanly without ever fabricating values)
   const hasRating = typeof rep.rating === 'number' && Number.isFinite(rep.rating) && rep.rating > 0;
   const voterCount = typeof rep.ratingCount === 'number' && rep.ratingCount > 0 ? rep.ratingCount : null;
-  const rawFav = rep.favorites ?? rep.likes;
+  const isJm = ['jm', 'jmcomic'].includes(rep.providerId);
+  const metricLabel = isJm ? '点赞数' : '收藏数';
+  const rawFav = isJm ? rep.likes : rep.favorites ?? rep.likes;
   const parsedFav = typeof rawFav === 'number'
     ? rawFav
     : (typeof rawFav === 'string' && rawFav.trim() !== '' ? Number(rawFav.replace(/,/g, '')) : NaN);
@@ -400,17 +402,17 @@ function buildUnifiedWorkCard(ranked, onSplit) {
 
   let metricNode;
   if (preferFavs && favCount !== null) {
-    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: hasRating ? `评分 ★ ${rep.rating.toFixed(2)}` : '收藏数' },
+    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: hasRating ? `评分 ★ ${rep.rating.toFixed(2)}` : metricLabel },
       `♥ ${fmtFavs(favCount)}`);
   } else if (hasRating) {
-    metricNode = h('span', { class: 'work-metric work-rating', 'data-no-i18n': 'true', title: favCount !== null ? `收藏数 ♥ ${fmtFavs(favCount)}` : undefined },
+    metricNode = h('span', { class: 'work-metric work-rating', 'data-no-i18n': 'true', title: favCount !== null ? `${metricLabel} ♥ ${fmtFavs(favCount)}` : undefined },
       `★ ${rep.rating.toFixed(2)}`,
       voterCount ? h('small', { class: 'muted' }, ` (${voterCount})`) : null);
   } else if (favCount !== null) {
-    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: '收藏数' },
+    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: metricLabel },
       `♥ ${fmtFavs(favCount)}`);
   } else {
-    metricNode = h('span', { class: 'work-metric work-rating is-empty muted' }, preferFavs ? '暂无收藏' : '暂无评分');
+    metricNode = h('span', { class: 'work-metric work-rating is-empty muted' }, isJm ? '暂无点赞数据' : preferFavs ? '暂无收藏' : '暂无评分');
   }
 
   // 6. Pages (actual pages of current edition; "—" if missing)
@@ -538,18 +540,19 @@ function buildUnifiedFilterDrawer(opts) {
     return chip;
   });
 
-  // Restore legacy distinct colored rounded-rectangle category chips (`.m3-filter-chip.cat.c-*`)
+  // 2-state (ON / OFF) colored rounded-rectangle category chips (`.m3-filter-chip.cat.c-*`)
   const catButtons = new Map();
   const syncCatBtn = (cat) => {
     const btn = catButtons.get(cat.id);
     if (!btn) return;
-    const st = catStates.get(cat.id) || 'any';
-    btn.dataset.ucmState = st;
-    btn.setAttribute('aria-pressed', String(st === 'include'));
+    const raw = catStates.get(cat.id);
+    const isOn = raw !== 'off' && raw !== 'exclude';
+    catStates.set(cat.id, isOn ? 'on' : 'off');
+    btn.dataset.ucmState = isOn ? 'on' : 'off';
+    btn.setAttribute('aria-pressed', String(isOn));
     const labelEl = btn.querySelector('.m3-chip-label');
     if (labelEl) {
-      const prefix = st === 'include' ? '+ ' : st === 'exclude' ? '− ' : '';
-      labelEl.textContent = `${prefix}${cat.zhLabel}`;
+      labelEl.textContent = cat.zhLabel;
     }
   };
   const catChips = UCM_CATEGORIES.map((cat) => {
@@ -557,11 +560,11 @@ function buildUnifiedFilterDrawer(opts) {
       type: 'button',
       class: `m3-filter-chip cat ${cat.cssClass} ucm-orig-chip`,
       'data-cat': cat.id,
-      title: '单击循环：不限 / +包含 / −排除',
+      title: '单击切换开 / 关',
       onclick() {
-        const cur = catStates.get(cat.id) || 'any';
-        const next = cur === 'any' ? 'include' : cur === 'include' ? 'exclude' : 'any';
-        catStates.set(cat.id, next);
+        const cur = catStates.get(cat.id);
+        const isOn = cur !== 'off' && cur !== 'exclude';
+        catStates.set(cat.id, isOn ? 'off' : 'on');
         syncCatBtn(cat);
       },
     },
@@ -578,7 +581,7 @@ function buildUnifiedFilterDrawer(opts) {
     onclick() {
       const def = defaultCategoryStateMap(fssSettings);
       for (const cat of UCM_CATEGORIES) {
-        catStates.set(cat.id, def.get(cat.id) || 'any');
+        catStates.set(cat.id, def.get(cat.id) || 'on');
         syncCatBtn(cat);
       }
       setUnknownPolicy(fssSettings.unknownCategoryPolicy || 'exclude');
@@ -599,7 +602,7 @@ function buildUnifiedFilterDrawer(opts) {
   const panel = h('section', { class: 'search-filters panel unified-filters', id: 'searchFilters', hidden: true },
     h('div', { class: 'search-filters-inner' },
       h('div', { class: 'filter-section' },
-        h('span', { class: 'filter-heading' }, '分类筛选（适用于 EH 标准站点，单击循环：不限 / +包含 / −排除；独立分类站点保留原站分类）'),
+        h('span', { class: 'filter-heading' }, '分类筛选（适用于 EH 标准站点，单击切换开 / 关；独立分类站点保留原站分类）'),
         h('div', { class: 'filters' }, ...catChips)),
       h('div', { class: 'filter-section' },
         h('span', { class: 'filter-heading' }, '来源站点'),
@@ -1017,7 +1020,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       const cls = ps.pending ? 'provider-badge' : (ps.ok ? 'provider-badge is-ok' : 'provider-badge is-err');
       const text = ps.pending
         ? `${pInfo.name}：检索中…`
-        : (ps.ok ? `${pInfo.name}：${ps.admitted} 部 (${ps.latencyMs}ms)` : `${pInfo.name}：失败`);
+        : (ps.ok ? `${pInfo.name}：本轮召回 ${ps.recalled} 部 (${ps.latencyMs}ms)` : `${pInfo.name}：失败`);
       return h('span', { class: cls, 'data-no-i18n': 'true', title: ps.error?.message || '' }, text);
     }));
   }
@@ -1041,9 +1044,10 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       : discoveryState.searchStatus === 'cancelled'
         ? '已取消'
         : '搜索完成';
+    const tier = ['', ' · 已放宽至 JM 100 赞、EH/EX 3 星', ' · 已放宽至 JM 0 赞、EH/EX 0 星'][m?.admissionTier] || '';
     const timing = m?.firstScreenMs != null ? ` · 首屏 ${m.firstScreenMs}ms` : '';
     statusLine.replaceChildren(
-      h('span', { class: 'muted' }, `已确认 ${c} 部${p ? ` · 待核验 ${p} 部` : ''} · ${stateLabel}${timing}`));
+      h('span', { class: 'muted' }, `已确认 ${c} 部${p ? ` · 待核验 ${p} 部` : ''} · ${stateLabel}${tier}${timing}`));
     if (discoveryState.loadingMore || (discoveryState.searchStatus === 'running' && c > 0)) {
       moreStatusLine.hidden = false;
       moreStatusLine.replaceChildren(h('span', { class: 'muted' }, '正在自动加载下一轮结果…'));
@@ -1192,7 +1196,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
         discoveryState.roundsLoaded = (discoveryState.roundsLoaded || 0) + 1;
         if (p.metrics) discoveryState.searchMetrics = p.metrics;
         stopActiveSearchStream(false);
-        if (!discoveryState.confirmed.length && !discoveryState.possible.length) {
+        if (!discoveryState.hasMore && !discoveryState.confirmed.length && !discoveryState.possible.length) {
           resultsGrid.replaceChildren(h('p', { class: 'muted' }, '当前条件下暂无匹配结果，可尝试放宽分类或更换关键词。'));
         }
         updateSearchStatusLine();
@@ -1268,12 +1272,15 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
 
   async function startProgressiveSearch(queryStr, forceNew = true) {
     stopActiveSearchStream(true);
-    const include = [];
-    const exclude = [];
-    for (const [id, st] of catStates.entries()) {
-      if (st === 'include') include.push(id);
-      else if (st === 'exclude') exclude.push(id);
+    const onCats = [];
+    const offCats = [];
+    for (const cat of UCM_CATEGORIES) {
+      const st = catStates.get(cat.id);
+      if (st === 'off' || st === 'exclude') offCats.push(cat.id);
+      else onCats.push(cat.id);
     }
+    const include = offCats.length > 0 ? onCats : [];
+    const exclude = offCats;
     const qClean = String(queryStr || '').trim();
     const providers = [...selectedProviders];
     discoveryState.lastQuery = qClean;
@@ -1957,6 +1964,57 @@ function personalPreferencesPanel() {
   const clearVisualBtn = h('button', { type: 'button' }, appAdmin ? '清除向量缓存' : '清除个人视觉偏好');
   const prefStatus = h('p', { class: 'muted', role: 'status' });
 
+  // 2-state (ON / OFF) category selector for Recommendation search
+  const recCatStates = new Map(
+    UCM_CATEGORIES.map((c) => [c.id, ['cosplay', 'misc', 'image_set'].includes(c.id) ? 'off' : 'on']),
+  );
+  const recCatButtons = new Map();
+  const syncRecCatBtn = (cat) => {
+    const btn = recCatButtons.get(cat.id);
+    if (!btn) return;
+    const isOn = recCatStates.get(cat.id) !== 'off';
+    btn.dataset.ucmState = isOn ? 'on' : 'off';
+    btn.setAttribute('aria-pressed', String(isOn));
+  };
+  const recCatChips = UCM_CATEGORIES.map((cat) => {
+    const btn = h('button', {
+      type: 'button',
+      class: `m3-filter-chip cat ${cat.cssClass} ucm-orig-chip`,
+      'data-cat': cat.id,
+      title: '单击切换开 / 关',
+      onclick() {
+        recCatStates.set(cat.id, recCatStates.get(cat.id) === 'off' ? 'on' : 'off');
+        syncRecCatBtn(cat);
+      },
+    },
+    h('span', { class: 'm3-chip-check', 'aria-hidden': 'true' }),
+    h('span', { class: 'm3-chip-label' }, cat.zhLabel));
+    recCatButtons.set(cat.id, btn);
+    syncRecCatBtn(cat);
+    return btn;
+  });
+
+  const recSelectAllBtn = h('button', {
+    type: 'button',
+    class: 'm3-text-btn',
+    onclick() {
+      for (const cat of UCM_CATEGORIES) {
+        recCatStates.set(cat.id, 'on');
+        syncRecCatBtn(cat);
+      }
+    },
+  }, '全选');
+  const recResetCatBtn = h('button', {
+    type: 'button',
+    class: 'm3-text-btn',
+    onclick() {
+      for (const cat of UCM_CATEGORIES) {
+        recCatStates.set(cat.id, ['cosplay', 'misc', 'image_set'].includes(cat.id) ? 'off' : 'on');
+        syncRecCatBtn(cat);
+      }
+    },
+  }, '恢复默认分类');
+
   let loadedProfile = null;
   void api('/preferences/profile', { withSite: false }).then((res) => {
     loadedProfile = res.profile || {};
@@ -1966,10 +2024,28 @@ function personalPreferencesPanel() {
     dislikedAuthorsInput.value = (loadedProfile.dislikedAuthors || []).join(', ');
     idealMinInput.value = loadedProfile.idealPageMin ?? 16;
     idealMaxInput.value = loadedProfile.idealPageMax ?? 80;
+    const inc = Array.isArray(loadedProfile.includedCategories) ? loadedProfile.includedCategories : [];
+    if (inc.length > 0) {
+      const incSet = new Set(inc.map((s) => String(s).toLowerCase()));
+      for (const cat of UCM_CATEGORIES) {
+        recCatStates.set(cat.id, incSet.has(cat.id) ? 'on' : 'off');
+        syncRecCatBtn(cat);
+      }
+    } else {
+      const exc = new Set((loadedProfile.excludedCategories || ['cosplay', 'misc', 'image_set']).map((s) => String(s).toLowerCase()));
+      for (const cat of UCM_CATEGORIES) {
+        recCatStates.set(cat.id, exc.has(cat.id) ? 'off' : 'on');
+        syncRecCatBtn(cat);
+      }
+    }
     savePrefBtn.disabled = false;
   }).catch(() => { savePrefBtn.disabled = false; });
 
   const prefForm = h('form', { class: 'form' },
+    h('div', { class: 'filter-section' },
+      h('span', { class: 'filter-heading' }, '推荐搜索分类（单击切换开 / 关，仅在开启的分类中搜索推荐）'),
+      h('div', { class: 'filters' }, ...recCatChips),
+      h('div', { class: 'row' }, recSelectAllBtn, recResetCatBtn)),
     h('label', {}, '偏好标签（逗号分隔）', prefTagsInput),
     h('label', {}, '屏蔽标签（硬性规则，绝不进入推荐与探索）', blockTagsInput),
     h('label', {}, '喜欢的作者（逗号分隔）', likedAuthorsInput),
@@ -1982,10 +2058,19 @@ function personalPreferencesPanel() {
 
   prefForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const includedCategories = UCM_CATEGORIES.filter((c) => recCatStates.get(c.id) !== 'off').map((c) => c.id);
+    const excludedCategories = UCM_CATEGORIES.filter((c) => recCatStates.get(c.id) === 'off').map((c) => c.id);
+    if (includedCategories.length === 0) {
+      prefStatus.textContent = '请至少开启一个推荐搜索分类。';
+      toast('请至少开启一个推荐搜索分类');
+      return;
+    }
     savePrefBtn.disabled = true;
     const splitCsv = (v) => String(v || '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
     const next = {
       ...(loadedProfile || {}),
+      includedCategories,
+      excludedCategories,
       preferredTags: splitCsv(prefTagsInput.value),
       blockedTags: splitCsv(blockTagsInput.value),
       likedAuthors: splitCsv(likedAuthorsInput.value),
