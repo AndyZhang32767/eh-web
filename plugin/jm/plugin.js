@@ -334,7 +334,7 @@ function buildCard(item, imgHost) {
     category,
     uploader: author || null,
     rating: null,
-    likes: favCount,
+    likes: countU64(item.likes),
     favorites: favCount,
   };
 }

@@ -130,7 +130,9 @@ struct StreamSessionInner {
     emitted_works: HashMap<String, RankedWorkResult>,
     /// Gallery `(provider_id, gid)` -> Work ID map for O(1) duplicate / edition merge detection.
     gallery_to_work: HashMap<(String, String), String>,
-    /// Reserve buffer of ranked confirmed works not yet sent to the frontend (for Stage 3 prefetch).
+    policy: Value,
+    budget: super::admission::Budget,
+    /// Ranked confirmed works awaiting pagination.
     reserve_buffer: Vec<RankedWorkResult>,
     /// Possible / unverified matches.
     possible_matches: Vec<RankedWorkResult>,
@@ -504,7 +506,6 @@ fn is_exact_title_query(raw: &str) -> bool {
     }
     (t.starts_with('"') && t.ends_with('"') && t.len() >= 4)
         || (t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 4)
-        || (t.contains('[') && t.contains(']') && t.chars().count() >= 12)
 }
 
 /// Filters & enriches a single provider's raw recall output, returning raw admitted/possible
@@ -706,6 +707,9 @@ fn aggregate_and_rank_combined(
     let rankables: Vec<RankableWork> = clusters
         .into_iter()
         .filter_map(|cl| {
+            if !ranking_cfg.exact_title_query && !super::admission::eligible(&cl, &cfg) {
+                return None;
+            }
             let rep = &cl.representative;
             let key = (rep.provider_id.clone(), rep.gid.clone());
             let base_rel = score_map.get(&key).copied().unwrap_or(0.8);
@@ -734,14 +738,10 @@ fn aggregate_and_rank_combined(
                         .any(|g| read_keys.contains(&(g.provider_id.clone(), g.native_id.clone())))
                 });
             let has_dl = download_titles.contains(&crate::downloads::match_key(&rep.title));
-            let pop = rep
-                .extra
-                .get("favorites")
-                .and_then(|v| v.as_f64())
-                .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()));
+            let pop = super::admission::popularity(rep);
             let rating_count = rep.extra.get("ratingCount").and_then(|v| v.as_u64());
             let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
-            let raw_rating = rep.rating;
+            let raw_rating = super::admission::score(&cl, &cfg);
 
             Some(RankableWork {
                 cluster: cl,
@@ -791,7 +791,7 @@ async fn process_provider_output(
 ) {
     let (status, confirmed_raw, possible_raw, resolved_tags, next_cur, req_count) =
         filter_provider_output(app, categories, enrich_budget, out).await;
-    let (confirmed_ranked, _) = aggregate_and_rank_combined(
+    let (mut confirmed_ranked, _) = aggregate_and_rank_combined(
         app,
         user_scope,
         user_profile,
@@ -803,7 +803,7 @@ async fn process_provider_output(
         confirmed_raw,
         "confirmed",
     );
-    let (possible_ranked, _) = aggregate_and_rank_combined(
+    let (mut possible_ranked, _) = aggregate_and_rank_combined(
         app,
         user_scope,
         user_profile,
@@ -815,6 +815,11 @@ async fn process_provider_output(
         possible_raw,
         "possible",
     );
+    if !ranking_cfg.exact_title_query {
+        let p = super::admission::settings(&app.config()["search"]["admission"]);
+        super::admission::inspect(app, &mut confirmed_ranked, &p).await;
+        super::admission::inspect(app, &mut possible_ranked, &p).await;
+    }
     (status, confirmed_ranked, possible_ranked, next_cur, req_count)
 }
 
@@ -978,6 +983,12 @@ pub fn start_streaming_search(
             emitted_order: Vec::new(),
             emitted_works: HashMap::new(),
             gallery_to_work: HashMap::new(),
+            policy: if is_exact_title_query(&req.query) {
+                json!({"color":false,"bypass":true})
+            } else {
+                super::admission::settings(&app.config()["search"]["admission"])
+            },
+            budget: Default::default(),
             reserve_buffer: Vec::new(),
             possible_matches: Vec::new(),
             possible_ids: HashSet::new(),
@@ -1180,21 +1191,64 @@ async fn run_streaming_stage1_and_stage2(
         session.inner.lock().unwrap().metrics.duplicate_merged_count += merged_dups;
     }
 
-    // Mix results across all contributing providers in Wave 1 (preserving each provider's
-    // internal relevance order and respecting explicit Latest / Quality sort modes).
-    if !matches!(sort_mode, SortMode::Latest | SortMode::Quality) {
-        wave1_confirmed = mix_wave_providers(wave1_confirmed);
-        wave1_possible = mix_wave_providers(wave1_possible);
+    // Publish the first eligible slice before processing the reserve.
+    let mut first = true;
+    while first || !wave1_confirmed.is_empty() || !wave1_possible.is_empty() {
+        let begin = Instant::now();
+        if !first {
+            let st = session.inner.lock().unwrap();
+            if st.reserve_buffer.len() >= RESERVE_BUFFER_PAGES * page_size {
+                break;
+            }
+        }
+        let n = if first { page_size.min(3) } else { page_size };
+        let mut confirmed: Vec<_> = wave1_confirmed
+            .drain(..n.min(wave1_confirmed.len()))
+            .collect();
+        let mut possible: Vec<_> = if confirmed.is_empty() {
+            wave1_possible
+                .drain(..n.min(wave1_possible.len()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !full_cfg.exact_title_query {
+            let mut policy = fss_cfg["admission"].clone();
+            policy["timeoutMs"] = json!(timeout.as_millis() as u64);
+            let p = &policy;
+            tokio::select! {
+                _ = cancel_rx.changed() => return,
+                _ = async {
+                    super::admission::inspect(&app, &mut confirmed, p).await;
+                    super::admission::inspect(&app, &mut possible, p).await;
+                } => {}
+            }
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if first
+            && confirmed.is_empty()
+            && possible.is_empty()
+            && (!wave1_confirmed.is_empty() || !wave1_possible.is_empty())
+        {
+            continue;
+        }
+        if first {
+            let ms = t_start.elapsed().as_millis() as u64;
+            super::admission::first(ms);
+            flush_initial_results(&session, &mut confirmed, &mut possible, page_size, ms);
+            first = false;
+        } else {
+            emit_expansion_batch(
+                &session,
+                confirmed,
+                possible,
+                page_size,
+                begin.elapsed().as_millis() as u64,
+            );
+        }
     }
-
-    let first_screen_ms = t_start.elapsed().as_millis() as u64;
-    flush_initial_results(
-        &session,
-        &mut wave1_confirmed,
-        &mut wave1_possible,
-        page_size,
-        first_screen_ms,
-    );
 
     let (metrics, has_more) = {
         let mut st = session.inner.lock().unwrap();
@@ -1203,6 +1257,17 @@ async fn run_streaming_stage1_and_stage2(
         }
         let total_ms = t_start.elapsed().as_millis() as u64;
         st.metrics.total_latency_ms = Some(total_ms);
+        if !st.cursor.has_more() {
+            let policy = st.policy.clone();
+            let preview = st.budget;
+            if !st
+                .reserve_buffer
+                .iter()
+                .any(|candidate| preview.allows(candidate, &policy))
+            {
+                st.reserve_buffer.clear();
+            }
+        }
         let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more();
         st.status = if has_more && st.reserve_buffer.len() >= st.page_size {
             "paused".into()
@@ -1221,47 +1286,6 @@ async fn run_streaming_stage1_and_stage2(
     );
 }
 
-/// Round-robin interleaves ranked works across distinct primary providers so Wave 1 visibly
-/// mixes all contributing sources together while preserving each provider's internal ranked order.
-fn mix_wave_providers(items: Vec<RankedWorkResult>) -> Vec<RankedWorkResult> {
-    if items.len() <= 1 {
-        return items;
-    }
-    let mut provider_order: Vec<String> = Vec::new();
-    let mut buckets: HashMap<String, std::collections::VecDeque<RankedWorkResult>> = HashMap::new();
-    for item in items {
-        let pid = item.cluster.representative.provider_id.clone();
-        if !buckets.contains_key(&pid) {
-            provider_order.push(pid.clone());
-        }
-        buckets.entry(pid).or_default().push_back(item);
-    }
-    if provider_order.len() <= 1 {
-        return provider_order
-            .into_iter()
-            .filter_map(|p| buckets.remove(&p))
-            .flatten()
-            .collect();
-    }
-    let total: usize = buckets.values().map(|q| q.len()).sum();
-    let mut mixed = Vec::with_capacity(total);
-    loop {
-        let mut progressed = false;
-        for pid in &provider_order {
-            if let Some(q) = buckets.get_mut(pid)
-                && let Some(item) = q.pop_front()
-            {
-                mixed.push(item);
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    mixed
-}
-
 fn flush_initial_results(
     session: &Arc<LiveStreamSession>,
     pending: &mut Vec<RankedWorkResult>,
@@ -1273,6 +1297,7 @@ fn flush_initial_results(
     let mut initial_possible = Vec::new();
     {
         let mut st = session.inner.lock().unwrap();
+        let policy = st.policy.clone();
         st.metrics.first_screen_ms = Some(first_screen_ms);
         st.pages_delivered = 1;
         for item in pending.drain(..) {
@@ -1285,7 +1310,7 @@ fn flush_initial_results(
                 }
                 continue;
             }
-            if initial_items.len() < page_size {
+            if initial_items.len() < page_size && st.budget.accept(&item, &policy) {
                 let wid = item.cluster.work_id.clone();
                 register_work_galleries(&mut st, &wid, &item.cluster);
                 st.emitted_order.push(wid.clone());
@@ -1296,7 +1321,8 @@ fn flush_initial_results(
             }
         }
         for p in pending_possible.drain(..) {
-            if st.possible_ids.insert(p.cluster.work_id.clone()) {
+            if !st.possible_ids.contains(&p.cluster.work_id) && st.budget.accept(&p, &policy) {
+                st.possible_ids.insert(p.cluster.work_id.clone());
                 st.possible_matches.push(p.clone());
                 initial_possible.push(p);
             }
@@ -1329,6 +1355,7 @@ fn emit_expansion_batch(
 
     {
         let mut st = session.inner.lock().unwrap();
+        let policy = st.policy.clone();
         st.batch_counter += 1;
         batch_index = st.batch_counter;
         st.metrics.batch_latencies_ms.push(batch_latency_ms);
@@ -1344,8 +1371,16 @@ fn emit_expansion_batch(
 
         let max_emit_now = page_size;
         let max_reserve = page_size * RESERVE_BUFFER_PAGES;
+        let mut reserved: HashSet<_> = st
+            .reserve_buffer
+            .iter()
+            .map(|i| i.cluster.work_id.clone())
+            .collect();
 
         for item in confirmed_batch {
+            if !reserved.insert(item.cluster.work_id.clone()) {
+                continue;
+            }
             if let Some(existing_wid) = find_existing_work_id(&st, &item) {
                 let updated_clone = if let Some(ex) = st.emitted_works.get_mut(&existing_wid) {
                     if merge_work_clusters(ex, &item) {
@@ -1370,7 +1405,10 @@ fn emit_expansion_batch(
                 has_higher_ranked = true;
             }
 
-            if new_items.len() < max_emit_now && st.emitted_order.len() < page_size * 2 {
+            if new_items.len() < max_emit_now
+                && st.emitted_order.len() < page_size * 2
+                && st.budget.accept(&item, &policy)
+            {
                 let wid = item.cluster.work_id.clone();
                 register_work_galleries(&mut st, &wid, &item.cluster);
                 st.emitted_order.push(wid.clone());
@@ -1391,7 +1429,8 @@ fn emit_expansion_batch(
         });
 
         for p in possible_batch {
-            if st.possible_ids.insert(p.cluster.work_id.clone()) {
+            if !st.possible_ids.contains(&p.cluster.work_id) && st.budget.accept(&p, &policy) {
+                st.possible_ids.insert(p.cluster.work_id.clone());
                 st.possible_matches.push(p.clone());
                 new_possible.push(p);
             }
@@ -1450,11 +1489,16 @@ pub async fn request_more_results(
         if st.status == "cancelled" {
             return Err(error(409, "搜索会话已取消"));
         }
-        let take_n = st.page_size.min(st.reserve_buffer.len());
+        let policy = st.policy.clone();
+        let take_n = st.reserve_buffer.len();
         let drained: Vec<RankedWorkResult> = st.reserve_buffer.drain(..take_n).collect();
         let mut popped = Vec::with_capacity(drained.len());
         for item in drained {
             if st.emitted_works.contains_key(&item.cluster.work_id) {
+                continue;
+            }
+            if popped.len() >= st.page_size || !st.budget.accept(&item, &policy) {
+                st.reserve_buffer.push(item);
                 continue;
             }
             let wid = item.cluster.work_id.clone();
@@ -1466,7 +1510,10 @@ pub async fn request_more_results(
         if !popped.is_empty() {
             st.pages_delivered += 1;
         }
-        let need_fetch = st.reserve_buffer.len() < st.page_size && st.cursor.has_more();
+        if popped.is_empty() && !st.cursor.has_more() {
+            st.reserve_buffer.clear();
+        }
+        let need_fetch = popped.len() < st.page_size && st.cursor.has_more();
         let active_cursors: Vec<(String, String)> = st
             .target_providers
             .iter()
@@ -1561,7 +1608,7 @@ pub async fn request_more_results(
                 }
                 let t0 = Instant::now();
                 let pid = out.provider_id.clone();
-                let (p_status, confirmed, possible, next_cur, req_count) = process_provider_output(
+                let output = process_provider_output(
                     &app_bg,
                     &scope_owned,
                     &user_profile,
@@ -1572,8 +1619,11 @@ pub async fn request_more_results(
                     &ranking_cfg,
                     3,
                     out,
-                )
-                .await;
+                );
+                let (p_status, confirmed, possible, next_cur, req_count) = tokio::select! {
+                    _ = cancel_rx.changed()=>return,
+                    result=output=>result,
+                };
                 {
                     let mut st = sess_bg.inner.lock().unwrap();
                     st.cursor.set(&pid, next_cur);

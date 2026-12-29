@@ -19,6 +19,7 @@ pub mod profile_viz;
 pub mod query;
 pub mod ranking;
 pub mod recommendation;
+pub mod admission;
 pub mod relevance;
 pub mod scheduler;
 pub mod session;

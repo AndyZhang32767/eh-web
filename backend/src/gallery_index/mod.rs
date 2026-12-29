@@ -764,7 +764,7 @@ impl UgiService {
             return Some((reused, true));
         }
 
-        let (canon, width, height) = standardize_cover_bytes(cover_bytes)?;
+        let (canon, width, height) = fingerprint::standardize_with_samples(cover_bytes, Some(&sha_bytes))?;
         let mut sha_arr = [0u8; 32];
         sha_arr.copy_from_slice(&sha_bytes);
         let fp = extract_basic_from_gray(sha_arr, &canon, width, height);
@@ -1576,6 +1576,7 @@ impl UgiService {
             series_id: Option<String>,
             anchor: MatchCandidateInfo,
             anchor_summary: GallerySummary,
+            counts: HashMap<String,u64>,
             anchor_cover_fp: Option<BasicCoverFingerprint>,
             editions: HashMap<String, UgiEditionView>,
             sources: Vec<String>,
@@ -1756,6 +1757,15 @@ impl UgiService {
                     .iter()
                     .any(|g| g.provider_id == gref.provider_id && g.native_id == gref.native_id)
                 {
+                    // Preserve native statistics lost when projecting summaries to gallery references.
+                    let count = match gallery.provider_id.as_str() {
+                        "nh" => gallery.favorites,
+                        "jm" => gallery.extra.get("likes").and_then(serde_json::Value::as_u64),
+                        _ => None,
+                    };
+                    if let Some(n) = count {
+                        cl.counts.entry(gallery.provider_id.clone()).and_modify(|v| *v=(*v).max(n)).or_insert(n);
+                    }
                     ed.galleries.push(gref.clone());
                     cl.confirmed_multi = true;
                     confirmed_clusters_to_persist.insert(idx);
@@ -1814,6 +1824,7 @@ impl UgiService {
                 series_id,
                 anchor: info,
                 anchor_summary: gallery.clone(),
+                counts: HashMap::new(),
                 anchor_cover_fp: cover_fp,
                 editions,
                 sources: vec![gallery.provider_id.clone()],
@@ -1947,7 +1958,11 @@ impl UgiService {
 
         clusters
             .into_iter()
-            .map(|cl| {
+            .map(|mut cl| {
+                cl.anchor_summary.extra.remove("editionPopularity");
+                if !cl.counts.is_empty() {
+                    cl.anchor_summary.extra.insert("editionPopularity".into(),serde_json::json!(cl.counts));
+                }
                 let mut editions: Vec<UgiEditionView> = cl.editions.into_values().collect();
                 editions.sort_by(|a, b| a.edition_id.cmp(&b.edition_id));
                 UgiWorkCluster {

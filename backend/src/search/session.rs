@@ -9,7 +9,7 @@
 //! 6. Evaluate strict Stage-2 UCM category filters & tri-state tag admission gates
 //! 7. Aggregate duplicates into Works & Editions via UGI (preserving per-gallery categories!)
 //! 8. Compute unified 5-dimension scores & dynamic classic de-biasing
-//! 9. Interleave exploration pools (60/20/20) deterministically per session
+//! 9. Limit exploration cumulatively across all pages of a session
 //! 10. Persist stable session state (`emittedWorkIds`, cursors, pages) for zero-re-fetch restore!
 
 use crate::gallery_index::UgiWorkCluster;
@@ -128,6 +128,7 @@ struct CachedSession {
     categories: CategoryFilter,
     sort_mode: SortMode,
     cursor: FederatedCursor,
+    budget: super::admission::Budget,
     emitted_work_ids: HashSet<String>,
     pages: HashMap<usize, FssSearchResponse>,
     approx_bytes: usize,
@@ -221,11 +222,34 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         Some("separate") => "separate",
         _ => "exclude",
     };
-    let weights: RankingWeights = serde_json::from_value(s["rankingWeights"].clone()).unwrap_or_default();
-    let rec_weights: RecommendationWeights =
+    let mut weights: RankingWeights =
+        serde_json::from_value(s["rankingWeights"].clone()).unwrap_or_default();
+    if (
+        weights.cover_visual_style,
+        weights.other_tag_combo,
+        weights.author_preference,
+        weights.bayesian_quality,
+    ) == (0.20, 0.15, 0.15, 0.10)
+        && weights.target_tag_fit == 0.30
+        && weights.language_reading_cost == 0.10
+    {
+        weights = RankingWeights::default();
+    }
+    let mut rec_weights: RecommendationWeights =
         serde_json::from_value(s["recommendationWeights"].clone()).unwrap_or_default();
-    let exploration: ExplorationRatios =
-        serde_json::from_value(s["exploration"].clone()).unwrap_or_default();
+    if rec_weights.bayesian_quality == 0.15
+        && rec_weights.exploration_value == 0.05
+        && rec_weights.tag_combo_preference == 0.35
+    {
+        rec_weights = RecommendationWeights::default();
+    }
+    let admission = super::admission::settings(&s["admission"]);
+    let rate = admission["rate"].as_f64().unwrap_or(0.01);
+    let exploration = ExplorationRatios {
+        high_relevance: 1. - rate,
+        recent: rate / 2.,
+        long_tail: rate / 2.,
+    };
     let personalization = s["personalizationEnabled"].as_bool().unwrap_or(true);
     let decay_alpha = s["decayAlpha"]
         .as_f64()
@@ -250,6 +274,7 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         "unknownCategoryPolicy": unknown_policy,
         "rankingWeights": weights,
         "recommendationWeights": rec_weights,
+        "admission": admission,
         "exploration": exploration,
         "personalizationEnabled": personalization,
         "decayAlpha": decay_alpha,
@@ -268,9 +293,6 @@ fn is_exact_title_or_id_query(raw: &str) -> bool {
         return true;
     }
     if t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 4 {
-        return true;
-    }
-    if t.contains('[') && t.contains(']') && t.chars().count() >= 12 {
         return true;
     }
     false
@@ -313,7 +335,7 @@ pub async fn run_fss_search(
     }
 
     // Retrieve existing cursor & emitted Work IDs when paginating an existing session
-    let (session_id, incoming_cursor, mut emitted_work_ids) = {
+    let (session_id, incoming_cursor, mut emitted_work_ids, mut budget) = {
         let guard = app.search_sessions.sessions.lock().unwrap();
         if let Some(ref sid) = req.session_id
             && !req.force_refresh
@@ -324,12 +346,14 @@ pub async fn run_fss_search(
                 sid.clone(),
                 existing.cursor.clone(),
                 existing.emitted_work_ids.clone(),
+                existing.budget,
             )
         } else {
             (
                 format!("fss_{}_{}", now(), uuid::Uuid::new_v4().simple()),
                 FederatedCursor::new(),
                 HashSet::new(),
+                super::admission::Budget::default(),
             )
         }
     };
@@ -666,6 +690,9 @@ pub async fn run_fss_search(
             .into_iter()
             .filter(|cl| !emitted_work_ids.contains(&cl.work_id))
             .filter_map(|cl| {
+                if !ranking_cfg.exact_title_query && !super::admission::eligible(&cl, &cfg) {
+                    return None;
+                }
                 let rep = &cl.representative;
                 let key = (rep.provider_id.clone(), rep.gid.clone());
                 let base_tag_rel = score_map.get(&key).copied().unwrap_or(0.8);
@@ -690,12 +717,10 @@ pub async fn run_fss_search(
                             .any(|g| read_keys.contains(&(g.provider_id.clone(), g.native_id.clone())))
                     });
                 let has_dl = download_titles.contains(&crate::downloads::match_key(&rep.title));
-                let pop = rep.extra.get("favorites")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()));
+                let pop = super::admission::popularity(rep);
                 let rating_count = rep.extra.get("ratingCount").and_then(|v| v.as_u64());
                 let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
-                let raw_rating = rep.rating;
+                let raw_rating = super::admission::score(&cl, &cfg);
 
                 Some(RankableWork {
                     cluster: cl,
@@ -728,19 +753,44 @@ pub async fn run_fss_search(
         now_ms,
         &ranking_cfg,
     );
-    confirmed_ranked.truncate(page_size);
+
 
     let mut possible_ranked = rank_works(
         build_rankables(possible_clusters, &possible_score_map, "possible"),
         now_ms,
         &ranking_cfg,
     );
+    if !ranking_cfg.exact_title_query {
+        let mut policy = fss_cfg["admission"].clone();
+        policy["timeoutMs"] = serde_json::json!(req.timeout_ms.unwrap_or(15000).clamp(1500, 30000));
+        let p = &policy;
+        for batch in [&mut confirmed_ranked, &mut possible_ranked] {
+            let mut candidates = std::mem::take(batch).into_iter();
+            while batch.len() < page_size {
+                let mut chunk: Vec<_> = candidates
+                    .by_ref()
+                    .take((page_size - batch.len()).max(3))
+                    .collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                super::admission::inspect(app, &mut chunk, p).await;
+                for item in chunk {
+                    if batch.len() < page_size && budget.accept(&item, p) {
+                        batch.push(item);
+                    }
+                }
+            }
+        }
+    }
+    confirmed_ranked.truncate(page_size);
     possible_ranked.truncate(page_size);
 
-    for item in &confirmed_ranked {
+    for item in confirmed_ranked.iter().chain(&possible_ranked) {
         emitted_work_ids.insert(item.cluster.work_id.clone());
     }
 
+    super::admission::first(start.elapsed().as_millis() as u64);
     let response = FssSearchResponse {
         session_id: session_id.clone(),
         status: "completed".into(),
@@ -774,12 +824,14 @@ pub async fn run_fss_search(
             categories: req.categories,
             sort_mode: req.sort_mode,
             cursor: next_cursor.clone(),
+            budget: Default::default(),
             emitted_work_ids: HashSet::new(),
             pages: HashMap::new(),
             approx_bytes: 0,
         });
         entry.last_accessed = now_ms;
         entry.cursor = next_cursor;
+        entry.budget = budget;
         entry.emitted_work_ids = emitted_work_ids;
         entry.pages.insert(page, response.clone());
         entry.approx_bytes = entry.approx_bytes.saturating_add(approx);

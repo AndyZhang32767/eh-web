@@ -65,11 +65,11 @@ pub struct RecallChannelBudgets {
 impl Default for RecallChannelBudgets {
     fn default() -> Self {
         Self {
-            tag_combo: 0.30,
+            tag_combo: 0.54,
             favorite_authors: 0.20,
             similar_and_style: 0.20,
-            high_quality_long_tail: 0.15,
-            new_exploration: 0.10,
+            high_quality_long_tail: 0.005,
+            new_exploration: 0.005,
             popular: 0.05,
         }
     }
@@ -803,7 +803,11 @@ pub async fn refresh_recommendations(
                     Some("本次未获取到有效推荐候选，已保留上一次成功快照".into()),
                     elapsed,
                 );
-                Ok(app.recommendations.get_snapshot(&user_scope))
+                let mut last = app.recommendations.get_snapshot(&user_scope);
+                if let Some(snap) = &mut last {
+                    super::admission::screen_queue(app, &mut snap.items).await;
+                }
+                Ok(last)
             }
         }
         Err(e) => {
@@ -864,10 +868,14 @@ async fn run_recommendation_pipeline(
 
     let mut q_state = app.recommendations.get_queue_state(user_scope);
     let prev_snap = app.recommendations.get_snapshot(user_scope);
-    let existing_queue = prev_snap
+    let mut existing_queue = prev_snap
         .as_ref()
         .map(|s| s.items.clone())
         .unwrap_or_default();
+    existing_queue.retain(|i: &RankedWorkResult| super::admission::eligible(&i.cluster, &cfg));
+    q_state
+        .pending_hit_buffer
+        .retain(|i| super::admission::eligible(&i.cluster, &cfg));
     let existing_work_ids: HashSet<String> = existing_queue
         .iter()
         .map(|w| w.cluster.work_id.clone())
@@ -1019,6 +1027,24 @@ async fn run_recommendation_pipeline(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
+    // Reserve at most one home branch when preference-based recall is available.
+    if planned_branches
+        .iter()
+        .any(|b| !matches!(b.1.as_str(), "new_exploration" | "popular"))
+    {
+        let mut home = false;
+        planned_branches.retain(|b| {
+            if b.1 != "new_exploration" {
+                return true;
+            }
+            if home {
+                return false;
+            }
+            home = true;
+            true
+        });
+        planned_branches.sort_by_key(|b| b.1 == "new_exploration");
+    }
     planned_branches.truncate(MAX_RECALL_REQUESTS_PER_ROUND);
 
     let mut raw_candidates: Vec<(String, GallerySummary, Vec<String>)> = Vec::new();
@@ -1148,6 +1174,9 @@ async fn run_recommendation_pipeline(
     let mut channel_by_work: HashMap<String, String> = HashMap::new();
 
     for cl in clusters {
+        if !super::admission::eligible(&cl, &cfg) {
+            continue;
+        }
         let rep = &cl.representative;
         let key = (rep.provider_id.clone(), rep.gid.clone());
         let channel = channel_map
@@ -1215,14 +1244,10 @@ async fn run_recommendation_pipeline(
                     .any(|g| read_keys.contains(&(g.provider_id.clone(), g.native_id.clone())))
             });
         let has_dl = download_titles.contains(&crate::downloads::match_key(&rep.title));
-        let pop = rep
-            .extra
-            .get("favorites")
-            .and_then(|v| v.as_f64())
-            .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()));
+        let pop = super::admission::popularity(rep);
         let rating_count = rep.extra.get("ratingCount").and_then(|v| v.as_u64());
         let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
-        let raw_rating = rep.rating;
+        let raw_rating = super::admission::score(&cl, &cfg);
 
         let channel_rel = match channel.as_str() {
             "tag_combo" => 0.85,
@@ -1273,10 +1298,38 @@ async fn run_recommendation_pipeline(
     let mut ranked_new = rank_works(rankables, now(), &ranking_cfg);
     for item in &mut ranked_new {
         if let Some(ch) = channel_by_work.get(&item.cluster.work_id) {
-            item.score.pool = ch.clone();
+            if !matches!(item.score.pool.as_str(), "recent" | "long_tail") {
+                item.score.pool = ch.clone();
+            }
         }
     }
 
+    // Inspect ranked candidates in bounded chunks until the publication target is met.
+    let mut pending = ranked_new.into_iter();
+    let mut ranked_new = Vec::new();
+    let target = rec_settings
+        .tuning
+        .embedding_hit_target
+        .max(rec_settings.tuning.batch_size)
+        .min(rec_settings.tuning.queue_limit);
+    let mut preview = super::admission::Budget::default();
+    let mut hits = 0;
+    while hits < target {
+        let mut batch: Vec<_> = pending
+            .by_ref()
+            .take((target - hits).clamp(3, 24))
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        super::admission::inspect(app, &mut batch, &fss_cfg["admission"]).await;
+        for item in batch {
+            if preview.preview(&item, &fss_cfg["admission"]) {
+                hits += 1;
+            }
+            ranked_new.push(item);
+        }
+    }
     let new_unique_hits = ranked_new
         .iter()
         .filter(|w| !existing_work_ids.contains(&w.cluster.work_id))
@@ -1286,7 +1339,7 @@ async fn run_recommendation_pipeline(
     // On an empty initial queue (cold start or small test corpus), publish partial results so
     // the homepage renders immediately; when a queue already exists, accumulate cleanly!
     let force_partial = existing_queue.is_empty();
-    let outcome = accumulate_and_publish_hits(
+    let mut outcome = accumulate_and_publish_hits(
         existing_queue,
         std::mem::take(&mut q_state.pending_hit_buffer),
         ranked_new,
@@ -1296,6 +1349,7 @@ async fn run_recommendation_pipeline(
         force_partial,
     );
 
+    super::admission::screen_queue(app, &mut outcome.queue).await;
     q_state.pending_hit_buffer = outcome.remaining_buffer;
     q_state.last_round_requests = requests_made;
     q_state.last_round_hit_rate = if total_recalled > 0 {

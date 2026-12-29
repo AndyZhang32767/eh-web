@@ -1243,7 +1243,7 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
                     favorites: Some(120),
                     posted: None,
                     native_rank: rank,
-                    extra: Map::new(), // No tags in search list!
+                    extra: Map::from_iter([("likes".into(), json!(220))]), // No tags in search list!
                 };
                 Ok(SearchResult {
                     provider_id: "jm".into(),
@@ -1428,6 +1428,13 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
 
     // 1. Streaming unified search (`POST /api/search/sessions`) dispatches all 4 Cartesian branches,
     //    deduplicates `90001`, enriches via `preview` (both flat & grouped tags), and admits to `confirmed`!
+    // This mock has no HTTP cover endpoint. Isolate query expansion and tag enrichment.
+    let settings = client.post(format!("{base}/api/search/settings"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .json(&json!({"admission":{"color":false}}))
+        .send().await.unwrap();
+    assert!(settings.status().is_success());
+
     let start: Value = client
         .post(format!("{base}/api/search/sessions"))
         .header(reqwest::header::COOKIE, &cookie)

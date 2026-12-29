@@ -71,14 +71,14 @@ async function loadFssSettings(force = false) {
       defaultExcludedCategories: ['cosplay', 'misc', 'image_set'],
       unknownCategoryPolicy: 'exclude',
       rankingWeights: {
-        targetTagFit: 0.30, coverVisualStyle: 0.20, otherTagCombo: 0.15,
-        authorPreference: 0.15, bayesianQuality: 0.10, languageReadingCost: 0.10,
+        targetTagFit: 0.30, coverVisualStyle: 0.15, otherTagCombo: 0.10,
+        authorPreference: 0.10, bayesianQuality: 0.25, languageReadingCost: 0.10,
       },
       recommendationWeights: {
-        coverVisualStyle: 0.25, tagComboPreference: 0.25, authorPreference: 0.20,
-        bayesianQuality: 0.15, languageReadingCost: 0.10, explorationValue: 0.05,
+        coverVisualStyle: 0.15, tagComboPreference: 0.35, authorPreference: 0.15,
+        bayesianQuality: 0.25, languageReadingCost: 0.10, explorationValue: 0,
       },
-      exploration: { highRelevance: 0.60, recent: 0.20, longTail: 0.20 },
+      exploration: { highRelevance: 0.99, recent: 0.005, longTail: 0.005 },
       personalizationEnabled: true,
       decayAlpha: 0.35,
       decayTauDays: 30,
@@ -1319,6 +1319,27 @@ function fssSettingsPanel() {
   const alphaInput = h('input', { type: 'number', min: 0, max: 0.75, step: 0.05 });
   const tauInput = h('input', { type: 'number', min: 1, max: 365, step: 1 });
   const concInput = h('input', { type: 'number', min: 1, max: 8, step: 1 });
+  const lang = window.i18n?.current;
+  const labels = lang === 'en'
+    ? ['EH stars', 'EX stars', 'NH favorites', 'JM likes', 'Quality weight (%)', 'Exploration (%)', 'Minimum color covers (%)', 'RGB difference', 'Color pixels (%)', 'Check cover color']
+    : lang === 'zh-TW'
+      ? ['EH 最低星級', 'EX 最低星級', 'NH 最低收藏數', 'JM 最低按讚數', '品質權重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '偵測彩色封面']
+      : ['EH 最低星级', 'EX 最低星级', 'NH 最低收藏数', 'JM 最低点赞数', '质量权重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '检测彩色封面'];
+  const fields = { eh: 4, ex: 4, nh: 200, jm: 200, quality: 25, rate: 1, minimum: 90, chroma: 15, ratio: 10 };
+  const controls = {};
+  const color = h('input', { type: 'checkbox' });
+  let weights = {};
+  const statsBox = h('p', { class: 'muted' });
+  const statsLabels = lang === 'en'
+    ? ['Candidates', 'Below threshold', 'Missing quality', 'Color', 'Gray', 'Unknown', 'Cache hits %', 'Color output %', 'Exploration %', 'Filter ms (total)', 'First screen ms (last)']
+    : lang === 'zh-TW'
+      ? ['候選', '未達標', '缺少品質資料', '彩色', '灰階', '未知', '快取命中 %', '彩色輸出 %', '探索 %', '累積篩選 ms', '最近首屏 ms']
+      : ['候选', '未达标', '缺少质量数据', '彩色', '灰度', '未知', '缓存命中 %', '彩色输出 %', '探索 %', '累计筛选 ms', '最近首屏 ms'];
+  const policyFields = Object.keys(fields).map((key, i) => {
+    controls[key] = h('input', { type: 'number', required: true, min: key === 'rate' ? 1 : 0,
+      max: [5, 5, 1e12, 1e12, 100, 5, 100, 255, 100][i], step: [2, 3, 7].includes(i) ? 1 : 0.1 });
+    return h('label', {}, labels[i], controls[key]);
+  });
   const coverMatchInput = h('input', { type: 'number', min: 50, max: 99, step: 1 });
   const exclBoxes = new Map();
   const exclGroup = h('div', { class: 'user-sites-grid' },
@@ -1344,6 +1365,8 @@ function fssSettingsPanel() {
       h('label', {}, '恢复周期 τ（天）', tauInput),
       h('label', {}, '最大并发数 (1–8)', concInput),
       h('label', {}, '封面图像匹配阈值（%，默认 75）', coverMatchInput)),
+    h('div', { class: 'filter-values' }, ...policyFields),
+    h('label', { class: 'checkbox-label' }, color, labels[9]), statsBox,
     status,
     h('div', { class: 'row' }, saveBtn, clearExpBtn));
 
@@ -1354,6 +1377,14 @@ function fssSettingsPanel() {
     alphaInput.value = s.decayAlpha ?? 0.35;
     tauInput.value = s.decayTauDays ?? 30;
     concInput.value = s.maxConcurrency ?? 3;
+    statsBox.textContent = ['recalled', 'below', 'missing', 'color', 'gray', 'unknown', 'hitPct', 'colorPct', 'explorePct', 'filterMs', 'firstMs']
+      .map((key, i) => statsLabels[i] + ' ' + (s.admissionStats?.[key]?.toFixed(key.endsWith('Pct') ? 1 : 0) ?? '—')).join(' · ');
+    weights = s.rankingWeights || {};
+    color.checked = s.admission?.color !== false;
+    for (const [key, fallback] of Object.entries(fields)) {
+      const value = key === 'quality' ? weights.bayesianQuality : s.admission?.[key];
+      controls[key].value = value == null ? fallback : Math.round(value * (['quality', 'rate', 'minimum', 'ratio'].includes(key) ? 100 : 1) * 10) / 10;
+    }
     coverMatchInput.value = Math.round((s.coverMatchThreshold ?? 0.75) * 100);
     const ex = new Set(s.defaultExcludedCategories || []);
     for (const [id, cb] of exclBoxes.entries()) cb.checked = ex.has(id);
@@ -1378,6 +1409,12 @@ function fssSettingsPanel() {
           decayAlpha: Number(alphaInput.value),
           decayTauDays: Number(tauInput.value),
           maxConcurrency: Number(concInput.value),
+          admission: {
+            ...Object.fromEntries(Object.entries(controls).map(([key, input]) =>
+              [key, Number(input.value) / (['rate', 'minimum', 'ratio'].includes(key) ? 100 : 1)])),
+            color: color.checked,
+          },
+          rankingWeights: { ...weights, bayesianQuality: Number(controls.quality.value) / 100 },
           coverMatchThreshold: Math.min(0.99, Math.max(0.50, Number(coverMatchInput.value) / 100)),
         },
         withSite: false,

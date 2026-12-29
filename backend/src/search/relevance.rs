@@ -1,28 +1,15 @@
 //! Unified Ranking Engine, Cross-Site Normalization, Classic De-biasing, Preference Scoring,
 //! and MMR Diversity Re-ranking (Sections 10, 11, 12, 30, 32.4).
 //!
-//! Updated default scoring weights (Section 30):
-//!
-//! **Search Mode (Section 30.1 — publish time is NOT a direct positive term!):**
-//! - Target Tag Fit:             30%
-//! - Cover Visual Style Pref:    20%
-//! - Other Tag Combo Pref:       15%
-//! - Author Preference:          15%
-//! - Bayesian Work Quality:      10%
-//! - Language & Reading Cost:    10%
-//!
-//! **Recommendation Mode (Section 30.2):**
-//! - Cover Visual Style Pref:    25%
-//! - Tag & Combo Preference:     25%
-//! - Author Preference:          20%
-//! - Bayesian Work Quality:      15%
-//! - Language & Reading Cost:    10%
-//! - Exploration Value:           5%
+//! Balanced search: tags 30%, visual 15%, tag combinations 10%, author 10%,
+//! quality 25%, language and reading cost 10%.
+//! Recommendations: visual 15%, tags 35%, author 15%, quality 25%, reading cost 10%.
+//! Exploration is an output limit shared by recent and long-tail candidates.
 //!
 //! Key guarantees:
 //! - Publish time (`recency`) is NEVER added directly to default balanced scores;
 //!   it is reserved for explicit `SortMode::Latest` and new-work exploration pools.
-//! - Popularity is used strictly for recall & query-relative de-biasing, NOT raw score boosting.
+//! - Popularity is normalized separately by provider and never penalizes popular works.
 //! - Missing metrics (including disabled visual models) use neutral prior + confidence-weighted
 //!   redistribution so missing fields or disabled models NEVER incur an unfair penalty.
 //! - Fast stage (`RankingStage::Fast`) and Full stage (`RankingStage::Full`) share the exact
@@ -112,16 +99,16 @@ fn default_w_target_tag() -> f64 {
     0.30
 }
 fn default_w_visual() -> f64 {
-    0.20
+    0.15
 }
 fn default_w_other_tag() -> f64 {
-    0.15
+    0.10
 }
 fn default_w_author() -> f64 {
-    0.15
+    0.10
 }
 fn default_w_quality() -> f64 {
-    0.10
+    0.25
 }
 fn default_w_lang_cost() -> f64 {
     0.10
@@ -131,17 +118,17 @@ impl Default for RankingWeights {
     fn default() -> Self {
         Self {
             target_tag_fit: 0.30,
-            cover_visual_style: 0.20,
-            other_tag_combo: 0.15,
-            author_preference: 0.15,
-            bayesian_quality: 0.10,
+            cover_visual_style: 0.15,
+            other_tag_combo: 0.10,
+            author_preference: 0.10,
+            bayesian_quality: 0.25,
             language_reading_cost: 0.10,
         }
     }
 }
 
 /// Section 9.2 default Recommendation Mode weights (sum = 1.00; zero publish-time direct boost):
-/// Tag & Combo 35%, Visual Embedding 20%, Author 15%, Bayesian Quality 15%, Lang & Cost 10%, Explore 5%.
+/// Tag & Combo 35%, Visual Embedding 15%, Author 15%, Quality 25%, Lang & Cost 10%.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecommendationWeights {
@@ -160,7 +147,7 @@ pub struct RecommendationWeights {
 }
 
 fn default_rw_visual() -> f64 {
-    0.20
+    0.15
 }
 fn default_rw_tag_combo() -> f64 {
     0.35
@@ -169,24 +156,24 @@ fn default_rw_author() -> f64 {
     0.15
 }
 fn default_rw_quality() -> f64 {
-    0.15
+    0.25
 }
 fn default_rw_lang_cost() -> f64 {
     0.10
 }
 fn default_rw_explore() -> f64 {
-    0.05
+    0.0
 }
 
 impl Default for RecommendationWeights {
     fn default() -> Self {
         Self {
-            cover_visual_style: 0.20,
+            cover_visual_style: 0.15,
             tag_combo_preference: 0.35,
             author_preference: 0.15,
-            bayesian_quality: 0.15,
+            bayesian_quality: 0.25,
             language_reading_cost: 0.10,
-            exploration_value: 0.05,
+            exploration_value: 0.0,
         }
     }
 }
@@ -202,9 +189,9 @@ pub struct ExplorationRatios {
 impl Default for ExplorationRatios {
     fn default() -> Self {
         Self {
-            high_relevance: 0.60,
-            recent: 0.20,
-            long_tail: 0.20,
+            high_relevance: 0.99,
+            recent: 0.005,
+            long_tail: 0.005,
         }
     }
 }
@@ -580,7 +567,7 @@ pub fn rank_works(
         3.8
     };
 
-    let mut scored: Vec<(RankedWorkResult, Option<u64>, bool)> = Vec::with_capacity(works.len());
+    let mut scored: Vec<(RankedWorkResult, Option<u64>)> = Vec::with_capacity(works.len());
 
     for (idx, w) in works.into_iter().enumerate() {
         let (norm_pop, pop_known) = pop_norms[idx];
@@ -628,29 +615,8 @@ pub fn rank_works(
             1.0
         };
 
-        // Exploration value: rewards unseen long-tail works gently without penalizing rated works
-        let explore_val = w.exploration_value.unwrap_or_else(|| {
-            let pop_inv = if pop_known { 1.0 - norm_pop } else { 0.6 };
-            (0.55 * exposure_factor + 0.45 * pop_inv).clamp(0.0, 1.0)
-        });
+        let explore_val = w.exploration_value.unwrap_or(exposure_factor);
 
-        // Query-relative classic de-biasing (popularity is NEVER a direct positive score booster!)
-        let classic_debias_factor = if !cfg.exact_title_query
-            && cfg.stage == RankingStage::Full
-            && pop_known
-            && norm_pop > 0.80
-            && matches!(cfg.sort_mode, SortMode::Balanced | SortMode::Explore)
-        {
-            let excess = (norm_pop - 0.80) / 0.20;
-            let strength = if cfg.sort_mode == SortMode::Explore {
-                0.28
-            } else {
-                0.18
-            };
-            (1.0 - strength * excess).clamp(0.65, 1.0)
-        } else {
-            1.0
-        };
 
         // Compute base score according to RankingMode (Search vs Recommendation) & SortMode.
         // Notice: `recency` (publish time) is STRICTLY excluded from Balanced default scoring!
@@ -719,9 +685,8 @@ pub fn rank_works(
         } else {
             0.85 + 0.15 * exposure_factor
         };
-        let total = (base_score * prov_mult * classic_debias_factor * exposure_mult).clamp(0.0, 2.0);
+        let total = (base_score * prov_mult * exposure_mult).clamp(0.0, 2.0);
 
-        let is_ultra_popular = pop_known && norm_pop >= 0.85;
         let pub_ms = w.published_at_ms;
         scored.push((
             RankedWorkResult {
@@ -744,7 +709,7 @@ pub fn rank_works(
                     normalized_popularity: norm_pop,
                     popularity_known: pop_known,
                     exposure_freshness: exposure_factor,
-                    classic_debias_factor,
+                    classic_debias_factor: 1.0,
                     pool: "high_relevance".into(),
                     stage: cfg.stage,
                 },
@@ -753,7 +718,6 @@ pub fn rank_works(
                 tag_match_status: w.tag_match_status,
             },
             pub_ms,
-            is_ultra_popular,
         ));
     }
 
@@ -765,7 +729,7 @@ pub fn rank_works(
             SortMode::Relevance | SortMode::Latest | SortMode::Quality
         )
     {
-        scored.sort_by(|(a, ta, _), (b, tb, _)| {
+        scored.sort_by(|(a, ta), (b, tb)| {
             match cfg.sort_mode {
                 SortMode::Latest => tb
                     .unwrap_or(0)
@@ -795,11 +759,11 @@ pub fn rank_works(
             }
             .then_with(|| a.cluster.work_id.cmp(&b.cluster.work_id))
         });
-        return scored.into_iter().map(|(r, _, _)| r).collect();
+        return scored.into_iter().map(|(r, _)| r).collect();
     }
 
     // Full Balanced / Explore mode:
-    // 1. Interleave High-Relevance (60%) / Recent (20%) / Long-Tail (20%) pools
+    // Schedule optional exploration only after enough regular results.
     // 2. Apply MMR diversity re-ranking so one author/series doesn't dominate consecutive slots
     let total_n = scored.len();
     let mut high_rel: Vec<usize> = (0..total_n).collect();
@@ -834,7 +798,7 @@ pub fn rank_works(
     let mut long_tail_pool: Vec<usize> = (0..total_n)
         .filter(|&i| {
             let s = &scored[i].0.score;
-            (!s.popularity_known || s.normalized_popularity <= 0.45) && s.exposure_freshness >= 0.85
+            s.quality_known && s.quality >= 0.8 && s.exposure_freshness >= 0.85
         })
         .collect();
     long_tail_pool.sort_by(|&i, &j| {
@@ -854,87 +818,59 @@ pub fn rank_works(
             })
     });
 
-    let pattern: &[&str] = if cfg.sort_mode == SortMode::Explore {
-        &[
-            "high_relevance",
-            "recent",
-            "long_tail",
-            "high_relevance",
-            "long_tail",
-        ]
-    } else {
-        &[
-            "high_relevance",
-            "high_relevance",
-            "recent",
-            "high_relevance",
-            "long_tail",
-        ]
-    };
-
+    let rate = (1.0 - cfg.exploration.high_relevance).clamp(0.01, 0.05);
+    let mut recent_credit = 0.5;
     let mut used = vec![false; total_n];
     let mut ptr_hr = 0usize;
     let mut ptr_rec = 0usize;
     let mut ptr_lt = 0usize;
     let mut out_indices: Vec<(usize, &'static str)> = Vec::with_capacity(total_n);
-    let mut ultra_pop_in_top = 0usize;
-    let top_window = total_n.min(20);
-    let max_ultra_pop = ((top_window as f64) * cfg.max_top_popular_ratio).ceil() as usize;
-
-    let pick_next = |pool: &[usize],
-                     ptr: &mut usize,
-                     used: &[bool],
-                     enforce_cap: bool,
-                     ultra_count: usize|
-     -> Option<usize> {
-        let mut scan = *ptr;
-        while scan < pool.len() {
-            let idx = pool[scan];
-            scan += 1;
-            if used[idx] {
-                continue;
+    let pick_next = |pool: &[usize], ptr: &mut usize, used: &[bool]| {
+        while let Some(&index) = pool.get(*ptr) {
+            *ptr += 1;
+            if !used[index] {
+                return Some(index);
             }
-            if enforce_cap && scored[idx].2 && ultra_count >= max_ultra_pop {
-                continue;
-            }
-            return Some(idx);
         }
-        *ptr = pool.len();
         None
     };
 
     let mut slot = 0usize;
     while out_indices.len() < total_n {
-        let enforce_cap = out_indices.len() < top_window;
-        let target = pattern[slot % pattern.len()];
+        let target =
+            if ((slot + 1) as f64 * rate + 1e-9).floor() > (slot as f64 * rate + 1e-9).floor() {
+                recent_credit += cfg.exploration.recent
+                    / (cfg.exploration.recent + cfg.exploration.long_tail).max(0.001);
+                if recent_credit >= 1.0 {
+                    recent_credit -= 1.0;
+                    "recent"
+                } else {
+                    "long_tail"
+                }
+            } else {
+                "high_relevance"
+            };
         slot += 1;
 
         let chosen = match target {
-            "recent" => pick_next(&recent_pool, &mut ptr_rec, &used, enforce_cap, ultra_pop_in_top)
+            "recent" => pick_next(&recent_pool, &mut ptr_rec, &used)
                 .map(|i| (i, "recent")),
             "long_tail" => {
-                pick_next(&long_tail_pool, &mut ptr_lt, &used, enforce_cap, ultra_pop_in_top)
+                pick_next(&long_tail_pool, &mut ptr_lt, &used)
                     .map(|i| (i, "long_tail"))
             }
-            _ => pick_next(&high_rel, &mut ptr_hr, &used, enforce_cap, ultra_pop_in_top)
+            _ => pick_next(&high_rel, &mut ptr_hr, &used)
                 .map(|i| (i, "high_relevance")),
         };
 
         let picked = chosen
             .or_else(|| {
-                pick_next(&high_rel, &mut ptr_hr, &used, enforce_cap, ultra_pop_in_top)
-                    .map(|i| (i, "high_relevance"))
-            })
-            .or_else(|| {
-                pick_next(&high_rel, &mut ptr_hr, &used, false, ultra_pop_in_top)
+                pick_next(&high_rel, &mut ptr_hr, &used)
                     .map(|i| (i, "high_relevance"))
             });
 
         if let Some((idx, pool_name)) = picked {
             used[idx] = true;
-            if out_indices.len() < top_window && scored[idx].2 {
-                ultra_pop_in_top += 1;
-            }
             out_indices.push((idx, pool_name));
         } else {
             for &idx in &high_rel {
@@ -948,7 +884,7 @@ pub fn rank_works(
     }
 
     let mut slots: Vec<Option<RankedWorkResult>> =
-        scored.into_iter().map(|(r, _, _)| Some(r)).collect();
+        scored.into_iter().map(|(r, _)| Some(r)).collect();
     let mut final_out = Vec::with_capacity(out_indices.len());
     for (idx, pool_name) in out_indices {
         if let Some(mut item) = slots[idx].take() {

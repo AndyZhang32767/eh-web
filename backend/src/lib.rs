@@ -1104,7 +1104,11 @@ async fn handle(
                 .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
             serde_json::to_value(resp).map_err(|e| error(500, e.to_string()))?
         }
-        (&Method::GET, ["search", "settings"]) => search::saved_fss_settings(&cfg),
+        (&Method::GET, ["search", "settings"]) => {
+            let mut settings = search::saved_fss_settings(&cfg);
+            settings["admissionStats"] = search::admission::stats();
+            settings
+        },
         (&Method::POST, ["search", "settings"]) => {
             let mut next = search::saved_fss_settings(&cfg);
             if let Some(m) = body.get("mode").and_then(Value::as_str) {
@@ -1127,6 +1131,13 @@ async fn handle(
                     return Err(error(400, "未知分类策略无效"));
                 }
                 next["unknownCategoryPolicy"] = json!(up);
+            }
+            if let Some(policy) = body.get("admission") {
+                let mut merged=next["admission"].clone();
+                if let (Some(dst),Some(src))=(merged.as_object_mut(),policy.as_object()){
+                    dst.extend(src.clone());
+                }
+                next["admission"] = search::admission::settings(&merged);
             }
             if let Some(rw) = body.get("rankingWeights")
                 && let Ok(parsed) = serde_json::from_value::<search::RankingWeights>(rw.clone())
@@ -1172,6 +1183,10 @@ async fn handle(
                 app.ugi.set_cover_match_threshold(th);
             }
             app.patch(json!({ "search": next }))?;
+            if body.get("admission").is_some() || body.get("rankingWeights").is_some() {
+                app.search_sessions.clear();
+                app.stream_sessions.clear();
+            }
             search::saved_fss_settings(&app.config())
         }
         (&Method::POST, ["search", "exposure"]) => {
@@ -1195,7 +1210,10 @@ async fn handle(
         (&Method::GET, ["recommendations"]) => {
             let user_scope = user.unwrap_or("admin");
             let rec_settings = search::saved_recommendation_settings(&cfg);
-            let snapshot = app.recommendations.get_snapshot(user_scope);
+            let mut snapshot = app.recommendations.get_snapshot(user_scope);
+            if let Some(snap) = &mut snapshot {
+                search::admission::screen_queue(app, &mut snap.items).await;
+            }
             let status = app.recommendations.status(user_scope, &rec_settings);
             let profile = app.preferences.get_profile(user_scope);
             let prof_summary = app

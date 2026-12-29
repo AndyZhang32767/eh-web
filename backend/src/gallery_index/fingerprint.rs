@@ -195,6 +195,18 @@ pub struct CoverMatchEvidence {
 /// Decodes and standardizes a cover image (EXIF orientation, white alpha-flattening,
 /// grayscale normalization, and canonical 256x256 sizing).
 pub fn standardize_cover_bytes(bytes: &[u8]) -> Option<(GrayImage, u32, u32)> {
+    standardize_with_samples(bytes,None)
+}
+
+pub(super) fn standardize_with_samples(bytes:&[u8],sha:Option<&[u8]>) -> Option<(GrayImage,u32,u32)> {
+    let img=decode_cover(bytes)?;
+    if let Some(hash)=sha {
+        crate::search::admission::remember(hash,&img);
+    }
+    Some(to_standard_gray(img))
+}
+
+pub(crate) fn decode_cover(bytes:&[u8])->Option<DynamicImage>{
     if bytes.len() < 16 {
         return None;
     }
@@ -214,7 +226,11 @@ pub fn standardize_cover_bytes(bytes: &[u8]) -> Option<(GrayImage, u32, u32)> {
     if let Some(ori) = orientation {
         img.apply_orientation(ori);
     }
-    let (w, h) = img.dimensions();
+    Some(img)
+}
+
+fn to_standard_gray(img:DynamicImage)->(GrayImage,u32,u32){
+    let (w,h)=img.dimensions();
 
     // Flatten alpha onto neutral white background before converting to luminance
     let rgba = img.into_rgba8();
@@ -231,7 +247,7 @@ pub fn standardize_cover_bytes(bytes: &[u8]) -> Option<(GrayImage, u32, u32)> {
     });
     let gray = DynamicImage::ImageRgb8(rgb).into_luma8();
     let canon = image::imageops::resize(&gray, CANON_SIZE, CANON_SIZE, FilterType::Triangle);
-    Some((canon, w, h))
+    (canon, w, h)
 }
 
 /// Extracts the standardized 176-byte basic cover fingerprint from raw image bytes.
