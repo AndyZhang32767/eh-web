@@ -117,3 +117,42 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
 - **高低水位与原子预留**：High Watermark 95%、Low Watermark 85%、Hard Limit 100%；写入前执行 `try_reserve` 原子空间预留，超限时触发批量 Pop Out 或优雅降级为非持久化流式读取。
 - **三层数据隔离**：永久业务数据（历史、收藏、下载、个人偏好与用户偏好向量、UGI 受保护关联、独立 `models/` 模型权重）严格免于淘汰；活跃任务通过 `PinGuard` 临时保护；视觉 Embedding 缓存按 `(content_id, model_version, preprocess_version)` 独立建键并享有高保留权重。
 
+## 十、UGI 封面图像识别与分品类独立 Pop Queue（`backend/src/gallery_index/cover_match.rs`、`cache_manager.rs`）
+
+- **纯 CPU 封面特征与固定锚点指纹**：在 UGI 中缓存 176 B 原始基础图像指纹（SHA256 32 B + 全局 pHash 8 B + 全局 dHash 8 B + 4×4 分块 pHash 128 B），不重复保存封面图片；候选召回后按需提取 ORB 局部特征并执行 RANSAC 几何一致性校验，默认匹配阈值 75%（有效纹理区域校验，排除纯色/白边误匹配，章节号冲突硬拦截）。
+- **固定锚点与 First Match Wins**：每个 Work 首次建立时锁定 Anchor Fingerprint（后续匹配不替换、不平均），按确定性 `scan_seq` 执行首次匹配优先，且将 `scan_seq` 与缓存淘汰序完全分离（命中刷新队列头部 MRU 但绝不改变归属扫描顺序）。
+- **解除 UGI 64 MB 固定上限，升级六类动态比例软配额**：图片 55% / 封面 20% / 路径 2% / UGI 索引与指纹 12% / 视觉 Embedding 8% / 搜索与推荐 3%，无物理空间预留，全局空间充裕时自由借用；高水位（95%）触发全局调度优先从超额占比最高的品类独立 SLRU 队列尾部 Pop Out 至低水位（85%）。
+
+## 十一、本地视觉 Embedding 与动态用户画像系统（`backend/src/visual/mod.rs`、`backend/src/search/user_profile.rs`）
+
+- **本地 DINOv2 Small 8-bit 量化 ONNX 推理**：
+  - 使用 Rust `ort = "=2.0.0-rc.15"`（`load-dynamic` + `api-20`）加载本地独立 `<data_dir>/models/runtime/onnxruntime.dll`（v1.20.1），零 Python 依赖、全部用户共享单一推理会话（CPU、2 线程、并发 1、空闲自动释放内存），模型独立于可淘汰缓存存放于 `<data_dir>/models/`。
+  - **ONNX Runtime x64 CPU 兼容性实测**：经实测验证 `onnx-community/dinov2-small` 仓库的 `onnx/model_int8.onnx` 含 signed INT8 `ConvInteger(10)` 节点，不被 ONNX Runtime x64 CPU EP 支持；同仓库同体积（精确 `24,446,700 B`，Apache-2.0，SHA256 `c179f8f7f592449c4c1bca4cd124a7538021428c5ffb89afde9503935b197efb`）的 8-bit 量化版 `onnx/model_quantized.onnx`（与 `model_uint8.onnx` 字节一致）使用 `uint8` `ConvInteger`，在 Windows x64 CPU 原生稳定运行。
+  - 预处理严格遵循 `preprocessor_config.json`（EXIF 方向校正 → 白底 RGB → Bicubic 短边 256 → 中心裁剪 224×224 → `1/255` + ImageNet 均值/方差归一化），提取全局 CLS Token 并执行 L2 归一化（384 维）。
+  - 特征缓存以 IEEE-754 FP16 二进制 `.f16` 存入全局缓存 `visual_embedding` 类别（裸向量精确 `768 B`，含版本头单文件 `855 B`），跨用户复用且与封面缓存 POP、用户画像生命周期完全解耦。
+- **独立用户动态画像与 Spherical K-Means**：
+  - 每位用户独立持久化 `user_profiles/profile_<scope>.json`，支持单独导出 JSON、开关个性化学习与重置画像（不删除阅读历史/收藏/下载）。
+  - 真实阅读器独立页追踪（排除预加载/后台/失败/跳页/崩溃）：0 页=0，1–5 页主动退出 `-1.0..-0.2`，6–12 页=0，13–17 页 `+0.1..+0.4`，18–40 页 `+0.5..+1.0`（40 页封顶），短篇（`<18` 页）早退不惩罚、完读独立计分但不计入 18 页成熟样本；同一 UGI Work 跨次阅读累计独立页并自动修正早期负反馈。
+  - 显式反馈权重（喜欢 `+5` / 收藏 `+3` / 重复有效阅读 `+2` / 普通点击 `+0.1` / 不喜欢 `-5`）受单作品贡献上限约束；正向中心（动态 1–8 个）、30 天短期中心、负向中心分开维护，支持相似度合并（`cos >= 0.90`）、高离散度分裂与半衰期衰减（365/180/90/14 天）。
+  - **首次启动历史引导**：首次启动且无用户画像时，自动从 EH Web 本地阅读历史提取有效阅读样本（及已缓存封面向量）初始化画像；若无历史记录则直接跳过。
+- **主动召回、累计 20 命中队列与 CTR 自动校准回退**：
+  - 推荐采用队首追加 20 条、队尾超出上限（默认 200）自动 POP 的累计队列，同 Work ID 原地合并多来源不占额外名额；Embedding 主动召回采用累计有效命中机制（达 20 发布、结余顺延、不足检查点续传），并维护查询分支历史与游标。
+  - 首页有效交互判定（`IntersectionObserver` 曝光 `>= 50%` 持续 `>= 1s` 且前台可见，并以滚动或点击门控有效访问；直接点击补记 1 次曝光），每 100 次有效曝光单次结算：`CTR >= 5%` 正向保存稳定快照、`2% <= CTR < 5%` 中性保持、`CTR < 2%` 触发 80/20 快照插值并递增 6 维偏移计数向量（整体达 3 回退至 `RECOVERY`，需在回退后重新累积成熟样本方可恢复 `PERSONALIZED`）。
+  - 管理界面新增独立一级模块「偏好推荐」（本地缓存 M3 图标），集中提供视觉模型管理、动态画像校准、推荐刷新与 12 项可调策略参数、个人偏好与硬屏蔽规则；首页左上角点击 `EH Web` 切回推荐，个性化生效时在「刷新推荐」左侧显示专属图标提示。
+
+### 实测性能基准（Windows x64 Release，CPU 2 线程，并发 1）
+
+| 指标 | 实测数值 |
+|---|---:|
+| 模型文件大小（`model_quantized.onnx`） | 24,446,700 B（23.31 MiB） |
+| ONNX Runtime 运行库（`onnxruntime.dll` v1.20.1） | 11,569,696 B（11.03 MiB） |
+| ONNX 会话冷加载耗时 | 102 ms |
+| 首次冷推理总耗时（加载 + 预处理 + 推理） | 174 ms |
+| 单图热推理耗时（含预处理） | 59 ms |
+| 4 图批量推理耗时 | 107 ms（均摊 26.8 ms/张） |
+| 纯 ONNX 平均推理耗时 | 36.0 ms/张 |
+| 单条 FP16 向量体积（裸数据 / `.f16` 磁盘文件） | 768 B / 855 B |
+| 10,000 张封面 FP16 存储估算（裸数据 / 磁盘） | 7.32 MiB / 8.15 MiB |
+| 自动化回归与新功能测试 | 83 / 83 全部通过（0 警告） |
+
+
