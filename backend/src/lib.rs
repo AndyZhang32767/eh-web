@@ -179,7 +179,9 @@ pub struct StateData {
     ugi: Arc<gallery_index::UgiService>,
     exposure: Arc<search::ExposureService>,
     preferences: Arc<search::PreferenceService>,
+    priority: Arc<search::TaskPriorityCoordinator>,
     search_sessions: Arc<search::SearchSessionStore>,
+    stream_sessions: Arc<search::StreamingSearchStore>,
     provider_stats: Arc<search::ProviderStatsTracker>,
     scheduler: Arc<search::SearchScheduler>,
     version_warning: Mutex<Option<String>>,
@@ -959,6 +961,62 @@ async fn handle(
                 json!({ "matched": false })
             }
         }
+        (&Method::POST, ["search", "sessions"]) => {
+            let fss_req: search::FssSearchRequest = serde_json::from_value(body.clone())
+                .map_err(|e| error(400, format!("搜索参数无效：{e}")))?;
+            search::start_streaming_search(app, user, &allowed_sites, fss_req)?
+        }
+        (&Method::GET, ["search", "stream", session_id]) => {
+            let user_scope = user.unwrap_or("admin");
+            let sess = app
+                .stream_sessions
+                .get(user_scope, session_id)
+                .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
+            let after_seq = headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| q(&query, "after").parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(search::sse_stream_response(sess, after_seq));
+        }
+        (&Method::GET, ["search", "sessions", session_id, "events"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let sess = app
+                .stream_sessions
+                .get(user_scope, session_id)
+                .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
+            let after_seq = q(&query, "after").parse::<u64>().unwrap_or(0);
+            let (status, events, last_seq, has_more) = sess.events_after(after_seq);
+            json!({
+                "sessionId": session_id,
+                "status": status,
+                "events": events,
+                "lastSeq": last_seq,
+                "hasMore": has_more,
+            })
+        }
+        (&Method::GET, ["search", "sessions", session_id, "snapshot"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let sess = app
+                .stream_sessions
+                .get(user_scope, session_id)
+                .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
+            serde_json::to_value(sess.snapshot()).map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::POST, ["search", "sessions", session_id, "more"]) => {
+            let user_scope = user.unwrap_or("admin");
+            search::request_more_results(app, user_scope, session_id).await?
+        }
+        (&Method::POST, ["search", "sessions", session_id, "cancel"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let sess = app
+                .stream_sessions
+                .get(user_scope, session_id)
+                .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
+            let cancelled = sess.cancel();
+            json!({ "ok": true, "cancelled": cancelled })
+        }
         (&Method::POST, ["search", "fss"]) => {
             let fss_req: search::FssSearchRequest = serde_json::from_value(body.clone())
                 .map_err(|e| error(400, format!("联邦搜索参数无效：{e}")))?;
@@ -1472,11 +1530,13 @@ async fn handle(
                 .my_tags(app, site, q(&query, "set"), Some(&body))
                 .await?
         }
-        (&Method::GET, ["page", gid, token, page]) => app
-            .providers
-            .page(app, site, gid, token, page, &query)
-            .await?
-            .into_wire_value(),
+        (&Method::GET, ["page", gid, token, page]) => {
+            let _hp = app.priority.enter_high_priority();
+            app.providers
+                .page(app, site, gid, token, page, &query)
+                .await?
+                .into_wire_value()
+        }
         (&Method::GET, ["favorite", gid, token]) => {
             if let Some(id) = user {
                 json!({"favorited":users::is_favorite(app, id, site, gid, token)?})
@@ -1494,6 +1554,7 @@ async fn handle(
             }
         }
         (&Method::GET, ["img"]) => {
+            let _hp = app.priority.enter_high_priority();
             return providers::eh::client::image_response(app, &query).await;
         }
         _ => return Err(error(404, "Not found")),
@@ -1775,7 +1836,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let ugi = Arc::new(gallery_index::UgiService::open_dir(data_dir.clone()));
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
     let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
+    let priority = Arc::new(search::TaskPriorityCoordinator::default());
     let search_sessions = Arc::new(search::SearchSessionStore::new());
+    let stream_sessions = Arc::new(search::StreamingSearchStore::new());
     let provider_stats = Arc::new(search::ProviderStatsTracker::new());
     let scheduler = Arc::new(search::SearchScheduler::new());
     let app = Arc::new(StateData {
@@ -1802,7 +1865,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         ugi,
         exposure,
         preferences,
+        priority,
         search_sessions,
+        stream_sessions,
         provider_stats,
         scheduler,
         version_warning: Mutex::new(None),
@@ -1963,7 +2028,9 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
+            priority: Arc::new(search::TaskPriorityCoordinator::default()),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
+            stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),

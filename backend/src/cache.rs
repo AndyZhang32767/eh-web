@@ -468,7 +468,10 @@ pub(super) fn status(app: &App) -> Value {
     let cache = app.cache.lock().unwrap();
     let used_bytes = cache.total_bytes();
     let ugi_stats = app.ugi.stats();
-    let search_cache_bytes = app.search_sessions.approx_bytes();
+    let search_cache_bytes = app
+        .search_sessions
+        .approx_bytes()
+        .saturating_add(app.stream_sessions.approx_bytes());
     let visual_cache_bytes = app.preferences.visual_cache_bytes();
     let exposure_bytes = app.exposure.disk_bytes();
     let total_used_bytes = used_bytes
@@ -549,6 +552,7 @@ pub(super) fn clear(app: &App) -> Result<Value> {
     cache.path_bytes = 0;
     drop(cache);
     app.search_sessions.clear();
+    app.stream_sessions.clear();
     let _ = app.preferences.clear_visual_cache(None);
     let _ = app.ugi.clear_reclaimable();
     Ok(status(app))
@@ -972,7 +976,9 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.to_path_buf())),
+            priority: Arc::new(search::TaskPriorityCoordinator::default()),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
+            stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),

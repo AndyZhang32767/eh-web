@@ -13,11 +13,13 @@ pub mod optimizer;
 pub mod pagination;
 pub mod planner;
 pub mod preferences;
+pub mod priority;
 pub mod query;
 pub mod ranking;
 pub mod relevance;
 pub mod scheduler;
 pub mod session;
+pub mod streaming;
 
 pub use categories::{
     CanonicalCategory, CategoryDecision, CategoryFilter, ResolvedCategory, UnknownCategoryPolicy,
@@ -44,6 +46,7 @@ pub use preferences::{
     VisualStyleAnalyzer, VisualStyleEvaluation, derive_user_signals, evaluate_author_preference,
     evaluate_language_and_reading_cost, evaluate_tag_fit,
 };
+pub use priority::{HighPriorityGuard, TaskPriority, TaskPriorityCoordinator};
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
 pub use relevance::{
@@ -58,6 +61,11 @@ pub use scheduler::{
 pub use session::{
     FssProviderStatus, FssSearchRequest, FssSearchResponse, SearchSessionStore, run_fss_search,
     saved_fss_settings,
+};
+pub use streaming::{
+    LiveStreamSession, STREAM_PROTOCOL_VERSION, SearchStreamEvent, StreamMetrics,
+    StreamSessionSnapshot, StreamingSearchStore, request_more_results, sse_stream_response,
+    start_streaming_search,
 };
 
 use crate::models::{SearchQuery, SearchResult};
