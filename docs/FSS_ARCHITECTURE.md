@@ -154,6 +154,67 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
 | 纯 ONNX 平均推理耗时 | 36.0 ms/张 |
 | 单条 FP16 向量体积（裸数据 / `.f16` 磁盘文件） | 768 B / 855 B |
 | 10,000 张封面 FP16 存储估算（裸数据 / 磁盘） | 7.32 MiB / 8.15 MiB |
-| 自动化回归与新功能测试 | 83 / 83 全部通过（0 警告） |
+| 自动化回归与新功能测试 | 111 / 111 全部通过（0 警告） |
+
+---
+
+## 十二、解耦式历史回填、向量提取与动态画像可视化（`backend/src/search/history_import.rs`、`profile_viz.rs`、`user_profile.rs`）
+
+### 12.1 三项职责完全解耦
+
+在「视觉模型与向量」与「视觉偏好画像」面板均提供三个独立入口，避免将图形渲染、后台向量提取与画像重建混为一谈：
+
+1. **刷新画像图**（`GET /api/profile/visualization`）：仅基于当前用户已有兼容 DINOv2 向量执行 PCA 投影与可视化渲染，不触发网络采集、不提取新向量、不修改学习样本。
+2. **从阅读历史生成向量**（`POST /api/profile/history-import/start`）：非阻塞后台增量回填任务，严格按原始阅读时间从旧到新处理当前账号全部有效阅读历史，优先补全缺失元数据与封面向量，绝不重置既有画像、显式反馈、收藏、CTR 校准记录、偏移计数或屏蔽规则。
+3. **重建用户画像**（`POST /api/profile/rebuild`）：经用户确认后，基于当前账号已有的全部完整学习样本（同时重放 `REALTIME` 与 `HISTORY_ESTIMATED` 样本）重新计算兴趣权重、视觉偏好中心、聚类、历史轨迹与 Procrustes 对齐 PCA 投影，并在全部成功构建后原子替换；若缺少有效向量或失败，保持原画像不变。
+
+### 12.2 独立字段缺失判定与 5 级元数据补全
+
+修复此前仅在封面 URL 为空时才请求 Provider 详情的问题，对 `thumb`、`tags`、`authors`、`language`、`category`、`total_pages`、`title` 各自独立判空，按优先级依次补全：
+
+```text
+历史记录已有字段
+  → UGI 作品元数据（lookup_work_id / get_work）
+  → 本地元数据缓存（history_import/meta_cache.json）
+  → Provider Preview（app.providers.preview）
+  → Provider Gallery Detail（app.providers.gallery）
+```
+
+原生标签经统一 UTD 标准化（`standardize_tags_with_utd`）：保留原生标签与 UTD Concept ID，支持一对多与多对多映射，不强行绑定歧义标签，同一作品内每个概念至多计权一次，无法匹配的原生标签独立中性保留且不视作负反馈；缺失标签不阻止视觉向量提取。
+
+### 12.3 历史数据可靠性分级与 4 级向量复用
+
+复用既有 `compute_reading_interest_score` 计分曲线（含短篇完读与 12–40 页递增上限），不建立第二套评分系统：
+
+- **`REALTIME`**：新版阅读器实测的独立阅读页数与显式反馈，可信度系数 `1.0`。
+- **`HISTORY_ESTIMATED`**：由旧版历史 `page` 与 `total` 推算出的阅读行为，默认乘以可配置可信度系数 `historyEstimatedConfidence = 0.6`，在画布轨迹中以虚线与标签明确区别于实时轨迹。
+- **`UNKNOWN`**：缺少有效阅读页或总页数时归入未知进度，保留封面视觉向量与元数据样本，但不产生强正/负向兴趣权重，也不计入 18 页成熟样本数。
+
+封面向量按 4 级优先级复用并校验（`model_version`、`preprocess_version`、384 维、有限值、非零范数）：
+
+1. 当前用户已有样本中针对同一 UGI Work ID 的兼容向量；
+2. 跨用户共享的 FP16 Embedding 缓存（`GlobalCacheManager`）；
+3. 本地封面磁盘缓存（`cache::read_cover_with_mode`）；
+4. 经 Provider 客户端拉取远程封面（`fetch_cover_bytes`）并执行 DINOv2 推理后写回统一缓存。
+
+### 12.4 非阻塞异步任务管理器与新增 API
+
+`HistoryImportManager` 为每位用户维护独立持久化检查点（`history_import/job_<scope>.json`）与并发锁：支持多用户同时运行并严格遵守 `dynamicProfile` 与 `allowedSites` 限制；网络拉取与推理按小批量（3 条）流水线并发执行，并与 `TaskPriorityCoordinator` 协同让位于用户主动搜索/阅读，随后严格按原始时间顺序提交至 `DynamicUserProfileService::ingest_history_backfill_item`；服务重启后将中断的 `running` 检查点自动恢复为 `paused` 以支持无损断点续传。
+
+新增与调整接口（全部受登录态与 `dynamicProfile` 权限保护）：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/profile/history-import/start` | 启动当前用户的非阻塞增量历史向量回填任务（已运行时返回现有任务状态） |
+| `GET /api/profile/history-import/status` | 查询任务状态、阶段、已耗时/ETA、10 项处理统计、失败数与 `vizRevision` |
+| `POST /api/profile/history-import/pause` | 暂停任务并持久化当前检查点 |
+| `POST /api/profile/history-import/resume` | 从检查点（含服务重启后恢复的暂停任务）继续执行 |
+| `POST /api/profile/history-import/cancel` | 取消任务，保留全部已提交的学习样本 |
+| `POST /api/profile/history-import/retry-failed` | 仅针对失败记录重新执行元数据与封面向量补全，不重复计权 |
+| `POST /api/profile/rebuild` | 基于已有学习样本原子重建用户画像（保留 CTR 与校准记录） |
+| `POST /api/profile/rebuild-from-history` | 非阻塞兼容别名，委托至 `history-import/start` 避免长请求超时 |
+
+后台累计达到 `>= 3` 个有效向量时立即初始化稳定 PCA 基准并递增 `vizRevision`，此后每累计新批次递增一次；前端监听 `vizRevision` 自动增量刷新二维画像图并保留当前缩放、平移与选中状态。
+
 
 

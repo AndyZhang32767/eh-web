@@ -488,6 +488,20 @@ async fn startup_snapshot_loads_instantly_and_active_search_preempts_background_
 async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_and_legacy_bench() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = tempfile::tempdir().unwrap();
+    // Keep test completely deterministic offline by disabling live upstream EH/EX providers.
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "providers": {
+                "enabled": {
+                    "eh": false,
+                    "ex": false
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     // Prepare realistic mock providers:
     // - `fast_src`: 30ms latency, returns 12 valid Doujinshi works (including 1 missing rating/pages for Test 11,
