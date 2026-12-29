@@ -39,7 +39,7 @@ EH Web 采用 **纯净主程序 + 按需云端拉取的可读代码插件** 架�
 | 文件路径（相对插件根目录） | 必需 | 职责与约束 |
 |---|---|---|
 | `manifest.json` | 必需 | 声明插件 `id`、版本、入口文件、SHA-256、静态资源列表及可选原生库清单。 |
-| `plugin.js` | 必需 | 可读 JS 源码，运行于内置纯 Rust `boa_engine` 线程池；文件大小上限 **2 MB**。 |
+| `plugin.js` | 必需 | 可读 JS 源码，运行于内置纯 Rust `boa_engine` 6 线程并行 Worker Pool；文件大小上限 **2 MB**。 |
 | `assets/*` | 推荐 | 站点图标（SVG / PNG / JPG / ICO / WebP），单文件上限 **4 MB**；仅允许相对路径，严禁 `..` 路径穿越。 |
 | `bin/windows-x64/*.dll` | 仅特例 | 独立非开源协议库，单文件上限 **8 MB**，加载前强制校验 SHA-256（目前仅授权 JM 使用 `jcon.dll`）。 |
 | `.source.json` | 自动生成 | 由主程序在云端安装时写入本地目录，记录 `channel` 与 `installedAt`，**不要提交到 Git 仓库**。 |
@@ -57,15 +57,15 @@ EH Web 采用 **纯净主程序 + 按需云端拉取的可读代码插件** 架�
   "id": "nh",
   "shortName": "NH",
   "name": "Nhentai",
-  "version": "2.0.0pre2",
+  "version": "2.0.0pre4",
   "runtime": "js",
   "abiVersion": 2,
   "minAppVersion": "2.0.0-pre1",
-  "description": "Nhentai 官方 API v2 代码插件（纯 JS，无 DLL）",
+  "description": "Nhentai (nhentai.net) 官方 API v2 代码插件（纯 JS，无 DLL，tagSearch: specified/nh，内置账号设置 UI Schema），支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
   "icon": "assets/nh.svg",
   "entry": "plugin.js",
   "sha256": "<plugin.js 的小写十六进制 SHA-256>",
-  "size": 26564,
+  "size": 27812,
   "assets": [
     "assets/nh.svg",
     "assets/nh-favicon.png"
@@ -97,8 +97,8 @@ globalThis.plugin = {
 };
 ```
 
-> **重要**：宿主运行环境是纯 Rust `boa_engine` **3 线程 Worker Pool**（同插件启动 3 个独立 `Context` 工作线程以支持并发搜索分支）。
-> - `manifest()` 与 `invoke()` 均为**同步函数**（所有网络请求经由同步桥接 `eh.http` / `eh.httpBatch` 在 Rust Tokio 运行时上异步并发执行）。
+> **重要**：宿主运行环境是纯 Rust `boa_engine` **6 线程并行 Worker Pool**（插件加载时并行启动 6 个独立 `Context` 工作线程，支撑高并发综合搜索、多分支召回与详情补全）。
+> - `manifest()` 与 `invoke()` 均为**同步函数**（所有网络请求经由同步桥接 `eh.http` / `eh.httpBatch` 在 Rust Tokio 运行时上异步并发执行，并自动复用全局直连 / 重定向 keep-alive 连接池）。
 > - 不要依赖仅存在于单个 Worker 内存中的关键持久状态；需持久化的配置或数据应写入 `eh.configPatch()` 或 `eh.dataWriteJson()`。
 
 ### 4.1 `manifest()` 返回结构
@@ -114,7 +114,7 @@ globalThis.plugin = {
     name: 'My Site',            // 完整显示名称
     icon: 'api/plugins/my-site/assets/icon.png',
     favicon: 'api/plugins/my-site/assets/icon.png',
-    version: '2.0.0pre2',
+    version: '2.0.0pre4',
     homepage: 'https://example.com',
     theme: {
       defaultTheme: 'modern-dark',
@@ -135,6 +135,10 @@ globalThis.plugin = {
   capabilities: {
     catalog: {
       home: true, popular: true, watched: false, random: false, related: false,
+      // 分类标准：
+      // - 'eh'：分类体系与 EH 类似，统一搜索的高级分类包含/排除会生效，卡片展示统一 UCM 分类
+      // - 'norm'：插件自定义分类体系（由 categories 声明），不受统一高级分类影响，卡片展示该站自身分类
+      categoryStandard: 'norm',
       categories: [{ id: 'manga', label: 'Manga', cssClass: 'c-manga' }],
       categoryParam: 'cats',    // 提交筛选时的 URL 参数名（如 'cats' / 'types' / 'category'）
       singleCategory: false,    // true 为单选分类芯片，false 为多选
@@ -167,9 +171,6 @@ globalThis.plugin = {
       languageParamMap: { chinese: 'cn', japanese: 'jp', english: 'us' },
       tagSearch: { /* 见第 6.1 节 */ }
     },
-    // catalog 中需声明分类标准 categoryStandard：
-    // - 'eh'：分类体系与 EH 类似，统一搜索的高级分类包含/排除会生效，卡片展示统一 UCM 分类
-    // - 'norm'：插件自定义分类体系（在 catalog.categories 中声明 id / label / cssClass），不受统一高级分类影响，卡片展示该站自己的分类
     auth: {
       supported: false, required: false, kind: 'none', // 'none' | 'cookies_or_password' | 'api_key' | 'username_password'
       accountGroup: null,
@@ -218,18 +219,18 @@ globalThis.plugin = {
 | `page` | **必须** | `{ gid, token, page, query }` | `{ url, width?, height?, reload?, descrambleSegments? }` |
 | `health` | **必须** | `{}` | `{ ok: bool, message?: string, loggedIn?: bool, ... }` |
 | `valid_gallery` | **必须** | `{ gid, token }` | `{ valid: bool }` |
-| `matches_image_host` | **必须** | `{ host }` | `{ matched: bool }`（决定图片代理是否放行该域名） |
-| `image_fetch_spec` | **必须** | `{ url }` | `{ referer: string\|null, userAgent: string\|null, extraHeaders: [[k, v], ...] }` |
+| `matches_image_host` | **必须** | `{ host }` | `{ matched: bool }`（决定图片代理是否放行该域名；宿主会按 `(registry_version, config_version)` 缓存结果） |
+| `image_fetch_spec` | **必须** | `{ url }` | `{ referer: string\|null, userAgent: string\|null, extraHeaders: [[k, v], ...] }`（宿主按 host 缓存，配置变更时自动失效） |
 | `preview` | 推荐 | `{ gid, query }` | 单个 `GalleryCard` 对象 |
 | `parse_link` | 推荐 | `{ input }` | `{ providerId, gid, token, isChapter }` 或 `null` |
 | `favorite` | 按能力 | `{ gid, token, body }`（`body=null` 为查询） | 查询 `{ favorited }`；修改 `{ ok: true, favorited }` |
 | `comments` | 按能力 | `{ gid, token, page }` | `{ comments: [...], more?: bool, total?: number }` |
 | `random` | 按能力 | `{}` | `{ gid, token }` |
 | `chapter_page_count` | 多章节必需 | `{ chapterId }` | `{ pages: number }` |
-| `descramble_segments` | 混淆图必需 | `{ query }` | `{ segments: number }` |
+| `descramble_segments` | 混淆图必需 | `{ query }` | `{ segments: number }`（仅 `reader.descrambledImages: true` 且非封面图时调用） |
 | `cloud_history` | 可选 | `{}` | `GalleryCard[]` |
 | `auth_status` | 按能力 | `{}` | `{ ok: bool, loggedIn?: bool, ... }` |
-| `settings_summary` | 按能力 | `{}` | 写入 `/api/admin/settings[id]` 的脱敏账号与配置摘要 |
+| `settings_summary` | 按能力 | `{}` | 写入 `/api/admin/settings[id]` 的脱敏账号与配置摘要（多插件由宿主并行拉取） |
 | `admin_action` | 按能力 | `{ action, query, body }` | 响应 `GET/POST /api/providers/<id>/admin/<action>` 与 `/api/admin/<id>/<action>` |
 | `tick` | 可选 | `{}` | 宿主每 60 秒触发一次的后台周期任务（如节点测速保活） |
 
@@ -247,6 +248,8 @@ function httpError(status, message) {
 
 - **限流规范**：上游返回 `429` 时应在错误消息中保留 `Retry-After`（例如 `HTTP 429 Retry-After: 5`），以便宿主并发调度器自动按 `Retry-After` 退避重试。
 - **权限拒绝规范**：上游返回 `403` 时应直接抛出 `httpError(403, ...)`，宿主并发调度器会立即中止同次搜索的剩余分支，**禁止在插件中通过切换节点绕过 403 访问限制**。
+- **质量指标与综合搜索准入**：`GalleryCard` 返回的 `rating`（评分）、`favorites`（收藏数）或 `likes` / `likeCount` / `likesCount`（点赞数）会参与综合搜索与推荐的质量门槛判定与分档降级。若某站点列表接口未提供指标，请省略或返回 `null`，**切勿用 `0` 填充缺失值**。
+- **高并发流式返回与图片缓存约定**：综合搜索会为各启用站点并行派发召回与过滤，首个合格源返回后即向前端推送首屏；宿主会对 `matches_image_host` 与 `image_fetch_spec` 按域名缓存，因此两者应仅依赖 host 与持久化配置（调用 `eh.configPatch` 修改域名/CDN 后宿主会自动失效缓存）。
 
 ---
 
@@ -256,7 +259,7 @@ function httpError(status, message) {
 
 | 接口 | 说明 |
 |---|---|
-| `eh.http(reqJson)` | 经宿主代理配置发出单次 HTTP 请求。入参 `{ url, method?, headers?, body?, form?, binary?, timeoutMs? }`；返回 `{ ok, status, headers, text, bodyBase64?, error? }`。 |
+| `eh.http(reqJson)` | 经宿主代理配置发出单次 HTTP 请求（复用全局 keep-alive 连接池）。入参 `{ url, method?, headers?, body?, form?, json?, binary?, followRedirects?, timeoutMs?, maxBytes? }`（`timeoutMs` 范围 `500..60000`，`maxBytes` 默认 12 MB、上限 32 MB）；返回 `{ ok, status, finalUrl, headers, setCookies, text, error? }`（`binary: true` 时返回 `base64` 与 `byteLength`）。 |
 | `eh.httpBatch(reqsJson, optsJson?)` | 在 Rust Tokio 运行时上异步并发执行一组 HTTP 请求。`opts` 支持 `{ maxConcurrency, minIntervalMs, abortOn403 }`，返回与输入等长的响应数组。 |
 | `eh.tcping(host, port, timeoutMs)` | 单次 TCP 建连测速，返回延迟毫秒数（失败返回 `-1`）。 |
 | `eh.tcpingBatch(targetsJson)` | 并发 TCP 测速，入参 `[{ host, port, timeoutMs }]`，返回延迟数组。 |
@@ -270,6 +273,7 @@ function httpError(status, message) {
 | `eh.urlEncode(str)` | RFC 百分号 URL 编码。 |
 | `eh.warn(message)` | 记录告警日志（写入内存告警队列并持久化至 `<EH_DATA_DIR>/runtime.log`）。 |
 | `eh.jcon(op, argsJson)` | 仅当 `manifest.json` 声明并通过 SHA-256 校验 `nativeLibs["jcon"]` 时可用；其余纯 JS 插件调用将抛出权限错误。 |
+| `eh.hasJcon` | 只读布尔属性，标识当前插件是否已成功加载 `jcon.dll` 原生库。 |
 
 ---
 
@@ -315,7 +319,7 @@ function httpError(status, message) {
      "concurrency": { "maxConcurrency": 3, "minIntervalMs": 1000, "timeoutMs": 20000 }
    }
    ```
-   宿主自动优先提取 UTD 绑定原生词条，再按默认语言策略（`female/male/other` → 简中；`artist` → 日文；`character/parody` → 简繁中文）去重生成并发搜索分支，以 ≥ 1 秒间隔错峰调度。
+   宿主自动优先提取 UTD 绑定原生词条，再按默认语言策略（`female/male/other` → 简中；`artist` → 日文；`character/parody` → 简繁中文）进行多标签笛卡尔展开与去重，并行派发搜索分支（并发度受全局 `search.maxConcurrency` 上限 8 与插件 `concurrency` 约束，错峰下限 250ms 或遵循 `network.rateLimitPerSec`，支持软超时融合与详情补全）。
 
 ### 6.2 账号登录与站点配置 UI 接口（`capabilities.auth.ui`）
 
@@ -385,13 +389,13 @@ function httpError(status, message) {
 4. **保持可读性与独立性**：除明确授权的私有协议原生库外，插件必须是可直接审查的纯 JS 源码，不得混淆或夹带未声明的二进制文件。
 5. **不依赖特定排序位置**：主页站点切换器支持用户自由拖拽排序，插件不得假设自己位于固定索引或默认站点。
 
-### 7.2 现有官方插件对照（`2.0.0pre2`）
+### 7.2 现有官方插件对照
 
-| 插件 ID | 名称 | 构成 | `tagSearch` 模式 | `auth.ui.style` | 特色能力 |
-|---|---|---|---|---|---|
-| `nh` | Nhentai | 纯 JS + SVG/PNG 图标 | `specified` (`nh`) | `stacked` / `md` / `#ed2553` | 官方 API v2、国家多选筛选、随机画廊、API Key 云端收藏 |
-| `ht` | Hitomi.la | 纯 JS + PNG 图标 | `specified` (`ht`) | `card` / `sm` / `#3b82f6` | `.nozomi` Range 分页、多标签交集/OR/排除、`gg.js` 路由、本地收藏 |
-| `jm` | 18comic (JM) | 可读 JS + `jcon.dll` ABI v2 + JPG 图标 | `fuzzy` | `stacked` / `lg` / `#f59e0b` | UTD 多词条并发搜索、多章节阅读下载、节点 TCPing 优选、自动保活 |
+| 插件 ID | 名称 | 当前版本 | 构成 | `tagSearch` 模式 | `categoryStandard` / `languageFilterMode` | `auth.ui.style` | 特色能力 |
+|---|---|---|---|---|---|---|---|
+| `nh` | Nhentai | `2.0.0pre4` | 纯 JS + SVG/PNG 图标 | `specified` (`nh`) | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、国家多选筛选、随机画廊、API Key 云端收藏 |
+| `ht` | Hitomi.la | `2.0.0pre4` | 纯 JS + PNG 图标 | `specified` (`ht`) | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | `.nozomi` Range 分页、多标签交集/OR/排除、`gg.js` 路由、本地收藏 |
+| `jm` | 18comic (JM) | `2.0.0pre6` | 可读 JS + `jcon.dll` ABI v2 + JPG 图标 | `fuzzy` | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | UTD 多词条全排列并发搜索、点赞数回传、多章节阅读下载、节点 TCPing 优选、自动保活 |
 
 ---
 
