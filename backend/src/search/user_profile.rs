@@ -1,0 +1,1810 @@
+//! Per-User Dynamic Preference Profile, Spherical K-Means Multi-Center Learning,
+//! Reading Behavior Interest Scoring, and CTR Auto-Calibration & Drift Rollback
+//! (Sections 4, 5, 6, 9, 10, 11, 12).
+//!
+//! Key guarantees:
+//! - Strictly isolated per user (`user_profiles/profile_<scope>.json`), exportable as a standalone
+//!   JSON file, and persisted as durable user data (NEVER affected by image/embedding/rec POP).
+//! - Idempotent feedback ingestion via `processed_event_ids` so cache POP never causes duplicate
+//!   re-learning and never loses previously learned contributions.
+//! - Reading interest scoring tracks cumulative unique actually-viewed pages per UGI Work ID
+//!   (excluding preloads, background tabs, failed loads, instant skips, and crashes).
+//! - Spherical K-Means maintains separate Positive (1..=8 dynamic), Short-Term (30d), and Negative
+//!   visual preference centers with cosine similarity, merge/split, and half-life decay.
+//! - CTR calibration uses valid foreground home interactions only (`>= 50%` visible `>= 1s` or
+//!   direct click after scroll/click), settles each calibration window once, updates the 6-dim
+//!   Drift Counter Vector, and smoothly manages `GENERAL` / `PERSONALIZED` / `RECOVERY` modes.
+
+use crate::visual::{DINOV2_EMBEDDING_DIM, DINOV2_MODEL_VERSION, l2_normalize};
+use crate::{Result, error, now};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+const MAX_POSITIVE_CENTERS: usize = 8;
+const MAX_NEGATIVE_CENTERS: usize = 4;
+const MAX_REPRESENTATIVE_SAMPLES: usize = 400;
+const MAX_PROCESSED_EVENT_IDS: usize = 5_000;
+const SHORT_TERM_WINDOW_MS: u64 = 30 * 86_400_000;
+const CENTER_MERGE_COS_THRESHOLD: f64 = 0.90;
+const CENTER_SPLIT_VARIANCE_THRESHOLD: f64 = 0.32;
+
+// Time-decay half-lives (Section 6.3)
+pub const HALF_LIFE_LIKE_DAYS: f64 = 365.0;
+pub const HALF_LIFE_FAVORITE_DAYS: f64 = 180.0;
+pub const HALF_LIFE_VALID_READ_DAYS: f64 = 90.0;
+pub const HALF_LIFE_CLICK_DAYS: f64 = 14.0;
+
+// Feedback base weights (Section 6.1)
+pub const WEIGHT_EXPLICIT_LIKE: f64 = 5.0;
+pub const WEIGHT_FAVORITE: f64 = 3.0;
+pub const WEIGHT_REPEAT_VALID_READ: f64 = 2.0;
+pub const WEIGHT_NORMAL_CLICK: f64 = 0.1;
+pub const WEIGHT_EXPLICIT_DISLIKE: f64 = -5.0;
+
+const PER_WORK_WEIGHT_MIN: f64 = -6.0;
+const PER_WORK_WEIGHT_MAX: f64 = 8.0;
+
+/// Tunable parameters exposed in Management > 偏好推荐 (Section 13 defaults).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileTuningConfig {
+    #[serde(default = "def_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "def_queue_limit")]
+    pub queue_limit: usize,
+    #[serde(default = "def_embed_target")]
+    pub embedding_hit_target: usize,
+    #[serde(default = "def_maturity")]
+    pub maturity_sample_count: u64,
+    #[serde(default = "def_valid_read_pages")]
+    pub valid_read_pages: u32,
+    #[serde(default = "def_saturation_pages")]
+    pub saturation_pages: u32,
+    #[serde(default = "def_ctr_pos")]
+    pub ctr_positive_threshold: f64,
+    #[serde(default = "def_ctr_neg")]
+    pub ctr_negative_threshold: f64,
+    #[serde(default = "def_ctr_window")]
+    pub ctr_min_impressions: u64,
+    #[serde(default = "def_drift_rollback")]
+    pub drift_rollback_threshold: u32,
+    #[serde(default = "def_light_cal")]
+    pub light_calibration_interval: u64,
+    #[serde(default = "def_deep_cal")]
+    pub deep_calibration_interval: u64,
+}
+
+fn def_batch_size() -> usize { 20 }
+fn def_queue_limit() -> usize { 200 }
+fn def_embed_target() -> usize { 20 }
+fn def_maturity() -> u64 { 20 }
+fn def_valid_read_pages() -> u32 { 18 }
+fn def_saturation_pages() -> u32 { 40 }
+fn def_ctr_pos() -> f64 { 0.05 }
+fn def_ctr_neg() -> f64 { 0.02 }
+fn def_ctr_window() -> u64 { 100 }
+fn def_drift_rollback() -> u32 { 3 }
+fn def_light_cal() -> u64 { 20 }
+fn def_deep_cal() -> u64 { 200 }
+
+impl Default for ProfileTuningConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: def_batch_size(),
+            queue_limit: def_queue_limit(),
+            embedding_hit_target: def_embed_target(),
+            maturity_sample_count: def_maturity(),
+            valid_read_pages: def_valid_read_pages(),
+            saturation_pages: def_saturation_pages(),
+            ctr_positive_threshold: def_ctr_pos(),
+            ctr_negative_threshold: def_ctr_neg(),
+            ctr_min_impressions: def_ctr_window(),
+            drift_rollback_threshold: def_drift_rollback(),
+            light_calibration_interval: def_light_cal(),
+            deep_calibration_interval: def_deep_cal(),
+        }
+    }
+}
+
+impl ProfileTuningConfig {
+    pub fn clamp(&mut self) {
+        self.batch_size = self.batch_size.clamp(5, 60);
+        self.queue_limit = self.queue_limit.clamp(self.batch_size, 1000);
+        self.embedding_hit_target = self.embedding_hit_target.clamp(5, 60);
+        self.maturity_sample_count = self.maturity_sample_count.clamp(1, 500);
+        self.valid_read_pages = self.valid_read_pages.clamp(5, 100);
+        self.saturation_pages = self.saturation_pages.clamp(self.valid_read_pages, 300);
+        self.ctr_negative_threshold = self.ctr_negative_threshold.clamp(0.005, 0.25);
+        self.ctr_positive_threshold = self
+            .ctr_positive_threshold
+            .clamp(self.ctr_negative_threshold + 0.005, 0.50);
+        self.ctr_min_impressions = self.ctr_min_impressions.clamp(10, 2000);
+        self.drift_rollback_threshold = self.drift_rollback_threshold.clamp(1, 20);
+        self.light_calibration_interval = self.light_calibration_interval.clamp(5, 200);
+        self.deep_calibration_interval = self
+            .deep_calibration_interval
+            .clamp(self.light_calibration_interval, 2000);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RecommendationMode {
+    General,
+    Personalized,
+    Recovery,
+}
+
+impl Default for RecommendationMode {
+    fn default() -> Self {
+        Self::General
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DriftCounterVector {
+    pub overall: u32,
+    pub visual: u32,
+    pub tags: u32,
+    pub authors: u32,
+    pub language: u32,
+    pub reading_cost: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualCenter {
+    pub vector: Vec<f32>,
+    pub weight: f64,
+    pub sample_count: u64,
+    pub confidence: f64,
+    pub dispersion: f64,
+    pub last_hit_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightedTerm {
+    pub weight: f64,
+    pub count: u64,
+    pub last_updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterestCounters {
+    pub valid_read_works: u64,
+    pub short_read_completions: u64,
+    pub likes: u64,
+    pub favorites: u64,
+    pub dislikes: u64,
+    pub clicks: u64,
+    pub total_learning_samples: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkReadState {
+    pub work_id: String,
+    pub total_pages: u32,
+    pub unique_pages_viewed: Vec<u32>,
+    pub valid_read_sessions: u32,
+    pub completed: bool,
+    pub counted_as_valid_sample: bool,
+    pub counted_in_recovery: bool,
+    pub last_interest_score: f64,
+    pub cumulative_contribution: f64,
+    pub last_updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackSample {
+    pub event_id: String,
+    pub work_id: String,
+    pub kind: String, // "read" | "like" | "favorite" | "dislike" | "click" | "short_complete"
+    pub weight: f64,
+    pub half_life_days: f64,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtrWindowSummary {
+    pub settled_at: u64,
+    pub impressions: u64,
+    pub clicks: u64,
+    pub ctr: f64,
+    pub outcome: String, // "positive" | "neutral" | "negative"
+    pub profile_version: u64,
+    pub mode_after: RecommendationMode,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtrStats {
+    pub total_valid_impressions: u64,
+    pub total_valid_clicks: u64,
+    pub pending_window_impressions: u64,
+    pub pending_window_clicks: u64,
+    pub pending_window_visual_clicks: u64,
+    pub pending_window_visual_impressions: u64,
+    pub pending_window_tag_clicks: u64,
+    pub pending_window_tag_impressions: u64,
+    pub last_settled_ctr: Option<f64>,
+    pub recent_windows: Vec<CtrWindowSummary>,
+    /// Tracks settled `(session_id, work_id)` keys so scrolling never double-counts!
+    #[serde(default)]
+    pub seen_impression_keys: Vec<String>,
+    #[serde(default)]
+    pub seen_click_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StableProfileSnapshot {
+    pub saved_at: u64,
+    pub profile_revision: u64,
+    pub positive_long_centers: Vec<VisualCenter>,
+    pub positive_short_centers: Vec<VisualCenter>,
+    pub negative_centers: Vec<VisualCenter>,
+    pub tag_weights: HashMap<String, WeightedTerm>,
+    pub author_weights: HashMap<String, WeightedTerm>,
+}
+
+/// Complete independent per-user Dynamic Profile (Section 4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicUserProfile {
+    pub user_id: String,
+    pub schema_version: u32,
+    pub profile_revision: u64,
+    pub model_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_sha256: Option<String>,
+    pub embedding_dim: usize,
+    #[serde(default = "default_true_bool")]
+    pub personalization_enabled: bool,
+
+    pub positive_long_centers: Vec<VisualCenter>,
+    pub positive_short_centers: Vec<VisualCenter>,
+    pub negative_centers: Vec<VisualCenter>,
+
+    pub tag_weights: HashMap<String, WeightedTerm>,
+    pub tag_combo_weights: HashMap<String, WeightedTerm>,
+    pub author_weights: HashMap<String, WeightedTerm>,
+    pub language_weights: HashMap<String, f64>,
+    pub page_pref_mean: f64,
+    pub page_pref_samples: u32,
+
+    pub interest_counts: InterestCounters,
+    pub valid_sample_count: u64,
+    pub last_calibrated_at: Option<u64>,
+    pub samples_since_light_cal: u64,
+    pub samples_since_deep_cal: u64,
+
+    pub ctr_stats: CtrStats,
+    pub drift_counters: DriftCounterVector,
+    pub mode: RecommendationMode,
+    pub personalized_batches_done: u32,
+    pub recovery_started_at: Option<u64>,
+    pub recovery_valid_samples: u64,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stable_snapshot: Option<Box<StableProfileSnapshot>>,
+    #[serde(default)]
+    pub processed_event_ids: Vec<String>,
+    #[serde(default)]
+    pub work_read_states: HashMap<String, WorkReadState>,
+    #[serde(default)]
+    pub representative_samples: Vec<FeedbackSample>,
+    pub updated_at: u64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+impl DynamicUserProfile {
+    pub fn new(user_id: &str) -> Self {
+        Self {
+            user_id: user_id.to_owned(),
+            schema_version: PROFILE_SCHEMA_VERSION,
+            profile_revision: 1,
+            model_version: DINOV2_MODEL_VERSION.into(),
+            model_sha256: None,
+            embedding_dim: DINOV2_EMBEDDING_DIM,
+            personalization_enabled: true,
+            positive_long_centers: Vec::new(),
+            positive_short_centers: Vec::new(),
+            negative_centers: Vec::new(),
+            tag_weights: HashMap::new(),
+            tag_combo_weights: HashMap::new(),
+            author_weights: HashMap::new(),
+            language_weights: HashMap::new(),
+            page_pref_mean: 32.0,
+            page_pref_samples: 0,
+            interest_counts: InterestCounters::default(),
+            valid_sample_count: 0,
+            last_calibrated_at: None,
+            samples_since_light_cal: 0,
+            samples_since_deep_cal: 0,
+            ctr_stats: CtrStats::default(),
+            drift_counters: DriftCounterVector::default(),
+            mode: RecommendationMode::General,
+            personalized_batches_done: 0,
+            recovery_started_at: None,
+            recovery_valid_samples: 0,
+            last_stable_snapshot: None,
+            processed_event_ids: Vec::new(),
+            work_read_states: HashMap::new(),
+            representative_samples: Vec::new(),
+            updated_at: now(),
+        }
+    }
+
+    pub fn has_processed_event(&self, event_id: &str) -> bool {
+        self.processed_event_ids.iter().any(|e| e == event_id)
+    }
+
+    fn record_event_id(&mut self, event_id: String) {
+        if self.processed_event_ids.len() >= MAX_PROCESSED_EVENT_IDS {
+            let drain_n = MAX_PROCESSED_EVENT_IDS / 5;
+            self.processed_event_ids.drain(0..drain_n);
+        }
+        self.processed_event_ids.push(event_id);
+    }
+
+    /// Returns smooth personalization blend factor in `[0.0, 1.0]` (Section 9.2):
+    /// `0.0` in GENERAL / RECOVERY, smoothly ramps `0.35 -> 1.0` over initial personalized batches!
+    pub fn personalization_blend(&self) -> f64 {
+        if !self.personalization_enabled || self.mode != RecommendationMode::Personalized {
+            return 0.0;
+        }
+        match self.personalized_batches_done {
+            0 => 0.35,
+            1 => 0.55,
+            2 => 0.75,
+            3 => 0.90,
+            _ => 1.0,
+        }
+    }
+}
+
+// ============================================================================
+// Reading Behavior Interest Scoring (Section 5.1 & 5.2)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingScoreOutcome {
+    pub interest_score: f64,
+    pub is_valid_sample: bool,
+    pub is_short_completion: bool,
+    pub completed: bool,
+    pub unique_pages: u32,
+}
+
+/// Exact Section 5.1 & 5.2 interest curve:
+/// - `0` pages -> `0.0` (no effective behavior)
+/// - Short works (`0 < total_pages < valid_read_pages`):
+///     * Early exit is NOT penalized (`0.0`).
+///     * Full completion (`unique_pages >= total_pages`) yields positive short-work feedback (`+0.35`),
+///       and does NOT count toward the 18-page maturity sample threshold.
+/// - Normal works (`total_pages == 0 || total_pages >= valid_read_pages`):
+///     * `1..=5` pages active exit: `-1.0` at 1 page ramping linearly to `-0.2` at 5 pages.
+///     * `6..=12` pages: `0.0` (medium interest).
+///     * `13..=17` pages: `+0.1` at 13 ramping linearly to `+0.4` at 17.
+///     * `18..=cap` (`cap = min(total_pages, saturation_pages)` if `total_pages >= 18`, else `saturation_pages=40`):
+///       `+0.5` at 18 ramping linearly to `+1.0` at `cap` (capped at `+1.0` above 40 pages!).
+///     * Counts as a valid positive reading sample once `unique_pages >= valid_read_pages` (18).
+pub fn compute_reading_interest_score(
+    unique_pages: u32,
+    total_pages: u32,
+    active_exit: bool,
+    cfg: &ProfileTuningConfig,
+) -> ReadingScoreOutcome {
+    let valid_min = cfg.valid_read_pages.max(6);
+    let sat_max = cfg.saturation_pages.max(valid_min);
+    let completed = total_pages > 0 && unique_pages >= total_pages;
+
+    if unique_pages == 0 {
+        return ReadingScoreOutcome {
+            interest_score: 0.0,
+            is_valid_sample: false,
+            is_short_completion: false,
+            completed: false,
+            unique_pages: 0,
+        };
+    }
+
+    // Section 5.2: Short works (< 18 pages)
+    if total_pages > 0 && total_pages < valid_min {
+        if completed {
+            return ReadingScoreOutcome {
+                interest_score: 0.35,
+                is_valid_sample: false,
+                is_short_completion: true,
+                completed: true,
+                unique_pages,
+            };
+        }
+        return ReadingScoreOutcome {
+            interest_score: 0.0,
+            is_valid_sample: false,
+            is_short_completion: false,
+            completed: false,
+            unique_pages,
+        };
+    }
+
+    // Section 5.1: Normal / long works
+    if unique_pages <= 5 {
+        let score = if active_exit {
+            // 1 -> -1.0, 2 -> -0.8, 3 -> -0.6, 4 -> -0.4, 5 -> -0.2
+            (-1.0 + 0.2 * f64::from(unique_pages - 1)).clamp(-1.0, -0.2)
+        } else {
+            0.0
+        };
+        return ReadingScoreOutcome {
+            interest_score: score,
+            is_valid_sample: false,
+            is_short_completion: false,
+            completed: false,
+            unique_pages,
+        };
+    }
+
+    if unique_pages <= 12 {
+        return ReadingScoreOutcome {
+            interest_score: 0.0,
+            is_valid_sample: false,
+            is_short_completion: false,
+            completed: false,
+            unique_pages,
+        };
+    }
+
+    if unique_pages < valid_min {
+        // 13..=17 (or up to valid_min - 1): +0.1 .. +0.4
+        let span = (valid_min - 13).max(1) as f64;
+        let frac = ((unique_pages - 13) as f64 / span).clamp(0.0, 1.0);
+        let score = 0.1 + 0.3 * frac;
+        return ReadingScoreOutcome {
+            interest_score: (score * 1000.0).round() / 1000.0,
+            is_valid_sample: false,
+            is_short_completion: false,
+            completed: false,
+            unique_pages,
+        };
+    }
+
+    // >= valid_read_pages (18): valid positive reading sample!
+    let cap = if total_pages >= valid_min && total_pages < sat_max {
+        total_pages
+    } else {
+        sat_max
+    };
+    let score = if cap <= valid_min || unique_pages >= cap {
+        1.0
+    } else {
+        let frac = ((unique_pages - valid_min) as f64 / (cap - valid_min) as f64).clamp(0.0, 1.0);
+        0.5 + 0.5 * frac
+    };
+
+    ReadingScoreOutcome {
+        interest_score: (score * 1000.0).round() / 1000.0,
+        is_valid_sample: true,
+        is_short_completion: false,
+        completed,
+        unique_pages,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingProgressEvent {
+    #[serde(default)]
+    pub event_id: Option<String>,
+    pub work_id: String,
+    #[serde(default)]
+    pub total_pages: u32,
+    /// Distinct genuinely viewed page numbers (already excluding preloads/background/failed/skips).
+    #[serde(default)]
+    pub viewed_pages: Vec<u32>,
+    #[serde(default)]
+    pub active_exit: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplicitFeedbackEvent {
+    #[serde(default)]
+    pub event_id: Option<String>,
+    pub work_id: String,
+    /// `"like" | "favorite" | "dislike" | "click"`
+    pub action: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub pages: Option<u32>,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeTelemetryBatch {
+    pub session_id: String,
+    /// Must be `true` only after the user actually scrolled the recommendation list or clicked a card!
+    #[serde(default)]
+    pub valid_interaction: bool,
+    #[serde(default)]
+    pub impressions: Vec<TelemetryWorkRef>,
+    #[serde(default)]
+    pub clicks: Vec<TelemetryWorkRef>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryWorkRef {
+    pub work_id: String,
+    #[serde(default)]
+    pub visual_matched: bool,
+    #[serde(default)]
+    pub tag_matched: bool,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileStatusSummary {
+    pub user_id: String,
+    pub mode: RecommendationMode,
+    pub personalization_enabled: bool,
+    pub personalization_blend: f64,
+    pub valid_sample_count: u64,
+    pub maturity_target: u64,
+    pub maturity_progress: f64,
+    pub recovery_valid_samples: u64,
+    pub positive_center_count: usize,
+    pub short_center_count: usize,
+    pub negative_center_count: usize,
+    pub total_learning_samples: u64,
+    pub last_calibrated_at: Option<u64>,
+    pub recent_ctr: Option<f64>,
+    pub pending_window_impressions: u64,
+    pub pending_window_clicks: u64,
+    pub ctr_min_impressions: u64,
+    pub drift_counters: DriftCounterVector,
+    pub drift_rollback_threshold: u32,
+    pub has_stable_snapshot: bool,
+    pub top_tags: Vec<(String, f64)>,
+    pub top_authors: Vec<(String, f64)>,
+}
+
+// ============================================================================
+// Spherical K-Means Multi-Center Update & Calibration Engine (Section 6.2 & 12)
+// ============================================================================
+
+#[inline]
+pub fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    if na <= 1e-12 || nb <= 1e-12 {
+        0.0
+    } else {
+        (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+    }
+}
+
+fn decay_factor(age_ms: u64, half_life_days: f64) -> f64 {
+    let half_ms = (half_life_days.max(1.0)) * 86_400_000.0;
+    (-(age_ms as f64) * std::f64::consts::LN_2 / half_ms).exp()
+}
+
+/// Desired max positive centers scales dynamically with valid samples (1 -> up to 8).
+fn target_positive_centers(sample_count: usize) -> usize {
+    match sample_count {
+        0..=2 => 1,
+        3..=6 => 2,
+        7..=12 => 3,
+        13..=24 => 4,
+        25..=40 => 5,
+        41..=65 => 6,
+        66..=100 => 7,
+        _ => MAX_POSITIVE_CENTERS,
+    }
+}
+
+/// Online Spherical K-Means update with forgetting factor so profiles remain adaptive even after
+/// hundreds of historical samples.
+fn update_spherical_centers(
+    centers: &mut Vec<VisualCenter>,
+    vec: &[f32],
+    abs_weight: f64,
+    max_centers: usize,
+    ts: u64,
+) {
+    if vec.is_empty() || abs_weight <= 1e-6 {
+        return;
+    }
+    let mut unit = vec.to_vec();
+    if !l2_normalize(&mut unit) {
+        return;
+    }
+
+    if centers.is_empty() {
+        centers.push(VisualCenter {
+            vector: unit,
+            weight: abs_weight,
+            sample_count: 1,
+            confidence: 0.90,
+            dispersion: 0.0,
+            last_hit_at: ts,
+        });
+        return;
+    }
+
+    // Find closest existing center by cosine similarity
+    let mut best_idx = 0usize;
+    let mut best_sim = f64::NEG_INFINITY;
+    for (i, c) in centers.iter().enumerate() {
+        let s = cosine_sim(&unit, &c.vector);
+        if s > best_sim {
+            best_sim = s;
+            best_idx = i;
+        }
+    }
+
+    // Spawn a new center if sample is sufficiently distinct & we haven't reached dynamic cap
+    if best_sim < 0.72 && centers.len() < max_centers {
+        centers.push(VisualCenter {
+            vector: unit,
+            weight: abs_weight,
+            sample_count: 1,
+            confidence: 0.90,
+            dispersion: 0.0,
+            last_hit_at: ts,
+        });
+        return;
+    }
+
+    // Online spherical moving average with forgetting floor (min learning rate 0.08 so profile
+    // NEVER freezes as sample count grows!)
+    let c = &mut centers[best_idx];
+    let age = ts.saturating_sub(c.last_hit_at);
+    let decayed_w = c.weight * decay_factor(age, 120.0);
+    let lr = (abs_weight / (decayed_w + abs_weight)).clamp(0.08, 0.50);
+    for (dst, &src) in c.vector.iter_mut().zip(unit.iter()) {
+        *dst = ((1.0 - lr) * f64::from(*dst) + lr * f64::from(src)) as f32;
+    }
+    let _ = l2_normalize(&mut c.vector);
+    c.weight = (decayed_w + abs_weight).min(200.0);
+    c.sample_count += 1;
+    let dist = (1.0 - best_sim).clamp(0.0, 2.0);
+    c.dispersion = 0.85 * c.dispersion + 0.15 * dist;
+    c.last_hit_at = ts;
+}
+
+/// Merges overly similar centers (`cos >= 0.90`), decays stale centers, and prunes dead ones.
+fn maintain_centers(centers: &mut Vec<VisualCenter>, ts: u64, max_centers: usize) {
+    // Time decay on inactive centers
+    for c in centers.iter_mut() {
+        let age = ts.saturating_sub(c.last_hit_at);
+        let d = decay_factor(age, 120.0);
+        c.weight *= d.max(0.25);
+        c.confidence = (c.confidence * (0.5 + 0.5 * d)).clamp(0.15, 1.5);
+    }
+
+    // Merge pairs whose cosine similarity >= 0.90
+    let mut i = 0;
+    while i < centers.len() {
+        let mut j = i + 1;
+        while j < centers.len() {
+            if cosine_sim(&centers[i].vector, &centers[j].vector) >= CENTER_MERGE_COS_THRESHOLD {
+                let w_i = centers[i].weight.max(0.01);
+                let w_j = centers[j].weight.max(0.01);
+                let sum = w_i + w_j;
+                let other = centers.remove(j);
+                for (a, &b) in centers[i].vector.iter_mut().zip(other.vector.iter()) {
+                    *a = ((f64::from(*a) * w_i + f64::from(b) * w_j) / sum) as f32;
+                }
+                let _ = l2_normalize(&mut centers[i].vector);
+                centers[i].weight = (sum).min(200.0);
+                centers[i].sample_count += other.sample_count;
+                centers[i].last_hit_at = centers[i].last_hit_at.max(other.last_hit_at);
+                centers[i].confidence = centers[i].confidence.max(other.confidence);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    centers.sort_by(|a, b| {
+        b.weight
+            .partial_cmp(&a.weight)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    centers.truncate(max_centers);
+}
+
+/// Re-clusters representative samples via Spherical K-Means (used during Light & Deep calibration
+/// to handle center splitting, merging, and long-term drift cleanly).
+fn recalibrate_centers_from_samples(
+    samples: &[FeedbackSample],
+    positive: bool,
+    short_only: bool,
+    ts: u64,
+    max_centers: usize,
+) -> Vec<VisualCenter> {
+    let filtered: Vec<(&[f32], f64, u64)> = samples
+        .iter()
+        .filter_map(|s| {
+            let emb = s.embedding.as_deref()?;
+            if emb.is_empty() {
+                return None;
+            }
+            if positive && s.weight <= 0.0 {
+                return None;
+            }
+            if !positive && s.weight >= 0.0 {
+                return None;
+            }
+            let age = ts.saturating_sub(s.timestamp_ms);
+            if short_only && age > SHORT_TERM_WINDOW_MS {
+                return None;
+            }
+            let w = s.weight.abs() * decay_factor(age, s.half_life_days);
+            if w <= 1e-4 {
+                return None;
+            }
+            Some((emb, w, s.timestamp_ms))
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+
+    let k_target = if positive {
+        target_positive_centers(filtered.len()).min(max_centers)
+    } else {
+        filtered.len().min(max_centers).max(1)
+    };
+
+    // Deterministic farthest-first Spherical K-Means++ initialization
+    let mut seeds: Vec<Vec<f32>> = Vec::with_capacity(k_target);
+    let best_first = filtered
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap();
+    let mut s0 = best_first.0.to_vec();
+    let _ = l2_normalize(&mut s0);
+    seeds.push(s0);
+
+    while seeds.len() < k_target {
+        let mut farthest: Option<(&[f32], f64)> = None;
+        for &(emb, w, _) in &filtered {
+            let max_sim = seeds
+                .iter()
+                .map(|c| cosine_sim(emb, c))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let dist = (1.0 - max_sim) * w.sqrt();
+            if max_sim < 0.88 && farthest.is_none_or(|(_, d)| dist > d) {
+                farthest = Some((emb, dist));
+            }
+        }
+        let Some((next_emb, _)) = farthest else {
+            break;
+        };
+        let mut next_u = next_emb.to_vec();
+        if l2_normalize(&mut next_u) {
+            seeds.push(next_u);
+        } else {
+            break;
+        }
+    }
+
+    let k = seeds.len();
+    let dim = seeds[0].len();
+    let mut assignments = vec![0usize; filtered.len()];
+
+    // 6 iterations of Spherical K-Means
+    for _ in 0..6 {
+        let mut sums = vec![vec![0.0f64; dim]; k];
+        let mut w_sums = vec![0.0f64; k];
+        for (idx, &(emb, w, _)) in filtered.iter().enumerate() {
+            let mut bi = 0;
+            let mut bs = f64::NEG_INFINITY;
+            for (ci, c) in seeds.iter().enumerate() {
+                let s = cosine_sim(emb, c);
+                if s > bs {
+                    bs = s;
+                    bi = ci;
+                }
+            }
+            assignments[idx] = bi;
+            w_sums[bi] += w;
+            for (d, &val) in emb.iter().enumerate() {
+                sums[bi][d] += f64::from(val) * w;
+            }
+        }
+        for ci in 0..k {
+            if w_sums[ci] > 1e-6 {
+                let mut next_c: Vec<f32> = sums[ci].iter().map(|&v| v as f32).collect();
+                if l2_normalize(&mut next_c) {
+                    seeds[ci] = next_c;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(k);
+    for ci in 0..k {
+        let mut w_sum = 0.0;
+        let mut cnt = 0u64;
+        let mut last_hit = 0u64;
+        let mut disp_sum = 0.0;
+        for (idx, &(emb, w, t)) in filtered.iter().enumerate() {
+            if assignments[idx] == ci {
+                w_sum += w;
+                cnt += 1;
+                last_hit = last_hit.max(t);
+                disp_sum += (1.0 - cosine_sim(emb, &seeds[ci])).max(0.0);
+            }
+        }
+        if cnt > 0 {
+            out.push(VisualCenter {
+                vector: seeds[ci].clone(),
+                weight: w_sum.min(200.0),
+                sample_count: cnt,
+                confidence: (0.85 + (cnt as f64 / 40.0).min(0.25)).clamp(0.6, 1.2),
+                dispersion: disp_sum / (cnt as f64),
+                last_hit_at: last_hit,
+            });
+        }
+    }
+
+    // Split any high-dispersion center if room remains
+    if out.len() < max_centers
+        && let Some(hi_idx) = out
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.sample_count >= 4 && c.dispersion >= CENTER_SPLIT_VARIANCE_THRESHOLD)
+            .max_by(|a, b| {
+                a.1.dispersion
+                    .partial_cmp(&b.1.dispersion)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+    {
+        let mut worst_sample: Option<(&[f32], f64)> = None;
+        for (idx, &(emb, _, _)) in filtered.iter().enumerate() {
+            if assignments[idx] == hi_idx {
+                let dist = 1.0 - cosine_sim(emb, &out[hi_idx].vector);
+                if worst_sample.is_none_or(|(_, d)| dist > d) {
+                    worst_sample = Some((emb, dist));
+                }
+            }
+        }
+        if let Some((emb, dist)) = worst_sample
+            && dist >= 0.25
+        {
+            let mut v = emb.to_vec();
+            if l2_normalize(&mut v) {
+                let half_w = out[hi_idx].weight * 0.4;
+                out[hi_idx].weight *= 0.6;
+                out.push(VisualCenter {
+                    vector: v,
+                    weight: half_w,
+                    sample_count: 1,
+                    confidence: 0.90,
+                    dispersion: 0.0,
+                    last_hit_at: ts,
+                });
+            }
+        }
+    }
+
+    maintain_centers(&mut out, ts, max_centers);
+    out
+}
+
+// ============================================================================
+// DynamicUserProfileService (Per-User Isolated Persistent Store)
+// ============================================================================
+
+pub struct DynamicUserProfileService {
+    dir: PathBuf,
+    profiles: Mutex<HashMap<String, DynamicUserProfile>>,
+}
+
+fn sanitize_scope(scope: &str) -> String {
+    let clean: String = scope
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "admin".into()
+    } else {
+        clean
+    }
+}
+
+impl DynamicUserProfileService {
+    pub fn open_dir(data_dir: PathBuf) -> Self {
+        Self {
+            dir: data_dir.join("user_profiles"),
+            profiles: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn profile_path(&self, user_scope: &str) -> PathBuf {
+        self.dir
+            .join(format!("profile_{}.json", sanitize_scope(user_scope)))
+    }
+
+    fn load_or_create_locked(
+        &self,
+        guard: &mut HashMap<String, DynamicUserProfile>,
+        user_scope: &str,
+    ) -> DynamicUserProfile {
+        let scope = sanitize_scope(user_scope);
+        if let Some(p) = guard.get(&scope) {
+            return p.clone();
+        }
+        let path = self.profile_path(&scope);
+        let loaded = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DynamicUserProfile>(&b).ok())
+            .unwrap_or_else(|| DynamicUserProfile::new(&scope));
+        guard.insert(scope, loaded.clone());
+        loaded
+    }
+
+    fn persist_locked(
+        &self,
+        guard: &mut HashMap<String, DynamicUserProfile>,
+        mut prof: DynamicUserProfile,
+    ) -> Result<DynamicUserProfile> {
+        let scope = sanitize_scope(&prof.user_id);
+        prof.updated_at = now();
+        fs::create_dir_all(&self.dir)?;
+        crate::save(&self.profile_path(&scope), &prof)?;
+        guard.insert(scope, prof.clone());
+        Ok(prof)
+    }
+
+    pub fn get(&self, user_scope: &str) -> DynamicUserProfile {
+        let mut guard = self.profiles.lock().unwrap();
+        self.load_or_create_locked(&mut guard, user_scope)
+    }
+
+    /// Exports the user's complete standalone profile JSON for backup/portability.
+    pub fn export_json(&self, user_scope: &str) -> Result<String> {
+        let prof = self.get(user_scope);
+        serde_json::to_string_pretty(&prof).map_err(|e| error(500, e.to_string()))
+    }
+
+    /// Toggles personalized learning on/off without erasing history or favorites.
+    pub fn set_personalization_enabled(
+        &self,
+        user_scope: &str,
+        enabled: bool,
+    ) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        prof.personalization_enabled = enabled;
+        self.persist_locked(&mut guard, prof)
+    }
+
+    /// Resets learned profile & feedback statistics for this user ONLY — strictly does NOT
+    /// delete reading history, favorites, or downloads (Section 12).
+    pub fn reset_profile(&self, user_scope: &str) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let scope = sanitize_scope(user_scope);
+        let fresh = DynamicUserProfile::new(&scope);
+        self.persist_locked(&mut guard, fresh)
+    }
+
+    /// Records a verified reading behavior event (Section 5).
+    /// - Accumulates unique viewed pages across sessions for the SAME `work_id`.
+    /// - Updates prior interest contribution cleanly (e.g. 8 -> 22 pages, or early negative -> later complete).
+    /// - Idempotent when `event_id` is supplied.
+    pub fn record_reading_progress(
+        &self,
+        user_scope: &str,
+        ev: ReadingProgressEvent,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<(ReadingScoreOutcome, DynamicUserProfile)> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let ts = now();
+
+        if let Some(ref eid) = ev.event_id
+            && !eid.is_empty()
+            && prof.has_processed_event(eid)
+        {
+            let cur_pages = prof
+                .work_read_states
+                .get(&ev.work_id)
+                .map(|w| w.unique_pages_viewed.len() as u32)
+                .unwrap_or(0);
+            let out = compute_reading_interest_score(cur_pages, ev.total_pages, ev.active_exit, cfg);
+            return Ok((out, prof));
+        }
+
+        let state = prof
+            .work_read_states
+            .entry(ev.work_id.clone())
+            .or_insert_with(|| WorkReadState {
+                work_id: ev.work_id.clone(),
+                total_pages: ev.total_pages,
+                ..Default::default()
+            });
+        if ev.total_pages > state.total_pages {
+            state.total_pages = ev.total_pages;
+        }
+        let mut page_set: HashSet<u32> = state.unique_pages_viewed.iter().copied().collect();
+        for &p in &ev.viewed_pages {
+            if p > 0 && (state.total_pages == 0 || p <= state.total_pages) {
+                page_set.insert(p);
+            }
+        }
+        let mut sorted_pages: Vec<u32> = page_set.into_iter().collect();
+        sorted_pages.sort_unstable();
+        state.unique_pages_viewed = sorted_pages;
+
+        let unique_count = state.unique_pages_viewed.len() as u32;
+        let total_pages = state.total_pages;
+        let outcome = compute_reading_interest_score(unique_count, total_pages, ev.active_exit, cfg);
+
+        let prev_score = state.last_interest_score;
+        let prev_valid = state.counted_as_valid_sample;
+        let prev_completed = state.completed;
+        let prev_contrib = state.cumulative_contribution;
+
+        // Calculate delta contribution cleanly (reverses prior negative if user later reads >= 18 pages!)
+        let mut target_read_score = outcome.interest_score;
+        if outcome.completed && outcome.is_valid_sample {
+            target_read_score = (target_read_score + 0.15).min(1.15);
+        }
+        let mut delta = target_read_score - prev_score;
+
+        // Repeat valid reading session bonus (+2.0, subject to per-work cap!)
+        let is_repeat_valid = prev_valid && outcome.is_valid_sample && !ev.viewed_pages.is_empty() && delta.abs() < 1e-6;
+        if is_repeat_valid {
+            state.valid_read_sessions += 1;
+            delta = WEIGHT_REPEAT_VALID_READ;
+        } else if outcome.is_valid_sample && !prev_valid {
+            state.valid_read_sessions = state.valid_read_sessions.max(1);
+        }
+
+        // Enforce per-work contribution cap [-6.0, +8.0]
+        let clamped_next = (prev_contrib + delta).clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+        let applied_delta = clamped_next - prev_contrib;
+
+        state.last_interest_score = target_read_score;
+        state.cumulative_contribution = clamped_next;
+        state.completed = prev_completed || outcome.completed;
+        state.last_updated_at = ts;
+
+        let newly_valid = outcome.is_valid_sample && !prev_valid;
+        if newly_valid {
+            state.counted_as_valid_sample = true;
+        }
+        let newly_recovery_valid =
+            prof.mode == RecommendationMode::Recovery && outcome.is_valid_sample && !state.counted_in_recovery;
+        if newly_recovery_valid {
+            state.counted_in_recovery = true;
+        }
+        let newly_short_complete = outcome.is_short_completion && !prev_completed;
+        let _ = state;
+
+        if newly_valid {
+            prof.valid_sample_count += 1;
+            prof.interest_counts.valid_read_works += 1;
+        }
+        if newly_recovery_valid {
+            prof.recovery_valid_samples += 1;
+        }
+        if newly_short_complete {
+            prof.interest_counts.short_read_completions += 1;
+        }
+
+        if let Some(eid) = ev.event_id.filter(|s| !s.is_empty()) {
+            prof.record_event_id(eid.clone());
+            if applied_delta.abs() > 1e-6 && prof.personalization_enabled {
+                Self::apply_learning_sample(
+                    &mut prof,
+                    FeedbackSample {
+                        event_id: eid,
+                        work_id: ev.work_id,
+                        kind: if outcome.is_short_completion {
+                            "short_complete".into()
+                        } else {
+                            "read".into()
+                        },
+                        weight: applied_delta,
+                        half_life_days: HALF_LIFE_VALID_READ_DAYS,
+                        timestamp_ms: ts,
+                        tags: ev.tags,
+                        authors: ev.authors,
+                        language: ev.language,
+                        pages: (total_pages > 0).then_some(total_pages),
+                        embedding: ev.embedding,
+                    },
+                    cfg,
+                );
+            }
+        } else if applied_delta.abs() > 1e-6 && prof.personalization_enabled {
+            Self::apply_learning_sample(
+                &mut prof,
+                FeedbackSample {
+                    event_id: format!("rd_{}_{}", ev.work_id, ts),
+                    work_id: ev.work_id,
+                    kind: "read".into(),
+                    weight: applied_delta,
+                    half_life_days: HALF_LIFE_VALID_READ_DAYS,
+                    timestamp_ms: ts,
+                    tags: ev.tags,
+                    authors: ev.authors,
+                    language: ev.language,
+                    pages: (total_pages > 0).then_some(total_pages),
+                    embedding: ev.embedding,
+                },
+                cfg,
+            );
+        }
+
+        Self::check_mode_transition(&mut prof, cfg, ts);
+        let saved = self.persist_locked(&mut guard, prof)?;
+        Ok((outcome, saved))
+    }
+
+    /// Records an explicit user action (`like` +5, `favorite` +3, `dislike` -5, `click` +0.1).
+    /// Strictly idempotent by `event_id` and enforces per-work contribution limits.
+    pub fn record_explicit_feedback(
+        &self,
+        user_scope: &str,
+        ev: ExplicitFeedbackEvent,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let ts = now();
+
+        if let Some(ref eid) = ev.event_id
+            && !eid.is_empty()
+            && prof.has_processed_event(eid)
+        {
+            return Ok(prof);
+        }
+
+        let (raw_w, half_life) = match ev.action.trim().to_ascii_lowercase().as_str() {
+            "like" => {
+                prof.interest_counts.likes += 1;
+                (WEIGHT_EXPLICIT_LIKE, HALF_LIFE_LIKE_DAYS)
+            }
+            "favorite" => {
+                prof.interest_counts.favorites += 1;
+                (WEIGHT_FAVORITE, HALF_LIFE_FAVORITE_DAYS)
+            }
+            "dislike" => {
+                prof.interest_counts.dislikes += 1;
+                (WEIGHT_EXPLICIT_DISLIKE, HALF_LIFE_LIKE_DAYS)
+            }
+            "click" => {
+                prof.interest_counts.clicks += 1;
+                (WEIGHT_NORMAL_CLICK, HALF_LIFE_CLICK_DAYS)
+            }
+            _ => return Err(error(400, "不支持的反馈类型")),
+        };
+
+        let work_state = prof
+            .work_read_states
+            .entry(ev.work_id.clone())
+            .or_insert_with(|| WorkReadState {
+                work_id: ev.work_id.clone(),
+                ..Default::default()
+            });
+        let next_c =
+            (work_state.cumulative_contribution + raw_w).clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+        let applied = next_c - work_state.cumulative_contribution;
+        work_state.cumulative_contribution = next_c;
+        work_state.last_updated_at = ts;
+
+        let eid = ev
+            .event_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("fb_{}_{}_{}", ev.action, ev.work_id, ts));
+        prof.record_event_id(eid.clone());
+
+        if applied.abs() > 1e-6 && prof.personalization_enabled {
+            Self::apply_learning_sample(
+                &mut prof,
+                FeedbackSample {
+                    event_id: eid,
+                    work_id: ev.work_id,
+                    kind: ev.action,
+                    weight: applied,
+                    half_life_days: half_life,
+                    timestamp_ms: ts,
+                    tags: ev.tags,
+                    authors: ev.authors,
+                    language: ev.language,
+                    pages: ev.pages,
+                    embedding: ev.embedding,
+                },
+                cfg,
+            );
+        }
+
+        Self::check_mode_transition(&mut prof, cfg, ts);
+        self.persist_locked(&mut guard, prof)
+    }
+
+    fn apply_learning_sample(
+        prof: &mut DynamicUserProfile,
+        sample: FeedbackSample,
+        cfg: &ProfileTuningConfig,
+    ) {
+        let ts = sample.timestamp_ms;
+        let w = sample.weight;
+
+        // Update UTD tags & tag-combo weights
+        let clean_tags: Vec<String> = sample
+            .tags
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for t in &clean_tags {
+            let entry = prof.tag_weights.entry(t.clone()).or_default();
+            let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), sample.half_life_days);
+            entry.weight = (decayed + w).clamp(-30.0, 50.0);
+            entry.count += 1;
+            entry.last_updated_at = ts;
+        }
+        // Track top tag pairs (combos) for active FSS multi-tag recall
+        if w > 0.0 && clean_tags.len() >= 2 {
+            let limit = clean_tags.len().min(4);
+            for i in 0..limit {
+                for j in (i + 1)..limit {
+                    let pair = if clean_tags[i] <= clean_tags[j] {
+                        format!("{}|{}", clean_tags[i], clean_tags[j])
+                    } else {
+                        format!("{}|{}", clean_tags[j], clean_tags[i])
+                    };
+                    let entry = prof.tag_combo_weights.entry(pair).or_default();
+                    entry.weight = (entry.weight + w * 0.5).clamp(0.0, 40.0);
+                    entry.count += 1;
+                    entry.last_updated_at = ts;
+                }
+            }
+        }
+
+        // Update UTD-unified author weights
+        for a in &sample.authors {
+            let clean = a.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            let entry = prof.author_weights.entry(clean).or_default();
+            let decayed = entry.weight * decay_factor(ts.saturating_sub(entry.last_updated_at), sample.half_life_days);
+            entry.weight = (decayed + w).clamp(-30.0, 50.0);
+            entry.count += 1;
+            entry.last_updated_at = ts;
+        }
+
+        // Update language & page preferences on positive feedback
+        if w > 0.0 {
+            if let Some(ref lang) = sample.language {
+                let l = lang.trim().to_ascii_lowercase();
+                if !l.is_empty() {
+                    let cur = prof.language_weights.entry(l).or_insert(0.0);
+                    *cur = (*cur + w).min(100.0);
+                }
+            }
+            if let Some(p) = sample.pages
+                && p > 0
+            {
+                let n = f64::from(prof.page_pref_samples.min(100));
+                prof.page_pref_mean = (prof.page_pref_mean * n + f64::from(p)) / (n + 1.0);
+                prof.page_pref_samples = prof.page_pref_samples.saturating_add(1);
+            }
+        }
+
+        // Update Spherical K-Means visual centers if cover embedding is present!
+        if let Some(ref emb) = sample.embedding
+            && emb.len() == prof.embedding_dim
+        {
+            if w > 0.0 {
+                let pos_count = prof
+                    .representative_samples
+                    .iter()
+                    .filter(|s| s.weight > 0.0 && s.embedding.is_some())
+                    .count()
+                    + 1;
+                let max_c = target_positive_centers(pos_count);
+                update_spherical_centers(&mut prof.positive_long_centers, emb, w, max_c, ts);
+                update_spherical_centers(&mut prof.positive_short_centers, emb, w, max_c.min(4), ts);
+            } else {
+                update_spherical_centers(
+                    &mut prof.negative_centers,
+                    emb,
+                    w.abs(),
+                    MAX_NEGATIVE_CENTERS,
+                    ts,
+                );
+            }
+        }
+
+        // Retain bounded representative sample ring for recalibration / drift recovery
+        if prof.representative_samples.len() >= MAX_REPRESENTATIVE_SAMPLES {
+            prof.representative_samples.remove(0);
+        }
+        prof.representative_samples.push(sample);
+
+        prof.interest_counts.total_learning_samples += 1;
+        prof.samples_since_light_cal += 1;
+        prof.samples_since_deep_cal += 1;
+        prof.profile_revision += 1;
+
+        // Automatic Light (every 20) & Deep (every 200) Calibration (Section 12)
+        if prof.samples_since_deep_cal >= cfg.deep_calibration_interval {
+            Self::run_calibration_locked(prof, true, ts);
+        } else if prof.samples_since_light_cal >= cfg.light_calibration_interval {
+            Self::run_calibration_locked(prof, false, ts);
+        }
+    }
+
+    fn run_calibration_locked(prof: &mut DynamicUserProfile, deep: bool, ts: u64) {
+        if deep {
+            prof.positive_long_centers = recalibrate_centers_from_samples(
+                &prof.representative_samples,
+                true,
+                false,
+                ts,
+                MAX_POSITIVE_CENTERS,
+            );
+            prof.positive_short_centers = recalibrate_centers_from_samples(
+                &prof.representative_samples,
+                true,
+                true,
+                ts,
+                4,
+            );
+            prof.negative_centers = recalibrate_centers_from_samples(
+                &prof.representative_samples,
+                false,
+                false,
+                ts,
+                MAX_NEGATIVE_CENTERS,
+            );
+            prof.samples_since_deep_cal = 0;
+            prof.samples_since_light_cal = 0;
+        } else {
+            maintain_centers(&mut prof.positive_long_centers, ts, MAX_POSITIVE_CENTERS);
+            maintain_centers(&mut prof.positive_short_centers, ts, 4);
+            maintain_centers(&mut prof.negative_centers, ts, MAX_NEGATIVE_CENTERS);
+            prof.samples_since_light_cal = 0;
+        }
+        prof.last_calibrated_at = Some(ts);
+        prof.profile_revision += 1;
+    }
+
+    fn check_mode_transition(prof: &mut DynamicUserProfile, cfg: &ProfileTuningConfig, ts: u64) {
+        match prof.mode {
+            RecommendationMode::General => {
+                if prof.valid_sample_count >= cfg.maturity_sample_count {
+                    prof.mode = RecommendationMode::Personalized;
+                    prof.personalized_batches_done = 0;
+                }
+            }
+            RecommendationMode::Recovery => {
+                // Section 9.3: MUST accumulate NEW mature samples AFTER rollback, NEVER reuse
+                // pre-rollback `valid_sample_count`!
+                if prof.recovery_valid_samples >= cfg.maturity_sample_count {
+                    Self::run_calibration_locked(prof, true, ts);
+                    prof.mode = RecommendationMode::Personalized;
+                    prof.personalized_batches_done = 0;
+                    prof.drift_counters = DriftCounterVector::default();
+                    prof.recovery_started_at = None;
+                }
+            }
+            RecommendationMode::Personalized => {}
+        }
+    }
+
+    /// Manual profile recalibration triggered from Management UI.
+    pub fn recalibrate_now(&self, user_scope: &str, deep: bool) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        let ts = now();
+        Self::run_calibration_locked(&mut prof, deep, ts);
+        self.persist_locked(&mut guard, prof)
+    }
+
+    /// Marks completion of a Personalized recommendation batch (advances smooth blend ramp).
+    pub fn note_personalized_batch_published(&self, user_scope: &str) {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+        if prof.mode == RecommendationMode::Personalized {
+            prof.personalized_batches_done = prof.personalized_batches_done.saturating_add(1);
+            let _ = self.persist_locked(&mut guard, prof);
+        }
+    }
+
+    // =========================================================================
+    // Home Interaction Telemetry, CTR Windows & Drift Rollback (Sections 10 & 11)
+    // =========================================================================
+
+    /// Ingests valid homepage impressions & clicks and settles a calibration window once
+    /// `pending_window_impressions >= ctr_min_impressions` (default 100).
+    ///
+    /// - Strictly ignores visits where `batch.valid_interaction == false` (Section 10.1).
+    /// - Deduplicates `(session_id, work_id)` so repeated scrolling never double-counts.
+    /// - Backfills 1 impression for directly clicked cards not yet observed for 1s.
+    pub fn record_home_telemetry(
+        &self,
+        user_scope: &str,
+        batch: HomeTelemetryBatch,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<(Option<CtrWindowSummary>, DynamicUserProfile)> {
+        let mut guard = self.profiles.lock().unwrap();
+        let mut prof = self.load_or_create_locked(&mut guard, user_scope);
+
+        // Section 10.1: Invalid visit (no scroll, no click) -> NEVER count or penalize!
+        if !batch.valid_interaction || batch.session_id.trim().is_empty() {
+            return Ok((None, prof));
+        }
+
+        let sid = batch.session_id.trim();
+        let mut seen_imp: HashSet<String> = prof.ctr_stats.seen_impression_keys.iter().cloned().collect();
+        let mut seen_clk: HashSet<String> = prof.ctr_stats.seen_click_keys.iter().cloned().collect();
+
+        let mut added_imp = 0u64;
+        let mut added_clk = 0u64;
+        let mut clicked_embeddings: Vec<Vec<f32>> = Vec::new();
+
+        for imp in &batch.impressions {
+            if imp.work_id.trim().is_empty() {
+                continue;
+            }
+            let k = format!("{sid}:{}", imp.work_id);
+            if seen_imp.insert(k.clone()) {
+                prof.ctr_stats.seen_impression_keys.push(k);
+                prof.ctr_stats.total_valid_impressions += 1;
+                prof.ctr_stats.pending_window_impressions += 1;
+                if imp.visual_matched {
+                    prof.ctr_stats.pending_window_visual_impressions += 1;
+                }
+                if imp.tag_matched {
+                    prof.ctr_stats.pending_window_tag_impressions += 1;
+                }
+                added_imp += 1;
+            }
+        }
+
+        for clk in &batch.clicks {
+            if clk.work_id.trim().is_empty() {
+                continue;
+            }
+            let k = format!("{sid}:{}", clk.work_id);
+            // Section 10.2: Direct click backfills 1 valid impression if not already recorded!
+            if seen_imp.insert(k.clone()) {
+                prof.ctr_stats.seen_impression_keys.push(k.clone());
+                prof.ctr_stats.total_valid_impressions += 1;
+                prof.ctr_stats.pending_window_impressions += 1;
+                if clk.visual_matched {
+                    prof.ctr_stats.pending_window_visual_impressions += 1;
+                }
+                if clk.tag_matched {
+                    prof.ctr_stats.pending_window_tag_impressions += 1;
+                }
+                added_imp += 1;
+            }
+            if seen_clk.insert(k.clone()) {
+                prof.ctr_stats.seen_click_keys.push(k);
+                prof.ctr_stats.total_valid_clicks += 1;
+                prof.ctr_stats.pending_window_clicks += 1;
+                if clk.visual_matched {
+                    prof.ctr_stats.pending_window_visual_clicks += 1;
+                }
+                if clk.tag_matched {
+                    prof.ctr_stats.pending_window_tag_clicks += 1;
+                }
+                if let Some(ref e) = clk.embedding {
+                    clicked_embeddings.push(e.clone());
+                }
+                added_clk += 1;
+            }
+        }
+
+        // Bound dedup key lists cleanly
+        if prof.ctr_stats.seen_impression_keys.len() > 2000 {
+            let drain_n = prof.ctr_stats.seen_impression_keys.len() - 1500;
+            prof.ctr_stats.seen_impression_keys.drain(0..drain_n);
+        }
+        if prof.ctr_stats.seen_click_keys.len() > 1000 {
+            let drain_n = prof.ctr_stats.seen_click_keys.len() - 750;
+            prof.ctr_stats.seen_click_keys.drain(0..drain_n);
+        }
+
+        if added_imp == 0 && added_clk == 0 {
+            return Ok((None, prof));
+        }
+
+        // Settle calibration window ONLY when minimum valid impressions reached (default 100),
+        // and settle each batch of events AT MOST ONCE!
+        let mut settled = None;
+        if prof.ctr_stats.pending_window_impressions >= cfg.ctr_min_impressions {
+            let ts = now();
+            let imps = prof.ctr_stats.pending_window_impressions;
+            let clks = prof.ctr_stats.pending_window_clicks;
+            let ctr = (clks as f64) / (imps.max(1) as f64);
+
+            let vis_imps = prof.ctr_stats.pending_window_visual_impressions;
+            let vis_clks = prof.ctr_stats.pending_window_visual_clicks;
+            let tag_imps = prof.ctr_stats.pending_window_tag_impressions;
+            let tag_clks = prof.ctr_stats.pending_window_tag_clicks;
+
+            // Reset window counters immediately so events can NEVER be double-settled
+            prof.ctr_stats.pending_window_impressions = 0;
+            prof.ctr_stats.pending_window_clicks = 0;
+            prof.ctr_stats.pending_window_visual_impressions = 0;
+            prof.ctr_stats.pending_window_visual_clicks = 0;
+            prof.ctr_stats.pending_window_tag_impressions = 0;
+            prof.ctr_stats.pending_window_tag_clicks = 0;
+            prof.ctr_stats.last_settled_ctr = Some(ctr);
+
+            let eps = 1e-9;
+            let outcome = if ctr + eps >= cfg.ctr_positive_threshold {
+                // Section 11.2: Positive Feedback (CTR >= 5%)
+                prof.drift_counters.overall = prof.drift_counters.overall.saturating_sub(1);
+                if vis_imps >= 10 && (vis_clks as f64 / vis_imps as f64) + eps >= cfg.ctr_positive_threshold {
+                    prof.drift_counters.visual = prof.drift_counters.visual.saturating_sub(1);
+                }
+                if tag_imps >= 10 && (tag_clks as f64 / tag_imps as f64) + eps >= cfg.ctr_positive_threshold {
+                    prof.drift_counters.tags = prof.drift_counters.tags.saturating_sub(1);
+                }
+                // Modestly boost confidence ONLY for centers matched by clicked works (bounded <= 1.4)
+                for emb in &clicked_embeddings {
+                    if let Some(best) = prof
+                        .positive_long_centers
+                        .iter_mut()
+                        .max_by(|a, b| {
+                            cosine_sim(emb, &a.vector)
+                                .partial_cmp(&cosine_sim(emb, &b.vector))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        best.confidence = (best.confidence + 0.05).min(1.4);
+                    }
+                }
+                // Save verified stable snapshot for future rollback interpolation!
+                prof.last_stable_snapshot = Some(Box::new(StableProfileSnapshot {
+                    saved_at: ts,
+                    profile_revision: prof.profile_revision,
+                    positive_long_centers: prof.positive_long_centers.clone(),
+                    positive_short_centers: prof.positive_short_centers.clone(),
+                    negative_centers: prof.negative_centers.clone(),
+                    tag_weights: prof.tag_weights.clone(),
+                    author_weights: prof.author_weights.clone(),
+                }));
+                "positive"
+            } else if ctr + eps >= cfg.ctr_negative_threshold {
+                // Section 11.3: Neutral Feedback (2% <= CTR < 5%) -> preserve profile, zero drift change!
+                "neutral"
+            } else {
+                // Section 11.4 & 11.5: Negative Feedback (CTR < 2%)
+                prof.drift_counters.overall = prof.drift_counters.overall.saturating_add(1);
+                // Dimension-specific drift ONLY when attribution evidence exists!
+                if vis_imps >= 10 && (vis_clks as f64 / vis_imps as f64) < cfg.ctr_negative_threshold {
+                    prof.drift_counters.visual = prof.drift_counters.visual.saturating_add(1);
+                }
+                if tag_imps >= 10 && (tag_clks as f64 / tag_imps as f64) < cfg.ctr_negative_threshold {
+                    prof.drift_counters.tags = prof.drift_counters.tags.saturating_add(1);
+                }
+
+                // Interpolate 80% current + 20% last_stable_snapshot when available
+                if let Some(ref stable) = prof.last_stable_snapshot {
+                    for (cur, st) in prof
+                        .positive_long_centers
+                        .iter_mut()
+                        .zip(stable.positive_long_centers.iter())
+                    {
+                        if cur.vector.len() == st.vector.len() {
+                            for (a, &b) in cur.vector.iter_mut().zip(st.vector.iter()) {
+                                *a = 0.8 * (*a) + 0.2 * b;
+                            }
+                            let _ = l2_normalize(&mut cur.vector);
+                            cur.confidence = (cur.confidence * 0.90).max(0.25);
+                        }
+                    }
+                } else {
+                    for c in &mut prof.positive_long_centers {
+                        c.confidence = (c.confidence * 0.85).max(0.25);
+                    }
+                }
+
+                // Trigger RECOVERY mode once overall drift counter reaches threshold (default 3)!
+                if prof.drift_counters.overall >= cfg.drift_rollback_threshold
+                    && prof.mode == RecommendationMode::Personalized
+                {
+                    prof.mode = RecommendationMode::Recovery;
+                    prof.recovery_started_at = Some(ts);
+                    prof.recovery_valid_samples = 0;
+                    prof.personalized_batches_done = 0;
+                    // Reset `counted_in_recovery` flags so ONLY fresh reads after rollback count!
+                    for ws in prof.work_read_states.values_mut() {
+                        ws.counted_in_recovery = false;
+                    }
+                }
+                "negative"
+            };
+
+            let summary = CtrWindowSummary {
+                settled_at: ts,
+                impressions: imps,
+                clicks: clks,
+                ctr,
+                outcome: outcome.into(),
+                profile_version: prof.profile_revision,
+                mode_after: prof.mode,
+            };
+            prof.ctr_stats.recent_windows.push(summary.clone());
+            if prof.ctr_stats.recent_windows.len() > 20 {
+                prof.ctr_stats.recent_windows.remove(0);
+            }
+            prof.last_calibrated_at = Some(ts);
+            settled = Some(summary);
+        }
+
+        let saved = self.persist_locked(&mut guard, prof)?;
+        Ok((settled, saved))
+    }
+
+    /// Evaluates a candidate work's cover embedding against this user's positive (long + short)
+    /// and negative visual centers -> returns `(score in [0, 1], known)`.
+    pub fn score_visual_embedding(&self, user_scope: &str, work_vec: &[f32]) -> (f64, bool) {
+        let prof = self.get(user_scope);
+        Self::score_visual_for_profile(&prof, work_vec)
+    }
+
+    pub fn score_visual_for_profile(prof: &DynamicUserProfile, work_vec: &[f32]) -> (f64, bool) {
+        if !prof.personalization_enabled
+            || work_vec.len() != prof.embedding_dim
+            || (prof.positive_long_centers.is_empty() && prof.positive_short_centers.is_empty())
+        {
+            return (0.5, false);
+        }
+
+        let best_weighted = |centers: &[VisualCenter]| -> Option<f64> {
+            centers
+                .iter()
+                .map(|c| cosine_sim(work_vec, &c.vector) * c.confidence.clamp(0.4, 1.3))
+                .fold(None, |acc: Option<f64>, v| {
+                    Some(acc.map_or(v, |prev| prev.max(v)))
+                })
+        };
+
+        let long_s = best_weighted(&prof.positive_long_centers);
+        let short_s = best_weighted(&prof.positive_short_centers);
+        let pos_cos = match (long_s, short_s) {
+            (Some(l), Some(s)) => 0.60 * l + 0.40 * s,
+            (Some(l), None) => l,
+            (None, Some(s)) => s,
+            (None, None) => return (0.5, false),
+        };
+        let neg_penalty = best_weighted(&prof.negative_centers)
+            .filter(|&v| v > 0.35)
+            .map(|v| (v - 0.35) * 0.65)
+            .unwrap_or(0.0);
+
+        // Map cosine similarity `[-1, 1]` -> `[0, 1]` and subtract negative center penalty
+        let score = (((pos_cos + 1.0) * 0.5) - neg_penalty).clamp(0.0, 1.0);
+        (score, true)
+    }
+
+    /// Returns a compact status summary for the Management UI (`GET /api/profile/status`).
+    pub fn status_summary(&self, user_scope: &str, cfg: &ProfileTuningConfig) -> ProfileStatusSummary {
+        let prof = self.get(user_scope);
+        let maturity_target = cfg.maturity_sample_count.max(1);
+        let progress_count = if prof.mode == RecommendationMode::Recovery {
+            prof.recovery_valid_samples
+        } else {
+            prof.valid_sample_count
+        };
+        let mut top_tags: Vec<(String, f64)> = prof
+            .tag_weights
+            .iter()
+            .filter(|(_, w)| w.weight > 0.1)
+            .map(|(k, w)| (k.clone(), (w.weight * 100.0).round() / 100.0))
+            .collect();
+        top_tags.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        top_tags.truncate(8);
+
+        let mut top_authors: Vec<(String, f64)> = prof
+            .author_weights
+            .iter()
+            .filter(|(_, w)| w.weight > 0.1)
+            .map(|(k, w)| (k.clone(), (w.weight * 100.0).round() / 100.0))
+            .collect();
+        top_authors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        top_authors.truncate(6);
+
+        ProfileStatusSummary {
+            user_id: prof.user_id.clone(),
+            mode: prof.mode,
+            personalization_enabled: prof.personalization_enabled,
+            personalization_blend: prof.personalization_blend(),
+            valid_sample_count: prof.valid_sample_count,
+            maturity_target,
+            maturity_progress: ((progress_count as f64) / (maturity_target as f64)).clamp(0.0, 1.0),
+            recovery_valid_samples: prof.recovery_valid_samples,
+            positive_center_count: prof.positive_long_centers.len(),
+            short_center_count: prof.positive_short_centers.len(),
+            negative_center_count: prof.negative_centers.len(),
+            total_learning_samples: prof.interest_counts.total_learning_samples,
+            last_calibrated_at: prof.last_calibrated_at,
+            recent_ctr: prof.ctr_stats.last_settled_ctr,
+            pending_window_impressions: prof.ctr_stats.pending_window_impressions,
+            pending_window_clicks: prof.ctr_stats.pending_window_clicks,
+            ctr_min_impressions: cfg.ctr_min_impressions,
+            drift_counters: prof.drift_counters.clone(),
+            drift_rollback_threshold: cfg.drift_rollback_threshold,
+            has_stable_snapshot: prof.last_stable_snapshot.is_some(),
+            top_tags,
+            top_authors,
+        }
+    }
+}

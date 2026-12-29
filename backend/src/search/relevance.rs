@@ -140,7 +140,8 @@ impl Default for RankingWeights {
     }
 }
 
-/// Section 30.2 default Recommendation Mode weights (sum = 1.00).
+/// Section 9.2 default Recommendation Mode weights (sum = 1.00; zero publish-time direct boost):
+/// Tag & Combo 35%, Visual Embedding 20%, Author 15%, Bayesian Quality 15%, Lang & Cost 10%, Explore 5%.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecommendationWeights {
@@ -159,13 +160,13 @@ pub struct RecommendationWeights {
 }
 
 fn default_rw_visual() -> f64 {
-    0.25
+    0.20
 }
 fn default_rw_tag_combo() -> f64 {
-    0.25
+    0.35
 }
 fn default_rw_author() -> f64 {
-    0.20
+    0.15
 }
 fn default_rw_quality() -> f64 {
     0.15
@@ -180,9 +181,9 @@ fn default_rw_explore() -> f64 {
 impl Default for RecommendationWeights {
     fn default() -> Self {
         Self {
-            cover_visual_style: 0.25,
-            tag_combo_preference: 0.25,
-            author_preference: 0.20,
+            cover_visual_style: 0.20,
+            tag_combo_preference: 0.35,
+            author_preference: 0.15,
             bayesian_quality: 0.15,
             language_reading_cost: 0.10,
             exploration_value: 0.05,

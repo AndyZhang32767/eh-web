@@ -21,6 +21,7 @@ pub mod relevance;
 pub mod scheduler;
 pub mod session;
 pub mod streaming;
+pub mod user_profile;
 
 pub use categories::{
     CanonicalCategory, CategoryDecision, CategoryFilter, ResolvedCategory, UnknownCategoryPolicy,
@@ -52,10 +53,17 @@ pub use priority::{HighPriorityGuard, TaskPriority, TaskPriorityCoordinator};
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
 pub use recommendation::{
-    RecallChannelBudgets, RecommendationService, RecommendationSettings, RecommendationSnapshot,
-    RecommendationTaskStatus, compute_next_scheduled_unix_ms, count_due_schedule_slots,
-    normalize_schedule_times, refresh_recommendations, saved_recommendation_settings,
-    spawn_recommendation_daemon,
+    PublishBatchOutcome, RecQueryHistoryEntry, RecUserQueueState, RecallChannelBudgets,
+    RecommendationService, RecommendationSettings, RecommendationSnapshot,
+    RecommendationTaskStatus, accumulate_and_publish_hits, append_batch_to_queue,
+    compute_next_scheduled_unix_ms, count_due_schedule_slots, normalize_schedule_times,
+    refresh_recommendations, saved_recommendation_settings, spawn_recommendation_daemon,
+};
+pub use user_profile::{
+    CtrStats, CtrWindowSummary, DriftCounterVector, DynamicUserProfile, DynamicUserProfileService,
+    ExplicitFeedbackEvent, FeedbackSample, HomeTelemetryBatch, InterestCounters,
+    ProfileStatusSummary, ProfileTuningConfig, ReadingProgressEvent, ReadingScoreOutcome,
+    RecommendationMode, TelemetryWorkRef, VisualCenter, compute_reading_interest_score,
 };
 pub use relevance::{
     ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,
