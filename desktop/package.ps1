@@ -15,7 +15,13 @@ if ($rustHost -notcontains 'host: x86_64-pc-windows-msvc') {
     throw 'Packaging requires the x86_64-pc-windows-msvc Rust toolchain.'
 }
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
-Invoke-Checked cargo.exe @('build', '--locked', '--release', '--target-dir', "$PSScriptRoot/target", '--manifest-path', "$PSScriptRoot/Cargo.toml")
+$prevRustFlags = $env:RUSTFLAGS
+$env:RUSTFLAGS = (($prevRustFlags, '-C', 'link-arg=/OPT:REF', '-C', 'link-arg=/OPT:ICF') -join ' ').Trim()
+try {
+    Invoke-Checked cargo.exe @('build', '--locked', '--release', '--target-dir', "$PSScriptRoot/target", '--manifest-path', "$PSScriptRoot/Cargo.toml")
+} finally {
+    $env:RUSTFLAGS = $prevRustFlags
+}
 
 $destination = Join-Path $dist 'EH-Web-Windows-x64.exe'
 $staged = Join-Path $dist ".eh-web-$([guid]::NewGuid()).exe"

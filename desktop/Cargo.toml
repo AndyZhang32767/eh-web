@@ -20,7 +20,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
-strip = "symbols"
-opt-level = "s"
+strip = true
+opt-level = "z"
+panic = "abort"

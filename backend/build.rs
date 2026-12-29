@@ -35,13 +35,11 @@ fn embed_assets(root: &Path) {
         let path = root.join(name);
         let mime = mime_guess::from_path(&path).first_or_octet_stream();
         let raw = fs::read(&path).unwrap();
-        // Keep images directly addressable in the executable, without a heap copy.
-        let packed = matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("js" | "css" | "html")
-        );
+        // Compress text/vector/uncompressed icon assets at max deflate level; keep already-compressed PNGs direct.
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        let packed = !matches!(ext, Some("png" | "jpg" | "jpeg" | "webp" | "woff2"));
         let data = if packed {
-            miniz_oxide::deflate::compress_to_vec(&raw, 9)
+            miniz_oxide::deflate::compress_to_vec(&raw, 10)
         } else {
             raw
         };
