@@ -8,6 +8,7 @@
 use crate::models::GallerySummary;
 use crate::providers::capabilities::{
     CatalogCapabilities, CategoryMappingCapabilities, CategoryMappingRule, CategoryMappingType,
+    CategoryStandard,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -295,6 +296,21 @@ pub fn evaluate_category_filter(
     CategoryDecision::Pass
 }
 
+/// Provider-aware Stage-2 category evaluation:
+/// - Providers declaring `categoryStandard: "norm"` maintain their own category system and are
+///   NOT affected by unified EH advanced category filters (always `Pass`).
+/// - Providers declaring `categoryStandard: "eh"` obey unified UCM include/exclude/unknown rules.
+pub fn evaluate_category_filter_for_provider(
+    catalog_caps: Option<&CatalogCapabilities>,
+    resolved: &ResolvedCategory,
+    filter: &CategoryFilter,
+) -> CategoryDecision {
+    if catalog_caps.is_some_and(|c| c.category_standard == CategoryStandard::Norm) {
+        return CategoryDecision::Pass;
+    }
+    evaluate_category_filter(resolved, filter)
+}
+
 /// Stage-1 native filter pushdown plan for a single provider.
 ///
 /// - Multi-category providers (e.g. EH, HT): pushes down a single comma-separated native param.
@@ -314,7 +330,7 @@ pub fn plan_native_category_pushdown(
     catalog_caps: &CatalogCapabilities,
     filter: &CategoryFilter,
 ) -> NativeCategoryPushdown {
-    if filter.is_empty() {
+    if filter.is_empty() || catalog_caps.category_standard == CategoryStandard::Norm {
         return NativeCategoryPushdown::default();
     }
     let Some(ref mapping) = catalog_caps.category_mapping else {

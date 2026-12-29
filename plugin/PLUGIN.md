@@ -162,8 +162,14 @@ globalThis.plugin = {
       hint: null,
       searchGuide: true,
       panelTitle: '分类与筛选',
+      // 独立语言分类模式：'tag'（跟随 tag 传入，如 EH/EX）| 'advanced'（自动配置高级搜索语言参数，如 NH/HT）| 'unsupported'（搜索时自动排除语言 tag，如 JM）
+      languageFilterMode: 'advanced',
+      languageParamMap: { chinese: 'cn', japanese: 'jp', english: 'us' },
       tagSearch: { /* 见第 6.1 节 */ }
     },
+    // catalog 中需声明分类标准 categoryStandard：
+    // - 'eh'：分类体系与 EH 类似，统一搜索的高级分类包含/排除会生效，卡片展示统一 UCM 分类
+    // - 'norm'：插件自定义分类体系（在 catalog.categories 中声明 id / label / cssClass），不受统一高级分类影响，卡片展示该站自己的分类
     auth: {
       supported: false, required: false, kind: 'none', // 'none' | 'cookies_or_password' | 'api_key' | 'username_password'
       accountGroup: null,

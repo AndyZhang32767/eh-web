@@ -7,7 +7,7 @@
  * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
  */
 
-const VERSION = '2.0.0pre3';
+const VERSION = '2.0.0pre4';
 const API_BASE = 'https://nhentai.net/api/v2';
 const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
 const REFERER = 'https://nhentai.net/';
@@ -559,6 +559,7 @@ globalThis.plugin = {
       capabilities: {
         catalog: {
           home: true, popular: true, watched: false, random: true, related: false,
+          categoryStandard: 'norm',
           categories: [], singleCategory: false, subToolbars: false,
           categoryMapping: {
             supportsNativeFilter: false,
@@ -581,6 +582,8 @@ globalThis.plugin = {
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: false,
           tagSuggest: true, tagMapping: true, syntaxMode: 'eh',
+          languageFilterMode: 'advanced',
+          languageParamMap: { chinese: 'cn', japanese: 'jp', english: 'us' },
           languages: [
             { value: 'cn', label: '中文', cssClass: 'country-chip l-cn' },
             { value: 'jp', label: '日本', cssClass: 'country-chip l-jp' },

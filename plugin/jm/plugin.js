@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0pre3';
+const VERSION = '2.0.0pre4';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -869,12 +869,17 @@ globalThis.plugin = {
       capabilities: {
         catalog: {
           home: true, popular: true, watched: true, random: false, related: false,
+          categoryStandard: 'norm',
           categories: [
-            { id: '0', label: '全部' }, { id: 'doujin', label: '同人' },
-            { id: 'single', label: '单本' }, { id: 'short', label: '短篇' },
-            { id: 'another', label: '其他' }, { id: 'hanman', label: '韩漫' },
-            { id: 'meiman', label: '美漫' }, { id: 'doujin_cosplay', label: 'Cosplay' },
-            { id: '3D', label: '3D' },
+            { id: '0', label: '全部', cssClass: 'c-misc' },
+            { id: 'doujin', label: '同人', cssClass: 'c-jm-doujin' },
+            { id: 'single', label: '单本', cssClass: 'c-jm-single' },
+            { id: 'short', label: '短篇', cssClass: 'c-jm-short' },
+            { id: 'another', label: '其他', cssClass: 'c-misc' },
+            { id: 'hanman', label: '韩漫', cssClass: 'c-jm-hanman' },
+            { id: 'meiman', label: '美漫', cssClass: 'c-jm-meiman' },
+            { id: 'doujin_cosplay', label: 'Cosplay', cssClass: 'c-cosplay' },
+            { id: '3D', label: '3D', cssClass: 'c-jm-3d' },
           ],
           categoryParam: 'cats',
           singleCategory: true,
@@ -908,6 +913,7 @@ globalThis.plugin = {
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,
           tagSuggest: false, tagMapping: true, syntaxMode: 'jm',
+          languageFilterMode: 'unsupported',
           languages: [],
           sorts: [
             { value: 'mr', label: '最新上传' }, { value: 'mv', label: '最多浏览' },

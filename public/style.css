@@ -1302,6 +1302,12 @@ button.m3-filter-chip[aria-pressed="true"]:not(:disabled):active {
 .c-asianporn { --category: var(--category-asianporn); }
 .c-misc { --category: var(--category-misc); }
 .c-private { --category: var(--category-private); }
+.c-jm-doujin { --category: #c2410c; --category-ink: #ffffff; }
+.c-jm-single { --category: #0f766e; --category-ink: #ffffff; }
+.c-jm-short { --category: #0284c7; --category-ink: #ffffff; }
+.c-jm-hanman { --category: #be185d; --category-ink: #ffffff; }
+.c-jm-meiman { --category: #854d0e; --category-ink: #ffffff; }
+.c-jm-3d { --category: #4f46e5; --category-ink: #ffffff; }
 .c-manga, .c-artistcg, .c-gamecg, .c-western, .c-nonh { --category-ink: var(--category-dark-ink); }
 
 .lang-badge {

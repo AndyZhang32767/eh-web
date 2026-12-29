@@ -736,6 +736,7 @@ const i18n = (() => {
       '优先显示评价（无评价时显示收藏数）': 'Prefer Rating (fallback to Favorites)',
       '优先显示收藏数': 'Prefer Favorites Count',
       '未知分类': 'Unknown',
+      '未分类': 'Uncategorized',
       '有新的相关结果': 'New relevant results available',
       '刷新排序到顶部': 'Refresh order',
       '有新的推荐内容': 'New recommendations available',

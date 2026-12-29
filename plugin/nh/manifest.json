@@ -2,15 +2,15 @@
     "id":  "nh",
     "shortName":  "NH",
     "name":  "Nhentai",
-    "version":  "2.0.0pre3",
+    "version":  "2.0.0pre4",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "Nhentai (nhentai.net) 官方 API v2 代码插件（纯 JS，无 DLL，tagSearch: specified/nh，内置账号设置 UI Schema），支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
     "icon":  "assets/nh.svg",
     "entry":  "plugin.js",
-    "sha256":  "4a556111e1a1c630ae8fa0713569780b8930e77e1afeebe2b081e32102c2f462",
-    "size":  27656,
+    "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
+    "size":  27812,
     "assets":  [
                    "assets/nh.svg",
                    "assets/nh-favicon.png"

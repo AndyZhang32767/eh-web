@@ -14,10 +14,10 @@ use crate::models::{
 };
 use crate::providers::capabilities::{
     AuthActionSpec, AuthCapabilities, AuthFieldSpec, AuthLoginMethodSpec, AuthStatusSpec,
-    AuthUiSchema, AuthUiStyle, CatalogCapabilities, CommunityCapabilities, DownloadCapabilities,
-    FavoritesCapabilities, LinkParserCapabilities, NetworkCapabilities, ReaderCapabilities,
-    SearchCapabilities, SelectOption, SubscriptionCapabilities, TagOperatorSupport,
-    TagSearchCapabilities,
+    AuthUiSchema, AuthUiStyle, CatalogCapabilities, CategoryStandard, CommunityCapabilities,
+    DownloadCapabilities, FavoritesCapabilities, LanguageFilterMode, LinkParserCapabilities,
+    NetworkCapabilities, ReaderCapabilities, SearchCapabilities, SelectOption,
+    SubscriptionCapabilities, TagOperatorSupport, TagSearchCapabilities,
 };
 use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
 use crate::{Query, Result, cached_regex, cookies, error, q, string, tags, width};
@@ -277,6 +277,7 @@ impl Provider for EhFamilyProvider {
                 watched: true,
                 random: false,
                 related: false,
+                category_standard: CategoryStandard::Eh,
                 categories: Self::categories(),
                 category_param: Some("cats".into()),
                 single_category: false,
@@ -293,6 +294,8 @@ impl Provider for EhFamilyProvider {
                 tag_suggest: true,
                 tag_mapping: true,
                 syntax_mode: "eh".into(),
+                language_filter_mode: Some(LanguageFilterMode::Tag),
+                language_param_map: Default::default(),
                 languages: Vec::new(),
                 language_param: None,
                 language_ui: None,

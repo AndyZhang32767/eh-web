@@ -2,15 +2,15 @@
     "id":  "ht",
     "shortName":  "HT",
     "name":  "Hitomi.la",
-    "version":  "2.0.0pre3",
+    "version":  "2.0.0pre4",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "Hitomi.la 代码插件（纯 JS，无 DLL，tagSearch: specified/ht，内置站点状态 UI Schema），支持压缩 .nozomi Range 分页、多标签并发交集/OR/排除、gg.js 动态图片路由与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
     "entry":  "plugin.js",
-    "sha256":  "f54273e109aeb99a8cb9f80ada650850fd13448faeb054d8ffff31583afde55e",
-    "size":  33898,
+    "sha256":  "5b047e9535120e03c739846dbeaff28e3dd4a5d0bfc7e6682b7c93e1f6785e67",
+    "size":  34086,
     "assets":  [
                    "assets/hitomi-icon.png"
                ],

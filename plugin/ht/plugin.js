@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre3';
+const VERSION = '2.0.0pre4';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -734,6 +734,7 @@ globalThis.plugin = {
       capabilities: {
         catalog: {
           home: true, popular: true, watched: false, random: false, related: false,
+          categoryStandard: 'eh',
           categories: [
             { id: 'doujinshi', label: 'Doujinshi', cssClass: 'c-doujinshi' },
             { id: 'manga', label: 'Manga', cssClass: 'c-manga' },
@@ -763,6 +764,8 @@ globalThis.plugin = {
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,
           tagSuggest: true, tagMapping: true, syntaxMode: 'eh',
+          languageFilterMode: 'advanced',
+          languageParamMap: { chinese: 'chinese', japanese: 'japanese', english: 'english', korean: 'korean' },
           languages: [
             { value: 'all', label: '全部语言' },
             { value: 'chinese', label: '中文' },

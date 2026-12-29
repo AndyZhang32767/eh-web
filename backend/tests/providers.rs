@@ -182,7 +182,27 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
         assert!(ui["style"]["layout"].as_str().is_some(), "missing auth.ui.style.layout on {id}");
         assert!(ui["style"]["dialogWidth"].as_str().is_some(), "missing auth.ui.style.dialogWidth on {id}");
         if matches!(id, "ht" | "jm" | "nh") {
-            assert_eq!(p["metadata"]["version"], "2.0.0pre3");
+            assert_eq!(p["metadata"]["version"], "2.0.0pre4");
+        }
+        // Verify declared `languageFilterMode` and `categoryStandard` across all 5 providers
+        match id {
+            "eh" | "ex" => {
+                assert_eq!(p["capabilities"]["search"]["languageFilterMode"], "tag");
+                assert_eq!(p["capabilities"]["catalog"]["categoryStandard"], "eh");
+            }
+            "ht" => {
+                assert_eq!(p["capabilities"]["search"]["languageFilterMode"], "advanced");
+                assert_eq!(p["capabilities"]["catalog"]["categoryStandard"], "eh");
+            }
+            "nh" => {
+                assert_eq!(p["capabilities"]["search"]["languageFilterMode"], "advanced");
+                assert_eq!(p["capabilities"]["catalog"]["categoryStandard"], "norm");
+            }
+            "jm" => {
+                assert_eq!(p["capabilities"]["search"]["languageFilterMode"], "unsupported");
+                assert_eq!(p["capabilities"]["catalog"]["categoryStandard"], "norm");
+            }
+            _ => {}
         }
     }
 

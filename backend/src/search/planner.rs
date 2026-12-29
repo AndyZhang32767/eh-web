@@ -4,13 +4,13 @@
 //! compatibility fallback live here — keeping individual Providers free of hardcoded cross-site logic.
 
 use crate::providers::capabilities::{
-    CompiledConversionRule, FallbackPolicy, SearchCapabilities, TagOperatorSupport,
-    TagSearchCapabilities, TagSearchType,
+    CompiledConversionRule, FallbackPolicy, LanguageFilterMode, SearchCapabilities,
+    TagOperatorSupport, TagSearchCapabilities, TagSearchType,
 };
 use crate::utd::{EvidenceKind, MatchKind, UtdResolution, UtdService, normalize_namespace};
 use crate::{Result, error, token_regex};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +63,10 @@ pub struct ProviderQueryPlan {
     pub raw_query: String,
     pub resolved_tags: Vec<ResolvedTag>,
     pub branches: Vec<SearchBranch>,
+    /// Auto-configured native advanced search parameters extracted from query tokens
+    /// (e.g. `countries=cn` for NH or `lang=chinese` for HT when `languageFilterMode == "advanced"`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub advanced_params: HashMap<String, String>,
     pub limitations: Vec<String>,
     pub legacy_compat: bool,
 }
@@ -361,7 +365,40 @@ fn format_term_with_op(
     }
 }
 
-/// Plans a search query for a single provider according to its declared `tagSearch` capability.
+fn normalize_canonical_language(raw: &str) -> Option<&'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "chinese" | "cn" | "zh" | "zh-cn" | "zh-tw" | "中文" | "汉语" | "漢語" | "繁體中文" | "简体中文" => Some("chinese"),
+        "japanese" | "jp" | "ja" | "日语" | "日語" | "日文" | "日本語" => Some("japanese"),
+        "english" | "en" | "us" | "英语" | "英語" | "英文" => Some("english"),
+        "korean" | "kr" | "ko" | "韩语" | "韓語" | "韩文" | "韓文" => Some("korean"),
+        _ => None,
+    }
+}
+
+fn map_language_for_advanced(
+    canon_lang: &str,
+    search_caps: &SearchCapabilities,
+) -> Option<String> {
+    if let Some(mapped) = search_caps.language_param_map.get(canon_lang) {
+        return Some(mapped.clone());
+    }
+    // Fallback to matching declared `languages` option values
+    for opt in &search_caps.languages {
+        if opt.value.eq_ignore_ascii_case(canon_lang) {
+            return Some(opt.value.clone());
+        }
+        if let Some(opt_canon) = normalize_canonical_language(&opt.value)
+            && opt_canon == canon_lang
+        {
+            return Some(opt.value.clone());
+        }
+    }
+    None
+}
+
+/// Plans a search query for a single provider according to its declared `tagSearch`
+/// and `languageFilterMode` capabilities.
 pub fn plan_query(
     utd: &UtdService,
     provider_id: &str,
@@ -373,6 +410,7 @@ pub fn plan_query(
     let compiled_rules = ts.validate_and_compile()?;
     let trimmed = raw_query.trim();
     let mut limitations = Vec::new();
+    let mut advanced_params: HashMap<String, String> = HashMap::new();
     if legacy_compat {
         limitations.push(format!(
             "插件 {provider_id} 未声明 tagSearch，已按兼容模式（{:?}）执行",
@@ -397,12 +435,103 @@ pub fn plan_query(
                 matched_terms: Vec::new(),
                 evidence: Vec::new(),
             }],
+            advanced_params,
             limitations,
             legacy_compat,
         });
     }
 
-    let tokens = coalesce_phrase_tokens(parse_query_tokens(trimmed, source_site), utd, source_site);
+    let raw_tokens =
+        coalesce_phrase_tokens(parse_query_tokens(trimmed, source_site), utd, source_site);
+
+    // Language Filter Mode handling:
+    // - `Tag` (EH/EX): language stays inline with tags.
+    // - `Advanced` (NH/HT): extract language tokens out of tag query & configure native advanced param.
+    // - `Unsupported` (JM): strip language tokens automatically so upstream search is not polluted.
+    let lang_mode = search_caps.effective_language_filter_mode();
+    let mut tokens = Vec::with_capacity(raw_tokens.len());
+    let mut extracted_adv_langs: Vec<String> = Vec::new();
+
+    for tok in raw_tokens {
+        let is_explicit_lang = tok.namespace.as_deref() == Some("language");
+        let canon_lang = if is_explicit_lang {
+            normalize_canonical_language(&tok.value)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if utd.is_loaded() {
+                        let r = utd.resolve(source_site, "eh", &format!("language:{}", tok.value));
+                        r.concepts
+                            .first()
+                            .and_then(|c| normalize_canonical_language(&c.en).map(ToOwned::to_owned))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| Some(tok.value.to_ascii_lowercase()))
+        } else if tok.namespace.is_none() && utd.is_loaded() {
+            let r = utd.resolve(source_site, "eh", &tok.value);
+            if !r.concepts.is_empty() && r.concepts.iter().all(|c| c.namespace == "language") {
+                normalize_canonical_language(&r.concepts[0].en).map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_lang_token = is_explicit_lang || canon_lang.is_some();
+        if !is_lang_token {
+            tokens.push(tok);
+            continue;
+        }
+
+        match lang_mode {
+            LanguageFilterMode::Tag => {
+                tokens.push(tok);
+            }
+            LanguageFilterMode::Advanced => {
+                if tok.operator == QueryOperator::Exclude {
+                    limitations.push(format!(
+                        "站点 {provider_id} 的独立语言高级搜索不支持排除语言条件（{}）",
+                        tok.raw
+                    ));
+                    continue;
+                }
+                if let (Some(param_name), Some(cl)) = (&search_caps.language_param, canon_lang) {
+                    if let Some(mapped) = map_language_for_advanced(&cl, search_caps) {
+                        if !extracted_adv_langs.contains(&mapped) {
+                            extracted_adv_langs.push(mapped);
+                        }
+                        // For select-style single language params (`lang`), keep the first;
+                        // for multi-chip params (`countries`), comma-join cleanly!
+                        let value = if search_caps.language_ui.as_deref() == Some("chips") {
+                            extracted_adv_langs.join(",")
+                        } else {
+                            extracted_adv_langs[0].clone()
+                        };
+                        advanced_params.insert(param_name.clone(), value);
+                    } else {
+                        limitations.push(format!(
+                            "站点 {provider_id} 的高级语言筛选不支持语言「{}」",
+                            tok.value
+                        ));
+                    }
+                } else {
+                    limitations.push(format!(
+                        "站点 {provider_id} 未配置独立语言参数，已跳过语言标签「{}」",
+                        tok.raw
+                    ));
+                }
+            }
+            LanguageFilterMode::Unsupported => {
+                limitations.push(format!(
+                    "站点 {provider_id} 不接受语言标签，搜索时已自动排除语言条件（{}）",
+                    tok.raw
+                ));
+            }
+        }
+    }
+
     let ops = &ts.operators;
 
     // Validate operator support explicitly — never silently flip AND->OR or drop exclusions!
@@ -668,6 +797,7 @@ pub fn plan_query(
         raw_query: trimmed.to_owned(),
         resolved_tags,
         branches,
+        advanced_params,
         limitations,
         legacy_compat,
     })

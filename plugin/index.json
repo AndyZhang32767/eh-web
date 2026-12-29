@@ -1,12 +1,12 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-29T07:43:33Z",
+    "updatedAt":  "2026-12-29T09:24:22Z",
     "plugins":  [
                     {
                         "id":  "nh",
                         "shortName":  "NH",
                         "name":  "Nhentai",
-                        "version":  "2.0.0pre3",
+                        "version":  "2.0.0pre4",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -14,8 +14,8 @@
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "4a556111e1a1c630ae8fa0713569780b8930e77e1afeebe2b081e32102c2f462",
-                        "size":  27656,
+                        "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
+                        "size":  27812,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -28,7 +28,7 @@
                         "id":  "jm",
                         "shortName":  "JM",
                         "name":  "18comic (JM)",
-                        "version":  "2.0.0pre3",
+                        "version":  "2.0.0pre4",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "e4fd8e45fec2f5a1a86fd33a584e6b5f759a912a47cdde395fc2b74d8308ca86",
-                        "size":  178942,
+                        "sha256":  "340a8b392265e4dcda557f1518a136fe65f1dcd2a212ceeea354a394b9668f48",
+                        "size":  48207,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],
@@ -55,7 +55,7 @@
                         "id":  "ht",
                         "shortName":  "HT",
                         "name":  "Hitomi.la",
-                        "version":  "2.0.0pre3",
+                        "version":  "2.0.0pre4",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -63,8 +63,8 @@
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
                         "entry":  "ht/plugin.js",
-                        "sha256":  "f54273e109aeb99a8cb9f80ada650850fd13448faeb054d8ffff31583afde55e",
-                        "size":  33898,
+                        "sha256":  "5b047e9535120e03c739846dbeaff28e3dd4a5d0bfc7e6682b7c93e1f6785e67",
+                        "size":  34086,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
                                    ],

@@ -20,7 +20,7 @@
 use crate::models::{GallerySummary, SearchQuery};
 use crate::search::categories::{
     CanonicalCategory, CategoryDecision, CategoryFilter, UnknownCategoryPolicy,
-    evaluate_category_filter, resolve_gallery_category,
+    evaluate_category_filter_for_provider, resolve_gallery_category,
 };
 use crate::search::preferences::{
     derive_user_signals, evaluate_author_preference, evaluate_language_and_reading_cost,
@@ -717,7 +717,11 @@ async fn run_recommendation_pipeline(
                     continue;
                 }
                 let cat_res = resolve_gallery_category(&g, caps.as_ref().map(|c| &c.catalog));
-                let cat_dec = evaluate_category_filter(&cat_res, &cat_filter);
+                let cat_dec = evaluate_category_filter_for_provider(
+                    caps.as_ref().map(|c| &c.catalog),
+                    &cat_res,
+                    &cat_filter,
+                );
                 if cat_dec != CategoryDecision::Pass {
                     continue;
                 }

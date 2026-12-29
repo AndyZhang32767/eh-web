@@ -335,6 +335,34 @@ pub struct CategoryMappingCapabilities {
     pub rules: Vec<CategoryMappingRule>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CategoryStandard {
+    /// Category system matches EH standard: unified advanced category filters apply
+    /// and cards show unified UCM category badges.
+    Eh,
+    /// Provider uses its own native category system: unaffected by unified EH advanced
+    /// category filters, and each work displays the provider's own category badge.
+    Norm,
+}
+
+impl Default for CategoryStandard {
+    fn default() -> Self {
+        Self::Eh
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageFilterMode {
+    /// Open language tags: language passes inline with tag query (e.g. EH/EX).
+    Tag,
+    /// Language is an independent advanced search filter (e.g. NH `countries`, HT `lang`).
+    Advanced,
+    /// Provider does not accept language tags: language tokens are stripped automatically on search (e.g. JM).
+    Unsupported,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCapabilities {
@@ -343,6 +371,10 @@ pub struct CatalogCapabilities {
     pub watched: bool,
     pub random: bool,
     pub related: bool,
+    /// Declares whether this provider uses EH-compatible categories (`"eh"`) or its own native
+    /// category system (`"norm"`).
+    #[serde(default)]
+    pub category_standard: CategoryStandard,
     #[serde(default)]
     pub categories: Vec<Category>,
     /// Query parameter name used when submitting category chips (`"cats"` or `"types"`).
@@ -374,6 +406,16 @@ pub struct SearchCapabilities {
     pub tag_mapping: bool,
     /// `"eh"` (namespace:tag$ + quotes) or `"jm"` (+term / -term / bare OR).
     pub syntax_mode: String,
+    /// Declares how this provider handles language filters:
+    /// - `"tag"`: open language tags passed inline with tag search (EH/EX)
+    /// - `"advanced"`: independent advanced search language parameter (NH/HT)
+    /// - `"unsupported"`: does not accept language tags; stripped automatically on search (JM)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_filter_mode: Option<LanguageFilterMode>,
+    /// Canonical language (`"chinese"`, `"japanese"`, `"english"`, `"korean"`) -> native param value
+    /// (e.g. NH `{"chinese":"cn","japanese":"jp","english":"us"}`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub language_param_map: HashMap<String, String>,
     /// Available language / country filter options.
     #[serde(default)]
     pub languages: Vec<SelectOption>,
@@ -422,6 +464,22 @@ pub struct SearchCapabilities {
     /// Optional for backward compatibility with older plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_search: Option<TagSearchCapabilities>,
+}
+
+impl SearchCapabilities {
+    /// Resolves effective language filter mode with clean backward compatibility for older plugins.
+    pub fn effective_language_filter_mode(&self) -> LanguageFilterMode {
+        if let Some(mode) = self.language_filter_mode {
+            return mode;
+        }
+        if self.language_param.is_some() {
+            LanguageFilterMode::Advanced
+        } else if self.syntax_mode == "jm" {
+            LanguageFilterMode::Unsupported
+        } else {
+            LanguageFilterMode::Tag
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

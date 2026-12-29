@@ -865,3 +865,141 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
     let _ = stop_tx.send(());
     let _ = server.await;
 }
+
+// ============================================================================
+// New SDK Interface Tests: LanguageFilterMode (`tag` / `advanced` / `unsupported`)
+// and CategoryStandard (`eh` / `norm`)
+// ============================================================================
+#[test]
+fn language_filter_mode_and_category_standard_behave_per_provider_contract() {
+    use eh_web::providers::capabilities::{CategoryStandard, LanguageFilterMode, SelectOption};
+    use eh_web::search::categories::{
+        CanonicalCategory, CategoryDecision, CategoryFilter, UnknownCategoryPolicy,
+        eh_category_mapping, evaluate_category_filter_for_provider, plan_native_category_pushdown,
+        resolve_gallery_category,
+    };
+    use eh_web::search::planner::plan_query;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let utd = UtdService::open_dir(dir.path().to_path_buf());
+
+    // 1. LanguageFilterMode::Tag (EH/EX): language passes inline with tag query
+    let mut eh_search = SearchCapabilities::default();
+    eh_search.syntax_mode = "eh".into();
+    eh_search.language_filter_mode = Some(LanguageFilterMode::Tag);
+    eh_search.tag_search = Some(TagSearchCapabilities::specified("eh"));
+    let plan_eh = plan_query(&utd, "eh", &eh_search, "female:kemonomimi language:chinese", "eh").unwrap();
+    assert!(plan_eh.advanced_params.is_empty());
+    assert!(
+        plan_eh.branches[0].native_query.contains("language:chinese"),
+        "EH must pass language inline: {:?}",
+        plan_eh.branches[0].native_query
+    );
+
+    // 2. LanguageFilterMode::Advanced (NH `countries=cn`, HT `lang=chinese`):
+    //    strips `language:*` from query string and auto-configures advanced search parameter!
+    let mut nh_search = SearchCapabilities::default();
+    nh_search.syntax_mode = "eh".into();
+    nh_search.language_filter_mode = Some(LanguageFilterMode::Advanced);
+    nh_search.language_param = Some("countries".into());
+    nh_search.language_ui = Some("chips".into());
+    nh_search.language_param_map = HashMap::from([
+        ("chinese".into(), "cn".into()),
+        ("japanese".into(), "jp".into()),
+        ("english".into(), "us".into()),
+    ]);
+    nh_search.languages = vec![
+        SelectOption::new("cn", "中文"),
+        SelectOption::new("jp", "日本"),
+        SelectOption::new("us", "英语"),
+    ];
+    nh_search.tag_search = Some(TagSearchCapabilities::specified("nh"));
+    let plan_nh = plan_query(&utd, "nh", &nh_search, "female:kemonomimi language:chinese", "eh").unwrap();
+    assert_eq!(plan_nh.advanced_params.get("countries").map(String::as_str), Some("cn"));
+    assert!(
+        !plan_nh.branches[0].native_query.contains("language:"),
+        "NH must strip language tag out of text query: {:?}",
+        plan_nh.branches[0].native_query
+    );
+
+    let mut ht_search = SearchCapabilities::default();
+    ht_search.syntax_mode = "eh".into();
+    ht_search.language_filter_mode = Some(LanguageFilterMode::Advanced);
+    ht_search.language_param = Some("lang".into());
+    ht_search.language_ui = Some("select".into());
+    ht_search.language_param_map = HashMap::from([("chinese".into(), "chinese".into())]);
+    ht_search.tag_search = Some(TagSearchCapabilities::specified("ht"));
+    let plan_ht = plan_query(&utd, "ht", &ht_search, "female:kemonomimi language:chinese", "eh").unwrap();
+    assert_eq!(plan_ht.advanced_params.get("lang").map(String::as_str), Some("chinese"));
+    assert!(!plan_ht.branches[0].native_query.contains("language:"));
+
+    // 3. LanguageFilterMode::Unsupported (JM): auto-excludes language tags & reports limitation!
+    let mut jm_search = SearchCapabilities::default();
+    jm_search.syntax_mode = "jm".into();
+    jm_search.language_filter_mode = Some(LanguageFilterMode::Unsupported);
+    jm_search.tag_search = Some(TagSearchCapabilities::fuzzy());
+    let plan_jm = plan_query(&utd, "jm", &jm_search, "kemonomimi language:chinese", "eh").unwrap();
+    assert!(plan_jm.advanced_params.is_empty());
+    assert!(
+        plan_jm.branches.iter().all(|b| !b.native_query.contains("chinese") && !b.native_query.contains("language")),
+        "JM must automatically exclude language tags: {:?}",
+        plan_jm.branches
+    );
+    assert!(
+        plan_jm.limitations.iter().any(|l| l.contains("不接受语言标签")),
+        "JM must report language stripping limitation"
+    );
+
+    // 4. CategoryStandard::Eh vs CategoryStandard::Norm:
+    let strict_filter = CategoryFilter {
+        include: vec![CanonicalCategory::Doujinshi],
+        exclude: vec![CanonicalCategory::Cosplay, CanonicalCategory::Misc],
+        unknown_policy: UnknownCategoryPolicy::Exclude,
+    };
+
+    let eh_cat_caps = CatalogCapabilities {
+        category_standard: CategoryStandard::Eh,
+        category_param: Some("cats".into()),
+        category_mapping: Some(eh_category_mapping()),
+        ..Default::default()
+    };
+    let eh_cosplay = make_gallery("eh", "1", "Cosplay", Some("Cosplay"), None, None, None, None, None, &[]);
+    let eh_res = resolve_gallery_category(&eh_cosplay, Some(&eh_cat_caps));
+    assert_eq!(
+        evaluate_category_filter_for_provider(Some(&eh_cat_caps), &eh_res, &strict_filter),
+        CategoryDecision::Reject,
+        "EH standard provider obeys unified advanced category filter"
+    );
+    assert!(plan_native_category_pushdown(&eh_cat_caps, &strict_filter).param_name.is_some());
+
+    let jm_norm_caps = CatalogCapabilities {
+        category_standard: CategoryStandard::Norm,
+        category_param: Some("cats".into()),
+        single_category: true,
+        category_mapping: Some(CategoryMappingCapabilities {
+            supports_native_filter: true,
+            supports_multiple_categories: false,
+            supports_category_exclusion: false,
+            rules: vec![CategoryMappingRule {
+                native_id: "hanman".into(),
+                canonical_ids: vec!["manga".into()],
+                mapping_type: CategoryMappingType::Overlap,
+            }],
+        }),
+        ..Default::default()
+    };
+    let jm_hanman = make_gallery("jm", "2", "JM 韩漫作品", Some("韩漫"), None, None, None, None, None, &[]);
+    let jm_res = resolve_gallery_category(&jm_hanman, Some(&jm_norm_caps));
+    assert_eq!(
+        evaluate_category_filter_for_provider(Some(&jm_norm_caps), &jm_res, &strict_filter),
+        CategoryDecision::Pass,
+        "Norm category standard provider MUST NOT be filtered out by unified EH advanced categories"
+    );
+    assert!(
+        plan_native_category_pushdown(&jm_norm_caps, &strict_filter)
+            .param_name
+            .is_none(),
+        "Norm category standard provider MUST NOT receive EH category pushdown"
+    );
+}

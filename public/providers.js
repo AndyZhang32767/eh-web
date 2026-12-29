@@ -21,6 +21,7 @@ window.ProviderRegistry = (() => {
       capabilities: {
         catalog: {
           home: true, popular: true, watched: true, random: false, subToolbars: false,
+          categoryStandard: 'eh',
           categoryParam: 'cats', singleCategory: false, categoryLabel: '画廊分类',
           categories: [
             { id: 'doujinshi', label: 'Doujinshi', cssClass: 'c-doujinshi' },
@@ -38,6 +39,7 @@ window.ProviderRegistry = (() => {
         search: {
           keyword: true, tags: true, multiTag: true, excludeTags: true, orTags: true,
           tagSuggest: true, tagMapping: true, syntaxMode: 'eh',
+          languageFilterMode: 'tag',
           languages: [], sorts: [], splitPopularSort: false, popularRanges: [],
           minRating: true, pageRange: true, filtersOnPopular: false, searchGuide: true,
           panelTitle: '分类与筛选',

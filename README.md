@@ -28,16 +28,9 @@
 2. 双击运行，根据首次启动引导完成配置。
 3. 在主机上直接使用，或在启用局域网访问后，通过手机、平板及其他电脑的浏览器打开程序提供的访问地址。
 
-<<<<<<< HEAD
-- **通用搜索系统（FSS）与 UGI / UCM**：内置完整的 [Federated Search System (FSS)](docs/FSS_ARCHITECTURE.md)，整合 **UTD 离线词库**、**UGI 轻量级作品索引**（Series/Work/Edition/Gallery 四级跨站去重与人工拆分）、**UCM 独立统一分类筛选**（三态包含/排除，默认排除 Cosplay/Misc/Image Set）、**查询优化器**（按标签选择性避免笛卡尔积爆炸）、**五维 Ranking Engine**（贝叶斯质量、跨站归一化热度、动态曝光衰减与 60/20/20 探索混排）以及 **Legacy 单站旧版搜索热切换与会话恢复**。
-- **UTD 统一离线标签词库**：默认接入 [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd)，采用原生 Rust SQLite 离线查询，支持简体中文、繁體中文、英文与日文标签解析、SHA-256 校验、完整性检查与更新失败自动回滚，并兼容旧版 EhPanda / EhTagTranslation 词库配置。
-- **插件化 Provider SDK 与三模式 `tagSearch`**：支持 `specified`、`detailed` 与 `fuzzy` 三种搜索能力声明与 `AuthUiSchema` 账号配置接口，详见 [Provider SDK 与插件开发指南](docs/PROVIDER_SDK.md) 及 [plugin/PLUGIN.md](plugin/PLUGIN.md)。
-- **768 MB 全局缓存与多用户管理**：默认 768 MB 全局缓存预算统一统计图片、封面、路径、UGI（64 MB 软上限，保护历史/收藏/下载身份）与搜索会话缓存；支持 1–50 并发 JPEG 下载、0–100 页预加载、多用户权限分组与设备会话管理。
-=======
 > [!NOTE]
 > 本文档对应 `dev-v2` 开发分支。Releases 中的正式版和预发布版可能与当前分支不同。
 > HTTP 仅适用于可信局域网；如需对外提供服务，请先配置 HTTPS 和访问控制。
->>>>>>> 466297d65c8b99d61b6215f485268b64152711c7
 
 ## 项目概况
 

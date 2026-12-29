@@ -15,7 +15,7 @@
 use crate::gallery_index::UgiWorkCluster;
 use crate::models::{GallerySummary, ProviderError, ProviderErrorKind, SearchQuery};
 use crate::search::categories::{
-    CategoryDecision, CategoryFilter, UnknownCategoryPolicy, evaluate_category_filter,
+    CategoryDecision, CategoryFilter, UnknownCategoryPolicy, evaluate_category_filter_for_provider,
     plan_native_category_pushdown, resolve_gallery_category,
 };
 use crate::search::filtering::{
@@ -501,7 +501,11 @@ pub async fn run_fss_search(
         let mut needs_enrich = vec![false; galleries.len()];
         for (i, g) in galleries.iter().enumerate() {
             let cat_res = resolve_gallery_category(g, caps.as_ref().map(|c| &c.catalog));
-            let cat_dec = evaluate_category_filter(&cat_res, &req.categories);
+            let cat_dec = evaluate_category_filter_for_provider(
+                caps.as_ref().map(|c| &c.catalog),
+                &cat_res,
+                &req.categories,
+            );
             let tag_ev = evaluate_candidate_tags(&app.utd, g, resolved_tags, strict_native);
             if tag_ev.needs_enrichment
                 || (cat_res.is_unknown() && !req.categories.is_empty() && cat_dec != CategoryDecision::Pass)
@@ -528,7 +532,11 @@ pub async fn run_fss_search(
 
         for g in galleries {
             let cat_res = resolve_gallery_category(&g, caps.as_ref().map(|c| &c.catalog));
-            let cat_dec = evaluate_category_filter(&cat_res, &req.categories);
+            let cat_dec = evaluate_category_filter_for_provider(
+                caps.as_ref().map(|c| &c.catalog),
+                &cat_res,
+                &req.categories,
+            );
             if cat_dec == CategoryDecision::Reject {
                 rejected += 1;
                 continue;

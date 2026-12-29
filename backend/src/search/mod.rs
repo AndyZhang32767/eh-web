@@ -24,7 +24,8 @@ pub mod streaming;
 
 pub use categories::{
     CanonicalCategory, CategoryDecision, CategoryFilter, ResolvedCategory, UnknownCategoryPolicy,
-    evaluate_category_filter, plan_native_category_pushdown, resolve_gallery_category,
+    evaluate_category_filter, evaluate_category_filter_for_provider,
+    plan_native_category_pushdown, resolve_gallery_category,
 };
 pub use exposure::{ExposureRecord, ExposureService, decay_penalty_factor};
 pub use federated::{FederatedRequest, FederatedResponse, ProviderSearchOutcome, search_federated};
@@ -143,13 +144,21 @@ pub async fn execute_planned_search(
 
     if plan.branches.len() <= 1 && incoming_multi.is_none() {
         let mut adjusted = query.clone();
-        if let Some(branch) = plan.branches.first()
-            && !branch.native_query.is_empty()
-            && (app.utd.is_loaded() || plan.mode != crate::providers::capabilities::TagSearchType::Specified)
-        {
-            adjusted.raw.insert("search".into(), branch.native_query.clone());
-            adjusted.raw.insert("_utd_planned".into(), "1".into());
-            adjusted.text = branch.native_query.clone();
+        // Auto-apply extracted advanced search parameters (e.g. NH `countries` / HT `lang`)
+        for (k, v) in &plan.advanced_params {
+            adjusted.raw.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if let Some(branch) = plan.branches.first() {
+            let rewritten = !branch.native_query.is_empty()
+                && (app.utd.is_loaded()
+                    || plan.mode != crate::providers::capabilities::TagSearchType::Specified);
+            let stripped_to_empty = branch.native_query.is_empty()
+                && (!plan.advanced_params.is_empty() || !plan.limitations.is_empty());
+            if rewritten || stripped_to_empty {
+                adjusted.raw.insert("search".into(), branch.native_query.clone());
+                adjusted.raw.insert("_utd_planned".into(), "1".into());
+                adjusted.text = branch.native_query.clone();
+            }
         }
         let mut res = app.providers.search(app, provider_id, &adjusted).await?;
         if !plan.limitations.is_empty() {
@@ -177,7 +186,10 @@ pub async fn execute_planned_search(
         }
     }
 
-    let base_query = query.clone();
+    let mut base_query = query.clone();
+    for (k, v) in &plan.advanced_params {
+        base_query.raw.entry(k.clone()).or_insert_with(|| v.clone());
+    }
     let app_clone = app.clone();
     let pid_owned = provider_id.to_owned();
     let fused = app

@@ -123,6 +123,31 @@ function stopRecBackgroundWatch() {
 
 function resolveCanonicalCategoryInfo(cluster) {
   const rep = cluster?.representative || {};
+  const pid = String(rep.providerId || 'eh').toLowerCase();
+  const caps = window.ProviderRegistry?.caps?.(pid);
+  const catStd = caps?.catalog?.categoryStandard || 'eh';
+
+  // `norm` providers maintain their own category system and display their own native category & color
+  if (catStd === 'norm') {
+    const rawCat = String(rep.category || '').trim();
+    const declared = Array.isArray(caps?.catalog?.categories) ? caps.catalog.categories : [];
+    if (rawCat) {
+      const low = rawCat.toLowerCase();
+      const matched = declared.find((c) =>
+        String(c.id || '').toLowerCase() === low || String(c.label || '').toLowerCase() === low,
+      );
+      if (matched) {
+        return {
+          label: matched.label || rawCat,
+          cssClass: matched.cssClass || catClass(matched.id || rawCat),
+        };
+      }
+      return { label: rawCat, cssClass: catClass(rawCat) };
+    }
+    return { label: '未分类', cssClass: 'c-misc' };
+  }
+
+  // `eh` standard providers use unified UCM category mapping & EH legacy colors
   const firstEd = (cluster?.editions || [])[0];
   const firstGal = firstEd?.galleries?.find((g) => g.providerId === rep.providerId && g.nativeId === rep.gid)
     || firstEd?.galleries?.[0];
@@ -493,7 +518,7 @@ function buildUnifiedFilterDrawer(opts) {
   const panel = h('section', { class: 'search-filters panel unified-filters', id: 'searchFilters', hidden: true },
     h('div', { class: 'search-filters-inner' },
       h('div', { class: 'filter-section' },
-        h('span', { class: 'filter-heading' }, '分类筛选（单击循环：不限 / +包含 / −排除）'),
+        h('span', { class: 'filter-heading' }, '分类筛选（适用于 EH 标准站点，单击循环：不限 / +包含 / −排除；独立分类站点保留原站分类）'),
         h('div', { class: 'filters' }, ...catChips)),
       h('div', { class: 'filter-section' },
         h('span', { class: 'filter-heading' }, '来源站点'),
