@@ -97,23 +97,7 @@ fn sanitize_segment(raw: &str, fallback: &str, max_chars: usize) -> String {
     }
 }
 
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
-}
+use crate::dir_size;
 
 fn file_len(path: &Path) -> u64 {
     fs::metadata(path)

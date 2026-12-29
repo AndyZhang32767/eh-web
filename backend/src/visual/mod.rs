@@ -885,23 +885,7 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
-}
+use crate::dir_size;
 
 /// Pure-Rust ZIP member extractor using `miniz_oxide` (zero external unzip tools or crates).
 /// Locates the first entry whose filename ends with `/{target_name}` or equals `target_name`

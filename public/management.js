@@ -1749,8 +1749,43 @@ function userManagementPanel() {
     }
   }
 
+  function openUserDialog(title, fields, onSubmit, onOpen) {
+    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
+    const error = h('p', { class: 'error', role: 'alert' });
+    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
+    const close = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+      else dialog.remove();
+    };
+    const form = h('form', { class: 'form' },
+      h('h2', {}, title),
+      ...fields,
+      error,
+      h('div', { class: 'm3-dialog-actions' },
+        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const message = await onSubmit(error);
+        if (message === false) return;
+        close();
+        if (message) toast(message);
+        await load();
+      } catch (e) { error.textContent = e.message; }
+      finally { submit.disabled = false; }
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+    onOpen?.();
+  }
+
   function showRename(user) {
-    const title = '更改名称';
     const nameInput = h('input', {
       id: 'renameAccountInput',
       type: 'text',
@@ -1759,92 +1794,42 @@ function userManagementPanel() {
       maxlength: 80,
       autocomplete: 'off',
     });
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    openUserDialog('更改名称', [
       h('label', { for: 'renameAccountInput' }, '用户名', nameInput),
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        await api(`/admin/users/${user.id}/rename`, {
-          method: 'POST',
-          body: { username: nameInput.value.trim() },
-          withSite: false,
-        });
-        close();
-        toast('用户名已修改');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+    ], async () => {
+      await api(`/admin/users/${user.id}/rename`, {
+        method: 'POST',
+        body: { username: nameInput.value.trim() },
+        withSite: false,
+      });
+      return '用户名已修改';
+    }, () => {
+      nameInput.focus();
+      nameInput.select();
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
-    nameInput.focus();
-    nameInput.select();
   }
 
   function showPermissions(user) {
-    const title = '权限设置';
     const sitePicker = buildSiteCheckboxes(user.sites);
     const featurePicker = buildFeaturePermissions(user.dynamicLibrary, user.dynamicProfile);
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    openUserDialog('权限设置', [
       h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark),
       sitePicker.element,
       featurePicker.element,
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
+    ], async (error) => {
       const sites = sitePicker.values();
       if (!sites.length) {
         error.textContent = '请至少选择一个可见分组';
-        return;
+        return false;
       }
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        const feat = featurePicker.values();
-        await api(`/admin/users/${user.id}/permissions`, {
-          method: 'POST',
-          body: { sites, dynamicLibrary: feat.dynamicLibrary, dynamicProfile: feat.dynamicProfile },
-          withSite: false,
-        });
-        close();
-        toast('权限已更新');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+      const feat = featurePicker.values();
+      await api(`/admin/users/${user.id}/permissions`, {
+        method: 'POST',
+        body: { sites, dynamicLibrary: feat.dynamicLibrary, dynamicProfile: feat.dynamicProfile },
+        withSite: false,
+      });
+      return '权限已更新';
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
   }
 
   function showEditor(user) {
@@ -1854,58 +1839,34 @@ function userManagementPanel() {
       minlength: 6, maxlength: 128, autocomplete: 'new-password' });
     const sitePicker = user ? null : buildSiteCheckboxes(null);
     const featurePicker = user ? null : buildFeaturePermissions(true, true);
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    openUserDialog(title, [
       user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '用户名', remark),
       h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
       sitePicker?.element,
       featurePicker?.element,
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
+    ], async (error) => {
       const sites = sitePicker ? sitePicker.values() : null;
       if (sites && !sites.length) {
         error.textContent = '请至少选择一个可见分组';
-        return;
+        return false;
       }
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
-        const feat = featurePicker ? featurePicker.values() : null;
-        const body = user
-          ? { password: password.value }
-          : {
-            remark: remark.value.trim(),
-            password: password.value,
-            sites,
-            dynamicLibrary: feat?.dynamicLibrary !== false,
-            dynamicProfile: feat?.dynamicProfile !== false,
-          };
-        await api(path, { method: 'POST', body, withSite: false });
-        password.value = '';
-        close();
-        toast(user ? '密码已更改' : '账号已添加');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+      const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
+      const feat = featurePicker ? featurePicker.values() : null;
+      const body = user
+        ? { password: password.value }
+        : {
+          remark: remark.value.trim(),
+          password: password.value,
+          sites,
+          dynamicLibrary: feat?.dynamicLibrary !== false,
+          dynamicProfile: feat?.dynamicProfile !== false,
+        };
+      await api(path, { method: 'POST', body, withSite: false });
+      password.value = '';
+      return user ? '密码已更改' : '账号已添加';
+    }, () => {
+      (user ? password : remark).focus();
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
-    (user ? password : remark).focus();
   }
 
   async function remove(user, account) {

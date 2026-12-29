@@ -960,23 +960,7 @@ pub struct DynamicUserProfileService {
     profiles: Mutex<HashMap<String, DynamicUserProfile>>,
 }
 
-fn sanitize_scope(scope: &str) -> String {
-    let clean: String = scope
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "admin".into()
-    } else {
-        clean
-    }
-}
+use crate::search::sanitize_scope;
 
 impl DynamicUserProfileService {
     pub fn open_dir(data_dir: PathBuf) -> Self {

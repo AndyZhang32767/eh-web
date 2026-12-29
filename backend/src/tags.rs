@@ -46,7 +46,19 @@ fn split(s: &str) -> (Option<&'static str>, &str) {
         .map_or((None, s), |(ns, name)| (namespace(ns), name))
 }
 fn chinese(s: &str) -> bool {
-    matches(r"\p{Han}", s)
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x2E80..=0x2EFF
+                | 0x2F00..=0x2FDF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0x20000..=0x2CEAF
+                | 0x2CEB0..=0x2EBEF
+                | 0x30000..=0x323AF
+        )
+    })
 }
 pub(super) fn canonical(s: &str) -> Option<String> {
     if s.encode_utf16().count() > 205 {

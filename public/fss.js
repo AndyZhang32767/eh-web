@@ -1420,12 +1420,7 @@ function visualModelSettingsPanel() {
   const deleteBtn = h('button', { type: 'button', class: 'm3-danger-btn' }, '删除视觉模型');
   const status = h('p', { class: 'muted', role: 'status' });
 
-  const fmtSize = (b) => {
-    const n = Number(b) || 0;
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-  };
+  const fmtSize = (b) => (typeof formatBytes === 'function' ? formatBytes(b) : `${Number(b) || 0} B`);
 
   const renderModel = (m, recSettings) => {
     if (recSettings) enableCheck.checked = Boolean(recSettings.visualEnabled);

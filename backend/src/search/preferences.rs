@@ -236,23 +236,9 @@ pub struct PreferenceService {
     analyzer: Box<dyn VisualStyleAnalyzer>,
 }
 
-fn sanitize_scope(scope: &str) -> String {
-    let clean: String = scope
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "admin".into()
-    } else {
-        clean
-    }
-}
+use crate::dir_size;
+use crate::search::sanitize_scope;
+use crate::search::user_profile::cosine_sim;
 
 impl PreferenceService {
     pub fn open_dir(dir: PathBuf) -> Self {
@@ -461,38 +447,12 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
     if a.is_empty() || a.len() != b.len() {
         return None;
     }
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = x as f64;
-        let yf = y as f64;
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
+    let na: f64 = a.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let nb: f64 = b.iter().map(|&y| f64::from(y) * f64::from(y)).sum();
     if na <= 1e-12 || nb <= 1e-12 {
         return None;
     }
-    Some((dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0))
-}
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
+    Some(cosine_sim(a, b))
 }
 
 /// Extracts normalized tag strings from a `GallerySummary`'s `extra["tags"]` array.

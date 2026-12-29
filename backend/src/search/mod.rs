@@ -89,6 +89,24 @@ use crate::{App, Result};
 use serde_json::json;
 use std::time::Duration;
 
+pub(crate) fn sanitize_scope(scope: &str) -> String {
+    let clean: String = scope
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "admin".into()
+    } else {
+        clean
+    }
+}
+
 /// Executes a provider search through the unified UTD query planner and concurrent
 /// multi-branch scheduler whenever a search query is present.
 ///

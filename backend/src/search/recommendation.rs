@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -428,23 +428,8 @@ pub struct RecommendationService {
     running: Mutex<HashSet<String>>,
 }
 
-fn sanitize_scope(scope: &str) -> String {
-    let clean: String = scope
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "admin".into()
-    } else {
-        clean
-    }
-}
+use crate::dir_size;
+use crate::search::sanitize_scope;
 
 impl RecommendationService {
     pub fn open_dir(data_dir: PathBuf) -> Self {
@@ -641,24 +626,6 @@ impl RecommendationService {
             let _ = fs::remove_dir_all(&self.cache_dir);
         }
     }
-}
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
 }
 
 // ============================================================================
