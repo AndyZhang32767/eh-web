@@ -1484,53 +1484,85 @@ pub async fn request_more_results(
         .get(user_scope, session_id)
         .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
 
-    let (delivered_from_buffer, need_fetch, page_size, query_str, categories, sort_mode, timeout, user_id, cursors) = {
+    let (already_running, delivered_from_buffer, need_fetch, page_size, query_str, categories, sort_mode, timeout, user_id, cursors) = {
         let mut st = session.inner.lock().unwrap();
         if st.status == "cancelled" {
             return Err(error(409, "搜索会话已取消"));
         }
-        let policy = st.policy.clone();
-        let take_n = st.reserve_buffer.len();
-        let drained: Vec<RankedWorkResult> = st.reserve_buffer.drain(..take_n).collect();
-        let mut popped = Vec::with_capacity(drained.len());
-        for item in drained {
-            if st.emitted_works.contains_key(&item.cluster.work_id) {
-                continue;
+        if st.status == "running" {
+            (
+                true,
+                Vec::new(),
+                false,
+                st.page_size,
+                st.query.clone(),
+                st.categories.clone(),
+                st.sort_mode,
+                st.timeout,
+                st.user_id.clone(),
+                Vec::new(),
+            )
+        } else {
+            let policy = st.policy.clone();
+            let take_n = st.reserve_buffer.len();
+            let drained: Vec<RankedWorkResult> = st.reserve_buffer.drain(..take_n).collect();
+            let mut popped = Vec::with_capacity(drained.len());
+            for item in drained {
+                if st.emitted_works.contains_key(&item.cluster.work_id) {
+                    continue;
+                }
+                if popped.len() >= st.page_size || !st.budget.accept(&item, &policy) {
+                    st.reserve_buffer.push(item);
+                    continue;
+                }
+                let wid = item.cluster.work_id.clone();
+                register_work_galleries(&mut st, &wid, &item.cluster);
+                st.emitted_order.push(wid.clone());
+                st.emitted_works.insert(wid, item.clone());
+                popped.push(item);
             }
-            if popped.len() >= st.page_size || !st.budget.accept(&item, &policy) {
-                st.reserve_buffer.push(item);
-                continue;
+            if !popped.is_empty() {
+                st.pages_delivered += 1;
             }
-            let wid = item.cluster.work_id.clone();
-            register_work_galleries(&mut st, &wid, &item.cluster);
-            st.emitted_order.push(wid.clone());
-            st.emitted_works.insert(wid, item.clone());
-            popped.push(item);
+            if popped.is_empty() && !st.cursor.has_more() {
+                st.reserve_buffer.clear();
+            }
+            let need_fetch = popped.len() < st.page_size && st.cursor.has_more();
+            let active_cursors: Vec<(String, String)> = st
+                .target_providers
+                .iter()
+                .filter_map(|pid| st.cursor.get(pid).map(|c| (pid.clone(), c.to_owned())))
+                .collect();
+            let will_fetch = need_fetch && !active_cursors.is_empty();
+            if will_fetch {
+                st.status = "running".into();
+            }
+            (
+                false,
+                popped,
+                will_fetch,
+                st.page_size,
+                st.query.clone(),
+                st.categories.clone(),
+                st.sort_mode,
+                st.timeout,
+                st.user_id.clone(),
+                active_cursors,
+            )
         }
-        if !popped.is_empty() {
-            st.pages_delivered += 1;
-        }
-        if popped.is_empty() && !st.cursor.has_more() {
-            st.reserve_buffer.clear();
-        }
-        let need_fetch = popped.len() < st.page_size && st.cursor.has_more();
-        let active_cursors: Vec<(String, String)> = st
-            .target_providers
-            .iter()
-            .filter_map(|pid| st.cursor.get(pid).map(|c| (pid.clone(), c.to_owned())))
-            .collect();
-        (
-            popped,
-            need_fetch && !active_cursors.is_empty(),
-            st.page_size,
-            st.query.clone(),
-            st.categories.clone(),
-            st.sort_mode,
-            st.timeout,
-            st.user_id.clone(),
-            active_cursors,
-        )
     };
+
+    if already_running {
+        let snap = session.snapshot();
+        return Ok(json!({
+            "ok": true,
+            "sessionId": session_id,
+            "delivered": 0,
+            "fetching": true,
+            "hasMore": snap.has_more,
+            "lastSeq": snap.last_seq,
+        }));
+    }
 
     if !delivered_from_buffer.is_empty() {
         let batch_idx = {
@@ -1636,6 +1668,31 @@ pub async fn request_more_results(
                     possible,
                     page_size,
                     t0.elapsed().as_millis() as u64,
+                );
+            }
+
+            if !*cancel_rx.borrow() {
+                let (has_more, metrics, total_confirmed, total_possible) = {
+                    let mut st = sess_bg.inner.lock().unwrap();
+                    if st.status != "cancelled" {
+                        st.status = "completed".into();
+                    }
+                    let has_more = st.cursor.has_more() || !st.reserve_buffer.is_empty();
+                    (
+                        has_more,
+                        st.metrics.clone(),
+                        st.emitted_order.len(),
+                        st.possible_matches.len(),
+                    )
+                };
+                sess_bg.emit(
+                    "search_completed",
+                    json!({
+                        "hasMore": has_more,
+                        "metrics": metrics,
+                        "totalConfirmed": total_confirmed,
+                        "totalPossible": total_possible,
+                    }),
                 );
             }
         });

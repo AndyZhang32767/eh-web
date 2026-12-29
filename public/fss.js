@@ -52,6 +52,10 @@ const discoveryState = {
   hasMore: false,
   searchStatus: 'idle', // 'idle' | 'running' | 'completed' | 'cancelled'
   searchMetrics: null,
+  roundsLoaded: 0,
+  lastRoundStartIndex: 0,
+  loadingMore: false,
+  searchObserver: null,
   pendingHigherItems: [],
   scrollY: 0,
   // Recommendation state
@@ -100,6 +104,11 @@ function defaultCategoryStateMap(settings) {
 }
 
 function stopActiveSearchStream(cancelRemote = false) {
+  if (discoveryState.searchObserver) {
+    try { discoveryState.searchObserver.disconnect(); } catch { /* ignore */ }
+    discoveryState.searchObserver = null;
+  }
+  discoveryState.loadingMore = false;
   if (discoveryState.activeEventSource) {
     try { discoveryState.activeEventSource.close(); } catch { /* ignore */ }
     discoveryState.activeEventSource = null;
@@ -758,7 +767,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     id: 'galleryResults',
   });
   const possibleWrap = h('section', { class: 'fss-results-section', hidden: true });
-  const loadMoreBtn = h('button', { type: 'button', class: 'primary', hidden: true }, '加载更多');
+  const moreStatusLine = h('div', { class: 'row fss-more-row muted', hidden: true });
   const sentinel = h('div', { class: 'discovery-sentinel', 'aria-hidden': 'true' });
 
   const shell = h('div', { class: 'discovery-shell' },
@@ -770,7 +779,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     providerPills,
     resultsGrid,
     possibleWrap,
-    h('div', { class: 'row fss-more-row' }, loadMoreBtn),
+    moreStatusLine,
     sentinel);
   $main.replaceChildren(shell);
 
@@ -1035,7 +1044,47 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     const timing = m?.firstScreenMs != null ? ` · 首屏 ${m.firstScreenMs}ms` : '';
     statusLine.replaceChildren(
       h('span', { class: 'muted' }, `已确认 ${c} 部${p ? ` · 待核验 ${p} 部` : ''} · ${stateLabel}${timing}`));
-    loadMoreBtn.hidden = !discoveryState.hasMore || discoveryState.searchStatus === 'running';
+    if (discoveryState.loadingMore || (discoveryState.searchStatus === 'running' && c > 0)) {
+      moreStatusLine.hidden = false;
+      moreStatusLine.replaceChildren(h('span', { class: 'muted' }, '正在自动加载下一轮结果…'));
+    } else if (!discoveryState.hasMore && c > 0 && discoveryState.searchStatus === 'completed') {
+      moreStatusLine.hidden = false;
+      moreStatusLine.replaceChildren(h('span', { class: 'muted' }, '已显示全部结果'));
+    } else {
+      moreStatusLine.hidden = true;
+      moreStatusLine.replaceChildren();
+    }
+  }
+
+  function observeLastRound() {
+    if (discoveryState.searchObserver) {
+      try { discoveryState.searchObserver.disconnect(); } catch { /* ignore */ }
+      discoveryState.searchObserver = null;
+    }
+    if (version !== routeVersion || !discoveryState.hasMore) return;
+    if (typeof IntersectionObserver !== 'function') return;
+    const io = new IntersectionObserver((entries) => {
+      if (version !== routeVersion) {
+        io.disconnect();
+        return;
+      }
+      if (!entries.some((e) => e.isIntersecting)) return;
+      if (
+        discoveryState.roundsLoaded >= 2
+        && discoveryState.hasMore
+        && discoveryState.searchStatus !== 'running'
+        && !discoveryState.loadingMore
+      ) {
+        void loadNextRound();
+      }
+    }, { rootMargin: '240px 0px' });
+    const cards = resultsGrid.children;
+    const startIdx = Math.min(Math.max(0, discoveryState.lastRoundStartIndex), Math.max(0, cards.length - 1));
+    if (cards.length > 0 && cards[startIdx]) {
+      io.observe(cards[startIdx]);
+    }
+    io.observe(sentinel);
+    discoveryState.searchObserver = io;
   }
 
   function showHigherRankedPill() {
@@ -1138,13 +1187,20 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       }
       case 'search_completed':
         discoveryState.searchStatus = 'completed';
+        discoveryState.loadingMore = false;
         discoveryState.hasMore = Boolean(p.hasMore);
+        discoveryState.roundsLoaded = (discoveryState.roundsLoaded || 0) + 1;
         if (p.metrics) discoveryState.searchMetrics = p.metrics;
         stopActiveSearchStream(false);
         if (!discoveryState.confirmed.length && !discoveryState.possible.length) {
           resultsGrid.replaceChildren(h('p', { class: 'muted' }, '当前条件下暂无匹配结果，可尝试放宽分类或更换关键词。'));
         }
         updateSearchStatusLine();
+        if (discoveryState.roundsLoaded < 2 && discoveryState.hasMore) {
+          void loadNextRound();
+        } else {
+          observeLastRound();
+        }
         break;
       case 'search_cancelled':
         discoveryState.searchStatus = 'cancelled';
@@ -1232,6 +1288,9 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     discoveryState.searchStatus = 'running';
     discoveryState.hasMore = false;
     discoveryState.searchMetrics = null;
+    discoveryState.roundsLoaded = 0;
+    discoveryState.lastRoundStartIndex = 0;
+    discoveryState.loadingMore = false;
     updateBanner.hidden = true;
     possibleWrap.hidden = true;
     resultsGrid.replaceChildren(loading());
@@ -1261,23 +1320,43 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     }
   }
 
-  loadMoreBtn.onclick = async () => {
+  async function loadNextRound() {
     const sid = discoveryState.activeSessionId;
-    if (!sid) return;
-    loadMoreBtn.disabled = true;
+    if (!sid || version !== routeVersion) return;
+    if (discoveryState.loadingMore || discoveryState.searchStatus === 'running' || !discoveryState.hasMore) return;
+    discoveryState.loadingMore = true;
+    discoveryState.lastRoundStartIndex = discoveryState.confirmed.length;
+    updateSearchStatusLine();
     try {
       const res = await api(`/search/sessions/${encodeURIComponent(sid)}/more`, { method: 'POST', body: {}, withSite: false });
+      if (version !== routeVersion || discoveryState.activeSessionId !== sid) return;
       discoveryState.hasMore = Boolean(res.hasMore);
-      if (res.fetching || res.delivered > 0) {
+      if (res.fetching) {
+        discoveryState.searchStatus = 'running';
+        updateSearchStatusLine();
         startPollingFallback(sid);
+        return;
+      }
+      if (res.delivered > 0) {
+        const evRes = await api(`/search/sessions/${encodeURIComponent(sid)}/events?after=${discoveryState.lastSeq}`, { withSite: false });
+        if (version !== routeVersion || discoveryState.activeSessionId !== sid) return;
+        for (const ev of evRes.events || []) applyStreamEvent(ev);
+        discoveryState.hasMore = Boolean(evRes.hasMore);
+      }
+      discoveryState.loadingMore = false;
+      discoveryState.roundsLoaded = (discoveryState.roundsLoaded || 0) + 1;
+      updateSearchStatusLine();
+      if (discoveryState.roundsLoaded < 2 && discoveryState.hasMore) {
+        void loadNextRound();
+      } else {
+        observeLastRound();
       }
     } catch (e) {
-      toast('加载更多失败：' + e.message);
-    } finally {
-      loadMoreBtn.disabled = false;
+      discoveryState.loadingMore = false;
+      toast('自动加载下一轮失败：' + e.message);
       updateSearchStatusLine();
     }
-  };
+  }
 
   // Restore previous search session cleanly without re-running queries!
   const forceRun = params.get('run') === '1';
@@ -1286,7 +1365,13 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     renderProviderBadges();
     renderPossibleSection();
     updateSearchStatusLine();
-    if (discoveryState.searchStatus === 'running') connectSessionStream(discoveryState.activeSessionId);
+    if (discoveryState.searchStatus === 'running') {
+      connectSessionStream(discoveryState.activeSessionId);
+    } else if (discoveryState.roundsLoaded < 2 && discoveryState.hasMore) {
+      void loadNextRound();
+    } else {
+      observeLastRound();
+    }
     requestAnimationFrame(() => window.scrollTo(0, discoveryState.scrollY || 0));
   } else if (urlQuery !== null || forceRun) {
     if (typeof searchTokens !== 'undefined' && urlQuery !== null) {
