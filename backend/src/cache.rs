@@ -9,6 +9,16 @@ const COVERS_DIR: &str = "_covers";
 const COVERS_QUEUE_FILE: &str = "_covers_queue.json";
 const PATHS_DIR: &str = "_paths";
 const PATHS_FILE: &str = "routes.json";
+const SLRU_INDEX_FILE: &str = "_slru_index.json";
+const VISUAL_EMB_DIR: &str = "_visual_embeddings";
+
+pub(crate) fn image_cache_key(album: &str) -> String {
+    format!("img:{album}")
+}
+
+pub(crate) fn cover_cache_key(key: &str) -> String {
+    format!("cov:{key}")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CacheFolder {
@@ -356,7 +366,7 @@ pub(super) fn load(data_dir: &Path, max_mb: u64) -> ImageCache {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
-                if name == COVERS_DIR || name == PATHS_DIR {
+                if name == COVERS_DIR || name == PATHS_DIR || name == VISUAL_EMB_DIR {
                     continue;
                 }
                 disk_folders.insert(name.to_owned(), dir_size(&entry.path()));
@@ -462,39 +472,192 @@ pub(super) fn load(data_dir: &Path, max_mb: u64) -> ImageCache {
     cache
 }
 
-pub(super) fn status(app: &App) -> Value {
+/// Reconciles on-disk `ImageCache` folders & covers into `GlobalCacheManager` on startup
+/// (smoothly migrating legacy caches and recovering accurate sizes after crash).
+pub(crate) fn reconcile_with_manager(
+    cache: &ImageCache,
+    mgr: &crate::cache_manager::GlobalCacheManager,
+) {
+    let mut live_imgs = std::collections::HashSet::new();
+    for f in &cache.queue {
+        let key = image_cache_key(&f.folder);
+        live_imgs.insert(key.clone());
+        mgr.sync_existing_object(&key, "image", f.bytes, Some(f.folder.clone()), true);
+    }
+    mgr.retain_keys_for_type("image", &live_imgs);
+
+    let mut live_covs = std::collections::HashSet::new();
+    for c in &cache.cover_queue {
+        let key = cover_cache_key(&c.key);
+        live_covs.insert(key.clone());
+        mgr.sync_existing_object(
+            &key,
+            "cover",
+            c.bytes,
+            Some(format!("{COVERS_DIR}/{}", c.file)),
+            false,
+        );
+    }
+    mgr.retain_keys_for_type("cover", &live_covs);
+    mgr.reconcile_visual_embeddings_on_disk();
+}
+
+/// External non-SLRU bytes counted inside the unified global budget (zero double-counting).
+pub(crate) fn external_used_bytes(app: &App) -> u64 {
+    let path_bytes = app.cache.lock().unwrap().path_bytes;
+    let ugi_bytes = app.ugi.disk_bytes();
+    let search_bytes = app
+        .search_sessions
+        .approx_bytes()
+        .saturating_add(app.stream_sessions.approx_bytes());
+    let rec_bytes = app.recommendations.disk_bytes();
+    path_bytes
+        .saturating_add(ugi_bytes)
+        .saturating_add(search_bytes)
+        .saturating_add(rec_bytes)
+}
+
+/// Applies Weighted SLRU Pop Out evictions to disk and keeps legacy `ImageCache` queues in sync.
+pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::EvictedObject]) {
+    if evicted.is_empty() {
+        return;
+    }
+    app.cache_mgr.delete_evicted_disk_files(evicted);
+    let mut cache = app.cache.lock().unwrap();
+    let mut queue_changed = false;
+    let mut covers_changed = false;
+    let mut routes_changed = false;
+    for item in evicted {
+        match item.cache_type.as_str() {
+            "image" => {
+                let folder = item.key.strip_prefix("img:").unwrap_or(&item.key);
+                if let Some(pos) = cache.queue.iter().position(|f| f.folder == folder) {
+                    let removed = cache.queue.remove(pos).unwrap();
+                    cache.image_bytes = cache.image_bytes.saturating_sub(removed.bytes);
+                    if cache.remove_routes_for_album(&removed.folder) {
+                        routes_changed = true;
+                    }
+                    queue_changed = true;
+                }
+            }
+            "cover" => {
+                let ckey = item.key.strip_prefix("cov:").unwrap_or(&item.key);
+                if let Some(pos) = cache.cover_queue.iter().position(|c| c.key == ckey) {
+                    let removed = cache.cover_queue.remove(pos).unwrap();
+                    cache.cover_bytes = cache.cover_bytes.saturating_sub(removed.bytes);
+                    if cache.remove_route_for_cover(&removed.key) {
+                        routes_changed = true;
+                    }
+                    covers_changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if queue_changed {
+        cache.save_queue();
+    }
+    if covers_changed {
+        cache.save_cover_queue();
+    }
+    if routes_changed {
+        cache.save_routes();
+    }
+}
+
+/// Runs a high-watermark (95% -> 85%) batched Weighted SLRU Pop Out sweep when needed.
+pub(crate) fn sweep_if_high_watermark(app: &App, keep_keys: &[&str]) -> usize {
+    let max_bytes = max_bytes_for(saved_max_mb(&app.config()));
+    if max_bytes == 0 {
+        return 0;
+    }
+    let ext = external_used_bytes(app);
+    let evicted = app.cache_mgr.pop_out_to_target(ext, max_bytes, None, keep_keys);
+    let count = evicted.len();
+    if count > 0 {
+        apply_evictions(app, &evicted);
+    }
+    count
+}
+
+/// Spawns the low-overhead background watermark sweeper so batch Pop Out never blocks
+/// active search or reading threads.
+pub(crate) fn spawn_watermark_sweeper(app: App) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if app.priority.active_high_priority_count() > 0 {
+                continue;
+            }
+            let _ = sweep_if_high_watermark(&app, &[]);
+            let _ = app.ugi.enforce_soft_limit();
+        }
+    })
+}
+
+pub(crate) fn status(app: &App) -> Value {
     let max_mb = saved_max_mb(&app.config());
     let max_bytes = max_bytes_for(max_mb);
-    let cache = app.cache.lock().unwrap();
-    let used_bytes = cache.total_bytes();
+    let (image_bytes, cover_bytes, path_bytes, folders, covers, paths) = {
+        let cache = app.cache.lock().unwrap();
+        (
+            cache.image_bytes,
+            cache.cover_bytes,
+            cache.path_bytes,
+            cache.queue.len(),
+            cache.cover_queue.len(),
+            cache.routes.len(),
+        )
+    };
     let ugi_stats = app.ugi.stats();
     let search_cache_bytes = app
         .search_sessions
         .approx_bytes()
         .saturating_add(app.stream_sessions.approx_bytes());
-    let visual_cache_bytes = app.preferences.visual_cache_bytes();
+    let (visual_emb_bytes, visual_emb_count) = app.cache_mgr.visual_embedding_stats();
     let rec_snapshot_bytes = app.recommendations.disk_bytes();
+    let model_weights_bytes = app.preferences.model_weights_bytes();
     let exposure_bytes = app.exposure.disk_bytes();
-    let total_used_bytes = used_bytes
+
+    let total_used_bytes = image_bytes
+        .saturating_add(cover_bytes)
+        .saturating_add(path_bytes)
         .saturating_add(ugi_stats.disk_bytes)
         .saturating_add(search_cache_bytes)
-        .saturating_add(visual_cache_bytes)
+        .saturating_add(visual_emb_bytes)
         .saturating_add(rec_snapshot_bytes);
+
+    let ugi_protected_bytes = ugi_stats
+        .disk_bytes
+        .saturating_sub(ugi_stats.reclaimable_bytes_est);
+
+    let diag = app.cache_mgr.diagnostics(
+        total_used_bytes,
+        ugi_protected_bytes,
+        max_bytes,
+        &[
+            ("path", path_bytes, paths),
+            ("ugi_temp", ugi_stats.reclaimable_bytes_est, ugi_stats.temporary_works as usize),
+            ("search_session", search_cache_bytes, usize::from(search_cache_bytes > 0)),
+            ("rec_snapshot", rec_snapshot_bytes, usize::from(rec_snapshot_bytes > 0)),
+        ],
+    );
+
+    let protected_bytes = ugi_protected_bytes.saturating_add(diag.pinned_bytes);
+    let protected_over_global_cap = max_bytes > 0 && protected_bytes > max_bytes;
     let free_bytes = max_bytes.saturating_sub(total_used_bytes);
-    let reclaimable_bytes = cache
-        .image_bytes
-        .saturating_add(cache.cover_bytes)
-        .saturating_add(cache.path_bytes)
-        .saturating_add(search_cache_bytes)
-        .saturating_add(visual_cache_bytes)
-        .saturating_add(rec_snapshot_bytes)
-        .saturating_add(ugi_stats.reclaimable_bytes_est);
+    let reclaimable_bytes = total_used_bytes.saturating_sub(protected_bytes);
+
     json!({
         "usedBytes": total_used_bytes,
-        "imageBytes": cache.image_bytes,
-        "coverBytes": cache.cover_bytes,
-        "pathBytes": cache.path_bytes,
+        "imageBytes": image_bytes,
+        "coverBytes": cover_bytes,
+        "pathBytes": path_bytes,
         "ugiBytes": ugi_stats.disk_bytes,
+        "ugiLogicalBytes": ugi_stats.logical_bytes,
+        "ugiFreelistBytes": ugi_stats.freelist_bytes,
         "ugiSoftLimitBytes": ugi_stats.soft_limit_bytes,
         "ugiMemCacheBytes": ugi_stats.mem_cache_bytes,
         "ugiProtectedWorks": ugi_stats.protected_works,
@@ -502,20 +665,28 @@ pub(super) fn status(app: &App) -> Value {
         "ugiReclaimableBytes": ugi_stats.reclaimable_bytes_est,
         "ugiOverSoftCap": ugi_stats.protected_over_soft_cap,
         "searchCacheBytes": search_cache_bytes,
-        "visualCacheBytes": visual_cache_bytes,
+        "visualCacheBytes": visual_emb_bytes,
+        "visualEmbeddingBytes": visual_emb_bytes,
+        "visualEmbeddingCount": visual_emb_count,
         "recSnapshotBytes": rec_snapshot_bytes,
+        "modelWeightsBytes": model_weights_bytes,
         "exposureBytes": exposure_bytes,
+        "protectedBytes": protected_bytes,
+        "pinnedBytes": diag.pinned_bytes,
+        "reservedBytes": diag.reserved_bytes,
+        "protectedOverGlobalCap": protected_over_global_cap,
         "reclaimableBytes": reclaimable_bytes,
         "freeBytes": free_bytes,
         "maxBytes": max_bytes,
         "maxMb": max_mb,
-        "folders": cache.queue.len(),
-        "covers": cache.cover_queue.len(),
-        "paths": cache.routes.len(),
+        "folders": folders,
+        "covers": covers,
+        "paths": paths,
+        "scheduler": diag,
     })
 }
 
-pub(super) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
+pub(crate) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
     if max_mb > MAX_LIMIT_MB {
         return Err(error(
             400,
@@ -523,42 +694,80 @@ pub(super) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
         ));
     }
     app.patch(json!({"cache": {"maxMb": max_mb}}))?;
-    {
+    let max_bytes = max_bytes_for(max_mb);
+    let ext = external_used_bytes(app);
+    let evicted = app
+        .cache_mgr
+        .pop_out_to_target(ext, max_bytes, Some(max_bytes), &[]);
+    apply_evictions(app, &evicted);
+    if max_bytes == 0 {
         let mut cache = app.cache.lock().unwrap();
-        let ugi_bytes = app.ugi.disk_bytes();
-        let budget_for_media = max_bytes_for(max_mb).saturating_sub(ugi_bytes);
-        cache.evict_to(budget_for_media, false);
+        // Keep pinned folders/covers intact; clear unpinned metadata when 0 MB disables image cache
+        if cache.queue.is_empty() && cache.cover_queue.is_empty() {
+            cache.routes.clear();
+            let _ = fs::remove_file(cache.dir.join(QUEUE_FILE));
+            let _ = fs::remove_file(cache.dir.join(COVERS_QUEUE_FILE));
+            let _ = fs::remove_file(cache.dir.join(PATHS_DIR).join(PATHS_FILE));
+            cache.path_bytes = 0;
+        }
     }
     let _ = app.ugi.enforce_soft_limit();
     Ok(status(app))
 }
 
-pub(super) fn clear(app: &App) -> Result<Value> {
-    let mut cache = app.cache.lock().unwrap();
-    let root = cache.dir.clone();
-    for entry in cache.queue.drain(..) {
-        let _ = fs::remove_dir_all(root.join(&entry.folder));
-    }
-    cache.cover_queue.clear();
-    cache.routes.clear();
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.metadata().is_ok_and(|m| m.is_dir()) {
-                let _ = fs::remove_dir_all(&path);
+pub(crate) fn clear(app: &App) -> Result<Value> {
+    {
+        let mut cache = app.cache.lock().unwrap();
+        let root = cache.dir.clone();
+        let covers_dir = root.join(COVERS_DIR);
+        let mut kept_queue = VecDeque::new();
+        let mut kept_image_bytes = 0u64;
+        for entry in cache.queue.drain(..) {
+            if app.cache_mgr.is_pinned(&image_cache_key(&entry.folder)) {
+                kept_image_bytes = kept_image_bytes.saturating_add(entry.bytes);
+                kept_queue.push_back(entry);
             } else {
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir_all(root.join(&entry.folder));
             }
         }
+        let mut kept_covers = VecDeque::new();
+        let mut kept_cover_bytes = 0u64;
+        for entry in cache.cover_queue.drain(..) {
+            if app.cache_mgr.is_pinned(&cover_cache_key(&entry.key)) {
+                kept_cover_bytes = kept_cover_bytes.saturating_add(entry.bytes);
+                kept_covers.push_back(entry);
+            } else {
+                let _ = fs::remove_file(covers_dir.join(&entry.file));
+            }
+        }
+        cache.queue = kept_queue;
+        cache.cover_queue = kept_covers;
+        cache.image_bytes = kept_image_bytes;
+        cache.cover_bytes = kept_cover_bytes;
+        cache.routes.clear();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == SLRU_INDEX_FILE || name == COVERS_DIR {
+                    continue;
+                }
+                if cache.queue.iter().any(|q| q.folder == name) {
+                    continue;
+                }
+                if entry.metadata().is_ok_and(|m| m.is_dir()) {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        cache.recompute_path_bytes();
     }
-    cache.image_bytes = 0;
-    cache.cover_bytes = 0;
-    cache.path_bytes = 0;
-    drop(cache);
+    app.cache_mgr.clear_all();
     app.search_sessions.clear();
     app.stream_sessions.clear();
     app.recommendations.clear_cache();
-    let _ = app.preferences.clear_visual_cache(None);
     let _ = app.ugi.clear_reclaimable();
     Ok(status(app))
 }
@@ -606,12 +815,22 @@ pub(super) fn list_pages(app: &App, title: &str, chapter: Option<&str>) -> Value
     json!({"enabled": max_mb > 0, "pages": pages})
 }
 
-pub(super) fn read_cover(app: &App, url: &str) -> Option<(Vec<u8>, &'static str)> {
+pub(crate) fn read_cover(app: &App, url: &str) -> Option<(Vec<u8>, &'static str)> {
+    read_cover_with_mode(app, url, false)
+}
+
+pub(crate) fn read_cover_with_mode(
+    app: &App,
+    url: &str,
+    is_background: bool,
+) -> Option<(Vec<u8>, &'static str)> {
     let url = url.trim();
     if url.is_empty() || saved_max_mb(&app.config()) == 0 {
         return None;
     }
     let key = cover_key(url);
+    let obj_key = cover_cache_key(&key);
+    let _pin = app.cache_mgr.pin(&obj_key);
     let covers_dir = {
         let cache = app.cache.lock().unwrap();
         cache.dir.join(COVERS_DIR)
@@ -621,12 +840,15 @@ pub(super) fn read_cover(app: &App, url: &str) -> Option<(Vec<u8>, &'static str)
     if bytes.is_empty() {
         return None;
     }
-    let mut cache = app.cache.lock().unwrap();
-    cache.touch_cover(&key);
+    if !is_background {
+        let mut cache = app.cache.lock().unwrap();
+        cache.touch_cover(&key);
+    }
+    app.cache_mgr.record_access(&obj_key, is_background);
     Some((bytes, mime))
 }
 
-pub(super) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
+pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
     let url = url.trim();
     if url.is_empty() || bytes.is_empty() {
         return;
@@ -637,8 +859,9 @@ pub(super) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
         return;
     }
     let key = cover_key(url);
-    let covers_dir = {
-        let mut cache = app.cache.lock().unwrap();
+    let obj_key = cover_cache_key(&key);
+    let (covers_dir, existing_bytes) = {
+        let cache = app.cache.lock().unwrap();
         let covers_dir = cache.dir.join(COVERS_DIR);
         let existing_bytes = cache
             .cover_queue
@@ -646,50 +869,30 @@ pub(super) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
             .find(|c| c.key == key)
             .map(|c| c.bytes)
             .unwrap_or(0);
-        let projected = cache
-            .total_bytes()
-            .saturating_sub(existing_bytes)
-            .saturating_add(new_size);
-        if projected > max_bytes {
-            let mut needed = projected - max_bytes;
-            let mut covers_changed = false;
-            let mut queue_changed = false;
-            let mut routes_changed = false;
-            while needed > 0 {
-                if let Some(last) = cache.cover_queue.back()
-                    && last.key != key
-                {
-                    let evicted = cache.cover_queue.pop_back().unwrap();
-                    let _ = fs::remove_file(covers_dir.join(&evicted.file));
-                    cache.cover_bytes = cache.cover_bytes.saturating_sub(evicted.bytes);
-                    if cache.remove_route_for_cover(&evicted.key) {
-                        routes_changed = true;
-                    }
-                    needed = needed.saturating_sub(evicted.bytes);
-                    covers_changed = true;
-                } else if let Some(evicted) = cache.queue.pop_back() {
-                    let _ = fs::remove_dir_all(cache.dir.join(&evicted.folder));
-                    cache.image_bytes = cache.image_bytes.saturating_sub(evicted.bytes);
-                    if cache.remove_routes_for_album(&evicted.folder) {
-                        routes_changed = true;
-                    }
-                    needed = needed.saturating_sub(evicted.bytes);
-                    queue_changed = true;
-                } else {
-                    break;
+        (covers_dir, existing_bytes)
+    };
+
+    // Atomic pre-write capacity reservation via GlobalCacheManager (Weighted SLRU Pop Out if needed)
+    let delta = new_size.saturating_sub(existing_bytes);
+    let reservation = if delta > 0 {
+        let ext = external_used_bytes(app);
+        match app.cache_mgr.try_reserve(delta, ext, max_bytes) {
+            Some(r) => Some(r),
+            None => {
+                let target = max_bytes.saturating_sub(delta);
+                let evicted =
+                    app.cache_mgr
+                        .pop_out_to_target(ext, max_bytes, Some(target), &[&obj_key]);
+                apply_evictions(app, &evicted);
+                let ext2 = external_used_bytes(app);
+                match app.cache_mgr.try_reserve(delta, ext2, max_bytes) {
+                    Some(r) => Some(r),
+                    None => return, // Graceful skip: preserve hard limit & pinned caches
                 }
             }
-            if covers_changed {
-                cache.save_cover_queue();
-            }
-            if queue_changed {
-                cache.save_queue();
-            }
-            if routes_changed {
-                cache.save_routes();
-            }
         }
-        covers_dir
+    } else {
+        None
     };
 
     if fs::create_dir_all(&covers_dir).is_err() {
@@ -718,31 +921,54 @@ pub(super) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
         return;
     }
 
-    let mut cache = app.cache.lock().unwrap();
-    if let Some(pos) = cache.cover_queue.iter().position(|c| c.key == key) {
-        let old = cache.cover_queue.remove(pos).unwrap();
-        cache.cover_bytes = cache.cover_bytes.saturating_sub(old.bytes);
+    {
+        let mut cache = app.cache.lock().unwrap();
+        if let Some(pos) = cache.cover_queue.iter().position(|c| c.key == key) {
+            let old = cache.cover_queue.remove(pos).unwrap();
+            cache.cover_bytes = cache.cover_bytes.saturating_sub(old.bytes);
+        }
+        cache.cover_bytes = cache.cover_bytes.saturating_add(new_size);
+        cache.cover_queue.push_front(CoverEntry {
+            file: filename.clone(),
+            key: key.clone(),
+            bytes: new_size,
+        });
+        cache.routes.insert(
+            format!("cover:{key}"),
+            json!({"url": url, "path": format!("{COVERS_DIR}/{filename}"), "mime": mime}),
+        );
+        cache.save_cover_queue();
+        cache.save_routes();
     }
-    cache.cover_bytes = cache.cover_bytes.saturating_add(new_size);
-    cache.cover_queue.push_front(CoverEntry {
-        file: filename.clone(),
-        key: key.clone(),
-        bytes: new_size,
-    });
-    cache.routes.insert(
-        format!("cover:{key}"),
-        json!({"url": url, "path": format!("{COVERS_DIR}/{filename}"), "mime": mime}),
+    app.cache_mgr.register_write(
+        &obj_key,
+        "cover",
+        new_size,
+        Some(format!("{COVERS_DIR}/{filename}")),
+        false,
+        None,
     );
-    cache.save_cover_queue();
-    cache.save_routes();
-    cache.evict_to(max_bytes, true);
+    if let Some(res) = reservation {
+        res.commit();
+    }
+    let _ = sweep_if_high_watermark(app, &[&obj_key]);
 }
 
-pub(super) fn read_page(
+pub(crate) fn read_page(
     app: &App,
     title: &str,
     chapter: Option<&str>,
     page: u64,
+) -> Option<(Vec<u8>, &'static str)> {
+    read_page_with_mode(app, title, chapter, page, false)
+}
+
+pub(crate) fn read_page_with_mode(
+    app: &App,
+    title: &str,
+    chapter: Option<&str>,
+    page: u64,
+    is_background: bool,
 ) -> Option<(Vec<u8>, &'static str)> {
     if title.trim().is_empty() || page == 0 {
         return None;
@@ -751,17 +977,22 @@ pub(super) fn read_page(
         let cache = app.cache.lock().unwrap();
         target_dir(&cache.dir, title, chapter)
     };
+    let obj_key = image_cache_key(&album);
+    let _pin = app.cache_mgr.pin(&obj_key);
     let (file, mime) = find_page_file(&dir, page)?;
     let bytes = fs::read(&file).ok()?;
     if bytes.is_empty() {
         return None;
     }
-    let mut cache = app.cache.lock().unwrap();
-    cache.touch(&album);
+    if !is_background {
+        let mut cache = app.cache.lock().unwrap();
+        cache.touch(&album);
+    }
+    app.cache_mgr.record_access(&obj_key, is_background);
     Some((bytes, mime))
 }
 
-pub(super) fn put_page(
+pub(crate) fn put_page(
     app: &App,
     title: &str,
     chapter: Option<&str>,
@@ -777,8 +1008,8 @@ pub(super) fn put_page(
     if max_bytes == 0 || new_size > max_bytes {
         return;
     }
-    let (album, dir) = {
-        let mut cache = app.cache.lock().unwrap();
+    let (album, dir, existing_bytes, current_folder_bytes) = {
+        let cache = app.cache.lock().unwrap();
         let (album, dir) = target_dir(&cache.dir, title, chapter);
         let existing_bytes = find_page_file(&dir, page)
             .and_then(|(p, _)| fs::metadata(p).ok())
@@ -790,60 +1021,37 @@ pub(super) fn put_page(
             .find(|f| f.folder == album)
             .map(|f| f.bytes)
             .unwrap_or(0);
-        // Ensure a single gallery cannot exceed the configured total cache size.
-        if current_folder_bytes
-            .saturating_sub(existing_bytes)
-            .saturating_add(new_size)
-            > max_bytes
-        {
-            return;
-        }
-        // Evict oldest folders (or covers) before writing if needed.
-        let projected_total = cache
-            .total_bytes()
-            .saturating_sub(existing_bytes)
-            .saturating_add(new_size);
-        if projected_total > max_bytes {
-            let mut needed = projected_total - max_bytes;
-            let mut queue_changed = false;
-            let mut covers_changed = false;
-            let mut routes_changed = false;
-            let covers_dir = cache.dir.join(COVERS_DIR);
-            while needed > 0 {
-                if let Some(last) = cache.queue.back()
-                    && last.folder != album
-                {
-                    let evicted = cache.queue.pop_back().unwrap();
-                    let _ = fs::remove_dir_all(cache.dir.join(&evicted.folder));
-                    cache.image_bytes = cache.image_bytes.saturating_sub(evicted.bytes);
-                    if cache.remove_routes_for_album(&evicted.folder) {
-                        routes_changed = true;
-                    }
-                    needed = needed.saturating_sub(evicted.bytes);
-                    queue_changed = true;
-                } else if let Some(evicted) = cache.cover_queue.pop_back() {
-                    let _ = fs::remove_file(covers_dir.join(&evicted.file));
-                    cache.cover_bytes = cache.cover_bytes.saturating_sub(evicted.bytes);
-                    if cache.remove_route_for_cover(&evicted.key) {
-                        routes_changed = true;
-                    }
-                    needed = needed.saturating_sub(evicted.bytes);
-                    covers_changed = true;
-                } else {
-                    break;
+        (album, dir, existing_bytes, current_folder_bytes)
+    };
+    if current_folder_bytes
+        .saturating_sub(existing_bytes)
+        .saturating_add(new_size)
+        > max_bytes
+    {
+        return;
+    }
+
+    let obj_key = image_cache_key(&album);
+    let delta = new_size.saturating_sub(existing_bytes);
+    let reservation = if delta > 0 {
+        let ext = external_used_bytes(app);
+        match app.cache_mgr.try_reserve(delta, ext, max_bytes) {
+            Some(r) => Some(r),
+            None => {
+                let target = max_bytes.saturating_sub(delta);
+                let evicted =
+                    app.cache_mgr
+                        .pop_out_to_target(ext, max_bytes, Some(target), &[&obj_key]);
+                apply_evictions(app, &evicted);
+                let ext2 = external_used_bytes(app);
+                match app.cache_mgr.try_reserve(delta, ext2, max_bytes) {
+                    Some(r) => Some(r),
+                    None => return, // Graceful skip: degrade to streaming instead of exceeding cap
                 }
             }
-            if queue_changed {
-                cache.save_queue();
-            }
-            if covers_changed {
-                cache.save_cover_queue();
-            }
-            if routes_changed {
-                cache.save_routes();
-            }
         }
-        (album, dir)
+    } else {
+        None
     };
 
     if fs::create_dir_all(&dir).is_err() {
@@ -894,29 +1102,47 @@ pub(super) fn put_page(
         None => format!("page:{album}/{page}"),
     };
 
-    let mut cache = app.cache.lock().unwrap();
-    if let Some(pos) = cache.queue.iter().position(|f| f.folder == album) {
-        let mut entry = cache.queue.remove(pos).unwrap();
-        cache.image_bytes = cache.image_bytes.saturating_sub(entry.bytes);
-        entry.bytes = entry
-            .bytes
-            .saturating_sub(removed_bytes)
-            .saturating_add(new_size);
-        cache.image_bytes = cache.image_bytes.saturating_add(entry.bytes);
-        cache.queue.push_front(entry);
-    } else {
-        cache.image_bytes = cache.image_bytes.saturating_add(new_size);
-        cache.queue.push_front(CacheFolder {
-            folder: album,
-            bytes: new_size,
-        });
+    let updated_folder_bytes = {
+        let mut cache = app.cache.lock().unwrap();
+        let next_bytes = if let Some(pos) = cache.queue.iter().position(|f| f.folder == album) {
+            let mut entry = cache.queue.remove(pos).unwrap();
+            cache.image_bytes = cache.image_bytes.saturating_sub(entry.bytes);
+            entry.bytes = entry
+                .bytes
+                .saturating_sub(removed_bytes)
+                .saturating_add(new_size);
+            let b = entry.bytes;
+            cache.image_bytes = cache.image_bytes.saturating_add(b);
+            cache.queue.push_front(entry);
+            b
+        } else {
+            cache.image_bytes = cache.image_bytes.saturating_add(new_size);
+            cache.queue.push_front(CacheFolder {
+                folder: album.clone(),
+                bytes: new_size,
+            });
+            new_size
+        };
+        cache
+            .routes
+            .insert(route_key, json!({"path": rel_path, "mime": mime}));
+        cache.save_queue();
+        cache.save_routes();
+        next_bytes
+    };
+
+    app.cache_mgr.register_write(
+        &obj_key,
+        "image",
+        updated_folder_bytes,
+        Some(album),
+        true,
+        None,
+    );
+    if let Some(res) = reservation {
+        res.commit();
     }
-    cache
-        .routes
-        .insert(route_key, json!({"path": rel_path, "mime": mime}));
-    cache.save_queue();
-    cache.save_routes();
-    cache.evict_to(max_bytes, true);
+    let _ = sweep_if_high_watermark(app, &[&obj_key]);
 }
 
 pub(super) async fn page_response(app: &App, query: &Query) -> Result<Response> {
@@ -957,6 +1183,8 @@ mod tests {
     fn test_app(dir: &Path, max_mb: u64) -> App {
         let cfg = json!({"cache": {"maxMb": max_mb}});
         let cache = load(dir, max_mb);
+        let cache_mgr = Arc::new(crate::cache_manager::GlobalCacheManager::open(dir.join("cache")));
+        reconcile_with_manager(&cache, &cache_mgr);
         Arc::new(StateData {
             dir: dir.to_path_buf(),
             config: Mutex::new(Arc::new(cfg)),
@@ -975,6 +1203,7 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache),
+            cache_mgr,
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.to_path_buf())),
@@ -1063,5 +1292,148 @@ mod tests {
         assert_eq!(after["folders"], json!(0));
         assert_eq!(after["covers"], json!(0));
         assert!(!tmp.path().join("cache").join("Album B").exists());
+    }
+
+    #[test]
+    fn weighted_slru_protects_hot_and_visual_embeddings_from_bulk_sequential_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(tmp.path(), 2); // 2 MB shared dynamic cap
+
+        // 1. Hot album accessed repeatedly by real user -> promoted to Protected
+        let hot_bytes = vec![0x11u8; 300 * 1024];
+        put_page(&app, "Hot Favorite Book", None, 1, "image/jpeg", &hot_bytes);
+        assert_eq!(
+            app.cache_mgr.entry_tier(&image_cache_key("Hot Favorite Book")),
+            Some(crate::cache_manager::QueueTier::Probation)
+        );
+        // Background prefetch read MUST NOT promote to Protected!
+        let _ = read_page_with_mode(&app, "Hot Favorite Book", None, 1, true);
+        let _ = read_page_with_mode(&app, "Hot Favorite Book", None, 1, true);
+        assert_eq!(
+            app.cache_mgr.entry_tier(&image_cache_key("Hot Favorite Book")),
+            Some(crate::cache_manager::QueueTier::Probation)
+        );
+        // Genuine user accesses promote to Protected!
+        let _ = read_page(&app, "Hot Favorite Book", None, 1).unwrap();
+        let _ = read_page(&app, "Hot Favorite Book", None, 1).unwrap();
+        assert_eq!(
+            app.cache_mgr.entry_tier(&image_cache_key("Hot Favorite Book")),
+            Some(crate::cache_manager::QueueTier::Protected)
+        );
+
+        // 2. Visual Embedding cached with high retention weight (small + high compute cost)
+        let max_bytes = max_bytes_for(2);
+        let ok = app.cache_mgr.put_visual_embedding(
+            "eh:1001",
+            "clip-v1",
+            "prep-v1",
+            vec![0.1, 0.2, 0.3, 0.9],
+            external_used_bytes(&app),
+            max_bytes,
+        );
+        assert!(ok);
+
+        // 3. Bulk sequential image writes (6 albums x 320 KB = 1.92 MB) compete for shared space
+        for i in 0..6 {
+            let title = format!("Sequential Bulk Album {i}");
+            let data = vec![0x22u8; 320 * 1024];
+            put_page(&app, &title, None, 1, "image/jpeg", &data);
+        }
+
+        // Hot Protected album AND Visual Embedding MUST survive bulk sequential writes!
+        assert!(
+            read_page(&app, "Hot Favorite Book", None, 1).is_some(),
+            "Protected hot album must not be flushed by sequential bulk image writes"
+        );
+        assert!(
+            app.cache_mgr
+                .get_visual_embedding("eh:1001", "clip-v1", "prep-v1", false)
+                .is_some(),
+            "High-weight visual embedding must survive bulk image writes"
+        );
+        // Model/preprocess version mismatch cleanly invalidates lookup
+        assert!(
+            app.cache_mgr
+                .get_visual_embedding("eh:1001", "clip-v2", "prep-v1", false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn watermarks_pinning_concurrent_reservation_cap_lowering_crash_recovery_and_business_data_safety() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_app(tmp.path(), 1); // 1 MB cap (high=95%, low=85%)
+
+        // Persist durable business data: user preference profile, protected UGI work, model weights
+        let mut prof = crate::search::UserPreferenceProfile::default();
+        prof.preferred_tags.push("female:kemonomimi".into());
+        prof.blocked_tags.push("male:guro".into());
+        app.preferences.save_profile("admin", prof).unwrap();
+        app.ugi
+            .register_protected_gallery(&app.utd, "eh", "777", "tok777", "[Artist] Protected History Book", Some(24), None)
+            .unwrap();
+        let models_dir = tmp.path().join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::write(models_dir.join("clip_tiny.bin"), vec![0x55u8; 4096]).unwrap();
+
+        // Write PinnedTest 0 and pin it actively BEFORE writing more albums that cross High Watermark!
+        put_page(&app, "PinnedTest 0", None, 1, "image/jpeg", &vec![0x33u8; 280 * 1024]);
+        let pin_guard = app.cache_mgr.pin(&image_cache_key("PinnedTest 0"));
+        assert!(app.cache_mgr.is_pinned(&image_cache_key("PinnedTest 0")));
+        for i in 1..3 {
+            put_page(&app, &format!("PinnedTest {i}"), None, 1, "image/jpeg", &vec![0x33u8; 280 * 1024]);
+        }
+
+        // Push past High Watermark (95% of 1 MB) -> triggers batch Pop Out down toward Low Watermark (85%)
+        // while keeping PinnedTest 0 strictly protected!
+        put_page(&app, "WatermarkTrigger", None, 1, "image/jpeg", &vec![0x44u8; 200 * 1024]);
+        assert!(
+            read_page(&app, "PinnedTest 0", None, 1).is_some(),
+            "Active pinned cache object MUST NOT be evicted during watermark sweep"
+        );
+        let st_mid = status(&app);
+        assert!(st_mid["usedBytes"].as_u64().unwrap() <= max_bytes_for(1));
+        assert!(st_mid["pinnedBytes"].as_u64().unwrap() >= 280 * 1024);
+        assert_eq!(st_mid["modelWeightsBytes"].as_u64().unwrap(), 4096);
+
+        // Concurrent atomic space reservation prevents breaching 100% hard limit
+        let max_b = max_bytes_for(1);
+        let ext = external_used_bytes(&app);
+        let r_too_big = app.cache_mgr.try_reserve(max_b + 1, ext, max_b);
+        assert!(r_too_big.is_none(), "object exceeding hard cap must gracefully skip cache");
+        let r1 = app.cache_mgr.try_reserve(16 * 1024, ext, max_b);
+        if let Some(res1) = r1 {
+            assert_eq!(app.cache_mgr.reserved_bytes(), 16 * 1024);
+            drop(res1); // Uncommitted drop releases reservation cleanly (no leak!)
+            assert_eq!(app.cache_mgr.reserved_bytes(), 0);
+        }
+
+        // Release pin and lower global cap to 0 MB (backward-compatible disable image cache)
+        drop(pin_guard);
+        assert!(!app.cache_mgr.is_pinned(&image_cache_key("PinnedTest 0")));
+        let lowered = set_max_mb(&app, 0).unwrap();
+        assert_eq!(lowered["maxMb"], json!(0));
+        assert_eq!(lowered["imageBytes"], json!(0));
+        assert_eq!(lowered["scheduler"]["state"], json!("disabled"));
+
+        // Crash recovery simulation: write raw folder on disk without updating SLRU index,
+        // reload fresh ImageCache + GlobalCacheManager -> disk accounting recovers accurately!
+        set_max_mb(&app, 4).unwrap();
+        let crash_dir = tmp.path().join("cache").join("CrashOrphanBook");
+        fs::create_dir_all(&crash_dir).unwrap();
+        fs::write(crash_dir.join("00000001.jpeg"), vec![0x77u8; 50 * 1024]).unwrap();
+        let reloaded_cache = load(tmp.path(), 4);
+        let reloaded_mgr = crate::cache_manager::GlobalCacheManager::open(tmp.path().join("cache"));
+        reconcile_with_manager(&reloaded_cache, &reloaded_mgr);
+        assert!(reloaded_mgr.has_entry(&image_cache_key("CrashOrphanBook")));
+        assert_eq!(reloaded_cache.image_bytes, 50 * 1024);
+
+        // Full cache clear MUST NOT delete any durable business data!
+        clear(&app).unwrap();
+        let prof_after = app.preferences.get_profile("admin");
+        assert!(prof_after.preferred_tags.contains(&"female:kemonomimi".to_owned()));
+        assert!(prof_after.blocked_tags.contains(&"male:guro".to_owned()));
+        assert!(app.ugi.lookup_work_id("eh", "777").is_some(), "Protected UGI identity preserved");
+        assert!(models_dir.join("clip_tiny.bin").is_file(), "Model weights preserved");
     }
 }

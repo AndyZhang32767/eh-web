@@ -91,6 +91,10 @@ pub struct UgiWorkCluster {
 #[serde(rename_all = "camelCase")]
 pub struct UgiStats {
     pub disk_bytes: u64,
+    /// Logical data size excluding SQLite freelist pages & transient WAL overhead.
+    pub logical_bytes: u64,
+    /// SQLite reclaimable freelist bytes not yet shrunk back to OS disk.
+    pub freelist_bytes: u64,
     pub soft_limit_bytes: u64,
     pub mem_cache_bytes: usize,
     pub mem_cache_limit_bytes: usize,
@@ -1039,11 +1043,29 @@ impl UgiService {
             .conn
             .query_row("SELECT COUNT(*) FROM pending_links", [], |r| r.get(0))
             .unwrap_or(0);
+        let page_size: u64 = inner
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap_or(4096);
+        let page_count: u64 = inner
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let freelist_count: u64 = inner
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        let freelist_bytes = freelist_count.saturating_mul(page_size);
+        let logical_bytes = page_count
+            .saturating_sub(freelist_count)
+            .saturating_mul(page_size);
+
         let total_works = (protected_works + temporary_works).max(1);
         let reclaimable_bytes_est = if temporary_works == 0 && pending_links == 0 {
-            0
+            freelist_bytes.min(disk)
         } else {
-            ((disk as f64) * (temporary_works as f64 / total_works as f64)) as u64
+            let temp_share = ((logical_bytes as f64) * (temporary_works as f64 / total_works as f64)) as u64;
+            temp_share.saturating_add(freelist_bytes).min(disk)
         };
         let protected_over_soft_cap =
             disk > self.soft_limit_bytes && temporary_works == 0 && pending_links == 0;
@@ -1055,6 +1077,8 @@ impl UgiService {
 
         UgiStats {
             disk_bytes: disk,
+            logical_bytes,
+            freelist_bytes,
             soft_limit_bytes: self.soft_limit_bytes,
             mem_cache_bytes: inner.mem_bytes,
             mem_cache_limit_bytes: UGI_MEM_CACHE_LIMIT_BYTES,

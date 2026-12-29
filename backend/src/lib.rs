@@ -1,6 +1,7 @@
 mod assets;
 mod auth;
-mod cache;
+pub mod cache;
+pub mod cache_manager;
 mod downloads;
 pub mod gallery_index;
 pub mod history;
@@ -173,6 +174,7 @@ pub struct StateData {
     remote: tokio::sync::Mutex<Remote>,
     ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
+    pub cache_mgr: Arc<cache_manager::GlobalCacheManager>,
     providers: Arc<providers::ProviderManager>,
     plugins: Arc<plugins::PluginManager>,
     utd: Arc<utd::UtdService>,
@@ -1224,11 +1226,14 @@ async fn handle(
         (&Method::GET, ["preferences", "profile"]) => {
             let user_scope = user.unwrap_or("admin");
             let profile = app.preferences.get_profile(user_scope);
+            let (vis_bytes, vis_count) = app.cache_mgr.visual_embedding_stats();
             json!({
                 "profile": profile,
                 "visualModelAvailable": app.preferences.visual_model_available(),
                 "visualModelName": app.preferences.visual_model_name(),
-                "visualCacheBytes": app.preferences.visual_cache_bytes(),
+                "visualCacheBytes": vis_bytes,
+                "visualEmbeddingCount": vis_count,
+                "modelWeightsBytes": app.preferences.model_weights_bytes(),
             })
         }
         (&Method::POST, ["preferences", "profile"]) => {
@@ -1256,10 +1261,13 @@ async fn handle(
             } else {
                 Some(user_scope)
             };
-            app.preferences.clear_visual_cache(scope)?;
+            app.preferences.clear_user_visual_preferences(scope)?;
+            let dropped_emb = app.cache_mgr.invalidate_visual_embeddings(None);
+            let (vis_bytes, _) = app.cache_mgr.visual_embedding_stats();
             json!({
                 "ok": true,
-                "visualCacheBytes": app.preferences.visual_cache_bytes(),
+                "visualCacheBytes": vis_bytes,
+                "droppedEmbeddings": dropped_emb,
             })
         }
         (&Method::POST, ["search", "exposure", "clear"]) => {
@@ -1940,6 +1948,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let history = history::load(&data_dir)?;
     let search_history = history::load_search(&data_dir)?;
     let image_cache = cache::load(&data_dir, cache::saved_max_mb(&cfg));
+    let cache_mgr = Arc::new(cache_manager::GlobalCacheManager::open(data_dir.join("cache")));
+    cache::reconcile_with_manager(&image_cache, &cache_mgr);
     let providers = Arc::new(providers::build_default_registry());
     let plugins = Arc::new(plugins::PluginManager::new(plugin_dir));
     let utd = Arc::new(utd::UtdService::open_dir(data_dir.clone()));
@@ -1970,6 +1980,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         remote: tokio::sync::Mutex::new(Remote::default()),
         ssl: tokio::sync::Mutex::default(),
         cache: Mutex::new(image_cache),
+        cache_mgr,
         providers,
         plugins,
         utd,
@@ -2023,6 +2034,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     ssl::start(&app).await;
     let worker = tokio::spawn(downloads::worker(app.clone()));
     let rec_daemon = search::spawn_recommendation_daemon(app.clone());
+    let cache_sweeper = cache::spawn_watermark_sweeper(app.clone());
     let provider_tasks = app.providers.spawn_background_tasks(&app);
     let result = axum::serve(
         listener,
@@ -2032,6 +2044,8 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     .await;
     worker.abort();
     rec_daemon.abort();
+    cache_sweeper.abort();
+    app.cache_mgr.flush();
     for task in provider_tasks {
         task.abort();
     }
@@ -2136,6 +2150,9 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(dir.path(), cache::DEFAULT_MAX_MB)),
+            cache_mgr: Arc::new(cache_manager::GlobalCacheManager::open(
+                dir.path().join("cache"),
+            )),
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),

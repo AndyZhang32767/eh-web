@@ -2045,6 +2045,9 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(image_cache),
+            cache_mgr: Arc::new(cache_manager::GlobalCacheManager::open(
+                dir.path().join("cache"),
+            )),
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
@@ -2169,6 +2172,9 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(data_dir.path(), cache::DEFAULT_MAX_MB)),
+            cache_mgr: Arc::new(cache_manager::GlobalCacheManager::open(
+                data_dir.path().join("cache"),
+            )),
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(data_dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(data_dir.path().to_path_buf())),

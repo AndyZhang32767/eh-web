@@ -226,10 +226,12 @@ struct VisualCentersFile {
     updated_at: u64,
 }
 
-/// Manages per-user durable preference profiles and optional local visual style caches.
+/// Manages per-user durable preference profiles (including durable user visual preference
+/// centers) and reports separate model weights directory usage (`models/`, NOT counted in
+/// temporary cache budget!).
 pub struct PreferenceService {
     dir: PathBuf,
-    visual_cache_dir: PathBuf,
+    models_dir: PathBuf,
     profiles: Mutex<HashMap<String, UserPreferenceProfile>>,
     analyzer: Box<dyn VisualStyleAnalyzer>,
 }
@@ -254,10 +256,10 @@ fn sanitize_scope(scope: &str) -> String {
 
 impl PreferenceService {
     pub fn open_dir(dir: PathBuf) -> Self {
-        let visual_cache_dir = dir.join("visual_cache");
+        let models_dir = dir.join("models");
         Self {
             dir,
-            visual_cache_dir,
+            models_dir,
             profiles: Mutex::new(HashMap::new()),
             analyzer: Box::new(NoopVisualStyleAnalyzer),
         }
@@ -273,9 +275,10 @@ impl PreferenceService {
             .join(format!("preferences_{}.json", sanitize_scope(user_scope)))
     }
 
+    /// Durable user visual preference centers (permanent business data — NEVER evicted by cache!).
     fn visual_centers_path(&self, user_scope: &str) -> PathBuf {
-        self.visual_cache_dir
-            .join(format!("centers_{}.json", sanitize_scope(user_scope)))
+        self.dir
+            .join(format!("preferences_visual_{}.json", sanitize_scope(user_scope)))
     }
 
     pub fn get_profile(&self, user_scope: &str) -> UserPreferenceProfile {
@@ -373,19 +376,26 @@ impl PreferenceService {
         self.analyzer.model_name()
     }
 
-    /// Disk bytes consumed by optional visual feature caches (counted in 768 MB cache budget).
-    pub fn visual_cache_bytes(&self) -> u64 {
-        dir_size(&self.visual_cache_dir)
+    /// Disk bytes consumed by optional local model weights (`models/`).
+    /// Managed independently from temporary cache budget and shown separately in Storage UI.
+    pub fn model_weights_bytes(&self) -> u64 {
+        dir_size(&self.models_dir)
     }
 
-    /// Clears visual feature caches (either for one user or all users) without touching
-    /// durable user preferences, tags, authors, or block rules.
-    pub fn clear_visual_cache(&self, user_scope: Option<&str>) -> Result<()> {
+    /// Explicitly resets durable user visual preference centers when the user clicks
+    /// "Clear Visual Preferences" (NEVER called by automatic cache eviction or clear!).
+    pub fn clear_user_visual_preferences(&self, user_scope: Option<&str>) -> Result<()> {
         if let Some(scope) = user_scope {
-            let p = self.visual_centers_path(scope);
-            let _ = fs::remove_file(p);
-        } else if self.visual_cache_dir.is_dir() {
-            let _ = fs::remove_dir_all(&self.visual_cache_dir);
+            let _ = fs::remove_file(self.visual_centers_path(scope));
+        } else if let Ok(entries) = fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && name.starts_with("preferences_visual_")
+                    && name.ends_with(".json")
+                {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
         }
         Ok(())
     }
