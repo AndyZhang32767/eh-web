@@ -1743,6 +1743,10 @@ impl DesktopControl {
         cache::clear(&self.app)
     }
 
+    pub fn register_test_provider<P: providers::traits::Provider + 'static>(&self, provider: P) {
+        self.app.providers.register(provider);
+    }
+
     pub fn tray_snapshot(&self) -> Value {
         let cfg = self.app.config();
         let (remote_running, remote_port, remote_error) = self
@@ -1875,6 +1879,17 @@ pub async fn serve_with_plugin_dir<F: std::future::Future<Output = ()> + Send + 
         shutdown,
     )
     .await
+}
+
+pub async fn serve_with_control<F: std::future::Future<Output = ()> + Send + 'static>(
+    data_dir: PathBuf,
+    plugin_dir: PathBuf,
+    host: &str,
+    port: u16,
+    ready: impl FnOnce(SocketAddr, DesktopControl),
+    shutdown: F,
+) -> Result<()> {
+    serve_inner(data_dir, plugin_dir, host, port, false, ready, shutdown).await
 }
 
 pub async fn serve_desktop<F: std::future::Future<Output = ()> + Send + 'static>(

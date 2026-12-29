@@ -86,3 +86,34 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
   - 新安装与未自定义配置默认全局缓存提升至 **768 MB**（已自定义 `cache.maxMb` 的旧配置升级时保持不变）。
   - UGI 磁盘占用（含 `.sqlite` / `-wal` / `-shm`，软上限 **64 MB**，内存缓存上限 **4 MB**）与搜索会话缓存统一纳入全局预算，零重复统计。
   - 清理缓存与软上限淘汰严格保护阅读历史、收藏、下载及人工确认的作品身份；管理页提供「清理全部可清理缓存」与「清理 UGI 临时数据」两个独立入口。
+
+## 六、Preference Engine 与新版评分模型（`backend/src/search/preferences.rs`、`relevance.rs`）
+
+- 按用户隔离持久化个人偏好与屏蔽规则（`preferences_<scope>.json`），属于永久业务数据，清理缓存不删除。
+- 默认综合排序中**不再直接加分发布时间**（发布时间保留在「最新发布」模式及新作品探索通道）；热度仅用于召回与去偏。
+- 搜索模式默认权重：目标标签契合 30% / 封面画风偏好 20% / 其他标签组合偏好 15% / 作者偏好 15% / 贝叶斯质量 10% / 语言与阅读成本 10%。
+- 推荐模式默认权重：封面画风偏好 25% / 标签与组合偏好 25% / 作者偏好 20% / 贝叶斯质量 15% / 语言与阅读成本 10% / 探索价值 5%。
+- 缺失指标（包括默认禁用的本地封面画风分析模型）采用中性先验与置信度再分配，不产生惩罚且不伪造相似度。
+- 支持快速（Stage 1）与完整（Stage 2+，含曝光衰减、经典去偏与 MMR 多样性重排）两阶段评分，共享统一模型与字段。
+
+## 七、渐进式流式搜索与三区位置稳定（`backend/src/search/streaming.rs`、`priority.rs`、`public/fss.js`）
+
+- 以 `FuturesUnordered` 取代阻塞式 `join_all` 全量等待，提供 SSE（`GET /api/search/stream/:sessionId`）及自动轮询降级（`GET /api/search/sessions/:sessionId/events?after=seq`），事件带单调递增 `seq` 与协议版本。
+- 阶段 1 快速首屏在最快 Provider 返回后立即输出 `initial_results`，不等待慢速站点或全量详情补全；阶段 2 持续接收后续站点并通过 `batch_results`、`work_merged`、`item_updated` 增量更新；阶段 3 按需维持 1–2 页储备缓冲（`POST /api/search/sessions/:sessionId/more`）。
+- 前端划分「已浏览 / 当前可视 / 待展示」三区：已浏览与可视区域只允许原地更新来源/评分/页数/合并版本，绝不因后台批次跳动卡片位置；更高排名到达时以「有新的相关结果」提示条由用户主动刷新。
+- 6 级任务优先级协调器（`TaskPriorityCoordinator`）：主动阅读与图片加载 > 主动搜索 > 手动刷新推荐 > 当前页补全与预取 > 后台定时推荐 > 低优先级索引维护，高优先级任务自动抢占并暂停后台推荐。
+
+## 八、独立推荐系统与定时后台刷新（`backend/src/search/recommendation.rs`）
+
+- 首页默认进入「推荐 (For You)」，提供「推荐 / 搜索」切换，界面不暴露技术术语。
+- 6 通道候选召回预算（标签组合 30% / 喜好与订阅作者 20% / 相似与画风 20% / 高质量长尾 15% / 新作品探索 10% / 热门 5%），冷启动自动混合高质量与跨站多元候选并提供可跳过偏好卡片。
+- 启动时即时加载上次成功快照（不阻塞服务启动/窗口/登录），随后异步增量刷新并原子替换；刷新失败或部分站点离线时保留旧快照。
+- 支持多时段本地时区定时刷新（默认 `08:00`、`12:00`、`18:00`、`22:00`）、单用户单飞锁，以及休眠/离线错过多个时段自动合并补刷一次。
+
+## 九、全局动态缓存管理（`backend/src/cache_manager.rs`、`backend/src/cache.rs`）
+
+- 在原有 Queue Pop Out 基础上增量升级为 `GlobalCacheManager`，取消各类缓存固定配额，所有可淘汰缓存共享 768 MB 全局动态预算（保留 UGI 64 MB 软上限与 `0 MB` 关闭图片缓存的兼容语义），支持插件动态注册新缓存类型。
+- **Weighted SLRU**：逻辑分为试用队列（Probation）与高价值队列（Protected）；新对象进入 Probation，经真实重复访问晋升至 Protected，后台预读不抬高访问频率；综合最近访问、时间衰减频率、对象大小、网络/计算重建成本、类型权重、TTL 与活跃 Pin 保护计算淘汰顺序。
+- **高低水位与原子预留**：High Watermark 95%、Low Watermark 85%、Hard Limit 100%；写入前执行 `try_reserve` 原子空间预留，超限时触发批量 Pop Out 或优雅降级为非持久化流式读取。
+- **三层数据隔离**：永久业务数据（历史、收藏、下载、个人偏好与用户偏好向量、UGI 受保护关联、独立 `models/` 模型权重）严格免于淘汰；活跃任务通过 `PinGuard` 临时保护；视觉 Embedding 缓存按 `(content_id, model_version, preprocess_version)` 独立建键并享有高保留权重。
+
