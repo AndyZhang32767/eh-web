@@ -658,7 +658,10 @@ pub(crate) fn status(app: &App) -> Value {
     let (visual_emb_bytes, visual_emb_count) = app.cache_mgr.visual_embedding_stats();
     let rec_snapshot_bytes = app.recommendations.disk_bytes();
     let combined_search_bytes = search_cache_bytes.saturating_add(rec_snapshot_bytes);
-    let model_weights_bytes = app.preferences.model_weights_bytes();
+    let model_weights_bytes = app
+        .visual
+        .dir_bytes()
+        .max(app.preferences.model_weights_bytes());
     let exposure_bytes = app.exposure.disk_bytes();
 
     let total_used_bytes = image_bytes
@@ -1021,6 +1024,12 @@ pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
     } else {
         let _ = ugi_bg.cache_cover_url_fingerprint(&url_owned, &bytes_owned);
     }
+
+    // If visual embedding recommendation is enabled & DINOv2 model is ready, enqueue cover
+    // into background CPU inference queue (deduplicated, never blocks search or reading!).
+    if app.config()["recommendation"]["visualEnabled"].as_bool() == Some(true) {
+        let _ = app.visual.enqueue_cover_if_needed(&app.cache_mgr, &key, bytes);
+    }
 }
 
 pub(crate) fn read_page(
@@ -1283,6 +1292,8 @@ mod tests {
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(dir.to_path_buf())),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(dir.to_path_buf())),
             priority: Arc::new(search::TaskPriorityCoordinator::default()),
             recommendations: Arc::new(search::RecommendationService::open_dir(dir.to_path_buf())),
             search_sessions: Arc::new(search::SearchSessionStore::new()),

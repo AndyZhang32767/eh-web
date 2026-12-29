@@ -368,6 +368,45 @@ pub fn visual_embedding_cache_key(
     format!("vemb:{}", hex::encode(&h.finalize()[..16]))
 }
 
+const VISUAL_EMB_MAGIC: &[u8; 4] = b"EHV1";
+
+fn encode_fp16_cache_file(
+    model_version: &str,
+    preprocess_version: &str,
+    vector: &[f32],
+) -> Vec<u8> {
+    let mv = model_version.as_bytes();
+    let pv = preprocess_version.as_bytes();
+    let fp16 = crate::visual::encode_fp16_vec(vector);
+    let mut buf = Vec::with_capacity(10 + mv.len() + pv.len() + fp16.len());
+    buf.extend_from_slice(VISUAL_EMB_MAGIC);
+    buf.extend_from_slice(&(mv.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(pv.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(vector.len() as u16).to_le_bytes());
+    buf.extend_from_slice(mv);
+    buf.extend_from_slice(pv);
+    buf.extend_from_slice(&fp16);
+    buf
+}
+
+fn decode_fp16_cache_file(bytes: &[u8]) -> Option<(String, String, Vec<f32>)> {
+    if bytes.len() < 10 || &bytes[0..4] != VISUAL_EMB_MAGIC {
+        return None;
+    }
+    let mv_len = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let pv_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let dim = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let vec_start = 10 + mv_len + pv_len;
+    let vec_end = vec_start + dim * 2;
+    if bytes.len() != vec_end || dim == 0 {
+        return None;
+    }
+    let mv = String::from_utf8(bytes[10..10 + mv_len].to_vec()).ok()?;
+    let pv = String::from_utf8(bytes[10 + mv_len..vec_start].to_vec()).ok()?;
+    let vec = crate::visual::decode_fp16_vec(&bytes[vec_start..vec_end])?;
+    Some((mv, pv, vec))
+}
+
 impl GlobalCacheManager {
     pub fn open(cache_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&cache_dir);
@@ -446,7 +485,9 @@ impl GlobalCacheManager {
                     continue;
                 }
                 if let Some(fname) = entry.file_name().to_str()
-                    && let Some(stem) = fname.strip_suffix(".json")
+                    && let Some(stem) = fname
+                        .strip_suffix(".f16")
+                        .or_else(|| fname.strip_suffix(".json"))
                 {
                     let key = format!("vemb:{stem}");
                     disk_files.insert(key, (format!("{VISUAL_EMB_DIR}/{fname}"), meta.len()));
@@ -1076,7 +1117,24 @@ impl GlobalCacheManager {
         None
     }
 
-    /// Reads a cached recomputable Visual Embedding vector by `(content_id, model_version, preprocess_version)`.
+    /// Fast check whether a valid FP16/JSON visual embedding exists on disk without decoding.
+    pub fn has_visual_embedding(
+        &self,
+        content_id: &str,
+        model_version: &str,
+        preprocess_version: &str,
+    ) -> bool {
+        let key = visual_embedding_cache_key(content_id, model_version, preprocess_version);
+        let stem = key.strip_prefix("vemb:").unwrap_or(&key);
+        let dir = {
+            let st = self.inner.lock().unwrap();
+            st.cache_dir.join(VISUAL_EMB_DIR)
+        };
+        dir.join(format!("{stem}.f16")).is_file() || dir.join(format!("{stem}.json")).is_file()
+    }
+
+    /// Reads a cached recomputable Visual Embedding vector (stored as compact FP16 `768 B`
+    /// binary and converted to FP32 for cosine similarity; also reads legacy `.json`).
     pub fn get_visual_embedding(
         &self,
         content_id: &str,
@@ -1086,11 +1144,27 @@ impl GlobalCacheManager {
     ) -> Option<VisualEmbeddingEntry> {
         let key = visual_embedding_cache_key(content_id, model_version, preprocess_version);
         let stem = key.strip_prefix("vemb:").unwrap_or(&key);
-        let path = {
+        let dir = {
             let st = self.inner.lock().unwrap();
-            st.cache_dir.join(VISUAL_EMB_DIR).join(format!("{stem}.json"))
+            st.cache_dir.join(VISUAL_EMB_DIR)
         };
-        let bytes = fs::read(&path).ok()?;
+        let f16_path = dir.join(format!("{stem}.f16"));
+        if let Ok(bytes) = fs::read(&f16_path)
+            && let Some((mv, pv, vector)) = decode_fp16_cache_file(&bytes)
+            && mv == model_version
+            && pv == preprocess_version
+        {
+            self.record_access(&key, is_background);
+            return Some(VisualEmbeddingEntry {
+                content_id: content_id.to_owned(),
+                model_version: mv,
+                preprocess_version: pv,
+                vector,
+                created_at: 0,
+            });
+        }
+        let json_path = dir.join(format!("{stem}.json"));
+        let bytes = fs::read(&json_path).ok()?;
         let entry: VisualEmbeddingEntry = serde_json::from_slice(&bytes).ok()?;
         if entry.model_version != model_version || entry.preprocess_version != preprocess_version {
             return None;
@@ -1099,8 +1173,9 @@ impl GlobalCacheManager {
         Some(entry)
     }
 
-    /// Writes a recomputable Visual Embedding vector into the unified global cache with
-    /// atomic reservation & Weighted SLRU tracking (dynamic 8% soft quota, borrows freely!).
+    /// Writes a recomputable Visual Embedding vector into the unified global cache using
+    /// compact IEEE-754 FP16 encoding (~768 B raw vector for 384-d) with atomic reservation
+    /// & Weighted SLRU tracking (dynamic 8% soft quota, borrows freely!).
     pub fn put_visual_embedding(
         self: &Arc<Self>,
         content_id: &str,
@@ -1115,16 +1190,7 @@ impl GlobalCacheManager {
         }
         let key = visual_embedding_cache_key(content_id, model_version, preprocess_version);
         let stem = key.strip_prefix("vemb:").unwrap_or(&key);
-        let entry = VisualEmbeddingEntry {
-            content_id: content_id.to_owned(),
-            model_version: model_version.to_owned(),
-            preprocess_version: preprocess_version.to_owned(),
-            vector,
-            created_at: now(),
-        };
-        let Ok(encoded) = serde_json::to_vec(&entry) else {
-            return false;
-        };
+        let encoded = encode_fp16_cache_file(model_version, preprocess_version, &vector);
         let size = encoded.len() as u64;
         let reservation = match self.try_reserve(size, external_used_bytes, max_bytes) {
             Some(r) => r,
@@ -1147,7 +1213,7 @@ impl GlobalCacheManager {
         if fs::create_dir_all(&dir).is_err() {
             return false;
         }
-        let dest = dir.join(format!("{stem}.json"));
+        let dest = dir.join(format!("{stem}.f16"));
         let Ok(mut tmp) = tempfile::Builder::new()
             .prefix(".vemb-")
             .suffix(".tmp")
@@ -1165,7 +1231,7 @@ impl GlobalCacheManager {
             &key,
             "visual_embedding",
             size,
-            Some(format!("{VISUAL_EMB_DIR}/{stem}.json")),
+            Some(format!("{VISUAL_EMB_DIR}/{stem}.f16")),
             false,
             None,
         );
@@ -1182,15 +1248,25 @@ impl GlobalCacheManager {
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                let ext = path.extension().and_then(|s| s.to_str());
+                if !matches!(ext, Some("f16" | "json")) {
                     continue;
                 }
                 let should_drop = match keep_model {
                     None => true,
-                    Some(mv) => fs::read(&path)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<VisualEmbeddingEntry>(&b).ok())
-                        .is_none_or(|v| v.model_version != mv),
+                    Some(mv) => {
+                        if ext == Some("f16") {
+                            fs::read(&path)
+                                .ok()
+                                .and_then(|b| decode_fp16_cache_file(&b))
+                                .is_none_or(|(m, _, _)| m != mv)
+                        } else {
+                            fs::read(&path)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice::<VisualEmbeddingEntry>(&b).ok())
+                                .is_none_or(|v| v.model_version != mv)
+                        }
+                    }
                 };
                 if should_drop {
                     let _ = fs::remove_file(&path);
