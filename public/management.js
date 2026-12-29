@@ -194,12 +194,15 @@ function formatCacheBytes(bytes) {
 function cacheSettingsPanel() {
   const maxMb = h('input', { type: 'number', min: 0, max: 65536, step: 1, inputmode: 'numeric', required: true });
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存缓存设置');
-  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清除缓存');
-  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 128 MB');
+  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清理全部可清理缓存');
+  const clearUgiBtn = h('button', { type: 'button', disabled: true }, '清理 UGI 临时数据');
+  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 768 MB');
   const segImage = h('div', { class: 'cache-meter-seg cache-seg-image' });
   const segCover = h('div', { class: 'cache-meter-seg cache-seg-cover' });
   const segPath = h('div', { class: 'cache-meter-seg cache-seg-path' });
-  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, segImage, segCover, segPath);
+  const segUgi = h('div', { class: 'cache-meter-seg cache-seg-ugi' });
+  const segSearch = h('div', { class: 'cache-meter-seg cache-seg-search' });
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, segImage, segCover, segPath, segUgi, segSearch);
   const makeLegendRow = (cls, label) => {
     const val = h('span', { class: 'cache-legend-val', 'data-no-i18n': 'true' }, '0 B');
     const row = h('div', { class: 'cache-legend-item' },
@@ -211,18 +214,22 @@ function cacheSettingsPanel() {
   const legImage = makeLegendRow('cache-seg-image', '图片缓存');
   const legCover = makeLegendRow('cache-seg-cover', '封面缓存');
   const legPath = makeLegendRow('cache-seg-path', '路径缓存');
+  const legUgi = makeLegendRow('cache-seg-ugi', 'UGI 作品索引（软上限 64 MB）');
+  const legSearch = makeLegendRow('cache-seg-search', '搜索会话缓存');
   const legFree = makeLegendRow('cache-seg-free', '剩余空间');
   const legendGrid = h('div', { class: 'cache-legend-grid' },
-    legImage.row, legCover.row, legPath.row, legFree.row);
+    legImage.row, legCover.row, legPath.row, legUgi.row, legSearch.row, legFree.row);
   const usageRow = h('div', { class: 'cache-usage-head' },
-    h('span', { class: 'muted' }, '当前缓存占用'),
+    h('span', { class: 'muted' }, '全局缓存占用（含 UGI 索引与搜索缓存）'),
     usageText);
+  const ugiWarn = h('p', { class: 'error', hidden: true });
+  const reclaimNote = h('p', { class: 'muted' });
   const status = h('p', { role: 'status', class: 'muted' });
   const form = h('form', { class: 'form' },
-    h('div', { class: 'cache-usage-box' }, usageRow, meter, legendGrid),
-    h('label', {}, '缓存大小上限（MB，默认 128，0 为关闭）', maxMb),
+    h('div', { class: 'cache-usage-box' }, usageRow, meter, legendGrid, reclaimNote, ugiWarn),
+    h('label', {}, '全局缓存空间上限（MB，默认 768，0 为关闭图片缓存）', maxMb),
     status,
-    h('div', { class: 'row' }, save, clearBtn));
+    h('div', { class: 'row' }, save, clearUgiBtn, clearBtn));
 
   let inputDirty = false;
   maxMb.addEventListener('input', () => { inputDirty = true; });
@@ -232,6 +239,9 @@ function cacheSettingsPanel() {
     const imgBytes = Number(data?.imageBytes) || 0;
     const covBytes = Number(data?.coverBytes) || 0;
     const pathBytes = Number(data?.pathBytes) || 0;
+    const ugiBytes = Number(data?.ugiBytes) || 0;
+    const searchBytes = Number(data?.searchCacheBytes) || 0;
+    const reclaimBytes = Number(data?.reclaimableBytes) || 0;
     const total = Number(data?.maxBytes) || 0;
     const freeBytes = Math.max(0, total > 0 ? (Number(data?.freeBytes) ?? (total - used)) : 0);
     const mb = Number(data?.maxMb);
@@ -253,6 +263,8 @@ function cacheSettingsPanel() {
     setSeg(segImage, imgBytes);
     setSeg(segCover, covBytes);
     setSeg(segPath, pathBytes);
+    setSeg(segUgi, ugiBytes);
+    setSeg(segSearch, searchBytes);
 
     const fmtDetail = (bytes, extra = '') => {
       const pct = total > 0 ? ` (${((bytes / total) * 100).toFixed(1)}%)` : '';
@@ -261,10 +273,19 @@ function cacheSettingsPanel() {
     const folders = Number(data?.folders) || 0;
     const covers = Number(data?.covers) || 0;
     const paths = Number(data?.paths) || 0;
+    const ugiProt = Number(data?.ugiProtectedWorks) || 0;
+    const ugiTemp = Number(data?.ugiTemporaryWorks) || 0;
     legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders}` : '');
     legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers}` : '');
     legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths}` : '');
+    legUgi.val.textContent = fmtDetail(ugiBytes, ` · 受保护 ${ugiProt} / 临时 ${ugiTemp}`);
+    legSearch.val.textContent = fmtDetail(searchBytes);
     legFree.val.textContent = fmtDetail(freeBytes);
+    reclaimNote.textContent = `当前可释放空间：${formatCacheBytes(reclaimBytes)}（清理缓存不会删除阅读历史、收藏、下载文件及受保护的作品关联）`;
+    ugiWarn.hidden = !data?.ugiOverSoftCap;
+    if (data?.ugiOverSoftCap) {
+      ugiWarn.textContent = '提示：受保护的作品身份数据已超过 UGI 64 MB 软上限，系统不会破坏历史/收藏/下载关联。';
+    }
 
     if (syncInput && Number.isFinite(mb)) {
       maxMb.value = mb;
@@ -272,6 +293,7 @@ function cacheSettingsPanel() {
     }
     save.disabled = false;
     clearBtn.disabled = false;
+    clearUgiBtn.disabled = false;
   };
 
   const refresh = async (syncInput = false) => {
@@ -296,7 +318,7 @@ function cacheSettingsPanel() {
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    save.disabled = clearBtn.disabled = true;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
     status.textContent = '';
     try {
       const data = await api('/admin/cache', { method: 'POST', body: { maxMb: Number(maxMb.value) }, withSite: false });
@@ -304,22 +326,37 @@ function cacheSettingsPanel() {
       status.textContent = '缓存设置已保存。';
     } catch (e) {
       status.textContent = e.message;
-      save.disabled = clearBtn.disabled = false;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
+    }
+  });
+
+  clearUgiBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('仅清理 UGI 临时索引与未确认匹配，保留历史/收藏/下载及人工确认的作品身份？', { title: '清理 UGI 临时数据', confirmText: '清理' })) return;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache/clear-ugi', { method: 'POST', body: {}, withSite: false });
+      renderStatus(data, false);
+      status.textContent = '已清理 UGI 临时数据。';
+      toast('已清理 UGI 临时数据');
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
     }
   });
 
   clearBtn.addEventListener('click', async () => {
-    if (!await m3Confirm('确定清除全部本地图片缓存？', { title: '清除缓存', confirmText: '清除', danger: true })) return;
-    save.disabled = clearBtn.disabled = true;
+    if (!await m3Confirm('确定清理全部可清理缓存（图片、封面、路径、搜索会话及 UGI 临时数据）？阅读历史、收藏、下载与受保护作品身份不受影响。', { title: '清理缓存', confirmText: '清理', danger: true })) return;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
     status.textContent = '';
     try {
       const data = await api('/admin/cache/clear', { method: 'POST', body: {}, withSite: false });
       renderStatus(data, false);
-      status.textContent = '已清除全部图片缓存。';
-      toast('已清除全部图片缓存');
+      status.textContent = '已清理全部可清理缓存。';
+      toast('已清理全部可清理缓存');
     } catch (e) {
       status.textContent = e.message;
-      save.disabled = clearBtn.disabled = false;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
     }
   });
 

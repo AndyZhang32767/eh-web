@@ -2444,6 +2444,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
           setSettings: (next) => { settings = next; },
           onAccountChanged: () => { resetStatus(); },
         }) },
+        { label: '联邦搜索与排序', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
         { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
         { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
         { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
@@ -2812,6 +2813,7 @@ async function route(opts = {}) {
   baseRoute = { hash: destHash, site, navKey };
   window.scrollTo(0, 0);
 
+  if (parts[0] === 'fss') return viewFederatedSearch(params);
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'paste') {

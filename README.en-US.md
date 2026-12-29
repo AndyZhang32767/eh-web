@@ -23,10 +23,10 @@ EH Web bundles the desktop app and web server into a single EXE. The Windows hos
 
 ## Key features
 
-- **Unified Offline UTD Tag Database**: Powered by [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) through native Rust SQLite offline queries. Supports Simplified Chinese, Traditional Chinese, English, and Japanese tag resolution, SHA-256 verification, SQLite integrity checks, and atomic rollback on failed updates, with backward compatibility for EhPanda / EhTagTranslation configs.
-- **Modular Provider SDK & 3-Mode `tagSearch`**: Supports `specified` (direct UTD native mappings), `detailed` (load-time validated regex namespace conversion rules), and `fuzzy` (multi-synonym concurrent search). Includes a centralized concurrent branch scheduler (≥1s launch stagger, configurable concurrency cap, singleflight deduplication, HTTP 429 `Retry-After` backoff, HTTP 403 sibling abort) and fair Weighted RRF ranking. See [Provider SDK & Plugin Guide](docs/PROVIDER_SDK.md) and [tag-search.schema.json](docs/tag-search.schema.json).
-- **Inspectable Code Plugin Architecture**: The standalone EXE ships only EH / EX. Optional plugins download into `%LOCALAPPDATA%\Eh-web\plugin\`. NH and Hitomi are 100% pure readable JavaScript (zero DLLs), while JM combines readable JS with its thread-safe ABI v2 `jcon.dll` protocol library.
-- **Filtering, History, Caching & Downloads**: Multilingual tag autocomplete with rounded tag chips, segmented image/cover/path cache visualization, 1–50 concurrent JPEG downloads, 0–100 page preloading, per-user site permissions, and device session management.
+- **Federated Search System (FSS), UGI & UCM**: Full [Federated Search System](docs/FSS_ARCHITECTURE.md) uniting offline **UTD** tag resolution, lightweight **UGI** (Series/Work/Edition/Gallery cross-site deduplication with manual split), independent **UCM** 3-state category filtering (default excluding Cosplay/Misc/Image Set), selectivity-aware **Query Optimizer**, 5-dimension **Ranking Engine** (Bayesian quality, normalized popularity, time-decaying exposure de-biasing, 60/20/20 exploration), plus instant **Legacy Search** fallback and session restoration.
+- **Unified Offline UTD Tag Database**: Powered by [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd) via native Rust SQLite with SHA-256 verification, integrity checks, and atomic rollback.
+- **Modular Provider SDK & Inspectable Code Plugins**: Supports `specified`/`detailed`/`fuzzy` `tagSearch`, `categoryMapping`, and `AuthUiSchema`. See [Provider SDK Guide](docs/PROVIDER_SDK.md) and [plugin/PLUGIN.md](plugin/PLUGIN.md).
+- **768 MB Global Cache & Multi-User Management**: Unified 768 MB default cache budget covering images, covers, path routes, UGI SQLite index (64 MB soft cap protecting history/favorites/downloads), and search sessions; 1–50 concurrent JPEG downloads and device session management.
 
 ### Windows desktop app
 

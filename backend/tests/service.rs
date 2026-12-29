@@ -222,7 +222,13 @@ async fn existing_data_auth_and_admin_routes() {
     let disk: Value =
         serde_json::from_slice(&std::fs::read(cfg.with_file_name("history.json")).unwrap())
             .unwrap();
-    assert_eq!(disk, json!({"limit":1,"entries":[second]}));
+    assert_eq!(disk["limit"], json!(1));
+    assert_eq!(disk["schemaVersion"], json!(2));
+    assert_eq!(disk["entries"].as_array().unwrap().len(), 1);
+    for key in ["site", "gid", "token", "title", "page", "total", "time"] {
+        assert_eq!(disk["entries"][0][key], second[key]);
+    }
+    assert!(disk["entries"][0]["workId"].as_str().is_some_and(|s| s.starts_with("wk_")));
     let entries: Value = get("/api/history")
         .query(&[("site", "eh")])
         .send()

@@ -23,10 +23,10 @@ EH Web 將桌面程式與網頁服務打包成單一 EXE。Windows 主機負責�
 
 ## 核心特色
 
-- **UTD 統一離線標籤詞庫**：預設接入 [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd)，採用原生 Rust SQLite 離線查詢，支援簡體中文、繁體中文、英文與日文標籤解析、SHA-256 校驗、完整性檢查與更新失敗自動回滾，並相容舊版 EhPanda / EhTagTranslation 詞庫設定。
-- **外掛化 Provider SDK 與三模式 `tagSearch`**：支援 `specified`（站點原生映射）、`detailed`（基於正規表達式的命名空間轉換）與 `fuzzy`（多同義詞並行檢索）三種搜尋能力宣告，內建通用並行搜尋排程器（≥1 秒錯峰啟動、並行上限控制、Singleflight 去重、HTTP 429/403 規範處理）以及跨站 WRRF 加權排序。詳見 [Provider SDK 與外掛開發指南](docs/PROVIDER_SDK.md)。
-- **可讀程式碼外掛體系**：主程式單 EXE 僅內建 EH / EX，擴充外掛自雲端下載至 `%LOCALAPPDATA%\Eh-web\plugin\`。NH 與 Hitomi 為 100% 純可讀 JS 外掛（零 DLL），JM 採用可讀 JS 與執行緒安全 ABI v2 協定庫 `jcon.dll`。
-- **篩選、紀錄、快取與下載**：搜尋框支援多語言標籤聯想與精確標籤晶片顯示；支援圖片/封面/路徑分層快取統計、1–50 並行 JPEG 下載、0–100 頁預載、多使用者權限分組與裝置工作階段管理。
+- **聯邦搜尋系統（FSS）與 UGI / UCM**：內建完整的 [Federated Search System (FSS)](docs/FSS_ARCHITECTURE.md)，整合 **UTD 離線詞庫**、**UGI 輕量級作品索引**（Series/Work/Edition/Gallery 四級跨站去重與人工拆分）、**UCM 獨立統一分類篩選**（三態包含/排除，預設排除 Cosplay/Misc/Image Set）、**查詢最佳化器**、**五維 Ranking Engine**（貝氏品質、跨站正規化熱度、動態曝光衰減與 60/20/20 探索混排）以及 **Legacy 舊版單站搜尋熱切換與工作階段恢復**。
+- **UTD 統一離線標籤詞庫**：預設接入 [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd)，採用原生 Rust SQLite 離線查詢，支援簡體中文、繁體中文、英文與日文標籤解析、SHA-256 校驗、完整性檢查與更新失敗自動回滾。
+- **外掛化 Provider SDK 與三模式 `tagSearch`**：支援 `specified`、`detailed`、`fuzzy` 搜尋宣告與 `AuthUiSchema` 帳號設定介面，詳見 [Provider SDK 與外掛開發指南](docs/PROVIDER_SDK.md) 及 [plugin/PLUGIN.md](plugin/PLUGIN.md)。
+- **768 MB 全域快取與多使用者管理**：預設 768 MB 全域快取預算統一統計圖片、封面、路徑、UGI（64 MB 軟上限，保護歷史/收藏/下載身分）與搜尋工作階段快取；支援 1–50 並行 JPEG 下載、0–100 頁預載與裝置工作階段管理。
 
 ### Windows 桌面版
 

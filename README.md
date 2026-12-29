@@ -23,10 +23,10 @@ EH Web 将桌面程序和网页服务打包进单个 EXE。Windows 主机负责�
 
 ## 核心特性
 
+- **通用搜索系统（FSS）与 UGI / UCM**：内置完整的 [Federated Search System (FSS)](docs/FSS_ARCHITECTURE.md)，整合 **UTD 离线词库**、**UGI 轻量级作品索引**（Series/Work/Edition/Gallery 四级跨站去重与人工拆分）、**UCM 独立统一分类筛选**（三态包含/排除，默认排除 Cosplay/Misc/Image Set）、**查询优化器**（按标签选择性避免笛卡尔积爆炸）、**五维 Ranking Engine**（贝叶斯质量、跨站归一化热度、动态曝光衰减与 60/20/20 探索混排）以及 **Legacy 单站旧版搜索热切换与会话恢复**。
 - **UTD 统一离线标签词库**：默认接入 [Universal Tag Database (UTD)](https://github.com/AndyZhang32767/utd)，采用原生 Rust SQLite 离线查询，支持简体中文、繁體中文、英文与日文标签解析、SHA-256 校验、完整性检查与更新失败自动回滚，并兼容旧版 EhPanda / EhTagTranslation 词库配置。
-- **插件化 Provider SDK 与三模式 `tagSearch`**：支持 `specified`（站点原生映射）、`detailed`（基于正则的命名空间转换）与 `fuzzy`（多同义词并发检索）三种搜索能力声明，内置通用并发搜索调度器（≥1 秒错峰启动、并发上限控制、Singleflight 去重、HTTP 429/403 规范处理）以及跨站 WRRF 加权排序。详见 [Provider SDK 与插件开发指南](docs/PROVIDER_SDK.md)。
-- **可读代码插件体系**：主程序单 EXE 仅内置 EH / EX，扩展插件从云端拉取至 `%LOCALAPPDATA%\Eh-web\plugin\`。NH 与 Hitomi 为 100% 纯可读 JS 插件（零 DLL），JM 使用可读 JS 与线程安全 ABI v2 协议库 `jcon.dll`。
-- **筛选、历史、缓存与下载**：搜索框支持多语言标签联想与精确标签芯片展示；支持图片/封面/路径分层缓存统计、1–50 并发 JPEG 下载、0–100 页预加载、多用户权限分组及设备会话管理。
+- **插件化 Provider SDK 与三模式 `tagSearch`**：支持 `specified`、`detailed` 与 `fuzzy` 三种搜索能力声明与 `AuthUiSchema` 账号配置接口，详见 [Provider SDK 与插件开发指南](docs/PROVIDER_SDK.md) 及 [plugin/PLUGIN.md](plugin/PLUGIN.md)。
+- **768 MB 全局缓存与多用户管理**：默认 768 MB 全局缓存预算统一统计图片、封面、路径、UGI（64 MB 软上限，保护历史/收藏/下载身份）与搜索会话缓存；支持 1–50 并发 JPEG 下载、0–100 页预加载、多用户权限分组与设备会话管理。
 
 ### Windows 桌面版
 

@@ -182,7 +182,7 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
         assert!(ui["style"]["layout"].as_str().is_some(), "missing auth.ui.style.layout on {id}");
         assert!(ui["style"]["dialogWidth"].as_str().is_some(), "missing auth.ui.style.dialogWidth on {id}");
         if matches!(id, "ht" | "jm" | "nh") {
-            assert_eq!(p["metadata"]["version"], "2.0.0pre2");
+            assert_eq!(p["metadata"]["version"], "2.0.0pre3");
         }
     }
 
