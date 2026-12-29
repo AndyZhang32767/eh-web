@@ -2175,6 +2175,76 @@ async function viewReader(gid, token, params, opts = {}) {
   }, { root: scrollEl });
   pages.forEach((p) => io.observe(p));
 
+  // Section 5: Verified unique page reading tracker (excludes preloads, background tabs,
+  // failed loads, rapid jumps, and duplicate page revisits).
+  const verifiedPages = new Set();
+  const dwellTimers = new Map();
+  let lastReportedCount = 0;
+  let readerExitedActively = false;
+  const readerSessionUid = `rd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const extractMetaTags = () => {
+    const raw = info?.tags;
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.map((t) => String(t).trim()).filter(Boolean).slice(0, 32);
+    const out = [];
+    for (const [ns, vals] of Object.entries(raw)) {
+      if (!Array.isArray(vals)) continue;
+      for (const v of vals) {
+        const name = typeof v === 'string' ? v : (v?.name || v?.raw || '');
+        if (name) out.push(ns ? `${ns}:${name}` : name);
+      }
+    }
+    return out.slice(0, 32);
+  };
+  const readerTags = extractMetaTags();
+  const readerAuthors = readerTags
+    .filter((t) => t.startsWith('artist:'))
+    .map((t) => t.slice('artist:'.length).trim())
+    .filter(Boolean);
+  const readerLang = readerTags.find((t) => t.startsWith('language:') && t !== 'language:translated')?.slice('language:'.length) || info?.language || null;
+
+  const sendReadingProgress = (activeExit) => {
+    if (sharedGallery || isLocalRoute || !verifiedPages.size) return;
+    if (!activeExit && verifiedPages.size < lastReportedCount + 5) return;
+    lastReportedCount = verifiedPages.size;
+    const payload = {
+      eventId: `${readerSessionUid}_${activeExit ? 'exit' : 'mid'}_${verifiedPages.size}`,
+      workId: '',
+      site,
+      gid: String(gid),
+      totalPages: total,
+      viewedPages: [...verifiedPages],
+      activeExit: Boolean(activeExit),
+      tags: readerTags,
+      authors: readerAuthors,
+      language: readerLang,
+      coverUrl: info?.thumb || '',
+    };
+    void api('/reading/progress', { method: 'POST', body: payload, withSite: false }).catch(() => {});
+  };
+
+  const viewIo = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      const n = Number(en.target.dataset.page);
+      if (en.isIntersecting && !document.hidden) {
+        if (!verifiedPages.has(n) && !dwellTimers.has(n)) {
+          const timerId = setTimeout(() => {
+            dwellTimers.delete(n);
+            if (!document.hidden && status.get(n) === 'done') {
+              verifiedPages.add(n);
+              sendReadingProgress(false);
+            }
+          }, 650);
+          dwellTimers.set(n, timerId);
+        }
+      } else if (dwellTimers.has(n)) {
+        clearTimeout(dwellTimers.get(n));
+        dwellTimers.delete(n);
+      }
+    }
+  }, { root: scrollEl, threshold: 0.45 });
+  pages.forEach((p) => viewIo.observe(p));
+
   const scrollTo = (n) => {
     const target = pages[n - 1];
     if (!target) return;
@@ -2325,6 +2395,13 @@ async function viewReader(gid, token, params, opts = {}) {
 
   readerCleanup = () => {
     io.disconnect();
+    viewIo.disconnect();
+    for (const tid of dwellTimers.values()) clearTimeout(tid);
+    dwellTimers.clear();
+    if (!readerExitedActively) {
+      readerExitedActively = true;
+      sendReadingProgress(true);
+    }
     clearTimeout(seekTimer);
     clearTimeout(dlWatchTimer);
     cancelAnimationFrame(startFrame);
@@ -2465,13 +2542,23 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
           setSettings: (next) => { settings = next; },
           onAccountChanged: () => { resetStatus(); },
         }) },
-        { label: '推荐刷新与偏好', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel() : null },
         { label: '搜索与排序设置', icon: 'manage_search', panel: typeof fssSettingsPanel === 'function' ? fssSettingsPanel() : null },
         { label: '站点设置', icon: 'language', panel: siteSettingsPanel },
         { label: '阅读设置', icon: 'menu_book', panel: readerSettingsPanel() },
         { label: '历史设置', icon: 'history', panel: historySettingsPanel() },
         { label: '我的标签', icon: 'label', panel: myTags.element },
         { label: '标签词库', icon: 'library_books', panel: dictionary },
+      ],
+    },
+    {
+      id: 'recommendations',
+      label: '偏好推荐',
+      icon: 'recommend',
+      items: [
+        { label: '视觉模型与向量', icon: 'model_training', panel: typeof visualModelSettingsPanel === 'function' ? visualModelSettingsPanel() : null },
+        { label: '动态画像与校准', icon: 'psychology', panel: typeof userProfileCalibrationPanel === 'function' ? userProfileCalibrationPanel() : null },
+        { label: '推荐刷新与策略', icon: 'tune', panel: typeof recommendationSettingsPanel === 'function' ? recommendationSettingsPanel() : null },
+        { label: '个人偏好与屏蔽', icon: 'auto_awesome', panel: typeof personalPreferencesPanel === 'function' ? personalPreferencesPanel() : null },
       ],
     },
     {
@@ -2513,6 +2600,7 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     tags: { category: 'site', panelId: 'myTagsSettings' },
     ssl: { category: 'network', panelId: 'sslSettings' },
     plugins: { category: 'plugins' },
+    recommendations: { category: 'recommendations' },
   };
   const initialCategory = deepLinkMap[section]?.category
     || (categories.some((c) => c.id === section) ? section : null);

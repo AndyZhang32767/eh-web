@@ -692,27 +692,14 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
   let unknownPolicy = discoveryState.lastUnknownPolicy || fssSettings.unknownCategoryPolicy || 'exclude';
   let sortMode = discoveryState.lastSortMode || 'balanced';
 
-  const tabForYou = h('button', {
-    type: 'button',
-    role: 'tab',
-    class: `discovery-tab${activeTab === 'for-you' ? ' active' : ''}`,
-    'aria-selected': String(activeTab === 'for-you'),
-    onclick: () => {
-      if (location.hash !== '#/for-you') go('/for-you');
-      else void viewDiscoveryHome('for-you', new URLSearchParams());
-    },
-  }, '推荐');
-
-  const tabSearch = h('button', {
-    type: 'button',
-    role: 'tab',
-    class: `discovery-tab${activeTab === 'search' ? ' active' : ''}`,
-    'aria-selected': String(activeTab === 'search'),
-    onclick: () => {
-      const q = discoveryState.lastQuery || '';
-      go(q ? `/search?q=${encodeURIComponent(q)}` : '/search');
-    },
-  }, '搜索');
+  const personalizedBadge = h('span', {
+    class: 'rec-personalized-badge',
+    hidden: true,
+    title: '当前已启用用户偏好画像推荐',
+    'aria-label': '偏好推荐已激活',
+  },
+  h('span', { class: 'rec-personalized-icon', 'aria-hidden': 'true' }),
+  h('span', { class: 'rec-personalized-text' }, '偏好推荐'));
 
   const recRefreshBtn = h('button', {
     type: 'button',
@@ -720,9 +707,9 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     hidden: activeTab !== 'for-you',
   }, '刷新推荐');
 
-  const topTabsBar = h('div', { class: 'discovery-header-bar' },
-    h('div', { class: 'discovery-tabs', role: 'tablist', 'aria-label': '首页模式' }, tabForYou, tabSearch),
-    h('div', { class: 'discovery-header-actions' }, recRefreshBtn));
+  const topTabsBar = h('div', { class: 'discovery-header-bar', hidden: activeTab !== 'for-you' },
+    h('div', { class: 'discovery-header-spacer' }),
+    h('div', { class: 'discovery-header-actions' }, personalizedBadge, recRefreshBtn));
 
   const filterDrawer = buildUnifiedFilterDrawer({
     enabledProviders,
@@ -786,13 +773,126 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
   $main.replaceChildren(shell);
 
   // =========================================================================
-  // TAB 1: 推荐 (For You)
+  // TAB 1: 推荐 (For You) — with Valid Interaction & IntersectionObserver CTR Telemetry
   // =========================================================================
   if (activeTab === 'for-you') {
     stopActiveSearchStream(false);
-    const renderRecSnapshot = (snap, statusObj, isColdStart, onboardingDone) => {
+    const recSessionId = `home_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    let validInteraction = false;
+    const qualifiedImpressions = new Map(); // workId -> TelemetryWorkRef
+    const sentImpressionIds = new Set();
+    const sentClickIds = new Set();
+    const cardTimers = new Map();
+    let recIo = null;
+
+    const flushTelemetry = (extraClicks = []) => {
+      if (!validInteraction) return;
+      const newImps = [];
+      for (const [wid, ref] of qualifiedImpressions.entries()) {
+        if (!sentImpressionIds.has(wid)) {
+          sentImpressionIds.add(wid);
+          newImps.push(ref);
+        }
+      }
+      const newClicks = [];
+      for (const c of extraClicks) {
+        if (c?.workId && !sentClickIds.has(c.workId)) {
+          sentClickIds.add(c.workId);
+          newClicks.push(c);
+        }
+      }
+      if (!newImps.length && !newClicks.length) return;
+      void api('/recommendations/telemetry', {
+        method: 'POST',
+        body: {
+          sessionId: recSessionId,
+          validInteraction: true,
+          impressions: newImps,
+          clicks: newClicks,
+        },
+        withSite: false,
+      }).catch(() => {});
+    };
+
+    const onHomeScroll = () => {
+      if (!validInteraction && window.scrollY > 40) {
+        validInteraction = true;
+        flushTelemetry();
+      }
+    };
+    window.addEventListener('scroll', onHomeScroll, { passive: true });
+
+    const setupRecTelemetryObserver = (items) => {
+      recIo?.disconnect();
+      for (const tid of cardTimers.values()) clearTimeout(tid);
+      cardTimers.clear();
+      const itemMap = new Map(items.map((it) => [it.cluster?.workId || '', it]));
+      recIo = new IntersectionObserver((entries) => {
+        for (const en of entries) {
+          const wid = en.target.getAttribute('data-work-id') || '';
+          if (!wid) continue;
+          if (en.isIntersecting && !document.hidden) {
+            if (!qualifiedImpressions.has(wid) && !cardTimers.has(wid)) {
+              const tid = setTimeout(() => {
+                cardTimers.delete(wid);
+                if (document.hidden) return;
+                const it = itemMap.get(wid);
+                qualifiedImpressions.set(wid, {
+                  workId: wid,
+                  visualMatched: Boolean(it?.score?.visualStyle > 0.55),
+                  tagMatched: Boolean(it?.score?.tagRelevance > 0.55),
+                });
+                if (validInteraction) flushTelemetry();
+              }, 1000);
+              cardTimers.set(wid, tid);
+            }
+          } else if (cardTimers.has(wid)) {
+            clearTimeout(cardTimers.get(wid));
+            cardTimers.delete(wid);
+          }
+        }
+      }, { threshold: 0.5 });
+
+      resultsGrid.querySelectorAll('article.work-card[data-work-id]').forEach((card) => {
+        recIo.observe(card);
+        card.addEventListener('click', (ev) => {
+          if (ev.target?.closest?.('button')) return;
+          const wid = card.getAttribute('data-work-id') || '';
+          if (!wid) return;
+          validInteraction = true;
+          const it = itemMap.get(wid);
+          flushTelemetry([{
+            workId: wid,
+            visualMatched: Boolean(it?.score?.visualStyle > 0.55),
+            tagMatched: Boolean(it?.score?.tagRelevance > 0.55),
+          }]);
+        });
+      });
+    };
+
+    listCleanup = () => {
+      recIo?.disconnect();
+      recIo = null;
+      for (const tid of cardTimers.values()) clearTimeout(tid);
+      cardTimers.clear();
+      window.removeEventListener('scroll', onHomeScroll);
+      stopRecBackgroundWatch();
+    };
+
+    const syncPersonalizedBadge = (active, profileStatus) => {
+      personalizedBadge.hidden = !active;
+      if (active && profileStatus) {
+        const pct = Math.round((profileStatus.personalizationBlend ?? 1) * 100);
+        personalizedBadge.title = `当前已启用用户偏好画像推荐（融合度 ${pct}%，有效样本 ${profileStatus.validSampleCount ?? 0} 部）`;
+      }
+    };
+
+    const renderRecSnapshot = (snap, statusObj, isColdStart, onboardingDone, extraMeta = null) => {
       if (version !== routeVersion) return;
       discoveryState.recSnapshot = snap;
+      if (extraMeta && typeof extraMeta.personalizationActive === 'boolean') {
+        syncPersonalizedBadge(extraMeta.personalizationActive, extraMeta.profileStatus);
+      }
       const items = snap?.items || [];
       coldStartSlot.replaceChildren();
       if (isColdStart && !onboardingDone) {
@@ -813,12 +913,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
         h('span', { class: 'muted' }, `为你推荐 ${items.length} 部作品${updatedStr ? ` · 更新于 ${updatedStr}` : ''}`));
       const onSplit = () => void triggerRecRefresh();
       resultsGrid.replaceChildren(...items.map((item) => buildUnifiedWorkCard(item, onSplit)));
-
-      // Record impressions ONLY for rendered cards
-      const wids = items.slice(0, 24).map((x) => x.cluster?.workId).filter(Boolean);
-      if (wids.length) {
-        void api('/search/exposure', { method: 'POST', body: { workIds: wids }, withSite: false }).catch(() => {});
-      }
+      setupRecTelemetryObserver(items);
     };
 
     const triggerRecRefresh = async () => {
@@ -827,14 +922,16 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       try {
         const res = await api('/recommendations/refresh?wait=1', { method: 'POST', body: { wait: true }, withSite: false });
         if (version !== routeVersion) return;
+        if (typeof res.personalizationActive === 'boolean') {
+          syncPersonalizedBadge(res.personalizationActive, res.profileStatus);
+        }
         if (res.snapshot) {
           const curGen = discoveryState.recSnapshot?.generatedAt || 0;
-          // If user is scrolled down browsing old recommendations, show non-intrusive banner!
           if (curGen > 0 && window.scrollY > 240 && res.snapshot.generatedAt !== curGen) {
             discoveryState.recPendingSnapshot = res.snapshot;
-            showRecUpdateBanner(res.snapshot, res.status);
+            showRecUpdateBanner(res.snapshot, res.status, res);
           } else {
-            renderRecSnapshot(res.snapshot, res.status, res.snapshot.isColdStart, true);
+            renderRecSnapshot(res.snapshot, res.status, res.snapshot.isColdStart, true, res);
             toast('推荐内容已更新');
           }
         }
@@ -846,7 +943,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       }
     };
 
-    const showRecUpdateBanner = (nextSnap, nextStatus) => {
+    const showRecUpdateBanner = (nextSnap, nextStatus, extraMeta = null) => {
       updateBanner.hidden = false;
       updateBanner.replaceChildren(
         h('span', {}, '有新的推荐内容'),
@@ -856,7 +953,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
           onclick: () => {
             updateBanner.hidden = true;
             discoveryState.recPendingSnapshot = null;
-            renderRecSnapshot(nextSnap, nextStatus, nextSnap.isColdStart, true);
+            renderRecSnapshot(nextSnap, nextStatus, nextSnap.isColdStart, true, extraMeta);
             window.scrollTo({ top: 0, behavior: 'smooth' });
           },
         }, '点击更新'));
@@ -867,21 +964,23 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     try {
       const data = await api('/recommendations', { withSite: false });
       if (version !== routeVersion) return;
-      renderRecSnapshot(data.snapshot, data.status, data.isColdStart, data.onboardingCompleted);
+      renderRecSnapshot(data.snapshot, data.status, data.isColdStart, data.onboardingCompleted, data);
 
-      // Gently poll for background/scheduled recommendation updates without disrupting scroll!
       discoveryState.recPollTimer = setInterval(async () => {
         if (version !== routeVersion || document.hidden) return;
         try {
           const fresh = await api('/recommendations', { withSite: false });
           if (version !== routeVersion) return;
+          if (typeof fresh.personalizationActive === 'boolean') {
+            syncPersonalizedBadge(fresh.personalizationActive, fresh.profileStatus);
+          }
           const prevGen = discoveryState.recSnapshot?.generatedAt || 0;
           const nextGen = fresh.snapshot?.generatedAt || 0;
           if (!prevGen && nextGen > 0) {
-            renderRecSnapshot(fresh.snapshot, fresh.status, fresh.isColdStart, fresh.onboardingCompleted);
+            renderRecSnapshot(fresh.snapshot, fresh.status, fresh.isColdStart, fresh.onboardingCompleted, fresh);
           } else if (prevGen > 0 && nextGen > prevGen) {
             discoveryState.recPendingSnapshot = fresh.snapshot;
-            showRecUpdateBanner(fresh.snapshot, fresh.status);
+            showRecUpdateBanner(fresh.snapshot, fresh.status, fresh);
           }
         } catch { /* ignore background poll errors */ }
       }, 8000);
@@ -1310,23 +1409,310 @@ function fssSettingsPanel() {
 }
 
 /**
- * Recommendation Schedule & Preference Settings panel for Management UI (Sections 29.2 & 30).
+ * Panel 1 of 「偏好推荐」: Local DINOv2 Small INT8 Visual Model & ONNX Runtime Management.
+ */
+function visualModelSettingsPanel() {
+  const enableCheck = h('input', { type: 'checkbox' });
+  const infoBox = h('div', { class: 'profile-metrics-grid' });
+  const downloadBtn = h('button', { type: 'button', class: 'primary' }, '下载视觉模型');
+  const unloadBtn = h('button', { type: 'button' }, '释放模型内存');
+  const deleteBtn = h('button', { type: 'button', class: 'm3-danger-btn' }, '删除视觉模型');
+  const status = h('p', { class: 'muted', role: 'status' });
+
+  const fmtSize = (b) => {
+    const n = Number(b) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const renderModel = (m, recSettings) => {
+    if (recSettings) enableCheck.checked = Boolean(recSettings.visualEnabled);
+    const stateLabel = m.downloading
+      ? '下载中…'
+      : m.ready
+        ? (m.loaded ? '已就绪（运行中）' : '已就绪（按需加载）')
+        : '未下载';
+    infoBox.replaceChildren(
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '模型规格'),
+        h('strong', { 'data-no-i18n': 'true' }, 'DINOv2 Small INT8 · 224×224 → 384d (FP16 768 B)')),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '状态与设备'),
+        h('strong', {}, `${stateLabel} · ${m.device || 'CPU'} (${m.threads || 2} 线程 / 并发 ${m.concurrency || 1})`)),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '模型与运行库大小'),
+        h('strong', { 'data-no-i18n': 'true' },
+          `模型 ${fmtSize(m.modelBytes)} · 运行库 ${fmtSize(m.runtimeBytes)} · Apache-2.0`)),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '推理统计'),
+        h('strong', { 'data-no-i18n': 'true' },
+          `加载 ${m.lastLoadMs ? `${m.lastLoadMs} ms` : '—'} · 累计 ${m.totalInferences ?? 0} 次 · 均值 ${m.avgInferenceMs ?? 0} ms`)));
+    downloadBtn.disabled = Boolean(m.downloading);
+    downloadBtn.textContent = m.ready ? '校验 / 重新下载模型' : '下载视觉模型（约 24.4 MB）';
+    unloadBtn.disabled = !m.loaded;
+    deleteBtn.disabled = !m.modelDownloaded;
+  };
+
+  const refresh = async () => {
+    try {
+      const [m, rec] = await Promise.all([
+        api('/visual/model', { withSite: false }),
+        api('/recommendations/settings', { withSite: false }),
+      ]);
+      renderModel(m, rec.settings);
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  };
+  void refresh();
+
+  enableCheck.addEventListener('change', async () => {
+    status.textContent = '正在保存视觉推荐开关…';
+    try {
+      await api('/recommendations/settings', {
+        method: 'POST',
+        body: { visualEnabled: enableCheck.checked },
+        withSite: false,
+      });
+      status.textContent = enableCheck.checked ? '已启用本地视觉推荐（不上传封面至外部服务）。' : '已关闭视觉推荐（自动使用标签/作者/质量综合推荐）。';
+      toast(enableCheck.checked ? '已启用视觉推荐' : '已关闭视觉推荐');
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  });
+
+  downloadBtn.addEventListener('click', async () => {
+    downloadBtn.disabled = true;
+    status.textContent = '正在下载 DINOv2 Small INT8 模型与 ONNX Runtime 并校验 SHA256，请稍候…';
+    try {
+      const res = await api('/visual/model/download', { method: 'POST', body: {}, withSite: false });
+      renderModel(res.model, null);
+      status.textContent = '视觉模型下载与完整性校验完成。';
+      toast('视觉模型已就绪');
+    } catch (e) {
+      status.textContent = '下载失败：' + e.message;
+      downloadBtn.disabled = false;
+    }
+  });
+
+  unloadBtn.addEventListener('click', async () => {
+    try {
+      const res = await api('/visual/model/unload', { method: 'POST', body: {}, withSite: false });
+      renderModel(res.model, null);
+      status.textContent = '已释放 ONNX 模型内存（模型文件仍保留在本地）。';
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  });
+
+  deleteBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('确定删除本地 DINOv2 视觉模型文件？不会删除个人画像、历史记录或收藏。', { title: '删除视觉模型', confirmText: '删除', danger: true })) return;
+    try {
+      const res = await api('/visual/model/delete', { method: 'POST', body: {}, withSite: false });
+      renderModel(res.model, null);
+      status.textContent = '已删除本地视觉模型文件。';
+      toast('已删除视觉模型');
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  });
+
+  return h('section', { class: 'panel', id: 'visualModelSettings' },
+    h('h2', {}, '视觉模型与向量'),
+    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small INT8 ONNX 模型（独立于普通缓存管理），后台提取 FP16 视觉向量且不阻塞搜索与阅读。'),
+    h('div', { class: 'form' },
+      h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
+      infoBox,
+      status,
+      h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn)));
+}
+
+/**
+ * Panel 2 of 「偏好推荐」: Per-User Dynamic Profile Status, CTR Calibration, Drift Vector & Export/Reset.
+ */
+function userProfileCalibrationPanel() {
+  const toggleCheck = h('input', { type: 'checkbox' });
+  const metricsBox = h('div', { class: 'profile-metrics-grid' });
+  const driftBox = h('div', { class: 'profile-drift-row' });
+  const recalBtn = h('button', { type: 'button', class: 'primary' }, '手动重新校准画像');
+  const exportBtn = h('button', { type: 'button' }, '导出个人画像');
+  const resetBtn = h('button', { type: 'button', class: 'm3-danger-btn' }, '重置个人画像');
+  const status = h('p', { class: 'muted', role: 'status' });
+
+  const modeLabels = {
+    GENERAL: '综合推荐 (GENERAL)',
+    PERSONALIZED: '画像推荐 (PERSONALIZED)',
+    RECOVERY: '恢复学习 (RECOVERY)',
+  };
+
+  const renderProfile = (data) => {
+    const p = data?.profile || {};
+    const qs = data?.queueState || {};
+    toggleCheck.checked = p.personalizationEnabled !== false;
+    const matPct = Math.round((p.maturityProgress || 0) * 100);
+    const ctrText = typeof p.recentCtr === 'number'
+      ? `${(p.recentCtr * 100).toFixed(2)}%`
+      : '暂无结算窗口';
+    const progressSamples = p.mode === 'RECOVERY' ? (p.recoveryValidSamples ?? 0) : (p.validSampleCount ?? 0);
+
+    metricsBox.replaceChildren(
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '当前推荐模式'),
+        h('strong', {}, modeLabels[p.mode] || p.mode || 'GENERAL')),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '画像成熟进度'),
+        h('strong', { 'data-no-i18n': 'true' }, `${progressSamples} / ${p.maturityTarget ?? 20} (${matPct}%)`)),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '有效阅读样本 / 视觉中心'),
+        h('strong', { 'data-no-i18n': 'true' },
+          `有效样本 ${p.validSampleCount ?? 0} · 正向 ${p.positiveCenterCount ?? 0} / 短期 ${p.shortCenterCount ?? 0} / 负向 ${p.negativeCenterCount ?? 0}`)),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '最近有效 CTR / 窗口进度'),
+        h('strong', { 'data-no-i18n': 'true' },
+          `${ctrText}（当前窗口 ${p.pendingWindowClicks ?? 0} / ${p.pendingWindowImpressions ?? 0}，目标 ${p.ctrMinImpressions ?? 100}）`)),
+      h('div', { class: 'profile-metric-tile' },
+        h('span', { class: 'muted' }, '推荐队列累计状态'),
+        h('strong', { 'data-no-i18n': 'true' },
+          `已发布 ${qs.totalBatches ?? 0} 批 · 待发布累计 ${qs.pendingHits ?? 0} · 队尾 POP ${qs.totalPopped ?? 0}`)));
+
+    const d = p.driftCounters || {};
+    const dims = [
+      ['整体', d.overall ?? 0],
+      ['视觉', d.visual ?? 0],
+      ['标签', d.tags ?? 0],
+      ['作者', d.authors ?? 0],
+      ['语言', d.language ?? 0],
+      ['页数', d.reading_cost ?? 0],
+    ];
+    driftBox.replaceChildren(
+      h('span', { class: 'muted' }, `偏移计数向量（回退阈值 ${p.driftRollbackThreshold ?? 3}）：`),
+      ...dims.map(([k, v]) => h('span', {
+        class: `profile-drift-chip${v > 0 ? ' is-warn' : ''}`,
+        'data-no-i18n': 'true',
+      }, `${k} ${v}`)));
+  };
+
+  const refresh = async () => {
+    try {
+      const data = await api('/profile/status', { withSite: false });
+      renderProfile(data);
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  };
+  void refresh();
+
+  toggleCheck.addEventListener('change', async () => {
+    try {
+      const res = await api('/profile/toggle', { method: 'POST', body: { enabled: toggleCheck.checked }, withSite: false });
+      renderProfile({ profile: res.profile });
+      toast(toggleCheck.checked ? '已开启个性化学习' : '已暂停个性化学习');
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  });
+
+  recalBtn.addEventListener('click', async () => {
+    recalBtn.disabled = true;
+    try {
+      const res = await api('/profile/recalibrate', { method: 'POST', body: { deep: true }, withSite: false });
+      renderProfile({ profile: res.profile });
+      status.textContent = '已完成深度画像重新校准。';
+      toast('画像重新校准完成');
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      recalBtn.disabled = false;
+    }
+  });
+
+  exportBtn.addEventListener('click', async () => {
+    try {
+      const res = await api('/profile/export', { withSite: false });
+      const blob = new Blob([JSON.stringify(res.profile, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename || 'eh-web-profile.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('已导出个人画像文件');
+    } catch (e) {
+      status.textContent = '导出失败：' + e.message;
+    }
+  });
+
+  resetBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('确定重置当前用户的动态学习画像与反馈统计？不会删除阅读历史、收藏或下载文件。', { title: '重置个人画像', confirmText: '重置', danger: true })) return;
+    try {
+      const res = await api('/profile/reset', { method: 'POST', body: {}, withSite: false });
+      renderProfile({ profile: res.profile });
+      status.textContent = '已重置个人画像（阅读历史、收藏与下载保留不变）。';
+      toast('已重置个人画像');
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  });
+
+  return h('section', { class: 'panel', id: 'userProfileCalibration' },
+    h('h2', {}, '动态画像与校准'),
+    h('p', { class: 'muted' }, '每位用户独立保存动态视觉与兴趣画像，与图片及向量缓存 POP 生命周期解耦。'),
+    h('div', { class: 'form' },
+      h('label', { class: 'checkbox-label' }, toggleCheck, '启用个性化学习（关闭后仅使用综合推荐，不删除历史记录）'),
+      metricsBox,
+      driftBox,
+      status,
+      h('div', { class: 'row' }, recalBtn, exportBtn, resetBtn)));
+}
+
+/**
+ * Panel 3 of 「偏好推荐」: Recommendation Schedule, Manual Next Batch & All 12 Section-13 Tuning Parameters.
  */
 function recommendationSettingsPanel() {
   const startupCheck = h('input', { type: 'checkbox' });
   const schedCheck = h('input', { type: 'checkbox' });
   const timesInput = h('input', { type: 'text', placeholder: '08:00, 12:00, 18:00, 22:00' });
-  const saveBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存定时设置');
-  const refreshNowBtn = h('button', { type: 'button' }, '立即刷新推荐');
+
+  const mkNum = (min, max, step = 1) => h('input', { type: 'number', min, max, step });
+  const batchSizeIn = mkNum(5, 60, 1);
+  const queueLimitIn = mkNum(20, 1000, 10);
+  const embedTargetIn = mkNum(5, 60, 1);
+  const maturityIn = mkNum(1, 500, 1);
+  const validReadIn = mkNum(5, 100, 1);
+  const satPagesIn = mkNum(10, 300, 1);
+  const ctrPosIn = mkNum(1, 50, 0.5);
+  const ctrNegIn = mkNum(0.5, 25, 0.5);
+  const ctrMinImpIn = mkNum(10, 2000, 10);
+  const driftRollIn = mkNum(1, 20, 1);
+  const lightCalIn = mkNum(5, 200, 5);
+  const deepCalIn = mkNum(20, 2000, 10);
+
+  const saveBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存推荐策略');
+  const nextBatchBtn = h('button', { type: 'button' }, '手动获取下一批推荐');
   const infoText = h('p', { class: 'muted' }, '正在加载推荐状态…');
   const status = h('p', { class: 'muted', role: 'status' });
 
   const renderInfo = (data) => {
     const s = data?.settings || {};
+    const t = s.tuning || {};
     const st = data?.status || {};
     startupCheck.checked = s.refreshOnStartup !== false;
     schedCheck.checked = s.scheduleEnabled !== false;
     timesInput.value = (s.scheduleTimes || ['08:00', '12:00', '18:00', '22:00']).join(', ');
+    batchSizeIn.value = t.batchSize ?? 20;
+    queueLimitIn.value = t.queueLimit ?? 200;
+    embedTargetIn.value = t.embeddingHitTarget ?? 20;
+    maturityIn.value = t.maturitySampleCount ?? 20;
+    validReadIn.value = t.validReadPages ?? 18;
+    satPagesIn.value = t.saturationPages ?? 40;
+    ctrPosIn.value = +((t.ctrPositiveThreshold ?? 0.05) * 100).toFixed(2);
+    ctrNegIn.value = +((t.ctrNegativeThreshold ?? 0.02) * 100).toFixed(2);
+    ctrMinImpIn.value = t.ctrMinImpressions ?? 100;
+    driftRollIn.value = t.driftRollbackThreshold ?? 3;
+    lightCalIn.value = t.lightCalibrationInterval ?? 20;
+    deepCalIn.value = t.deepCalibrationInterval ?? 200;
+
     const lastStr = st.lastSuccessAt ? new Date(st.lastSuccessAt).toLocaleString() : '尚未生成';
     const nextStr = st.nextScheduledAt ? new Date(st.nextScheduledAt).toLocaleString() : '已关闭';
     const stateMap = { idle: '空闲', running: '后台刷新中', failed: '上次刷新失败（保留旧快照）' };
@@ -1340,11 +1726,24 @@ function recommendationSettingsPanel() {
 
   const form = h('form', { class: 'form' },
     infoText,
-    h('label', { class: 'checkbox-label' }, startupCheck, '启动后端时自动在后台刷新推荐（先展示已有快照，不阻塞启动）'),
+    h('label', { class: 'checkbox-label' }, startupCheck, '启动后端时自动检查历史引导画像并在后台刷新推荐'),
     h('label', { class: 'checkbox-label' }, schedCheck, '启用每日定时后台刷新（使用服务端本地时区）'),
     h('label', {}, '每日刷新时刻（HH:MM，逗号分隔，可设多个）', timesInput),
+    h('div', { class: 'filter-values rec-tuning-grid' },
+      h('label', {}, '每轮新增推荐', batchSizeIn),
+      h('label', {}, '推荐队列上限', queueLimitIn),
+      h('label', {}, 'Embedding 累计命中目标', embedTargetIn),
+      h('label', {}, '画像成熟样本量', maturityIn),
+      h('label', {}, '有效阅读页数', validReadIn),
+      h('label', {}, '兴趣评分饱和页数', satPagesIn),
+      h('label', {}, 'CTR 正反馈阈值 (%)', ctrPosIn),
+      h('label', {}, 'CTR 负反馈阈值 (%)', ctrNegIn),
+      h('label', {}, 'CTR 最小曝光窗口', ctrMinImpIn),
+      h('label', {}, '画像偏移回退阈值', driftRollIn),
+      h('label', {}, '轻量校准样本间隔', lightCalIn),
+      h('label', {}, '深度校准样本间隔', deepCalIn)),
     status,
-    h('div', { class: 'row' }, saveBtn, refreshNowBtn));
+    h('div', { class: 'row' }, saveBtn, nextBatchBtn));
 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -1358,45 +1757,65 @@ function recommendationSettingsPanel() {
           refreshOnStartup: startupCheck.checked,
           scheduleEnabled: schedCheck.checked,
           scheduleTimes,
+          tuning: {
+            batchSize: Number(batchSizeIn.value) || 20,
+            queueLimit: Number(queueLimitIn.value) || 200,
+            embeddingHitTarget: Number(embedTargetIn.value) || 20,
+            maturitySampleCount: Number(maturityIn.value) || 20,
+            validReadPages: Number(validReadIn.value) || 18,
+            saturationPages: Number(satPagesIn.value) || 40,
+            ctrPositiveThreshold: (Number(ctrPosIn.value) || 5) / 100,
+            ctrNegativeThreshold: (Number(ctrNegIn.value) || 2) / 100,
+            ctrMinImpressions: Number(ctrMinImpIn.value) || 100,
+            driftRollbackThreshold: Number(driftRollIn.value) || 3,
+            lightCalibrationInterval: Number(lightCalIn.value) || 20,
+            deepCalibrationInterval: Number(deepCalIn.value) || 200,
+          },
         },
         withSite: false,
       });
       renderInfo(updated);
-      status.textContent = '推荐刷新设置已保存。';
-      toast('推荐定时设置已保存');
+      status.textContent = '推荐刷新与策略参数已保存。';
+      toast('推荐策略已保存');
     } catch (e) {
       status.textContent = e.message;
       saveBtn.disabled = false;
     }
   });
 
-  refreshNowBtn.addEventListener('click', async () => {
-    refreshNowBtn.disabled = true;
-    status.textContent = '正在执行推荐刷新…';
+  nextBatchBtn.addEventListener('click', async () => {
+    nextBatchBtn.disabled = true;
+    status.textContent = '正在获取下一批推荐作品…';
     try {
       await api('/recommendations/refresh?wait=1', { method: 'POST', body: { wait: true }, withSite: false });
       const latest = await api('/recommendations/settings', { withSite: false });
       renderInfo(latest);
-      status.textContent = '推荐快照已更新。';
-      toast('推荐快照已更新');
+      status.textContent = '下一批推荐已加入队列队首。';
+      toast('已获取下一批推荐');
     } catch (e) {
-      status.textContent = '刷新失败：' + e.message;
+      status.textContent = '获取失败：' + e.message;
     } finally {
-      refreshNowBtn.disabled = false;
+      nextBatchBtn.disabled = false;
     }
   });
 
-  // Durable Preference & Optional Visual Style section
+  return h('section', { class: 'panel', id: 'recommendationSettings' },
+    h('h2', {}, '推荐刷新与策略'),
+    form);
+}
+
+/**
+ * Panel 4 of 「偏好推荐」: Durable Personal Preferences & Hard Block Rules.
+ */
+function personalPreferencesPanel() {
   const prefTagsInput = h('input', { type: 'text', placeholder: '如：female:kemonomimi, 纯爱' });
   const blockTagsInput = h('input', { type: 'text', placeholder: '如：male:guro, scat' });
   const likedAuthorsInput = h('input', { type: 'text', placeholder: '喜欢的作者名（逗号分隔）' });
   const dislikedAuthorsInput = h('input', { type: 'text', placeholder: '屏蔽的作者名（逗号分隔）' });
   const idealMinInput = h('input', { type: 'number', min: 1, max: 2000, step: 1 });
   const idealMaxInput = h('input', { type: 'number', min: 1, max: 5000, step: 1 });
-  const visualCheck = h('input', { type: 'checkbox' });
-  const visualInfo = h('p', { class: 'muted' });
   const savePrefBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存个人偏好');
-  const clearVisualBtn = h('button', { type: 'button' }, '清除视觉偏好与向量缓存');
+  const clearVisualBtn = h('button', { type: 'button' }, '清除向量缓存');
   const prefStatus = h('p', { class: 'muted', role: 'status' });
 
   let loadedProfile = null;
@@ -1408,23 +1827,17 @@ function recommendationSettingsPanel() {
     dislikedAuthorsInput.value = (loadedProfile.dislikedAuthors || []).join(', ');
     idealMinInput.value = loadedProfile.idealPageMin ?? 16;
     idealMaxInput.value = loadedProfile.idealPageMax ?? 80;
-    visualCheck.checked = Boolean(loadedProfile.visualStyleEnabled);
-    visualInfo.textContent = res.visualModelAvailable
-      ? `本地视觉模型：${res.visualModelName}（已启用）`
-      : '本地视觉模型未安装：当前已自动降级为中性先验，不会对作品扣分或上传封面。';
     savePrefBtn.disabled = false;
   }).catch(() => { savePrefBtn.disabled = false; });
 
   const prefForm = h('form', { class: 'form' },
     h('label', {}, '偏好标签（逗号分隔）', prefTagsInput),
-    h('label', {}, '屏蔽标签（严格过滤，不进入推荐与探索）', blockTagsInput),
+    h('label', {}, '屏蔽标签（硬性规则，绝不进入推荐与探索）', blockTagsInput),
     h('label', {}, '喜欢的作者（逗号分隔）', likedAuthorsInput),
     h('label', {}, '屏蔽的作者（逗号分隔）', dislikedAuthorsInput),
     h('div', { class: 'filter-values' },
       h('label', {}, '理想页数下限', idealMinInput),
       h('label', {}, '理想页数上限', idealMaxInput)),
-    h('label', { class: 'checkbox-label' }, visualCheck, '启用本地封面画风分析（可选，不调用云端 API）'),
-    visualInfo,
     prefStatus,
     h('div', { class: 'row' }, savePrefBtn, clearVisualBtn));
 
@@ -1440,7 +1853,6 @@ function recommendationSettingsPanel() {
       dislikedAuthors: splitCsv(dislikedAuthorsInput.value),
       idealPageMin: Number(idealMinInput.value) || 16,
       idealPageMax: Number(idealMaxInput.value) || 80,
-      visualStyleEnabled: visualCheck.checked,
       onboardingCompleted: true,
     };
     try {
@@ -1456,19 +1868,16 @@ function recommendationSettingsPanel() {
   });
 
   clearVisualBtn.addEventListener('click', async () => {
-    if (!await m3Confirm('清除视觉偏好中心与封面 Embedding 向量缓存？标签与作者偏好不受影响。', { title: '清除视觉数据', confirmText: '清除', danger: true })) return;
+    if (!await m3Confirm('清除临时封面 Embedding 向量缓存？已形成的个人画像、标签与作者偏好不受影响。', { title: '清除向量缓存', confirmText: '清除', danger: true })) return;
     try {
       await api('/preferences/visual/clear', { method: 'POST', body: {}, withSite: false });
-      toast('已清除视觉偏好与向量缓存');
+      toast('已清除向量缓存');
     } catch (e) {
       toast('清除失败：' + e.message);
     }
   });
 
-  return h('section', { class: 'panel', id: 'recommendationSettings' },
-    h('h2', {}, '推荐刷新与个人偏好'),
-    h('h3', { class: 'panel-subhead' }, '后台定时刷新'),
-    form,
-    h('h3', { class: 'panel-subhead' }, '个人偏好、屏蔽与本地画风'),
+  return h('section', { class: 'panel', id: 'personalPreferences' },
+    h('h2', {}, '个人偏好与屏蔽'),
     prefForm);
 }

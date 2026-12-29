@@ -4238,6 +4238,80 @@ dialog.m3-dialog {
 }
 
 /* Legacy-Colored Rounded-Rectangle UCM Category Chips in Advanced Search */
+.discovery-header-spacer { flex: 1; }
+.discovery-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rec-personalized-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--shape-full);
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface-container-high));
+  border: 1px solid color-mix(in srgb, var(--primary) 36%, transparent);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.rec-personalized-badge[hidden] { display: none; }
+.rec-personalized-icon {
+  width: 15px;
+  height: 15px;
+  background-color: currentColor;
+  mask: url('icons/auto_awesome.svg') center / contain no-repeat;
+  -webkit-mask: url('icons/auto_awesome.svg') center / contain no-repeat;
+}
+.profile-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+.profile-metric-tile {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-container-high) 75%, transparent);
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 65%, transparent);
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+}
+.profile-metric-tile strong {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.profile-drift-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.profile-drift-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-container-high);
+  border: 1px solid var(--outline-variant);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+.profile-drift-chip.is-warn {
+  border-color: var(--warning, #f4b400);
+  color: var(--warning, #f4b400);
+  font-weight: 600;
+}
+.rec-tuning-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+
 .cache-quota-details {
   margin-top: 4px;
   border-top: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
