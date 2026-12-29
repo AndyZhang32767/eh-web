@@ -9,6 +9,7 @@ pub mod categories;
 pub mod exposure;
 pub mod federated;
 pub mod filtering;
+pub mod history_import;
 pub mod optimizer;
 pub mod pagination;
 pub mod planner;
@@ -65,11 +66,17 @@ pub use profile_viz::{
     align_pca_procrustes, build_history_snapshot, build_profile_visualization, compute_centroid_384d,
     fit_pca_basis,
 };
+pub use history_import::{
+    CachedGalleryMeta, FailedHistoryItem, HistoryImportManager, HistoryImportStatus,
+    QueuedHistoryItem, normalize_history_entries, stable_history_event_id,
+};
 pub use user_profile::{
-    CtrStats, CtrWindowSummary, DriftCounterVector, DynamicUserProfile, DynamicUserProfileService,
-    ExplicitFeedbackEvent, FeedbackSample, HomeTelemetryBatch, InterestCounters,
-    ProfileStatusSummary, ProfileTuningConfig, ReadingProgressEvent, ReadingScoreOutcome,
-    RecommendationMode, TelemetryWorkRef, VisualCenter, compute_reading_interest_score,
+    BackfillApplyOutcome, CtrStats, CtrWindowSummary, DriftCounterVector, DynamicUserProfile,
+    DynamicUserProfileService, ExplicitFeedbackEvent, FeedbackSample, FeedbackSourceReliability,
+    HistoricalProfileSeedItem, HomeTelemetryBatch, InterestCounters, ProfileStatusSummary,
+    ProfileTuningConfig, ReadingProgressEvent, ReadingScoreOutcome, RecommendationMode,
+    StandardizedTagBundle, TelemetryWorkRef, VisualCenter, compute_reading_interest_score,
+    is_valid_compatible_embedding, standardize_tags_with_utd,
 };
 pub use relevance::{
     ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,

@@ -2057,6 +2057,9 @@ mod tests {
             user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
                 dir.path().to_path_buf(),
             )),
+            history_import: Arc::new(search::HistoryImportManager::open_dir(
+                dir.path().to_path_buf(),
+            )),
             visual: Arc::new(visual::VisualEmbedderService::open_dir(
                 dir.path().to_path_buf(),
             )),
@@ -2188,6 +2191,9 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(data_dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(data_dir.path().to_path_buf())),
             user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            history_import: Arc::new(search::HistoryImportManager::open_dir(
                 data_dir.path().to_path_buf(),
             )),
             visual: Arc::new(visual::VisualEmbedderService::open_dir(

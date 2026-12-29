@@ -193,15 +193,16 @@ pub struct StateData {
     ssl: tokio::sync::Mutex<ssl::Ssl>,
     cache: Mutex<cache::ImageCache>,
     pub cache_mgr: Arc<cache_manager::GlobalCacheManager>,
-    providers: Arc<providers::ProviderManager>,
+    pub providers: Arc<providers::ProviderManager>,
     plugins: Arc<plugins::PluginManager>,
-    utd: Arc<utd::UtdService>,
-    ugi: Arc<gallery_index::UgiService>,
+    pub utd: Arc<utd::UtdService>,
+    pub ugi: Arc<gallery_index::UgiService>,
     exposure: Arc<search::ExposureService>,
     preferences: Arc<search::PreferenceService>,
-    user_profiles: Arc<search::DynamicUserProfileService>,
-    visual: Arc<visual::VisualEmbedderService>,
-    priority: Arc<search::TaskPriorityCoordinator>,
+    pub user_profiles: Arc<search::DynamicUserProfileService>,
+    pub history_import: Arc<search::HistoryImportManager>,
+    pub visual: Arc<visual::VisualEmbedderService>,
+    pub priority: Arc<search::TaskPriorityCoordinator>,
     recommendations: Arc<search::RecommendationService>,
     search_sessions: Arc<search::SearchSessionStore>,
     stream_sessions: Arc<search::StreamingSearchStore>,
@@ -1437,7 +1438,69 @@ async fn handle(
             )?;
             serde_json::to_value(viz).map_err(|e| error(500, e.to_string()))?
         }
-        (&Method::POST, ["profile", "rebuild-from-history"]) => {
+        (&Method::POST, ["profile", "history-import", "start"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let hist_val = match user {
+                Some(id) => users::read_record(app, id, "history", json!({"entries": []}))?,
+                None => app.history.lock().unwrap().clone(),
+            };
+            let raw_entries = hist_val["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let allowed_opt = user.map(|_| allowed_sites.clone());
+            let st = app.history_import.start(
+                app.clone(),
+                user_scope,
+                raw_entries,
+                allowed_opt,
+            )?;
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::GET, ["profile", "history-import", "status"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let st = app.history_import.status(user_scope);
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::POST, ["profile", "history-import", "pause"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let st = app.history_import.pause(user_scope)?;
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::POST, ["profile", "history-import", "resume"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let st = app.history_import.resume(app.clone(), user_scope)?;
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::POST, ["profile", "history-import", "cancel"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let st = app.history_import.cancel(user_scope)?;
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::POST, ["profile", "history-import", "retry-failed"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let st = app.history_import.retry_failed(app.clone(), user_scope)?;
+            json!({
+                "ok": true,
+                "task": st,
+            })
+        }
+        (&Method::POST, ["profile", "rebuild"]) => {
             let user_scope = user.unwrap_or("admin");
             let lang_param = q(&query, "lang");
             let ui_lang = if valid_language(lang_param) {
@@ -1445,14 +1508,10 @@ async fn handle(
             } else {
                 saved_language(&cfg)
             };
-            let report = search::recommendation::rebuild_profile_from_history(
-                app,
-                user,
-                user_scope,
-                &allowed_sites,
-            )
-            .await?;
             let rec_settings = search::saved_recommendation_settings(&cfg);
+            let _ = app
+                .user_profiles
+                .rebuild_profile_from_existing_samples(user_scope, &rec_settings.tuning)?;
             let viz = app.user_profiles.visualization(
                 user_scope,
                 &app.utd,
@@ -1462,9 +1521,34 @@ async fn handle(
             )?;
             json!({
                 "ok": true,
-                "report": report,
                 "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
                 "visualization": viz,
+            })
+        }
+        (&Method::POST, ["profile", "rebuild-from-history"]) => {
+            // Non-blocking compatibility alias -> starts incremental background history import
+            let user_scope = user.unwrap_or("admin");
+            let hist_val = match user {
+                Some(id) => users::read_record(app, id, "history", json!({"entries": []}))?,
+                None => app.history.lock().unwrap().clone(),
+            };
+            let raw_entries = hist_val["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let allowed_opt = user.map(|_| allowed_sites.clone());
+            let st = app.history_import.start(
+                app.clone(),
+                user_scope,
+                raw_entries,
+                allowed_opt,
+            )?;
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            json!({
+                "ok": true,
+                "async": true,
+                "task": st,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
             })
         }
         (&Method::GET, ["profile", "status"]) => {
@@ -2333,6 +2417,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
     let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
     let user_profiles = Arc::new(search::DynamicUserProfileService::open_dir(data_dir.clone()));
+    let history_import = Arc::new(search::HistoryImportManager::open_dir(data_dir.clone()));
     let visual = Arc::new(visual::VisualEmbedderService::open_dir(data_dir.clone()));
     let priority = Arc::new(search::TaskPriorityCoordinator::default());
     let recommendations = Arc::new(search::RecommendationService::open_dir(data_dir.clone()));
@@ -2366,6 +2451,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         exposure,
         preferences,
         user_profiles,
+        history_import,
         visual,
         priority,
         recommendations,
@@ -2450,6 +2536,54 @@ pub fn default_data() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../data"))
 }
 
+/// Constructs an isolated in-memory + tempdir `App` instance for integration testing.
+#[doc(hidden)]
+pub fn new_test_app_in_dir(dir: PathBuf) -> App {
+    let cache_mgr = Arc::new(cache_manager::GlobalCacheManager::open(dir.join("cache")));
+    let image_cache = cache::load(&dir, cache::DEFAULT_MAX_MB);
+    Arc::new(StateData {
+        dir: dir.clone(),
+        config: Mutex::new(Arc::new(json!({}))),
+        attempts: Mutex::default(),
+        password_checks: Arc::new(tokio::sync::Semaphore::new(2)),
+        client: Mutex::default(),
+        jobs: Mutex::new(Vec::new()),
+        history: Mutex::new(json!({"entries": []})),
+        search_history: Mutex::new(json!({})),
+        user_records: Mutex::default(),
+        queue: tokio::sync::Notify::new(),
+        image_decoders: Arc::new(tokio::sync::Semaphore::new(2)),
+        dictionary: Mutex::new(None),
+        tried_dictionary: Default::default(),
+        updating_tags: tokio::sync::Mutex::new(()),
+        remote: tokio::sync::Mutex::new(Remote::default()),
+        ssl: tokio::sync::Mutex::new(ssl::Ssl::default()),
+        cache: Mutex::new(image_cache),
+        cache_mgr,
+        providers: Arc::new(providers::build_default_registry()),
+        plugins: Arc::new(plugins::PluginManager::new(dir.join("plugin"))),
+        utd: Arc::new(utd::UtdService::open_dir(dir.clone())),
+        ugi: Arc::new(gallery_index::UgiService::open_dir(dir.clone())),
+        exposure: Arc::new(search::ExposureService::open_dir(dir.clone())),
+        preferences: Arc::new(search::PreferenceService::open_dir(dir.clone())),
+        user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(dir.clone())),
+        history_import: Arc::new(search::HistoryImportManager::open_dir(dir.clone())),
+        visual: Arc::new(visual::VisualEmbedderService::open_dir(dir.clone())),
+        priority: Arc::new(search::TaskPriorityCoordinator::default()),
+        recommendations: Arc::new(search::RecommendationService::open_dir(dir)),
+        search_sessions: Arc::new(search::SearchSessionStore::new()),
+        stream_sessions: Arc::new(search::StreamingSearchStore::new()),
+        provider_stats: Arc::new(search::ProviderStatsTracker::new()),
+        scheduler: Arc::new(search::SearchScheduler::new()),
+        version_warning: Mutex::new(None),
+        recent_errors: Mutex::default(),
+        recent_warnings: Mutex::default(),
+        started_at: now(),
+        local_port: 0,
+        desktop: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2529,6 +2663,9 @@ mod tests {
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
             preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
             user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            history_import: Arc::new(search::HistoryImportManager::open_dir(
                 dir.path().to_path_buf(),
             )),
             visual: Arc::new(visual::VisualEmbedderService::open_dir(
