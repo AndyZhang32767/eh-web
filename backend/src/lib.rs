@@ -753,6 +753,12 @@ async fn handle(
         .map(|id| users::allowed_sites(&cfg, id, &registered_ids))
         .unwrap_or_else(|| registered_ids.clone());
     let allowed_sites = app.providers.allowed_enabled_sites(&cfg, &user_allowed);
+    let can_dynamic_library = user
+        .map(|id| users::can_use_dynamic_library(&cfg, id))
+        .unwrap_or(true);
+    let can_dynamic_profile = user
+        .map(|id| users::can_use_dynamic_profile(&cfg, id))
+        .unwrap_or(true);
     let default_site = {
         let configured = string(&cfg["defaultSite"]);
         if allowed_sites.iter().any(|s| s == configured) {
@@ -786,6 +792,30 @@ async fn handle(
         )
     {
         return Err(error(403, "仅管理员可使用此功能"));
+    }
+    if user.is_some()
+        && !can_dynamic_library
+        && matches!(
+            segments.as_slice(),
+            ["search", ..]
+                | ["recommendations", ..]
+                | ["ugi", ..]
+                | ["tags", "utd", ..]
+        )
+    {
+        return Err(error(403, "无权访问动态资料库"));
+    }
+    if user.is_some()
+        && !can_dynamic_profile
+        && matches!(
+            segments.as_slice(),
+            ["profile", ..]
+                | ["reading", "progress"]
+                | ["preferences", "profile" | "feedback" | "visual", ..]
+                | ["recommendations", "telemetry"]
+        )
+    {
+        return Err(error(403, "无权使用独立用户画像"));
     }
     if user.is_some()
         && !allowed_sites.iter().any(|s| s == site)
@@ -830,6 +860,10 @@ async fn handle(
                 "allowedSites": allowed_sites,
                 "language": saved_language(&cfg),
                 "username": auth::account_username(&cfg, user),
+                "permissions": {
+                    "dynamicLibrary": can_dynamic_library,
+                    "dynamicProfile": can_dynamic_profile,
+                },
             });
             if user.is_none() && cfg["setupStep"].is_string() {
                 prefs["setupStep"] = cfg["setupStep"].clone();
@@ -1159,13 +1193,16 @@ async fn handle(
                 let u_owned = user.map(ToOwned::to_owned);
                 let scope_owned = user_scope.to_owned();
                 let sites_owned = allowed_sites.clone();
+                let allow_bootstrap = can_dynamic_profile;
                 tokio::spawn(async move {
-                    let _ = search::recommendation::bootstrap_initial_profile_from_history(
-                        &app_bg,
-                        u_owned.as_deref(),
-                        &scope_owned,
-                    )
-                    .await;
+                    if allow_bootstrap {
+                        let _ = search::recommendation::bootstrap_initial_profile_from_history(
+                            &app_bg,
+                            u_owned.as_deref(),
+                            &scope_owned,
+                        )
+                        .await;
+                    }
                     let _ = search::refresh_recommendations(
                         &app_bg,
                         u_owned.as_deref(),
@@ -1175,15 +1212,18 @@ async fn handle(
                     .await;
                 });
             }
+            let personalization_active = can_dynamic_profile
+                && prof_summary.mode == search::RecommendationMode::Personalized
+                && prof_summary.personalization_enabled;
             json!({
                 "snapshot": snapshot,
                 "status": status,
                 "isColdStart": is_cold_start,
                 "onboardingCompleted": profile.onboarding_completed,
                 "settings": rec_settings,
-                "profileMode": prof_summary.mode,
-                "personalizationActive": prof_summary.mode == search::RecommendationMode::Personalized && prof_summary.personalization_enabled,
-                "profileStatus": prof_summary,
+                "profileMode": if can_dynamic_profile { prof_summary.mode } else { search::RecommendationMode::General },
+                "personalizationActive": personalization_active,
+                "profileStatus": if can_dynamic_profile { Some(prof_summary) } else { None },
             })
         }
         (&Method::POST, ["recommendations", "refresh"]) => {
@@ -1467,7 +1507,12 @@ async fn handle(
                 Some(user_scope)
             };
             app.preferences.clear_user_visual_preferences(scope)?;
-            let dropped_emb = app.cache_mgr.invalidate_visual_embeddings(None);
+            // Ordinary users ONLY clear their own visual preferences and NEVER wipe shared embeddings!
+            let dropped_emb = if user.is_none() {
+                app.cache_mgr.invalidate_visual_embeddings(None)
+            } else {
+                0
+            };
             let (vis_bytes, _) = app.cache_mgr.visual_embedding_stats();
             json!({
                 "ok": true,
@@ -1605,6 +1650,12 @@ async fn handle(
         (&Method::GET, ["reader-settings"]) => cfg["reader"].clone(),
         (&Method::GET, ["history"]) => {
             let hist_site = q(&query, "site");
+            if user.is_some()
+                && !hist_site.is_empty()
+                && !allowed_sites.iter().any(|s| s == hist_site)
+            {
+                return Err(error(403, "无权访问该站点分组"));
+            }
             if user.is_none()
                 && !hist_site.is_empty()
                 && !query.contains_key("gid")
@@ -1618,10 +1669,30 @@ async fn handle(
                     history::entries(app, user, &query)?
                 }
             } else {
-                history::entries(app, user, &query)?
+                let mut res = history::entries(app, user, &query)?;
+                if user.is_some()
+                    && let Some(arr) = res.as_array_mut()
+                {
+                    arr.retain(|e| {
+                        let s = string(&e["site"]);
+                        allowed_sites.iter().any(|a| a == s)
+                    });
+                }
+                res
             }
         }
-        (&Method::POST, ["history"]) => history::store(app, user, &body)?,
+        (&Method::POST, ["history"]) => {
+            if user.is_some()
+                && let Some(arr) = body["entries"].as_array()
+                && arr.iter().any(|e| {
+                    let s = string(&e["site"]);
+                    !s.is_empty() && !allowed_sites.iter().any(|a| a == s)
+                })
+            {
+                return Err(error(403, "无权写入该站点分组的阅读历史"));
+            }
+            history::store(app, user, &body)?
+        }
         (&Method::POST, ["history", "remove"]) => history::remove(app, user, &body)?,
         (&Method::GET, ["search-history"]) => {
             let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {

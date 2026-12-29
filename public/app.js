@@ -13,6 +13,7 @@ let sharedGallery = null;
 let appAuthed = false;
 let appAdmin = false;
 let appUsername = '';
+let appPermissions = { dynamicLibrary: true, dynamicProfile: true };
 let allowedSites = ['eh', 'ex'];
 let routeVersion = 0;
 let galleryVersion = 0;
@@ -1778,29 +1779,65 @@ function saveHistory(entry) {
   pendingHistory.add(pending);
 }
 
-async function viewHistory(version = routeVersion) {
-  const site = currentSite();
+async function viewHistory(version = routeVersion, filterSite = null) {
+  const activeFilter = filterSite ?? (parseHash().params.get('site') || 'all');
   $main.replaceChildren(loading());
   let entries;
-  try { entries = await getHistory({ site }); }
-  catch (error) {
-    if (version === routeVersion) $main.replaceChildren(errorBox(error, () => viewHistory()));
+  try {
+    entries = activeFilter === 'all' ? await getHistory({}) : await getHistory({ site: activeFilter });
+  } catch (error) {
+    if (version === routeVersion) $main.replaceChildren(errorBox(error, () => viewHistory(version, activeFilter)));
     return;
   }
   if (version !== routeVersion) return;
+
+  const siteLabel = (id) => {
+    const p = window.ProviderRegistry?.get?.(id);
+    if (p?.shortName || p?.name) return p.shortName || p.name;
+    return id === 'jm' ? 'JM' : id === 'nh' ? 'NH' : id === 'ht' ? 'HT' : id === 'ex' ? 'EX' : id === 'eh' ? 'EH' : String(id || '').toUpperCase();
+  };
+
+  const filterBar = h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '6px', marginBottom: '12px' } },
+    h('button', {
+      type: 'button',
+      class: 'm3-filter-chip',
+      'aria-pressed': String(activeFilter === 'all'),
+      onclick: () => void viewHistory(version, 'all'),
+    }, '全部站点'),
+    ...allowedSites.map((sid) => h('button', {
+      type: 'button',
+      class: 'm3-filter-chip',
+      'aria-pressed': String(activeFilter === sid),
+      'data-no-i18n': 'true',
+      onclick: () => void viewHistory(version, sid),
+    }, siteLabel(sid))));
+
   const heading = h('div', { class: 'history-heading' },
-    h('h1', {}, '历史'), h('span', { class: 'muted' }, site === 'jm' ? '18comic' : site === 'nh' ? 'nhentai' : site === 'ex' ? 'ExHentai' : 'E-Hentai'));
+    h('h1', {}, '历史'),
+    h('span', { class: 'muted', 'data-no-i18n': 'true' }, appUsername ? `${appUsername} · 独立记录` : '独立记录'));
   const list = h('ul', { class: 'history-list' });
   const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
   for (const entry of entries) {
     const gallery = `${entry.gid}/${entry.token}`;
+    const openSiteEntry = (targetHash) => (ev) => {
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (entry.site && state.site !== entry.site && allowedSites.includes(entry.site)) {
+        state.site = entry.site;
+        localStorage.setItem('site', entry.site);
+        updateSiteButtons(serverDefaultSite);
+      }
+      if (targetHash) {
+        ev.preventDefault();
+        go(targetHash);
+      }
+    };
     const remove = async (event) => {
       const button = event.currentTarget;
       button.disabled = true;
       try {
         await api('/history/remove', { method: 'POST', body: { site: entry.site, gid: entry.gid, token: entry.token }, withSite: false });
         if (version !== routeVersion) return;
-        await viewHistory(version);
+        await viewHistory(version, activeFilter);
         if (version === routeVersion) $main.focus({ preventScroll: true });
       } catch (error) {
         toast('无法更新阅读历史：' + error.message);
@@ -1809,14 +1846,16 @@ async function viewHistory(version = routeVersion) {
     };
     list.append(h('li', { class: 'history-item' },
       h('div', { class: 'history-info' },
-        h('a', { href: `#/g/${gallery}` }, entry.title),
+        h('a', { href: `#/g/${gallery}`, onclick: openSiteEntry(`/g/${gallery}`) },
+          h('span', { class: 'user-site-badge', 'data-no-i18n': 'true', style: { marginRight: '6px' } }, siteLabel(entry.site)),
+          entry.title),
         h('span', { class: 'muted' }, `第 ${entry.page} / ${entry.total} 页 · ${dateFormat.format(entry.time)}${entry.cloud ? ' · 云端' : ''}`)),
       h('div', { class: 'history-actions' },
-        h('a', { class: 'history-resume', href: `#/read/${gallery}?page=${entry.page}` }, '继续阅读'),
+        h('a', { class: 'history-resume', href: `#/read/${gallery}?page=${entry.page}`, onclick: openSiteEntry(`/read/${gallery}?page=${entry.page}`) }, '继续阅读'),
         h('button', { type: 'button', onclick: remove, 'aria-label': `移除 ${entry.title} 的阅读记录` }, '移除'))));
   }
-  $main.replaceChildren(h('section', { class: 'panel history-panel' }, heading,
-    entries.length ? list : h('p', { class: 'muted' }, '当前站点暂无阅读记录。')));
+  $main.replaceChildren(h('section', { class: 'panel history-panel' }, heading, filterBar,
+    entries.length ? list : h('p', { class: 'muted' }, '当前条件下暂无阅读记录。')));
 }
 
 // ---------- reader ----------
@@ -1956,7 +1995,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const start = clampPage(params.get('page'));
   const saveProgress = (page) => {
     if (!isLocalRoute) {
-      if (!sharedGallery) saveHistory({ site, gid, token: chapterToken, title: info.title, page, total });
+      if (!sharedGallery) saveHistory({ site, gid, token: chapterToken, title: info.title, thumb: info.thumb || info.cover || '', page, total });
       if (matchingGallery) {
         galleryLayer?.updateProgress?.(chapterToken, page);
       }
@@ -2220,6 +2259,7 @@ async function viewReader(gid, token, params, opts = {}) {
       language: readerLang,
       coverUrl: info?.thumb || '',
     };
+    if (!appAdmin && !appPermissions.dynamicProfile) return;
     void api('/reading/progress', { method: 'POST', body: payload, withSite: false }).catch(() => {});
   };
 
@@ -2725,6 +2765,14 @@ async function openApp(session, beforeEnter) {
   if (version !== routeVersion) return;
   if (providerData) window.ProviderRegistry?.hydrate(providerData);
   appUsername = settings.username || session.username || (appAdmin ? 'admin' : '');
+  appPermissions = appAdmin
+    ? { dynamicLibrary: true, dynamicProfile: true }
+    : {
+      dynamicLibrary: settings.permissions?.dynamicLibrary !== false,
+      dynamicProfile: settings.permissions?.dynamicProfile !== false,
+    };
+  const brandLink = document.querySelector('.topbar .brand');
+  if (brandLink) brandLink.setAttribute('href', appAdmin || appPermissions.dynamicLibrary ? '#/for-you' : '#/list?type=home');
   const fallbackSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
@@ -2842,6 +2890,9 @@ async function route(opts = {}) {
     || (parts[0] === 'list' && params.get('type') === 'watched' && ['eh', 'ex'].includes(site)))) {
     return go('/list?type=home');
   }
+  if (!appAdmin && !appPermissions.dynamicLibrary && (!parts.length || ['for-you', 'search', 'fss'].includes(parts[0]))) {
+    return go('/list?type=home');
+  }
 
   if (parts[0] === 'local-read' && parts.length >= 2) {
     if (!appAdmin) return go('/list?type=home');
@@ -2956,7 +3007,8 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   if (searchForm.contains(document.activeElement)) document.activeElement.blur();
   window.syncEhSearchUi?.();
   const current = parseHash();
-  const inLegacyList = current.path === '/list' && current.params.get('type') !== 'favorites';
+  const inLegacyList = (current.path === '/list' && current.params.get('type') !== 'favorites')
+    || (!appAdmin && !appPermissions.dynamicLibrary);
   if (!inLegacyList) {
     const dest = q ? `/search?q=${encodeURIComponent(q)}&run=1` : '/search?run=1';
     if (location.hash === '#' + dest) {

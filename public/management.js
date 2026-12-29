@@ -1693,6 +1693,27 @@ function userManagementPanel() {
     };
   }
 
+  function buildFeaturePermissions(initialLib = true, initialProfile = true) {
+    const libBox = h('input', { type: 'checkbox', checked: initialLib !== false });
+    const profBox = h('input', { type: 'checkbox', checked: initialProfile !== false });
+    const group = h('fieldset', { class: 'user-sites-fieldset' },
+      h('legend', {}, '2.0 功能权限'),
+      h('div', { class: 'user-sites-grid' },
+        h('label', { class: 'checkbox-label user-site-option' },
+          libBox,
+          h('span', {}, '动态资料库（统一发现、跨站搜索与词库）')),
+        h('label', { class: 'checkbox-label user-site-option' },
+          profBox,
+          h('span', {}, '独立用户画像（创建并学习个人偏好画像）'))));
+    return {
+      element: group,
+      values: () => ({
+        dynamicLibrary: libBox.checked,
+        dynamicProfile: profBox.checked,
+      }),
+    };
+  }
+
   async function load() {
     try {
       const users = await api('/admin/users', { withSite: false });
@@ -1704,7 +1725,13 @@ function userManagementPanel() {
         const badges = h('div', { class: 'user-site-badges', 'aria-label': '可见分组' },
           ...options
             .filter(([id]) => sites.includes(id))
-            .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)));
+            .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)),
+          user.dynamicLibrary !== false
+            ? h('span', { class: 'user-site-badge' }, '动态资料库')
+            : null,
+          user.dynamicProfile !== false
+            ? h('span', { class: 'user-site-badge' }, '独立画像')
+            : null);
         return h('li', { class: 'history-item' },
           h('div', { class: 'user-meta' },
             h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
@@ -1774,6 +1801,7 @@ function userManagementPanel() {
   function showPermissions(user) {
     const title = '权限设置';
     const sitePicker = buildSiteCheckboxes(user.sites);
+    const featurePicker = buildFeaturePermissions(user.dynamicLibrary, user.dynamicProfile);
     const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
     const error = h('p', { class: 'error', role: 'alert' });
     const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
@@ -1787,6 +1815,7 @@ function userManagementPanel() {
       h('h2', {}, title),
       h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark),
       sitePicker.element,
+      featurePicker.element,
       error,
       h('div', { class: 'm3-dialog-actions' },
         h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
@@ -1800,7 +1829,12 @@ function userManagementPanel() {
       submit.disabled = true;
       error.textContent = '';
       try {
-        await api(`/admin/users/${user.id}/sites`, { method: 'POST', body: { sites }, withSite: false });
+        const feat = featurePicker.values();
+        await api(`/admin/users/${user.id}/permissions`, {
+          method: 'POST',
+          body: { sites, dynamicLibrary: feat.dynamicLibrary, dynamicProfile: feat.dynamicProfile },
+          withSite: false,
+        });
         close();
         toast('权限已更新');
         await load();
@@ -1819,6 +1853,7 @@ function userManagementPanel() {
     const password = h('input', { id: 'accountPassword', type: 'password', required: true,
       minlength: 6, maxlength: 128, autocomplete: 'new-password' });
     const sitePicker = user ? null : buildSiteCheckboxes(null);
+    const featurePicker = user ? null : buildFeaturePermissions(true, true);
     const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
     const error = h('p', { class: 'error', role: 'alert' });
     const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
@@ -1833,6 +1868,7 @@ function userManagementPanel() {
       user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '用户名', remark),
       h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
       sitePicker?.element,
+      featurePicker?.element,
       error,
       h('div', { class: 'm3-dialog-actions' },
         h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
@@ -1847,7 +1883,16 @@ function userManagementPanel() {
       error.textContent = '';
       try {
         const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
-        const body = user ? { password: password.value } : { remark: remark.value.trim(), password: password.value, sites };
+        const feat = featurePicker ? featurePicker.values() : null;
+        const body = user
+          ? { password: password.value }
+          : {
+            remark: remark.value.trim(),
+            password: password.value,
+            sites,
+            dynamicLibrary: feat?.dynamicLibrary !== false,
+            dynamicProfile: feat?.dynamicProfile !== false,
+          };
         await api(path, { method: 'POST', body, withSite: false });
         password.value = '';
         close();
@@ -2080,5 +2125,16 @@ function enhanceAdminCollapsibleCards(container, opts = {}) {
 }
 
 function viewUserAccount() {
-  $main.replaceChildren(appearanceSettingsPanel(), accountPasswordPanel(false, appUsername));
+  const panels = [
+    appearanceSettingsPanel(),
+    languageSettingsPanel(),
+  ];
+  if (appPermissions?.dynamicProfile && typeof userProfileCalibrationPanel === 'function') {
+    panels.push(userProfileCalibrationPanel());
+  }
+  if (appPermissions?.dynamicProfile && typeof personalPreferencesPanel === 'function') {
+    panels.push(personalPreferencesPanel());
+  }
+  panels.push(accountPasswordPanel(false, appUsername));
+  $main.replaceChildren(...panels);
 }

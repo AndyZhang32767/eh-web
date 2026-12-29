@@ -787,6 +787,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
 
     const flushTelemetry = (extraClicks = []) => {
       if (!validInteraction) return;
+      if (!appAdmin && appPermissions?.dynamicProfile === false) return;
       const newImps = [];
       for (const [wid, ref] of qualifiedImpressions.entries()) {
         if (!sentImpressionIds.has(wid)) {
@@ -1815,7 +1816,7 @@ function personalPreferencesPanel() {
   const idealMinInput = h('input', { type: 'number', min: 1, max: 2000, step: 1 });
   const idealMaxInput = h('input', { type: 'number', min: 1, max: 5000, step: 1 });
   const savePrefBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存个人偏好');
-  const clearVisualBtn = h('button', { type: 'button' }, '清除向量缓存');
+  const clearVisualBtn = h('button', { type: 'button' }, appAdmin ? '清除向量缓存' : '清除个人视觉偏好');
   const prefStatus = h('p', { class: 'muted', role: 'status' });
 
   let loadedProfile = null;

@@ -286,9 +286,12 @@ fn record(app: &App, raw: &Value) -> Result<Value> {
         .ok_or_else(invalid)?
         .min(now());
     let title: String = string(&raw["title"]).chars().take(500).collect();
-    Ok(
-        json!({"site":site,"gid":gid,"token":token,"title":title,"page":page,"total":total,"time":time}),
-    )
+    let thumb: String = string(&raw["thumb"]).trim().chars().take(1024).collect();
+    let mut obj = json!({"site":site,"gid":gid,"token":token,"title":title,"page":page,"total":total,"time":time});
+    if !thumb.is_empty() {
+        obj["thumb"] = json!(thumb);
+    }
+    Ok(obj)
 }
 
 pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {

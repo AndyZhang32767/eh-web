@@ -50,6 +50,20 @@ pub(super) fn allowed_sites(cfg: &Value, id: &str, valid_sites: &[String]) -> Ve
     normalize_sites_with(valid_sites, raw, true).unwrap_or_else(|_| valid_sites.to_vec())
 }
 
+pub(super) fn can_use_dynamic_library(cfg: &Value, id: &str) -> bool {
+    cfg["users"][id]
+        .get("dynamicLibrary")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub(super) fn can_use_dynamic_profile(cfg: &Value, id: &str) -> bool {
+    cfg["users"][id]
+        .get("dynamicProfile")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 fn directory(app: &App, id: &str) -> Result<PathBuf> {
     let parsed = uuid::Uuid::parse_str(id).map_err(|_| error(404, "找不到普通用户"))?;
     Ok(app.dir.join("users").join(parsed.to_string()))
@@ -62,7 +76,15 @@ pub(super) fn list(cfg: &Value, valid_sites: &[String]) -> Value {
         .flatten()
         .map(|(id, user)| {
             let sites = allowed_sites(cfg, id, valid_sites);
-            json!({"id":id,"remark":user["remark"],"sites":sites})
+            let dynamic_library = can_use_dynamic_library(cfg, id);
+            let dynamic_profile = can_use_dynamic_profile(cfg, id);
+            json!({
+                "id": id,
+                "remark": user["remark"],
+                "sites": sites,
+                "dynamicLibrary": dynamic_library,
+                "dynamicProfile": dynamic_profile,
+            })
         })
         .collect();
     users.sort_by(|a, b| string(&a["remark"]).cmp(string(&b["remark"])));
@@ -78,6 +100,14 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
         return Err(error(409, "此用户名已被使用"));
     }
     let sites = normalize_sites_with(&app.providers.ids(), body.get("sites"), true)?;
+    let dynamic_library = body
+        .get("dynamicLibrary")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let dynamic_profile = body
+        .get("dynamicProfile")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let dir = directory(app, &id)?;
@@ -87,8 +117,20 @@ pub(super) async fn create(app: &App, body: &Value) -> Result<Value> {
         }
         let hash = prepared.into_hash(cfg)?;
         fs::create_dir_all(&dir)?;
-        cfg["users"][&id] = json!({"remark":remark,"passwordHash":hash,"sites":sites});
-        Ok(json!({"id":id,"remark":remark,"sites":sites}))
+        cfg["users"][&id] = json!({
+            "remark": remark,
+            "passwordHash": hash,
+            "sites": sites,
+            "dynamicLibrary": dynamic_library,
+            "dynamicProfile": dynamic_profile,
+        });
+        Ok(json!({
+            "id": id,
+            "remark": remark,
+            "sites": sites,
+            "dynamicLibrary": dynamic_library,
+            "dynamicProfile": dynamic_profile,
+        }))
     })
 }
 
@@ -121,14 +163,40 @@ pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> R
             })?;
             return Ok(json!({"ok":true,"username":name,"remark":name}));
         }
-        "sites" => {
-            let sites = normalize_sites_with(&app.providers.ids(), body.get("sites"), false)?;
-            app.update(|cfg| {
+        "sites" | "permissions" => {
+            let sites = if body.get("sites").is_some() {
+                Some(normalize_sites_with(
+                    &app.providers.ids(),
+                    body.get("sites"),
+                    false,
+                )?)
+            } else if action == "sites" {
+                return Err(error(400, "请至少选择一个可见分组"));
+            } else {
+                None
+            };
+            let dynamic_library = body.get("dynamicLibrary").and_then(Value::as_bool);
+            let dynamic_profile = body.get("dynamicProfile").and_then(Value::as_bool);
+            let updated = app.update(|cfg| {
                 exists(cfg, id)?;
-                cfg["users"][id]["sites"] = json!(sites);
-                Ok(())
+                if let Some(ref s) = sites {
+                    cfg["users"][id]["sites"] = json!(s);
+                }
+                if let Some(dl) = dynamic_library {
+                    cfg["users"][id]["dynamicLibrary"] = json!(dl);
+                }
+                if let Some(dp) = dynamic_profile {
+                    cfg["users"][id]["dynamicProfile"] = json!(dp);
+                }
+                let final_sites = allowed_sites(cfg, id, &app.providers.ids());
+                Ok(json!({
+                    "ok": true,
+                    "sites": final_sites,
+                    "dynamicLibrary": can_use_dynamic_library(cfg, id),
+                    "dynamicProfile": can_use_dynamic_profile(cfg, id),
+                }))
             })?;
-            return Ok(json!({"ok":true,"sites":sites}));
+            return Ok(updated);
         }
         "password" => {
             let prepared = auth::prepare_password(app, string(&body["password"]), false).await?;
@@ -156,6 +224,12 @@ pub(super) async fn manage(app: &App, id: &str, action: &str, body: &Value) -> R
                 auth::revoke_user_sessions(cfg, Some(id));
                 Ok(())
             })?;
+            let _ = app.user_profiles.reset_profile(id);
+            let _ = app.exposure.clear(Some(id));
+            let _ = fs::remove_file(app.dir.join("user_profiles").join(format!("profile_{id}.json")));
+            let _ = fs::remove_file(app.dir.join(format!("preferences_{id}.json")));
+            let _ = fs::remove_file(app.dir.join("rec_cache").join(format!("rec_snapshot_{id}.json")));
+            let _ = fs::remove_file(app.dir.join("rec_cache").join(format!("rec_queue_{id}.json")));
             if let Err(e) = fs::remove_file(dir.join("records.json"))
                 && e.kind() != io::ErrorKind::NotFound
             {
