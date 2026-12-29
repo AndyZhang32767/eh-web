@@ -921,6 +921,45 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
     Ok(res)
 }
 
+/// Fetches a cover image's raw bytes (preferring local cover cache; otherwise downloading via the
+/// app's configured proxy/cookies/host-validation and writing back into cover cache).
+pub(crate) async fn fetch_cover_bytes(app: &App, url: &str) -> Result<(Vec<u8>, String)> {
+    let url_trimmed = url.trim();
+    if url_trimmed.is_empty() {
+        return Err(error(400, "封面地址为空"));
+    }
+    let app_c = app.clone();
+    let url_c = url_trimmed.to_owned();
+    if let Ok(Some((bytes, cached_mime))) = tokio::task::spawn_blocking(move || {
+        cache::read_cover_with_mode(&app_c, &url_c, false)
+    })
+    .await
+    {
+        return Ok((bytes, cached_mime.to_owned()));
+    }
+
+    let reply = image(app, url_trimmed, None, 20).await?;
+    let mime = reply
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_owned();
+    if !reply.status().is_success() || !mime.starts_with("image/") {
+        return Err(error(502, format!("获取封面失败：HTTP {}", reply.status())));
+    }
+    let bytes = bounded(reply, 16 * 1024 * 1024).await?;
+    let app_c = app.clone();
+    let url_c = url_trimmed.to_owned();
+    let mime_c = mime.clone();
+    let bytes_c = bytes.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
+    })
+    .await;
+    Ok((bytes, mime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

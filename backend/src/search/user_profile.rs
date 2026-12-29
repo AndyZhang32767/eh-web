@@ -540,6 +540,20 @@ pub fn compute_reading_interest_score(
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct HistoricalProfileSeedItem {
+    pub work_id: String,
+    pub title: String,
+    pub provider_id: String,
+    pub pages_viewed: u32,
+    pub total_pages: u32,
+    pub timestamp_ms: u64,
+    pub tags: Vec<String>,
+    pub authors: Vec<String>,
+    pub language: Option<String>,
+    pub embedding: Option<Vec<f32>>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadingProgressEvent {
@@ -1995,6 +2009,135 @@ impl DynamicUserProfileService {
         if changed {
             let _ = self.persist_locked(&mut guard, prof);
         }
+    }
+
+    /// Completely REPLACES this user's existing dynamic profile by replaying reading history
+    /// strictly in chronological order from OLDEST to NEWEST (`timestamp_ms ASC`).
+    /// Never modifies or deletes reading history, favorites, or downloads.
+    pub fn replace_from_chronological_history(
+        &self,
+        user_scope: &str,
+        mut items: Vec<HistoricalProfileSeedItem>,
+        cfg: &ProfileTuningConfig,
+    ) -> Result<DynamicUserProfile> {
+        let mut guard = self.profiles.lock().unwrap();
+        let prev = self.load_or_create_locked(&mut guard, user_scope);
+        let scope = sanitize_scope(user_scope);
+        let mut prof = DynamicUserProfile::new(&scope);
+        prof.personalization_enabled = prev.personalization_enabled;
+
+        // Strictly oldest -> newest!
+        items.sort_by_key(|it| it.timestamp_ms);
+        let dim = prof.embedding_dim.max(DINOV2_EMBEDDING_DIM);
+        let mut latest_ts = now();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let ts = if item.timestamp_ms > 0 {
+                item.timestamp_ms
+            } else {
+                now().saturating_sub(((idx + 1) as u64) * 1000)
+            };
+            latest_ts = latest_ts.max(ts);
+
+            let effective_viewed = item.pages_viewed.max(1);
+            let outcome = compute_reading_interest_score(
+                effective_viewed,
+                item.total_pages,
+                true,
+                cfg,
+            );
+
+            let eid = format!("hist_rebuild_{}_{}_{}", item.work_id, ts, idx);
+            prof.record_event_id(eid.clone());
+
+            let unique_pages: Vec<u32> = (1..=effective_viewed.min(1000)).collect();
+            let applied_w = outcome
+                .interest_score
+                .clamp(PER_WORK_WEIGHT_MIN, PER_WORK_WEIGHT_MAX);
+
+            prof.work_read_states.insert(
+                item.work_id.clone(),
+                WorkReadState {
+                    work_id: item.work_id.clone(),
+                    total_pages: item.total_pages,
+                    unique_pages_viewed: unique_pages,
+                    valid_read_sessions: u32::from(outcome.is_valid_sample),
+                    completed: outcome.completed,
+                    counted_as_valid_sample: outcome.is_valid_sample,
+                    counted_in_recovery: false,
+                    last_interest_score: outcome.interest_score,
+                    cumulative_contribution: applied_w,
+                    last_updated_at: ts,
+                },
+            );
+
+            if outcome.is_valid_sample {
+                prof.valid_sample_count += 1;
+                prof.interest_counts.valid_read_works += 1;
+            }
+            if outcome.is_short_completion {
+                prof.interest_counts.short_read_completions += 1;
+            }
+
+            let kind = if outcome.is_short_completion {
+                "short_complete"
+            } else {
+                "read"
+            };
+            let has_emb = item.embedding.as_ref().is_some_and(|e| e.len() == dim);
+
+            if applied_w.abs() > 1e-6 {
+                Self::apply_learning_sample(
+                    &mut prof,
+                    FeedbackSample {
+                        event_id: eid,
+                        work_id: item.work_id,
+                        title: (!item.title.trim().is_empty()).then_some(item.title),
+                        provider_id: (!item.provider_id.trim().is_empty())
+                            .then_some(item.provider_id),
+                        kind: kind.into(),
+                        weight: applied_w,
+                        half_life_days: HALF_LIFE_VALID_READ_DAYS,
+                        timestamp_ms: ts,
+                        tags: item.tags,
+                        authors: item.authors,
+                        language: item.language,
+                        pages: (item.total_pages > 0).then_some(item.total_pages),
+                        embedding: item.embedding,
+                    },
+                    cfg,
+                );
+            } else if has_emb {
+                // Neutral read (6..12p) with a real cover embedding: preserve for neutral visual dot
+                // without distorting positive/negative preference centers!
+                if prof.representative_samples.len() >= MAX_REPRESENTATIVE_SAMPLES {
+                    prof.representative_samples.remove(0);
+                }
+                prof.representative_samples.push(FeedbackSample {
+                    event_id: eid,
+                    work_id: item.work_id,
+                    title: (!item.title.trim().is_empty()).then_some(item.title),
+                    provider_id: (!item.provider_id.trim().is_empty()).then_some(item.provider_id),
+                    kind: "read".into(),
+                    weight: 0.0,
+                    half_life_days: HALF_LIFE_VALID_READ_DAYS,
+                    timestamp_ms: ts,
+                    tags: item.tags,
+                    authors: item.authors,
+                    language: item.language,
+                    pages: (item.total_pages > 0).then_some(item.total_pages),
+                    embedding: item.embedding,
+                });
+            }
+
+            Self::check_mode_transition(&mut prof, cfg, ts);
+        }
+
+        // Final deep Spherical K-Means clustering across all chronologically replayed embeddings
+        if !prof.representative_samples.is_empty() {
+            Self::run_calibration_locked(&mut prof, true, latest_ts);
+        }
+        self.persist_locked(&mut guard, prof)
     }
 
     /// Builds the interactive 2D Visual Preference Profile map lazily on demand (Section 11).

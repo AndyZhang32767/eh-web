@@ -34,6 +34,7 @@ function visualProfileMapPanel() {
     return btn;
   };
 
+  const rebuildBtn = h('button', { type: 'button', class: 'primary', onclick: () => void triggerRebuildFromHistory() }, '生成历史画像');
   const resetViewBtn = h('button', { type: 'button', onclick: () => resetViewport() }, '重置视角');
   const refitBtn = h('button', { type: 'button', onclick: () => void fetchViz(true) }, 'Procrustes 对齐重投影');
   const refreshBtn = h('button', { type: 'button', onclick: () => void fetchViz(false) }, '刷新画像图');
@@ -45,6 +46,7 @@ function visualProfileMapPanel() {
     mkToggleChip('direction', '运动方向'),
     mkToggleChip('trajectory', '历史轨迹'),
     h('span', { class: 'profile-viz-spacer' }),
+    rebuildBtn,
     resetViewBtn,
     refitBtn,
     refreshBtn);
@@ -86,8 +88,7 @@ function visualProfileMapPanel() {
   const tagDistBox = h('div', { class: 'profile-viz-tags' });
   const statusMsg = h('p', { class: 'muted', role: 'status' });
 
-  root.append(
-    h('h2', {}, '视觉偏好画像'),
+  const vizBody = h('div', { class: 'profile-viz-body' },
     headerDesc,
     controlsBar,
     pcaBanner,
@@ -98,6 +99,10 @@ function visualProfileMapPanel() {
     statsGrid,
     tagDistBox,
     statusMsg);
+
+  root.append(
+    h('h2', {}, '视觉偏好画像'),
+    vizBody);
 
   let vizData = null;
   let timelineIdx = 0;
@@ -226,15 +231,14 @@ function visualProfileMapPanel() {
   }
 
   function renderCanvas() {
-    const rect = canvasWrap.getBoundingClientRect();
-    const w = Math.max(280, Math.floor(rect.width || 640));
-    const hPx = w < 520 ? 360 : 460;
+    const w = Math.max(240, Math.floor(canvasWrap.clientWidth || 640));
+    const hPx = Math.max(240, Math.floor(canvasWrap.clientHeight || (w < 520 ? 320 : 420)));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(hPx * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(hPx * dpr);
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${hPx}px`;
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(hPx * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -716,7 +720,13 @@ function visualProfileMapPanel() {
       emptyOverlay.replaceChildren(
         h('strong', {}, vizData.status === 'empty' ? '暂无视觉偏好画像数据' : '向量样本数量不足，暂无法生成二维投影'),
         h('p', { class: 'muted' },
-          `当前仅有 ${have} 个含 DINOv2 视觉向量的反馈样本（至少需要 ${need} 个真实样本以建立稳定 PCA 投影基准，系统不会生成随机模拟坐标）。请先在上方启用本地视觉模型并完成若干作品阅读或收藏。`));
+          `当前仅有 ${have} 个含 DINOv2 视觉向量的反馈样本（至少需要 ${need} 个真实样本以建立稳定 PCA 投影基准，系统不会生成随机模拟坐标）。可点击下方按钮立即追溯历史记录封面并生成历史画像。`),
+        h('div', { class: 'row', style: { justifyContent: 'center', marginTop: '6px' } },
+          h('button', {
+            type: 'button',
+            class: 'primary',
+            onclick: () => void triggerRebuildFromHistory(),
+          }, '立即生成历史画像')));
     } else {
       emptyOverlay.hidden = true;
       const p = vizData.projection;
@@ -865,6 +875,44 @@ function visualProfileMapPanel() {
       else ro.disconnect();
     });
     ro.observe(canvasWrap);
+  }
+
+  async function triggerRebuildFromHistory() {
+    if (!await m3Confirm(
+      '将按时间从旧到新追溯当前账号的全部阅读历史封面、提取视觉向量并替换原有历史画像（不会删除阅读历史、收藏或下载）。确定立即生成？',
+      { title: '生成历史画像', confirmText: '开始生成' },
+    )) return;
+    stopPlayback();
+    rebuildBtn.disabled = true;
+    refitBtn.disabled = true;
+    refreshBtn.disabled = true;
+    statusMsg.textContent = '正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…';
+    try {
+      const lang = encodeURIComponent(window.i18n?.current || 'zh-CN');
+      const res = await api(`/profile/rebuild-from-history?lang=${lang}`, {
+        method: 'POST',
+        body: {},
+        withSite: false,
+      });
+      if (res.visualization) {
+        vizData = res.visualization;
+        resetViewport();
+        renderAll();
+      } else {
+        await fetchViz(false);
+      }
+      const r = res.report || {};
+      const summary = `历史画像生成完成：扫描 ${r.historyScanned ?? 0} 条历史，追溯封面 ${r.coversResolved ?? 0} 张（复用向量 ${r.embeddingsReused ?? 0} / 新提取 ${r.embeddingsComputed ?? 0}，失败 ${r.coversFailed ?? 0}）。`;
+      statusMsg.textContent = summary;
+      toast('历史画像已重新生成');
+    } catch (e) {
+      statusMsg.textContent = '生成失败：' + e.message;
+      toast('生成历史画像失败：' + e.message);
+    } finally {
+      rebuildBtn.disabled = false;
+      refitBtn.disabled = false;
+      refreshBtn.disabled = false;
+    }
   }
 
   async function fetchViz(refit = false) {

@@ -319,3 +319,117 @@ fn jm_likes_field_maps_into_gallery_summary_favorites() {
     );
     assert_eq!(g_str.favorites, Some(2340));
 }
+
+#[test]
+fn rebuild_from_history_replays_oldest_to_newest_and_replaces_old_profile() {
+    use eh_web::search::user_profile::HistoricalProfileSeedItem;
+
+    let dir = tempfile::tempdir().unwrap();
+    let utd = UtdService::open_dir(dir.path().to_path_buf());
+    let ugi = UgiService::open_dir(dir.path().to_path_buf());
+    let svc = DynamicUserProfileService::open_dir(dir.path().to_path_buf());
+    let cfg = ProfileTuningConfig::default();
+
+    // Seed an old profile with stale tag that MUST be replaced cleanly
+    svc.record_explicit_feedback(
+        "u_rebuild",
+        ExplicitFeedbackEvent {
+            event_id: Some("old_ev".into()),
+            work_id: "eh:old".into(),
+            action: "like".into(),
+            tags: vec!["other:old_stale_tag".into()],
+            authors: vec!["old_author".into()],
+            language: None,
+            pages: Some(30),
+            embedding: Some(cluster_vec(7, 0.01)),
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert!(svc.get("u_rebuild").tag_weights.contains_key("other:old_stale_tag"));
+
+    // Pass unsorted history items (newest first!) -> MUST replay strictly oldest -> newest!
+    let base_ts = 1_700_000_000_000u64;
+    let items = vec![
+        HistoricalProfileSeedItem {
+            work_id: "eh:newest".into(),
+            title: "Newest Book".into(),
+            provider_id: "eh".into(),
+            pages_viewed: 26,
+            total_pages: 30,
+            timestamp_ms: base_ts + 300_000,
+            tags: vec!["female:elf".into()],
+            authors: vec!["new_art".into()],
+            language: Some("chinese".into()),
+            embedding: Some(cluster_vec(3, 0.01)),
+        },
+        HistoricalProfileSeedItem {
+            work_id: "eh:middle_neutral".into(),
+            title: "Middle Neutral Book".into(),
+            provider_id: "eh".into(),
+            pages_viewed: 8, // 6..12 -> neutral
+            total_pages: 30,
+            timestamp_ms: base_ts + 150_000,
+            tags: vec!["other:neutral_tag".into()],
+            authors: vec![],
+            language: Some("chinese".into()),
+            embedding: Some(cluster_vec(2, 0.01)),
+        },
+        HistoricalProfileSeedItem {
+            work_id: "eh:oldest".into(),
+            title: "Oldest Book".into(),
+            provider_id: "eh".into(),
+            pages_viewed: 24,
+            total_pages: 28,
+            timestamp_ms: base_ts,
+            tags: vec!["female:schoolgirl".into()],
+            authors: vec!["early_art".into()],
+            language: Some("chinese".into()),
+            embedding: Some(cluster_vec(0, 0.01)),
+        },
+        HistoricalProfileSeedItem {
+            work_id: "eh:second".into(),
+            title: "Second Book".into(),
+            provider_id: "nh".into(),
+            pages_viewed: 22,
+            total_pages: 25,
+            timestamp_ms: base_ts + 90_000,
+            tags: vec!["female:schoolgirl".into()],
+            authors: vec!["early_art".into()],
+            language: Some("chinese".into()),
+            embedding: Some(cluster_vec(0, 0.02)),
+        },
+    ];
+
+    let replaced = svc
+        .replace_from_chronological_history("u_rebuild", items, &cfg)
+        .unwrap();
+
+    // Old stale profile completely replaced!
+    assert!(!replaced.tag_weights.contains_key("other:old_stale_tag"));
+    assert!(replaced.tag_weights.contains_key("female:schoolgirl"));
+    assert!(replaced.tag_weights.contains_key("female:elf"));
+    assert_eq!(replaced.valid_sample_count, 3);
+    assert_eq!(replaced.representative_samples.len(), 4);
+
+    // Strictly oldest -> newest order!
+    let times: Vec<u64> = replaced
+        .representative_samples
+        .iter()
+        .map(|s| s.timestamp_ms)
+        .collect();
+    assert_eq!(
+        times,
+        vec![base_ts, base_ts + 90_000, base_ts + 150_000, base_ts + 300_000]
+    );
+
+    // Visualization builds cleanly right after replacement with real PCA & neutral dot preserved
+    let viz = svc.visualization("u_rebuild", &utd, &ugi, "zh-CN", false).unwrap();
+    assert_eq!(viz.status, "ready");
+    assert_eq!(viz.samples.len(), 4);
+    assert!(viz.samples.iter().any(|s| s.work_id == "eh:middle_neutral" && s.polarity == "neutral"));
+    assert!(viz.timeline.len() >= 2);
+    for w in viz.timeline.windows(2) {
+        assert!(w[0].timestamp_ms <= w[1].timestamp_ms);
+    }
+}

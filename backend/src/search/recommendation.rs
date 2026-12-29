@@ -1506,6 +1506,243 @@ pub async fn bootstrap_initial_profile_from_history(
     bootstrapped
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryProfileRebuildReport {
+    pub history_scanned: usize,
+    pub covers_resolved: usize,
+    pub embeddings_reused: usize,
+    pub embeddings_computed: usize,
+    pub covers_failed: usize,
+    pub samples_built: usize,
+}
+
+/// Immediately traces THIS user's reading history from OLDEST to NEWEST (`time ASC`), resolves
+/// every cover (from history -> UGI -> provider preview/gallery -> cover cache -> upstream fetch),
+/// extracts real 384-d DINOv2 embeddings, and atomically REPLACES this user's old historical profile!
+pub async fn rebuild_profile_from_history(
+    app: &App,
+    user: Option<&str>,
+    user_scope: &str,
+    allowed_sites: &[String],
+) -> Result<HistoryProfileRebuildReport> {
+    if !app.visual.is_ready() {
+        return Err(error(
+            400,
+            "请先在「视觉模型与向量」中下载 DINOv2 视觉模型后再生成历史画像",
+        ));
+    }
+
+    let hist_val = match user {
+        Some(id) => crate::users::read_record(app, id, "history", json!({"entries":[]}))?,
+        None => app.history.lock().unwrap().clone(),
+    };
+    let mut raw_entries = hist_val["entries"].as_array().cloned().unwrap_or_default();
+    if user.is_some() {
+        raw_entries.retain(|e| {
+            let s = e["site"].as_str().unwrap_or("");
+            allowed_sites.iter().any(|a| a == s)
+        });
+    }
+    if raw_entries.is_empty() {
+        return Err(error(400, "当前账号暂无阅读历史记录，无法生成历史画像"));
+    }
+
+    // Deduplicate by work_id keeping latest timestamp & highest page count, take up to 150 recent
+    // works, then sort STRICTLY OLDEST -> NEWEST (`time ASC`)!
+    raw_entries.sort_by_key(|e| std::cmp::Reverse(e["time"].as_u64().unwrap_or(0)));
+    let mut deduped: Vec<(String, Value)> = Vec::new();
+    let mut seen_works: HashSet<String> = HashSet::new();
+    for e in raw_entries {
+        let site = e["site"].as_str().unwrap_or("eh").trim();
+        let gid = e["gid"].as_str().unwrap_or("").trim();
+        let title = e["title"].as_str().unwrap_or("").trim();
+        if gid.is_empty() || title.is_empty() {
+            continue;
+        }
+        let wid = e["workId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| app.ugi.lookup_work_id(site, gid))
+            .unwrap_or_else(|| format!("{site}:{gid}"));
+        if seen_works.insert(wid.clone()) {
+            deduped.push((wid, e));
+            if deduped.len() >= 150 {
+                break;
+            }
+        }
+    }
+    if deduped.is_empty() {
+        return Err(error(400, "未找到有效的历史阅读记录，无法生成历史画像"));
+    }
+
+    // STRICTLY OLDEST -> NEWEST!
+    deduped.sort_by_key(|(_, e)| e["time"].as_u64().unwrap_or(0));
+
+    let cfg = app.config();
+    let rec_settings = saved_recommendation_settings(&cfg);
+    let tuning = rec_settings.tuning;
+    let max_bytes = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
+
+    let mut report = HistoryProfileRebuildReport {
+        history_scanned: deduped.len(),
+        covers_resolved: 0,
+        embeddings_reused: 0,
+        embeddings_computed: 0,
+        covers_failed: 0,
+        samples_built: 0,
+    };
+
+    let mut seeds: Vec<crate::search::user_profile::HistoricalProfileSeedItem> =
+        Vec::with_capacity(deduped.len());
+
+    for (work_id, e) in deduped {
+        let site = e["site"].as_str().unwrap_or("eh").trim().to_owned();
+        let gid = e["gid"].as_str().unwrap_or("").trim().to_owned();
+        let token = e["token"].as_str().unwrap_or("").trim().to_owned();
+        let mut title = e["title"].as_str().unwrap_or("").trim().to_owned();
+        let page = e["page"].as_u64().unwrap_or(1) as u32;
+        let total = e["total"].as_u64().unwrap_or(u64::from(page)) as u32;
+        let ts = e["time"].as_u64().unwrap_or(0);
+
+        let mut tags: Vec<String> = e["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+
+        // Step 1: Trace cover URL from history -> UGI -> provider preview -> gallery metadata
+        let mut thumb_url = e["thumb"].as_str().unwrap_or("").trim().to_owned();
+        if thumb_url.is_empty()
+            && let Some(work_val) = app.ugi.get_work(&work_id)
+            && let Some(t) = work_val["galleries"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find_map(|g| {
+                        g["thumb"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                })
+        {
+            thumb_url = t.to_owned();
+        }
+        if (thumb_url.is_empty() || tags.is_empty()) && app.providers.contains(&site) {
+            let empty_q = crate::Query::new();
+            if thumb_url.is_empty()
+                && let Ok(card) = app.providers.preview(app, &site, &gid, &empty_q).await
+            {
+                if let Some(t) = card.thumb.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    thumb_url = t.to_owned();
+                }
+                if title.is_empty() && !card.title.trim().is_empty() {
+                    title = card.title.clone();
+                }
+                if tags.is_empty() {
+                    tags = crate::search::preferences::extract_summary_tags(&card);
+                }
+            }
+            if thumb_url.is_empty()
+                && !token.is_empty()
+                && let Ok(gdata) = crate::gallery_data(app, &site, &gid, &token, 0).await
+            {
+                if let Some(t) = gdata["cover"]
+                    .as_str()
+                    .or_else(|| gdata["thumb"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    thumb_url = t.to_owned();
+                }
+                if tags.is_empty() {
+                    if let Some(obj) = gdata["tags"].as_object() {
+                        for (ns, arr) in obj {
+                            for item in arr.as_array().into_iter().flatten() {
+                                if let Some(name) = item.as_str().or_else(|| item["name"].as_str()) {
+                                    tags.push(format!("{ns}:{name}"));
+                                }
+                            }
+                        }
+                    } else if let Some(arr) = gdata["tags"].as_array() {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                tags.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 2: Resolve or compute real 384-d DINOv2 cover embedding (FP16 cached!)
+        let mut embedding: Option<Vec<f32>> = None;
+        if !thumb_url.is_empty() {
+            report.covers_resolved += 1;
+            let cid = crate::gallery_index::cover_url_key(&thumb_url);
+            if let Some(cached) = app.cache_mgr.get_visual_embedding(
+                &cid,
+                DINOV2_MODEL_VERSION,
+                DINOV2_PREPROCESS_VERSION,
+                false,
+            ) {
+                embedding = Some(cached.vector);
+                report.embeddings_reused += 1;
+            } else {
+                match crate::providers::eh::client::fetch_cover_bytes(app, &thumb_url).await {
+                    Ok((bytes, _)) => match app.visual.embed_bytes(bytes).await {
+                        Ok(vec) => {
+                            let ext = crate::cache::external_used_bytes(app);
+                            let _ = app.cache_mgr.put_visual_embedding(
+                                &cid,
+                                DINOV2_MODEL_VERSION,
+                                DINOV2_PREPROCESS_VERSION,
+                                vec.clone(),
+                                ext,
+                                max_bytes,
+                            );
+                            embedding = Some(vec);
+                            report.embeddings_computed += 1;
+                        }
+                        Err(_) => {
+                            report.covers_failed += 1;
+                        }
+                    },
+                    Err(_) => {
+                        report.covers_failed += 1;
+                    }
+                }
+            }
+        } else {
+            report.covers_failed += 1;
+        }
+
+        let mut parsed = crate::gallery_index::title_parser::parse_title(&title);
+        crate::gallery_index::title_parser::enrich_with_utd(&mut parsed, &app.utd);
+
+        seeds.push(crate::search::user_profile::HistoricalProfileSeedItem {
+            work_id,
+            title,
+            provider_id: site,
+            pages_viewed: page,
+            total_pages: total,
+            timestamp_ms: ts,
+            tags,
+            authors: parsed.artists,
+            language: parsed.language,
+            embedding,
+        });
+    }
+
+    report.samples_built = seeds.len();
+    let _ = app
+        .user_profiles
+        .replace_from_chronological_history(user_scope, seeds, &tuning)?;
+    Ok(report)
+}
+
 /// Spawns the non-blocking startup & daily scheduled background recommendation daemon (Section 29).
 ///
 /// - Never blocks server startup, desktop window init, or login.

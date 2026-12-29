@@ -1437,6 +1437,36 @@ async fn handle(
             )?;
             serde_json::to_value(viz).map_err(|e| error(500, e.to_string()))?
         }
+        (&Method::POST, ["profile", "rebuild-from-history"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let lang_param = q(&query, "lang");
+            let ui_lang = if valid_language(lang_param) {
+                lang_param
+            } else {
+                saved_language(&cfg)
+            };
+            let report = search::recommendation::rebuild_profile_from_history(
+                app,
+                user,
+                user_scope,
+                &allowed_sites,
+            )
+            .await?;
+            let rec_settings = search::saved_recommendation_settings(&cfg);
+            let viz = app.user_profiles.visualization(
+                user_scope,
+                &app.utd,
+                &app.ugi,
+                ui_lang,
+                false,
+            )?;
+            json!({
+                "ok": true,
+                "report": report,
+                "profile": app.user_profiles.status_summary(user_scope, &rec_settings.tuning),
+                "visualization": viz,
+            })
+        }
         (&Method::GET, ["profile", "status"]) => {
             let user_scope = user.unwrap_or("admin");
             let rec_settings = search::saved_recommendation_settings(&cfg);

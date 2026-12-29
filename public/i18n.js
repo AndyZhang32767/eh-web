@@ -669,6 +669,12 @@ const i18n = (() => {
       '暂无视觉偏好画像数据': '暫無視覺偏好畫像資料',
       '向量样本数量不足，暂无法生成二维投影': '向量樣本數量不足，暫無法產生二維投影',
       '已完成 PCA 投影基准 Procrustes 对齐': '已完成 PCA 投影基準 Procrustes 對齊',
+      '生成历史画像': '產生歷史畫像',
+      '立即生成历史画像': '立即產生歷史畫像',
+      '开始生成': '開始產生',
+      '历史画像已重新生成': '歷史畫像已重新產生',
+      '正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…': '正在依時間由舊到新追溯歷史紀錄封面並擷取 DINOv2 視覺向量，請稍候…',
+      '将按时间从旧到新追溯当前账号的全部阅读历史封面、提取视觉向量并替换原有历史画像（不会删除阅读历史、收藏或下载）。确定立即生成？': '將依時間由舊到新追溯目前帳號的全部閱讀歷史封面、擷取視覺向量並取代原有歷史畫像（不會刪除閱讀歷史、收藏或下載）。確定立即產生？',
     },
     en: {
       '作品版本': 'Work editions',
@@ -1363,6 +1369,12 @@ const i18n = (() => {
       '暂无视觉偏好画像数据': 'No Visual Profile Data Yet',
       '向量样本数量不足，暂无法生成二维投影': 'Not Enough Embedded Samples for 2D Projection',
       '已完成 PCA 投影基准 Procrustes 对齐': 'PCA projection aligned via Procrustes',
+      '生成历史画像': 'Generate Historical Profile',
+      '立即生成历史画像': 'Generate Profile from History',
+      '开始生成': 'Generate',
+      '历史画像已重新生成': 'Historical profile regenerated',
+      '正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…': 'Tracing covers chronologically (oldest to newest) and extracting DINOv2 embeddings…',
+      '将按时间从旧到新追溯当前账号的全部阅读历史封面、提取视觉向量并替换原有历史画像（不会删除阅读历史、收藏或下载）。确定立即生成？': 'This will trace covers from your reading history chronologically (oldest to newest), extract visual embeddings, and replace your existing historical profile (reading history, favorites, and downloads are preserved). Continue?',
     },
   };
 
