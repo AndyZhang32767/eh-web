@@ -282,6 +282,7 @@ impl Provider for EhFamilyProvider {
                 single_category: false,
                 category_label: Some("画廊分类".into()),
                 sub_toolbars: false,
+                category_mapping: Some(crate::search::categories::eh_category_mapping()),
             },
             search: SearchCapabilities {
                 keyword: true,

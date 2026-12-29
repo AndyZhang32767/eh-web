@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-pub(super) const DEFAULT_MAX_MB: u64 = 128;
+pub(super) const DEFAULT_MAX_MB: u64 = 768;
 pub(super) const MAX_LIMIT_MB: u64 = 65_536;
 const QUEUE_FILE: &str = "queue.json";
 const COVERS_DIR: &str = "_covers";
@@ -467,12 +467,34 @@ pub(super) fn status(app: &App) -> Value {
     let max_bytes = max_bytes_for(max_mb);
     let cache = app.cache.lock().unwrap();
     let used_bytes = cache.total_bytes();
-    let free_bytes = max_bytes.saturating_sub(used_bytes);
+    let ugi_stats = app.ugi.stats();
+    let search_cache_bytes = app.search_sessions.approx_bytes();
+    let exposure_bytes = app.exposure.disk_bytes();
+    let total_used_bytes = used_bytes
+        .saturating_add(ugi_stats.disk_bytes)
+        .saturating_add(search_cache_bytes);
+    let free_bytes = max_bytes.saturating_sub(total_used_bytes);
+    let reclaimable_bytes = cache
+        .image_bytes
+        .saturating_add(cache.cover_bytes)
+        .saturating_add(cache.path_bytes)
+        .saturating_add(search_cache_bytes)
+        .saturating_add(ugi_stats.reclaimable_bytes_est);
     json!({
-        "usedBytes": used_bytes,
+        "usedBytes": total_used_bytes,
         "imageBytes": cache.image_bytes,
         "coverBytes": cache.cover_bytes,
         "pathBytes": cache.path_bytes,
+        "ugiBytes": ugi_stats.disk_bytes,
+        "ugiSoftLimitBytes": ugi_stats.soft_limit_bytes,
+        "ugiMemCacheBytes": ugi_stats.mem_cache_bytes,
+        "ugiProtectedWorks": ugi_stats.protected_works,
+        "ugiTemporaryWorks": ugi_stats.temporary_works,
+        "ugiReclaimableBytes": ugi_stats.reclaimable_bytes_est,
+        "ugiOverSoftCap": ugi_stats.protected_over_soft_cap,
+        "searchCacheBytes": search_cache_bytes,
+        "exposureBytes": exposure_bytes,
+        "reclaimableBytes": reclaimable_bytes,
         "freeBytes": free_bytes,
         "maxBytes": max_bytes,
         "maxMb": max_mb,
@@ -492,8 +514,11 @@ pub(super) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
     app.patch(json!({"cache": {"maxMb": max_mb}}))?;
     {
         let mut cache = app.cache.lock().unwrap();
-        cache.evict_to(max_bytes_for(max_mb), false);
+        let ugi_bytes = app.ugi.disk_bytes();
+        let budget_for_media = max_bytes_for(max_mb).saturating_sub(ugi_bytes);
+        cache.evict_to(budget_for_media, false);
     }
+    let _ = app.ugi.enforce_soft_limit();
     Ok(status(app))
 }
 
@@ -519,6 +544,15 @@ pub(super) fn clear(app: &App) -> Result<Value> {
     cache.cover_bytes = 0;
     cache.path_bytes = 0;
     drop(cache);
+    app.search_sessions.clear();
+    let _ = app.ugi.clear_reclaimable();
+    Ok(status(app))
+}
+
+/// Clears only reclaimable UGI temporary data while strictly preserving protected
+/// history, favorite, download, and manually confirmed Work identities.
+pub(super) fn clear_ugi(app: &App) -> Result<Value> {
+    let _ = app.ugi.clear_reclaimable()?;
     Ok(status(app))
 }
 
@@ -930,6 +964,10 @@ mod tests {
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(dir.to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(dir.to_path_buf())),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
@@ -990,18 +1028,22 @@ mod tests {
             st["imageBytes"].as_u64().unwrap()
                 + st["coverBytes"].as_u64().unwrap()
                 + st["pathBytes"].as_u64().unwrap()
+                + st["ugiBytes"].as_u64().unwrap()
+                + st["searchCacheBytes"].as_u64().unwrap()
         );
         assert_eq!(st["folders"], json!(1));
         assert_eq!(st["covers"], json!(1));
 
-        // Clear cache removes everything
+        // Clear cache removes all media/path/session caches while keeping UGI schema healthy
         clear(&app).unwrap();
-        assert_eq!(status(&app)["usedBytes"], json!(0));
-        assert_eq!(status(&app)["imageBytes"], json!(0));
-        assert_eq!(status(&app)["coverBytes"], json!(0));
-        assert_eq!(status(&app)["pathBytes"], json!(0));
-        assert_eq!(status(&app)["folders"], json!(0));
-        assert_eq!(status(&app)["covers"], json!(0));
+        let after = status(&app);
+        assert_eq!(after["imageBytes"], json!(0));
+        assert_eq!(after["coverBytes"], json!(0));
+        assert_eq!(after["pathBytes"], json!(0));
+        assert_eq!(after["searchCacheBytes"], json!(0));
+        assert_eq!(after["usedBytes"], after["ugiBytes"]);
+        assert_eq!(after["folders"], json!(0));
+        assert_eq!(after["covers"], json!(0));
         assert!(!tmp.path().join("cache").join("Album B").exists());
     }
 }

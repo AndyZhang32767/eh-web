@@ -3,16 +3,136 @@ use super::*;
 const DEFAULT_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MIN_SEARCH_LIMIT: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
+
+/// Atomic, idempotent schema migration for `history.json` (run BEFORE truncation!).
+///
+/// - Creates a `.v1.bak` backup of the original file before rewriting.
+/// - Preserves every existing field (`site`, `gid`, `token`, `page`, `total`, `time`,
+///   plus any unrecognized legacy fields and entries belonging to uninstalled providers).
+/// - Rolls back from backup if atomic write fails.
+pub fn migrate_history_file(path: &Path) -> Result<Value> {
+    let existed = path.is_file();
+    let mut history = read(
+        path,
+        json!({"schemaVersion": SCHEMA_VERSION, "limit": DEFAULT_LIMIT, "entries": []}),
+    )?;
+    if !history.is_object() {
+        return Err(error(500, "无法读取阅读历史"));
+    }
+    let current_ver = history["schemaVersion"].as_u64().unwrap_or(1);
+    if !history["entries"].is_array() {
+        history["entries"] = json!([]);
+    }
+    if current_ver < SCHEMA_VERSION {
+        let backup = PathBuf::from(format!("{}.v{current_ver}.bak", path.display()));
+        if existed && !backup.exists() {
+            fs::copy(path, &backup)?;
+        }
+        // Deduplicate strictly identical `(site, gid, token)` keeping newest while preserving
+        // all extra/unrecognized fields and uninstalled-provider records.
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::new();
+        for entry in history["entries"].as_array().cloned().unwrap_or_default() {
+            let k = (
+                string(&entry["site"]).to_owned(),
+                string(&entry["gid"]).to_owned(),
+                string(&entry["token"]).to_owned(),
+            );
+            if k.0.is_empty() || k.1.is_empty() || seen.insert(k) {
+                cleaned.push(entry);
+            }
+        }
+        history["entries"] = Value::Array(cleaned);
+        history["schemaVersion"] = json!(SCHEMA_VERSION);
+        if existed {
+            if let Err(e) = save(path, &history) {
+                if backup.exists() {
+                    let _ = fs::copy(&backup, path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(history)
+}
+
+/// Atomic, idempotent schema migration for `search_history.json` (run BEFORE truncation!).
+/// Never overwrites raw historical search expressions with new UTD syntax.
+pub fn migrate_search_history_file(path: &Path) -> Result<Value> {
+    let existed = path.is_file();
+    let mut search = read(
+        path,
+        json!({"schemaVersion": SCHEMA_VERSION, "limit": DEFAULT_SEARCH_LIMIT, "eh": [], "nh": [], "jm": [], "ht": []}),
+    )?;
+    if !search.is_object() {
+        return Err(error(500, "无法读取搜索记录"));
+    }
+    let current_ver = search["schemaVersion"].as_u64().unwrap_or(1);
+    if current_ver < SCHEMA_VERSION {
+        let backup = PathBuf::from(format!("{}.v{current_ver}.bak", path.display()));
+        if existed && !backup.exists() {
+            fs::copy(path, &backup)?;
+        }
+        search["schemaVersion"] = json!(SCHEMA_VERSION);
+        if existed {
+            if let Err(e) = save(path, &search) {
+                if backup.exists() {
+                    let _ = fs::copy(&backup, path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(search)
+}
 
 pub(super) fn load(dir: &Path) -> Result<Value> {
     let path = dir.join("history.json");
-    let mut history = read(&path, json!({"limit":DEFAULT_LIMIT,"entries":[]}))?;
+    let mut history = migrate_history_file(&path)?;
     let limit = limit(&history);
     let entries = history["entries"]
         .as_array_mut()
         .ok_or_else(|| error(500, "无法读取阅读历史"))?;
     entries.truncate(limit);
     Ok(history)
+}
+
+/// Links existing reading history entries to protected UGI Work IDs without modifying
+/// per-gallery reading progress or removing records for uninstalled providers.
+pub(super) fn link_existing_to_ugi(app: &App) {
+    let snapshot: Vec<(String, String, String, String, u64, u64)> = {
+        let hist = app.history.lock().unwrap();
+        hist["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let site = e["site"].as_str()?.to_owned();
+                let gid = e["gid"].as_str()?.to_owned();
+                let token = e["token"].as_str().unwrap_or("").to_owned();
+                let title = e["title"].as_str().unwrap_or("").to_owned();
+                let total = e["total"].as_u64().unwrap_or(0);
+                let time = e["time"].as_u64().unwrap_or(0);
+                (!site.is_empty() && !gid.is_empty()).then_some((site, gid, token, title, total, time))
+            })
+            .collect()
+    };
+    for (site, gid, token, title, total, time) in snapshot {
+        if let Ok(wid) = app.ugi.register_protected_gallery(
+            &app.utd,
+            &site,
+            &gid,
+            &token,
+            &title,
+            (total > 0).then_some(total as u32),
+            None,
+        ) {
+            if time > 0 {
+                app.exposure.record_read("admin", &wid, time);
+            }
+        }
+    }
 }
 
 fn limit(history: &Value) -> usize {
@@ -177,12 +297,31 @@ pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value
         .filter(|entries| entries.len() <= 20)
         .ok_or_else(|| error(400, "单次最多写入 20 条阅读历史"))?;
     let records: Vec<_> = records.iter().map(|r| record(app, r)).collect::<Result<_>>()?;
+    let user_scope = user.unwrap_or("admin");
+    let mut enriched_records = Vec::with_capacity(records.len());
+    for mut rec in records {
+        if let Ok(wid) = app.ugi.register_protected_gallery(
+            &app.utd,
+            string(&rec["site"]),
+            string(&rec["gid"]),
+            string(&rec["token"]),
+            string(&rec["title"]),
+            rec["total"].as_u64().map(|t| t as u32),
+            None,
+        ) {
+            rec["workId"] = json!(wid);
+            if let Some(t) = rec["time"].as_u64() {
+                app.exposure.record_read(user_scope, &wid, t);
+            }
+        }
+        enriched_records.push(rec);
+    }
     update(app, user, |history| {
         if limit(history) == 0 {
             return;
         }
         let entries = history["entries"].as_array_mut().unwrap();
-        for record in records {
+        for record in enriched_records {
             if let Some(index) = entries.iter().position(|entry| key(entry) == key(&record)) {
                 if entries[index]["time"].as_u64() > record["time"].as_u64() {
                     continue;
@@ -207,10 +346,7 @@ fn search_limit(search: &Value) -> usize {
 
 pub(super) fn load_search(dir: &Path) -> Result<Value> {
     let path = dir.join("search_history.json");
-    let mut search = read(
-        &path,
-        json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]}),
-    )?;
+    let mut search = migrate_search_history_file(&path)?;
     if !search.is_object() {
         return Err(error(500, "无法读取搜索记录"));
     }
@@ -380,7 +516,7 @@ mod tests {
         assert_eq!(DEFAULT_SEARCH_LIMIT, 10);
         assert_eq!(
             initial,
-            json!({"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]})
+            json!({"schemaVersion":SCHEMA_VERSION,"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]})
         );
 
         std::fs::write(

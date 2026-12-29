@@ -297,6 +297,44 @@ impl SelectOption {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CategoryMappingType {
+    Exact,
+    Overlap,
+    Inferred,
+    Unknown,
+}
+
+impl Default for CategoryMappingType {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryMappingRule {
+    pub native_id: String,
+    #[serde(default)]
+    pub canonical_ids: Vec<String>,
+    #[serde(default)]
+    pub mapping_type: CategoryMappingType,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryMappingCapabilities {
+    #[serde(default)]
+    pub supports_native_filter: bool,
+    #[serde(default)]
+    pub supports_multiple_categories: bool,
+    #[serde(default)]
+    pub supports_category_exclusion: bool,
+    #[serde(default)]
+    pub rules: Vec<CategoryMappingRule>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCapabilities {
@@ -319,6 +357,9 @@ pub struct CatalogCapabilities {
     /// Whether `popular` / `watched` views support sub-toolbars (e.g. JM weekly / promote tabs).
     #[serde(default)]
     pub sub_toolbars: bool,
+    /// Universal Category Mapping (UCM) rules mapping native site categories to canonical IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_mapping: Option<CategoryMappingCapabilities>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -2,7 +2,8 @@ mod assets;
 mod auth;
 mod cache;
 mod downloads;
-mod history;
+pub mod gallery_index;
+pub mod history;
 mod images;
 pub mod models;
 pub mod plugins;
@@ -175,6 +176,10 @@ pub struct StateData {
     providers: Arc<providers::ProviderManager>,
     plugins: Arc<plugins::PluginManager>,
     utd: Arc<utd::UtdService>,
+    ugi: Arc<gallery_index::UgiService>,
+    exposure: Arc<search::ExposureService>,
+    search_sessions: Arc<search::SearchSessionStore>,
+    provider_stats: Arc<search::ProviderStatsTracker>,
     scheduler: Arc<search::SearchScheduler>,
     version_warning: Mutex<Option<String>>,
     recent_errors: Mutex<VecDeque<(u64, String)>>,
@@ -748,10 +753,14 @@ async fn handle(
                 | ["providers", "health" | "weights" | "order"]
                 | ["providers", _, "toggle"]
                 | ["providers", _, "admin", _]
+                | ["ugi", "split" | "confirm"]
                 | ["tags", "mine", ..]
                 | ["tags", "dictionary", "update" | "import"]
         )
     {
+        return Err(error(403, "仅管理员可使用此功能"));
+    }
+    if user.is_some() && matches!((method, segments.as_slice()), (&Method::POST, ["search", "settings"])) {
         return Err(error(403, "仅管理员可使用此功能"));
     }
     if user.is_some()
@@ -949,6 +958,132 @@ async fn handle(
                 json!({ "matched": false })
             }
         }
+        (&Method::POST, ["search", "fss"]) => {
+            let fss_req: search::FssSearchRequest = serde_json::from_value(body.clone())
+                .map_err(|e| error(400, format!("联邦搜索参数无效：{e}")))?;
+            let resp = search::run_fss_search(app, user, &allowed_sites, fss_req).await?;
+            serde_json::to_value(resp).map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::GET, ["search", "fss", session_id]) => {
+            let user_scope = user.unwrap_or("admin");
+            let resp = app
+                .search_sessions
+                .get_latest_session(user_scope, session_id)
+                .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
+            serde_json::to_value(resp).map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::GET, ["search", "settings"]) => search::saved_fss_settings(&cfg),
+        (&Method::POST, ["search", "settings"]) => {
+            let mut next = search::saved_fss_settings(&cfg);
+            if let Some(m) = body.get("mode").and_then(Value::as_str) {
+                if !matches!(m, "federated" | "legacy") {
+                    return Err(error(400, "搜索模式必须为 federated 或 legacy"));
+                }
+                next["mode"] = json!(m);
+            }
+            if let Some(arr) = body.get("defaultExcludedCategories").and_then(Value::as_array) {
+                let valid: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(search::CanonicalCategory::from_str_loose)
+                    .map(|c| c.as_str().to_owned())
+                    .collect();
+                next["defaultExcludedCategories"] = json!(valid);
+            }
+            if let Some(up) = body.get("unknownCategoryPolicy").and_then(Value::as_str) {
+                if !matches!(up, "include" | "exclude" | "separate") {
+                    return Err(error(400, "未知分类策略无效"));
+                }
+                next["unknownCategoryPolicy"] = json!(up);
+            }
+            if let Some(rw) = body.get("rankingWeights")
+                && let Ok(parsed) = serde_json::from_value::<search::RankingWeights>(rw.clone())
+            {
+                next["rankingWeights"] = json!(parsed);
+            }
+            if let Some(ex) = body.get("exploration")
+                && let Ok(parsed) = serde_json::from_value::<search::ExplorationRatios>(ex.clone())
+            {
+                next["exploration"] = json!(parsed);
+            }
+            if let Some(p) = body.get("personalizationEnabled").and_then(Value::as_bool) {
+                next["personalizationEnabled"] = json!(p);
+            }
+            if let Some(a) = body.get("decayAlpha").and_then(Value::as_f64)
+                && a.is_finite()
+                && (0.0..=0.75).contains(&a)
+            {
+                next["decayAlpha"] = json!(a);
+            }
+            if let Some(t) = body.get("decayTauDays").and_then(Value::as_f64)
+                && t.is_finite()
+                && (1.0..=365.0).contains(&t)
+            {
+                next["decayTauDays"] = json!(t);
+            }
+            if let Some(c) = body.get("maxConcurrency").and_then(Value::as_u64)
+                && (1..=8).contains(&c)
+            {
+                next["maxConcurrency"] = json!(c);
+            }
+            app.patch(json!({ "search": next }))?;
+            search::saved_fss_settings(&app.config())
+        }
+        (&Method::POST, ["search", "exposure"]) => {
+            let enabled = search::saved_fss_settings(&cfg)["personalizationEnabled"]
+                .as_bool()
+                .unwrap_or(true);
+            let user_scope = user.unwrap_or("admin");
+            if !enabled {
+                json!({ "ok": true, "recorded": 0, "enabled": false })
+            } else {
+                let ids: Vec<String> = body["workIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect();
+                let n = app.exposure.record_impressions(user_scope, &ids)?;
+                json!({ "ok": true, "recorded": n, "enabled": true })
+            }
+        }
+        (&Method::POST, ["search", "exposure", "clear"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let scope = if user.is_none() && body["all"].as_bool() == Some(true) {
+                None
+            } else {
+                Some(user_scope)
+            };
+            app.exposure.clear(scope)?;
+            json!({ "ok": true })
+        }
+        (&Method::GET, ["ugi", "stats"]) => {
+            serde_json::to_value(app.ugi.stats()).map_err(|e| error(500, e.to_string()))?
+        }
+        (&Method::GET, ["ugi", "work", work_id]) => app
+            .ugi
+            .get_work(work_id)
+            .ok_or_else(|| error(404, "未找到对应 Work 记录"))?,
+        (&Method::POST, ["ugi", "split"]) => {
+            let pid = string(&body["providerId"]);
+            let nid = string(&body["nativeId"]);
+            if pid.is_empty() || nid.is_empty() {
+                return Err(error(400, "缺少 providerId 或 nativeId"));
+            }
+            let new_wid = app.ugi.split_gallery(pid, nid)?;
+            json!({ "ok": true, "workId": new_wid })
+        }
+        (&Method::POST, ["ugi", "confirm"]) => {
+            let pa = string(&body["providerA"]);
+            let na = string(&body["nativeA"]);
+            let pb = string(&body["providerB"]);
+            let nb = string(&body["nativeB"]);
+            if pa.is_empty() || na.is_empty() || pb.is_empty() || nb.is_empty() {
+                return Err(error(400, "缺少需要关联的作品标识"));
+            }
+            let wid = app.ugi.confirm_same_work(pa, na, pb, nb)?;
+            json!({ "ok": true, "workId": wid })
+        }
         (&Method::GET, ["search", "federated"]) => {
             let requested: Vec<String> = {
                 let raw_list = q(&query, "providers");
@@ -1104,6 +1239,7 @@ async fn handle(
             cache::set_max_mb(app, max_mb)?
         }
         (&Method::POST, ["admin", "cache", "clear"]) => cache::clear(app)?,
+        (&Method::POST, ["admin", "cache", "clear-ugi"]) => cache::clear_ugi(app)?,
         (&Method::GET, ["cache", "pages"]) => {
             let ch = q(&query, "chapter").trim();
             cache::list_pages(app, q(&query, "title"), (!ch.is_empty()).then_some(ch))
@@ -1541,13 +1677,14 @@ fn config_with_defaults(saved: Value) -> Value {
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
         "nh":{"apiKey":"","username":"","userId":null},
         "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false},
-        "providers":{"enabled":{},"weights":{}}});
+        "providers":{"enabled":{},"weights":{}},
+        "search":{"mode":"federated","defaultExcludedCategories":["cosplay","misc","image_set"],"unknownCategoryPolicy":"exclude","personalizationEnabled":true,"decayAlpha":0.35,"decayTauDays":30.0,"maxConcurrency":3}});
     cfg["sslAccess"] = ssl::defaults();
     if let Value::Object(fields) = saved {
         for (key, value) in fields {
             match key.as_str() {
                 "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
-                | "reader" | "cache" | "providers" => {
+                | "reader" | "cache" | "providers" | "search" => {
                     merge(&mut cfg[key], value);
                 }
                 _ => cfg[key] = value,
@@ -1587,6 +1724,10 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let providers = Arc::new(providers::build_default_registry());
     let plugins = Arc::new(plugins::PluginManager::new(plugin_dir));
     let utd = Arc::new(utd::UtdService::open_dir(data_dir.clone()));
+    let ugi = Arc::new(gallery_index::UgiService::open_dir(data_dir.clone()));
+    let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
+    let search_sessions = Arc::new(search::SearchSessionStore::new());
+    let provider_stats = Arc::new(search::ProviderStatsTracker::new());
     let scheduler = Arc::new(search::SearchScheduler::new());
     let app = Arc::new(StateData {
         dir: data_dir,
@@ -1609,6 +1750,10 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         providers,
         plugins,
         utd,
+        ugi,
+        exposure,
+        search_sessions,
+        provider_stats,
         scheduler,
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
@@ -1617,6 +1762,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         local_port: address.port(),
         desktop,
     });
+    // Link existing reading history entries into protected UGI Work identities non-destructively.
+    history::link_existing_to_ugi(&app);
+
     // Scan %LOCALAPPDATA%\Eh-web\plugin and register all installed runtime plugins!
     app.plugins.load_installed(&app);
     app.providers.init_all(&app).await;
@@ -1762,6 +1910,10 @@ mod tests {
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),

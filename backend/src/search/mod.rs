@@ -5,14 +5,33 @@
 //! ranking weights, Weighted Reciprocal Rank Fusion (WRRF), and federated search
 //! orchestration all live here—never inside individual Providers.
 
+pub mod categories;
+pub mod exposure;
 pub mod federated;
+pub mod filtering;
+pub mod optimizer;
 pub mod pagination;
 pub mod planner;
 pub mod query;
 pub mod ranking;
+pub mod relevance;
 pub mod scheduler;
+pub mod session;
 
+pub use categories::{
+    CanonicalCategory, CategoryDecision, CategoryFilter, ResolvedCategory, UnknownCategoryPolicy,
+    evaluate_category_filter, plan_native_category_pushdown, resolve_gallery_category,
+};
+pub use exposure::{ExposureRecord, ExposureService, decay_penalty_factor};
 pub use federated::{FederatedRequest, FederatedResponse, ProviderSearchOutcome, search_federated};
+pub use filtering::{
+    AdmissionBucket, CandidateEvaluation, ConceptMatchResult, MatchEvidenceTier, MatchState,
+    evaluate_candidate_tags,
+};
+pub use optimizer::{
+    OptimizedQueryPlan, ProviderStatsTracker, QueryOptimizationReport, SearchBudget,
+    estimate_tag_selectivity, optimize_query_plan,
+};
 pub use pagination::FederatedCursor;
 pub use planner::{
     ProviderQueryPlan, QueryOperator, ResolvedTag, SearchBranch, SearchBranchCursor,
@@ -20,9 +39,17 @@ pub use planner::{
 };
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
+pub use relevance::{
+    ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingWeights,
+    ScoreBreakdown, SortMode, bayesian_quality_score, normalize_provider_popularities, rank_works,
+};
 pub use scheduler::{
     BranchExecutionState, BranchFetchError, FusedBranchResult, MultiBranchCursor, SchedulerConfig,
     SearchScheduler, fuse_branch_outcomes,
+};
+pub use session::{
+    FssProviderStatus, FssSearchRequest, FssSearchResponse, SearchSessionStore, run_fss_search,
+    saved_fss_settings,
 };
 
 use crate::models::{SearchQuery, SearchResult};
@@ -43,6 +70,12 @@ pub async fn execute_planned_search(
     query: &SearchQuery,
     source_site: &str,
 ) -> Result<SearchResult> {
+    let explicit_mode = query.raw.get("mode").map(String::as_str);
+    let global_legacy = app.config()["search"]["mode"].as_str() == Some("legacy");
+    if explicit_mode == Some("legacy") || (explicit_mode.is_none() && global_legacy) {
+        return app.providers.search(app, provider_id, query).await;
+    }
+
     let kind = query.raw.get("type").map(String::as_str).unwrap_or("");
     let raw_search = query
         .raw

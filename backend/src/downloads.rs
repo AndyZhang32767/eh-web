@@ -277,7 +277,7 @@ fn sanitize_windows_name(raw: &str) -> String {
     value
 }
 
-fn strip_duplicate_suffix(name: &str) -> &str {
+pub(crate) fn strip_duplicate_suffix(name: &str) -> &str {
     let Some(rest) = name.strip_suffix(')') else {
         return name;
     };
@@ -971,14 +971,14 @@ async fn download_pages(
     }
     Ok(())
 }
-fn normalize_title(raw: &str) -> String {
+pub(crate) fn normalize_title(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
-fn match_key(raw: &str) -> String {
+pub(crate) fn match_key(raw: &str) -> String {
     let sanitized = sanitize_windows_name(raw);
     if sanitized.is_empty() {
         String::new()
@@ -987,7 +987,7 @@ fn match_key(raw: &str) -> String {
     }
 }
 
-fn legacy_space_match_key(raw: &str) -> String {
+pub(crate) fn legacy_space_match_key(raw: &str) -> String {
     if !has_valid_filename_char(raw) {
         return String::new();
     }
@@ -2048,6 +2048,10 @@ mod tests {
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
@@ -2162,6 +2166,10 @@ mod tests {
             providers: Arc::new(providers::build_default_registry()),
             plugins: Arc::new(plugins::PluginManager::new(data_dir.path().join("plugin"))),
             utd: Arc::new(utd::UtdService::open_dir(data_dir.path().to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(data_dir.path().to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(data_dir.path().to_path_buf())),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
