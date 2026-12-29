@@ -1,18 +1,18 @@
 //! Progressive Streaming Search Engine (Sections 32, 33, 34).
 //!
-//! Eliminates blocking `join_all` waits across providers by using `FuturesUnordered` +
-//! sequenced per-session event logs + SSE streaming (with automatic polling fallback).
+//! Runs all selected providers concurrently via `FuturesUnordered` + sequenced per-session
+//! event logs + SSE streaming (with automatic polling fallback).
 //!
 //! Lifecycle:
-//! - Stage 1 (Fast First Paint): Launches all selected providers concurrently. Emits
-//!   `initial_results` as soon as the fastest provider(s) deliver qualified items (either
-//!   reaching `first_paint_min` or after a short aggregation window), using fast scoring
-//!   without waiting for slow providers or full enrichment.
-//! - Stage 2 (Candidate Expansion): Streams subsequent providers via `batch_results`,
-//!   merges duplicate works into already-emitted cards via `work_merged` + `item_updated`
-//!   (preserving visible card positions), and refines unshown candidates with Full Ranking.
-//! - Stage 3 (Demand-Driven Prefetch): Maintains ~1–2 pages of qualified reserve buffer,
-//!   pauses fetching once buffer is full, and resumes cleanly on `request_more()`.
+//! - Wave 1 (Unified First Screen): Launches all selected providers concurrently, emitting
+//!   `provider_completed` / `provider_failed` live as each returns. Once all Wave-1 sources
+//!   finish (or timeout/fail), runs unified cross-provider UGI deduplication, Full Ranking,
+//!   and cross-source mixing before emitting `initial_results` — ensuring all sources are
+//!   mixed together with zero duplicate editions on first paint.
+//! - Wave 2+ (Demand-Driven Expansion): Maintains ~1–2 pages of qualified reserve buffer,
+//!   pauses fetching once buffer is full, and expands cleanly on `request_more()` while
+//!   keeping already-displayed card positions 100% stable and merging newly discovered
+//!   editions in-place via `work_merged` + `item_updated`.
 //!
 //! Event Protocol (version = 1, monotonic `seq` per `sessionId`):
 //! `session_created`, `provider_started`, `initial_results`, `batch_results`,
@@ -53,8 +53,6 @@ use tokio::sync::{broadcast, watch};
 pub const STREAM_PROTOCOL_VERSION: u32 = 1;
 const MAX_STREAM_SESSIONS: usize = 32;
 const STREAM_TTL_MS: u64 = 30 * 60 * 1000;
-const FIRST_PAINT_MIN_ITEMS: usize = 12;
-const FIRST_PAINT_AGG_WINDOW_MS: u64 = 180;
 const RESERVE_BUFFER_PAGES: usize = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,25 +496,18 @@ fn is_exact_title_query(raw: &str) -> bool {
         || (t.contains('[') && t.contains(']') && t.chars().count() >= 12)
 }
 
-/// Processes a single provider recall batch: applies UCM category & tri-state tag filtering,
-/// optional budgeted enrichment (skipped during fast first paint when `enrich_budget == 0`),
-/// UGI clustering, preference evaluation, and Ranking (Fast or Full).
-#[allow(clippy::too_many_arguments)]
-async fn process_provider_output(
+/// Filters & enriches a single provider's raw recall output, returning raw admitted/possible
+/// galleries (BEFORE UGI clustering) so Wave-1 can aggregate & mix across ALL providers together!
+async fn filter_provider_output(
     app: &App,
-    user_scope: &str,
-    user_profile: &UserPreferenceProfile,
-    user_signals: &DerivedUserSignals,
-    read_keys: &HashSet<(String, String)>,
-    download_titles: &HashSet<String>,
     categories: &CategoryFilter,
-    ranking_cfg: &RankingConfig,
     enrich_budget: usize,
     mut out: ProviderRecallOutput,
 ) -> (
     FssProviderStatus,
-    Vec<RankedWorkResult>,
-    Vec<RankedWorkResult>,
+    Vec<(GallerySummary, Vec<String>, f64)>,
+    Vec<(GallerySummary, Vec<String>, f64)>,
+    Vec<ResolvedTag>,
     Option<String>,
     u64,
 ) {
@@ -541,6 +532,7 @@ async fn process_provider_output(
             },
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             None,
             out.request_count,
         );
@@ -551,11 +543,11 @@ async fn process_provider_output(
         .as_ref()
         .and_then(|c| c.search.tag_search.as_ref())
         .is_some_and(|ts| ts.search_type == TagSearchType::Specified);
-    let resolved_tags: &[ResolvedTag] = out
+    let resolved_tags: Vec<ResolvedTag> = out
         .plan
         .as_ref()
-        .map(|p| p.resolved_tags.as_slice())
-        .unwrap_or(&[]);
+        .map(|p| p.resolved_tags.clone())
+        .unwrap_or_default();
 
     if enrich_budget > 0 {
         let mut needs_enrich = vec![false; out.galleries.len()];
@@ -566,7 +558,7 @@ async fn process_provider_output(
                 &cat_res,
                 categories,
             );
-            let tag_ev = evaluate_candidate_tags(&app.utd, g, resolved_tags, strict_native);
+            let tag_ev = evaluate_candidate_tags(&app.utd, g, &resolved_tags, strict_native);
             if tag_ev.needs_enrichment
                 || (cat_res.is_unknown() && !categories.is_empty() && cat_dec != CategoryDecision::Pass)
             {
@@ -609,7 +601,7 @@ async fn process_provider_output(
             .map(|c| c.as_str().to_owned())
             .collect();
 
-        let tag_ev = evaluate_candidate_tags(&app.utd, &g, resolved_tags, strict_native);
+        let tag_ev = evaluate_candidate_tags(&app.utd, &g, &resolved_tags, strict_native);
         match (cat_dec, tag_ev.bucket) {
             (_, AdmissionBucket::Rejected) => {
                 rejected += 1;
@@ -635,90 +627,6 @@ async fn process_provider_output(
         }
     }
 
-    let cfg = app.config();
-    let build_ranked = |raw: Vec<(GallerySummary, Vec<String>, f64)>, label: &str| {
-        if raw.is_empty() {
-            return Vec::new();
-        }
-        let score_map: HashMap<(String, String), f64> = raw
-            .iter()
-            .map(|(g, _, s)| ((g.provider_id.clone(), g.gid.clone()), *s))
-            .collect();
-        let input: Vec<(GallerySummary, Vec<String>, Option<String>)> = raw
-            .into_iter()
-            .map(|(g, cats, _)| (g, cats, None))
-            .collect();
-        let clusters = app.ugi.aggregate_candidates(&app.utd, &input);
-        let rankables: Vec<RankableWork> = clusters
-            .into_iter()
-            .filter_map(|cl| {
-                let rep = &cl.representative;
-                let key = (rep.provider_id.clone(), rep.gid.clone());
-                let base_rel = score_map.get(&key).copied().unwrap_or(0.8);
-                let tag_eval = evaluate_tag_fit(
-                    &app.utd,
-                    user_profile,
-                    user_signals,
-                    &cl,
-                    base_rel,
-                    resolved_tags,
-                );
-                let auth_eval =
-                    evaluate_author_preference(&app.utd, user_profile, user_signals, &cl);
-                if tag_eval.blocked || auth_eval.blocked {
-                    return None;
-                }
-                let lang_eval = evaluate_language_and_reading_cost(user_profile, &cl);
-                let vis_eval = app
-                    .preferences
-                    .evaluate_visual_style(user_scope, user_profile, None);
-                let pw = app.providers.search_weight(&cfg, &rep.provider_id);
-                let exp = app.exposure.get(user_scope, &cl.work_id);
-                let is_read = exp.as_ref().is_some_and(|e| e.last_read_at.is_some())
-                    || cl.editions.iter().any(|ed| {
-                        ed.galleries
-                            .iter()
-                            .any(|g| read_keys.contains(&(g.provider_id.clone(), g.native_id.clone())))
-                    });
-                let has_dl = download_titles.contains(&crate::downloads::match_key(&rep.title));
-                let pop = rep
-                    .extra
-                    .get("favorites")
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()));
-                let rating_count = rep.extra.get("ratingCount").and_then(|v| v.as_u64());
-                let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
-                let raw_rating = rep.rating;
-
-                Some(RankableWork {
-                    cluster: cl,
-                    tag_relevance: tag_eval.target_tag_fit,
-                    relevance_rank_signal: None,
-                    provider_weight: pw,
-                    visual_style_score: vis_eval.known.then_some(vis_eval.score),
-                    other_tag_combo_score: tag_eval
-                        .other_tag_combo_known
-                        .then_some(tag_eval.other_tag_combo_fit),
-                    author_pref_score: auth_eval.known.then_some(auth_eval.score),
-                    language_cost_score: lang_eval.known.then_some(lang_eval.score),
-                    exploration_value: None,
-                    raw_rating,
-                    rating_count,
-                    raw_popularity: pop,
-                    published_at_ms: published_ms,
-                    exposure: exp,
-                    has_local_download: has_dl,
-                    is_read,
-                    tag_match_status: label.to_owned(),
-                })
-            })
-            .collect();
-        rank_works(rankables, now(), ranking_cfg)
-    };
-
-    let confirmed_ranked = build_ranked(confirmed_raw, "confirmed");
-    let possible_ranked = build_ranked(possible_raw, "possible");
-
     let status = FssProviderStatus {
         provider_id: pid,
         ok: out.error.is_none() || admitted > 0 || possible > 0,
@@ -735,11 +643,158 @@ async fn process_provider_output(
 
     (
         status,
-        confirmed_ranked,
-        possible_ranked,
+        confirmed_raw,
+        possible_raw,
+        resolved_tags,
         out.next_cursor,
         out.request_count,
     )
+}
+
+/// Runs unified cross-provider UGI clustering, preference evaluation & Ranking over a combined
+/// pool of raw galleries from one or more providers, returning `(ranked_works, merged_dup_count)`.
+#[allow(clippy::too_many_arguments)]
+fn aggregate_and_rank_combined(
+    app: &App,
+    user_scope: &str,
+    user_profile: &UserPreferenceProfile,
+    user_signals: &DerivedUserSignals,
+    read_keys: &HashSet<(String, String)>,
+    download_titles: &HashSet<String>,
+    resolved_tags: &[ResolvedTag],
+    ranking_cfg: &RankingConfig,
+    raw: Vec<(GallerySummary, Vec<String>, f64)>,
+    label: &str,
+) -> (Vec<RankedWorkResult>, usize) {
+    if raw.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let cfg = app.config();
+    let raw_count = raw.len();
+    let score_map: HashMap<(String, String), f64> = raw
+        .iter()
+        .map(|(g, _, s)| ((g.provider_id.clone(), g.gid.clone()), *s))
+        .collect();
+    let input: Vec<(GallerySummary, Vec<String>, Option<String>)> = raw
+        .into_iter()
+        .map(|(g, cats, _)| (g, cats, None))
+        .collect();
+    let clusters = app.ugi.aggregate_candidates(&app.utd, &input);
+    let merged_dups = raw_count.saturating_sub(clusters.len());
+
+    let rankables: Vec<RankableWork> = clusters
+        .into_iter()
+        .filter_map(|cl| {
+            let rep = &cl.representative;
+            let key = (rep.provider_id.clone(), rep.gid.clone());
+            let base_rel = score_map.get(&key).copied().unwrap_or(0.8);
+            let tag_eval = evaluate_tag_fit(
+                &app.utd,
+                user_profile,
+                user_signals,
+                &cl,
+                base_rel,
+                resolved_tags,
+            );
+            let auth_eval = evaluate_author_preference(&app.utd, user_profile, user_signals, &cl);
+            if tag_eval.blocked || auth_eval.blocked {
+                return None;
+            }
+            let lang_eval = evaluate_language_and_reading_cost(user_profile, &cl);
+            let vis_eval = app
+                .preferences
+                .evaluate_visual_style(user_scope, user_profile, None);
+            let pw = app.providers.search_weight(&cfg, &rep.provider_id);
+            let exp = app.exposure.get(user_scope, &cl.work_id);
+            let is_read = exp.as_ref().is_some_and(|e| e.last_read_at.is_some())
+                || cl.editions.iter().any(|ed| {
+                    ed.galleries
+                        .iter()
+                        .any(|g| read_keys.contains(&(g.provider_id.clone(), g.native_id.clone())))
+                });
+            let has_dl = download_titles.contains(&crate::downloads::match_key(&rep.title));
+            let pop = rep
+                .extra
+                .get("favorites")
+                .and_then(|v| v.as_f64())
+                .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()));
+            let rating_count = rep.extra.get("ratingCount").and_then(|v| v.as_u64());
+            let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
+            let raw_rating = rep.rating;
+
+            Some(RankableWork {
+                cluster: cl,
+                tag_relevance: tag_eval.target_tag_fit,
+                relevance_rank_signal: None,
+                provider_weight: pw,
+                visual_style_score: vis_eval.known.then_some(vis_eval.score),
+                other_tag_combo_score: tag_eval
+                    .other_tag_combo_known
+                    .then_some(tag_eval.other_tag_combo_fit),
+                author_pref_score: auth_eval.known.then_some(auth_eval.score),
+                language_cost_score: lang_eval.known.then_some(lang_eval.score),
+                exploration_value: None,
+                raw_rating,
+                rating_count,
+                raw_popularity: pop,
+                published_at_ms: published_ms,
+                exposure: exp,
+                has_local_download: has_dl,
+                is_read,
+                tag_match_status: label.to_owned(),
+            })
+        })
+        .collect();
+    (rank_works(rankables, now(), ranking_cfg), merged_dups)
+}
+
+/// Processes a single provider recall batch (used by Stage-3 `/more` expansion).
+#[allow(clippy::too_many_arguments)]
+async fn process_provider_output(
+    app: &App,
+    user_scope: &str,
+    user_profile: &UserPreferenceProfile,
+    user_signals: &DerivedUserSignals,
+    read_keys: &HashSet<(String, String)>,
+    download_titles: &HashSet<String>,
+    categories: &CategoryFilter,
+    ranking_cfg: &RankingConfig,
+    enrich_budget: usize,
+    out: ProviderRecallOutput,
+) -> (
+    FssProviderStatus,
+    Vec<RankedWorkResult>,
+    Vec<RankedWorkResult>,
+    Option<String>,
+    u64,
+) {
+    let (status, confirmed_raw, possible_raw, resolved_tags, next_cur, req_count) =
+        filter_provider_output(app, categories, enrich_budget, out).await;
+    let (confirmed_ranked, _) = aggregate_and_rank_combined(
+        app,
+        user_scope,
+        user_profile,
+        user_signals,
+        read_keys,
+        download_titles,
+        &resolved_tags,
+        ranking_cfg,
+        confirmed_raw,
+        "confirmed",
+    );
+    let (possible_ranked, _) = aggregate_and_rank_combined(
+        app,
+        user_scope,
+        user_profile,
+        user_signals,
+        read_keys,
+        download_titles,
+        &resolved_tags,
+        ranking_cfg,
+        possible_raw,
+        "possible",
+    );
+    (status, confirmed_ranked, possible_ranked, next_cur, req_count)
 }
 
 /// Merges a newly discovered `UgiWorkCluster` into an already-emitted `RankedWorkResult`
@@ -1005,82 +1060,32 @@ async fn run_streaming_stage1_and_stage2(
         ));
     }
 
-    let mut first_paint_emitted = false;
-    let mut stage1_pending: Vec<RankedWorkResult> = Vec::new();
-    let mut stage1_possible: Vec<RankedWorkResult> = Vec::new();
-    let mut first_result_instant: Option<Instant> = None;
+    // Wave 1 waits for ALL selected providers to finish (or fail/timeout) before painting
+    // `initial_results`, then runs unified cross-provider UGI deduplication & mixed Full Ranking
+    // so duplicate versions are merged and all sources are mixed together from the very first paint!
+    let mut wave1_confirmed_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
+    let mut wave1_possible_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
+    let mut wave1_resolved_tags: Vec<ResolvedTag> = Vec::new();
 
     loop {
         if *cancel_rx.borrow() {
             return;
         }
-
-        // If we already have some Stage-1 results waiting for the short aggregation window,
-        // flush `initial_results` as soon as the window expires without waiting for slow providers!
-        let next_output = if !first_paint_emitted && !stage1_pending.is_empty() {
-            let elapsed_since_first = first_result_instant
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
-            let remaining = Duration::from_millis(FIRST_PAINT_AGG_WINDOW_MS)
-                .saturating_sub(elapsed_since_first);
-            tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() { return; }
-                    continue;
-                }
-                item = futs.next() => item,
-                _ = tokio::time::sleep(remaining) => {
-                    flush_initial_results(
-                        &session,
-                        &mut stage1_pending,
-                        &mut stage1_possible,
-                        page_size,
-                        t_start.elapsed().as_millis() as u64,
-                    );
-                    first_paint_emitted = true;
-                    continue;
-                }
+        let next_output = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() { return; }
+                continue;
             }
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() { return; }
-                    continue;
-                }
-                item = futs.next() => item,
-            }
+            item = futs.next() => item,
         };
-
         let Some(out) = next_output else {
             break;
         };
 
-        let batch_t0 = Instant::now();
         let pid = out.provider_id.clone();
-        let mut stage_cfg = base_ranking_cfg.clone();
-        stage_cfg.stage = if first_paint_emitted {
-            RankingStage::Full
-        } else {
-            RankingStage::Fast
-        };
-        let enrich_budget = if first_paint_emitted { 4 } else { 0 };
-
-        let (p_status, confirmed_batch, possible_batch, next_cur, req_count) =
-            process_provider_output(
-                &app,
-                &user_scope,
-                &user_profile,
-                &user_signals,
-                &read_keys,
-                &download_titles,
-                &categories,
-                &stage_cfg,
-                enrich_budget,
-                out,
-            )
-            .await;
+        let (p_status, confirmed_batch, possible_batch, resolved_tags, next_cur, req_count) =
+            filter_provider_output(&app, &categories, 3, out).await;
 
         if *cancel_rx.borrow() {
             return;
@@ -1097,7 +1102,6 @@ async fn run_streaming_stage1_and_stage2(
                 .or_insert(p_status.latency_ms);
             if st.metrics.first_valid_result_ms.is_none() && !confirmed_batch.is_empty() {
                 st.metrics.first_valid_result_ms = Some(t_start.elapsed().as_millis() as u64);
-                first_result_instant = Some(Instant::now());
             }
         }
 
@@ -1113,41 +1117,63 @@ async fn run_streaming_stage1_and_stage2(
             );
         }
 
-        if !first_paint_emitted {
-            stage1_pending.extend(confirmed_batch);
-            stage1_possible.extend(possible_batch);
-            if stage1_pending.len() >= FIRST_PAINT_MIN_ITEMS {
-                flush_initial_results(
-                    &session,
-                    &mut stage1_pending,
-                    &mut stage1_possible,
-                    page_size,
-                    t_start.elapsed().as_millis() as u64,
-                );
-                first_paint_emitted = true;
-            }
-        } else {
-            let batch_ms = batch_t0.elapsed().as_millis() as u64;
-            emit_expansion_batch(
-                &session,
-                confirmed_batch,
-                possible_batch,
-                page_size,
-                batch_ms,
-            );
+        if wave1_resolved_tags.is_empty() && !resolved_tags.is_empty() {
+            wave1_resolved_tags = resolved_tags;
         }
+        wave1_confirmed_raw.extend(confirmed_batch);
+        wave1_possible_raw.extend(possible_batch);
     }
 
-    // Flush any remaining Stage-1 items if all providers finished before hitting FIRST_PAINT_MIN_ITEMS
-    if !first_paint_emitted {
-        flush_initial_results(
-            &session,
-            &mut stage1_pending,
-            &mut stage1_possible,
-            page_size,
-            t_start.elapsed().as_millis() as u64,
-        );
+    if *cancel_rx.borrow() {
+        return;
     }
+
+    // Unified cross-provider UGI deduplication + Full Ranking + MMR diversity mixing across ALL Wave-1 results!
+    let mut full_cfg = base_ranking_cfg.clone();
+    full_cfg.stage = RankingStage::Full;
+    let (mut wave1_confirmed, merged_dups) = aggregate_and_rank_combined(
+        &app,
+        &user_scope,
+        &user_profile,
+        &user_signals,
+        &read_keys,
+        &download_titles,
+        &wave1_resolved_tags,
+        &full_cfg,
+        wave1_confirmed_raw,
+        "confirmed",
+    );
+    let (mut wave1_possible, _) = aggregate_and_rank_combined(
+        &app,
+        &user_scope,
+        &user_profile,
+        &user_signals,
+        &read_keys,
+        &download_titles,
+        &wave1_resolved_tags,
+        &full_cfg,
+        wave1_possible_raw,
+        "possible",
+    );
+    if merged_dups > 0 {
+        session.inner.lock().unwrap().metrics.duplicate_merged_count += merged_dups;
+    }
+
+    // Mix results across all contributing providers in Wave 1 (preserving each provider's
+    // internal relevance order and respecting explicit Latest / Quality sort modes).
+    if !matches!(sort_mode, SortMode::Latest | SortMode::Quality) {
+        wave1_confirmed = mix_wave_providers(wave1_confirmed);
+        wave1_possible = mix_wave_providers(wave1_possible);
+    }
+
+    let first_screen_ms = t_start.elapsed().as_millis() as u64;
+    flush_initial_results(
+        &session,
+        &mut wave1_confirmed,
+        &mut wave1_possible,
+        page_size,
+        first_screen_ms,
+    );
 
     let (metrics, has_more) = {
         let mut st = session.inner.lock().unwrap();
@@ -1174,6 +1200,47 @@ async fn run_streaming_stage1_and_stage2(
     );
 }
 
+/// Round-robin interleaves ranked works across distinct primary providers so Wave 1 visibly
+/// mixes all contributing sources together while preserving each provider's internal ranked order.
+fn mix_wave_providers(items: Vec<RankedWorkResult>) -> Vec<RankedWorkResult> {
+    if items.len() <= 1 {
+        return items;
+    }
+    let mut provider_order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, std::collections::VecDeque<RankedWorkResult>> = HashMap::new();
+    for item in items {
+        let pid = item.cluster.representative.provider_id.clone();
+        if !buckets.contains_key(&pid) {
+            provider_order.push(pid.clone());
+        }
+        buckets.entry(pid).or_default().push_back(item);
+    }
+    if provider_order.len() <= 1 {
+        return provider_order
+            .into_iter()
+            .filter_map(|p| buckets.remove(&p))
+            .flatten()
+            .collect();
+    }
+    let total: usize = buckets.values().map(|q| q.len()).sum();
+    let mut mixed = Vec::with_capacity(total);
+    loop {
+        let mut progressed = false;
+        for pid in &provider_order {
+            if let Some(q) = buckets.get_mut(pid)
+                && let Some(item) = q.pop_front()
+            {
+                mixed.push(item);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    mixed
+}
+
 fn flush_initial_results(
     session: &Arc<LiveStreamSession>,
     pending: &mut Vec<RankedWorkResult>,
@@ -1181,15 +1248,6 @@ fn flush_initial_results(
     page_size: usize,
     first_screen_ms: u64,
 ) {
-    // Sort fast Stage-1 pending items by score descending, deduplicate by Work ID
-    pending.sort_by(|a, b| {
-        b.score
-            .total
-            .partial_cmp(&a.score.total)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.cluster.work_id.cmp(&b.cluster.work_id))
-    });
-
     let mut initial_items = Vec::new();
     let mut initial_possible = Vec::new();
     {
@@ -1227,7 +1285,7 @@ fn flush_initial_results(
     session.emit(
         "initial_results",
         json!({
-            "stage": "fast",
+            "stage": "full",
             "confirmed": initial_items,
             "possibleMatches": initial_possible,
             "firstScreenMs": first_screen_ms,

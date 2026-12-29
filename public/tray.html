@@ -190,6 +190,9 @@
     .cache-seg-image { background: #e53935; }
     .cache-seg-cover { background: #f4b400; }
     .cache-seg-path { background: #2979ff; }
+    .cache-seg-ugi { background: #9c27b0; }
+    .cache-seg-visual { background: #14b8a6; }
+    .cache-seg-search { background: #2e7d32; }
     .cache-seg-free { background: color-mix(in srgb, var(--fg) 26%, transparent); }
 
     .cache-pop-row {
@@ -428,6 +431,9 @@
           <div class="cache-seg cache-seg-image" id="cacheSegImage"></div>
           <div class="cache-seg cache-seg-cover" id="cacheSegCover"></div>
           <div class="cache-seg cache-seg-path" id="cacheSegPath"></div>
+          <div class="cache-seg cache-seg-ugi" id="cacheSegUgi"></div>
+          <div class="cache-seg cache-seg-visual" id="cacheSegVisual"></div>
+          <div class="cache-seg cache-seg-search" id="cacheSegSearch"></div>
         </div>
       </div>
     </div>
@@ -490,7 +496,11 @@
         cacheImage: '图片缓存',
         cacheCover: '封面缓存',
         cachePath: '路径缓存',
+        cacheUgi: 'UGI 作品索引',
+        cacheVisual: '视觉 Embedding 缓存',
+        cacheSearch: '搜索与推荐缓存',
         cacheFree: '剩余空间',
+        itemUnit: '项',
         openMain: '打开主界面',
         clearCache: '清除缓存',
         closeConnections: '关闭所有连接',
@@ -523,7 +533,11 @@
         cacheImage: '圖片快取',
         cacheCover: '封面快取',
         cachePath: '路徑快取',
+        cacheUgi: 'UGI 作品索引',
+        cacheVisual: '視覺 Embedding 快取',
+        cacheSearch: '搜尋與推薦快取',
         cacheFree: '剩餘空間',
+        itemUnit: '項',
         openMain: '開啟主視窗',
         clearCache: '清除快取',
         closeConnections: '關閉所有連線',
@@ -556,7 +570,11 @@
         cacheImage: 'Image Cache',
         cacheCover: 'Cover Cache',
         cachePath: 'Path Cache',
+        cacheUgi: 'UGI Work Index',
+        cacheVisual: 'Visual Embedding',
+        cacheSearch: 'Search & Rec Cache',
         cacheFree: 'Remaining',
+        itemUnit: 'items',
         openMain: 'Open Main Window',
         clearCache: 'Clear Cache',
         closeConnections: 'Close All Connections',
@@ -592,6 +610,9 @@
     const $cacheSegImage = document.getElementById('cacheSegImage');
     const $cacheSegCover = document.getElementById('cacheSegCover');
     const $cacheSegPath = document.getElementById('cacheSegPath');
+    const $cacheSegUgi = document.getElementById('cacheSegUgi');
+    const $cacheSegVisual = document.getElementById('cacheSegVisual');
+    const $cacheSegSearch = document.getElementById('cacheSegSearch');
     const $sessionsBadge = document.getElementById('sessionsBadge');
     const $sharesBadge = document.getElementById('sharesBadge');
 
@@ -692,7 +713,16 @@
       const imgBytes = Number(cache.imageBytes) || 0;
       const covBytes = Number(cache.coverBytes) || 0;
       const pathBytes = Number(cache.pathBytes) || 0;
+      const ugiBytes = Number(cache.ugiBytes) || 0;
+      const visBytes = Number(cache.visualEmbeddingBytes ?? cache.visualCacheBytes) || 0;
+      const searchBytes = (Number(cache.searchCacheBytes) || 0) + (Number(cache.recSnapshotBytes) || 0);
       const freeBytes = Math.max(0, maxBytes > 0 ? (Number(cache.freeBytes) ?? (maxBytes - usedBytes)) : 0);
+
+      const folders = Number(cache.folders) || 0;
+      const covers = Number(cache.covers) || 0;
+      const paths = Number(cache.paths) || 0;
+      const ugiTotal = (Number(cache.ugiProtectedWorks) || 0) + (Number(cache.ugiTemporaryWorks) || 0);
+      const visCount = Number(cache.visualEmbeddingCount) || 0;
 
       const setSeg = (el, bytes) => {
         if (maxBytes <= 0 || bytes <= 0) {
@@ -710,30 +740,52 @@
         setSeg($cacheSegImage, 0);
         setSeg($cacheSegCover, 0);
         setSeg($cacheSegPath, 0);
+        setSeg($cacheSegUgi, 0);
+        setSeg($cacheSegVisual, 0);
+        setSeg($cacheSegSearch, 0);
       } else {
         $cacheNumbers.textContent = `${formatBytes(usedBytes)} / ${formatBytes(maxBytes)}`;
         setSeg($cacheSegImage, imgBytes);
         setSeg($cacheSegCover, covBytes);
         setSeg($cacheSegPath, pathBytes);
+        setSeg($cacheSegUgi, ugiBytes);
+        setSeg($cacheSegVisual, visBytes);
+        setSeg($cacheSegSearch, searchBytes);
       }
 
       const pctText = (bytes) => (maxBytes > 0 ? ` (${((bytes / maxBytes) * 100).toFixed(1)}%)` : '');
+      const countText = (n) => (n > 0 ? ` · ${n} ${t.itemUnit}` : '');
       $cachePopover.innerHTML = `
         <div class="pop-title">${esc(t.cacheDetailsTitle)}</div>
         <div class="cache-pop-row">
           <span class="cache-pop-dot cache-seg-image"></span>
           <span class="cache-pop-label">${esc(t.cacheImage)}</span>
-          <span class="cache-pop-val">${esc(formatBytes(imgBytes) + pctText(imgBytes))}</span>
+          <span class="cache-pop-val">${esc(formatBytes(imgBytes) + pctText(imgBytes) + countText(folders))}</span>
         </div>
         <div class="cache-pop-row">
           <span class="cache-pop-dot cache-seg-cover"></span>
           <span class="cache-pop-label">${esc(t.cacheCover)}</span>
-          <span class="cache-pop-val">${esc(formatBytes(covBytes) + pctText(covBytes))}</span>
+          <span class="cache-pop-val">${esc(formatBytes(covBytes) + pctText(covBytes) + countText(covers))}</span>
         </div>
         <div class="cache-pop-row">
           <span class="cache-pop-dot cache-seg-path"></span>
           <span class="cache-pop-label">${esc(t.cachePath)}</span>
-          <span class="cache-pop-val">${esc(formatBytes(pathBytes) + pctText(pathBytes))}</span>
+          <span class="cache-pop-val">${esc(formatBytes(pathBytes) + pctText(pathBytes) + countText(paths))}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-ugi"></span>
+          <span class="cache-pop-label">${esc(t.cacheUgi)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(ugiBytes) + pctText(ugiBytes) + ` · ${ugiTotal} ${t.itemUnit}`)}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-visual"></span>
+          <span class="cache-pop-label">${esc(t.cacheVisual)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(visBytes) + pctText(visBytes) + countText(visCount))}</span>
+        </div>
+        <div class="cache-pop-row">
+          <span class="cache-pop-dot cache-seg-search"></span>
+          <span class="cache-pop-label">${esc(t.cacheSearch)}</span>
+          <span class="cache-pop-val">${esc(formatBytes(searchBytes) + pctText(searchBytes))}</span>
         </div>
         <div class="cache-pop-row">
           <span class="cache-pop-dot cache-seg-free"></span>

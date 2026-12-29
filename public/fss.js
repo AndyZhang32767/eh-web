@@ -374,13 +374,36 @@ function buildUnifiedWorkCard(ranked, onSplit) {
   const catRow = h('div', { class: 'work-cat-row' }, categoryPill);
   const rightStack = h('div', { class: 'work-right-stack' }, pagesNode, metricNode);
 
-  return h('article', { class: 'card work-card', 'data-work-id': cl.workId || '' },
-    coverWrap,
-    h('div', { class: 'body work-card-body' },
-      titleLink,
-      sourceRow,
-      catRow,
-      rightStack));
+  const openPrimary = (ev) => {
+    if (ev.target?.closest?.('a, button')) return;
+    if (window.getSelection?.()?.toString().trim()) return;
+    discoveryState.scrollY = window.scrollY;
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.button === 1) {
+      window.open(primaryHref, '_blank', 'noopener');
+      return;
+    }
+    if (ev.button === 0 || ev.type === 'click') {
+      location.hash = primaryHref;
+    }
+  };
+
+  return h('article', {
+    class: 'card work-card',
+    'data-work-id': cl.workId || '',
+    onclick: openPrimary,
+    onauxclick: (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+        openPrimary(ev);
+      }
+    },
+  },
+  coverWrap,
+  h('div', { class: 'body work-card-body' },
+    titleLink,
+    sourceRow,
+    catRow,
+    rightStack));
 }
 
 /**

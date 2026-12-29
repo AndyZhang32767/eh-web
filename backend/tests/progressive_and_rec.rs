@@ -653,13 +653,13 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
         .unwrap();
     let sid = started["sessionId"].as_str().unwrap().to_owned();
 
-    // Poll until `initial_results` arrives — MUST arrive well BEFORE slow_src's 650ms latency!
+    // Poll until `initial_results` arrives — Wave 1 waits for ALL selected providers so
+    // results from fast_src and slow_src are deduplicated and mixed together on first paint!
     let mut after_seq = 0u64;
     let mut initial_at_ms = None;
     let mut initial_order: Vec<String> = Vec::new();
+    let mut initial_providers: Vec<String> = Vec::new();
     let mut all_events: Vec<Value> = Vec::new();
-    let mut saw_merge = false;
-    let mut saw_batch2 = false;
     let mut completed = false;
     let mut visible_position_shifts = 0usize;
 
@@ -683,12 +683,13 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
                 initial_at_ms = Some(t_search.elapsed().as_millis() as u64);
                 for it in ev["payload"]["confirmed"].as_array().into_iter().flatten() {
                     let wid = it["cluster"]["workId"].as_str().unwrap().to_owned();
+                    let pid = it["cluster"]["representative"]["providerId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
                     initial_order.push(wid);
+                    initial_providers.push(pid);
                 }
-            } else if kind == "work_merged" {
-                saw_merge = true;
-            } else if kind == "batch_results" {
-                saw_batch2 = true;
             } else if kind == "search_completed" {
                 completed = true;
             }
@@ -703,14 +704,24 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
     assert!(completed, "streaming search must reach search_completed");
     let first_screen_ms = initial_at_ms.expect("initial_results emitted");
     assert!(
-        first_screen_ms < 500,
-        "Fast provider first screen ({first_screen_ms}ms) MUST NOT wait for 650ms slow provider!"
+        first_screen_ms >= 600,
+        "Wave 1 ({first_screen_ms}ms) MUST wait for all selected providers (including 650ms slow_src) before first paint!"
     );
-    assert_eq!(initial_order.len(), 12, "all 12 valid fast items emitted; blocked & cosplay excluded");
-    assert!(saw_batch2, "Batch 2 from slow_src must arrive incrementally");
-    assert!(saw_merge, "Duplicate work from slow_src must emit work_merged event");
+    assert_eq!(
+        initial_order.len(),
+        16,
+        "Wave 1 must combine all 12 fast + 4 unique slow items with the 1 duplicate already merged (blocked & cosplay excluded)"
+    );
+    let top_two_providers: HashSet<&str> = initial_providers.iter().take(2).map(String::as_str).collect();
+    assert_eq!(
+        top_two_providers.len(),
+        2,
+        "Wave 1 must mix results from both providers together instead of grouping one provider first: {:?}",
+        &initial_providers[..initial_providers.len().min(6)]
+    );
 
-    // Verify Test 9 (0 visible position shifts), Test 11 (honest missing rating/pages), and zero duplicates!
+    // Verify Test 9 (0 visible position shifts), Test 10 (cross-site duplicate merged in Wave 1),
+    // Test 11 (honest missing rating/pages), and zero duplicates!
     let snap: Value = client
         .get(format!("{base}/api/search/sessions/{sid}/snapshot"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -742,17 +753,19 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
             assert!(item["cluster"]["representative"]["rating"].is_null(), "missing rating must NOT be fabricated");
             assert!(item["cluster"]["representative"]["pages"].is_null(), "missing pages must NOT be fabricated");
         }
-        if gid == "f0" {
-            let sources = item["cluster"]["sources"].as_array().unwrap();
-            if sources.len() == 2 {
-                found_merged_work = true;
-            }
+        let sources = item["cluster"]["sources"].as_array().unwrap();
+        if sources.len() == 2 {
+            found_merged_work = true;
         }
     }
     assert!(found_missing_item, "item with missing rating/pages preserved honestly");
-    assert!(found_merged_work, "duplicate cross-site edition merged into existing Work");
+    assert!(found_merged_work, "duplicate cross-site edition merged right inside Wave 1");
+    assert!(
+        snap["metrics"]["duplicateMergedCount"].as_u64().unwrap_or(0) >= 1,
+        "duplicateMergedCount must record Wave-1 cross-site deduplication"
+    );
 
-    // Test 8 (Batch 3 demand-driven `/more`)
+    // Test 8 (Wave 2 demand-driven `/more`)
     let more: Value = client
         .post(format!("{base}/api/search/sessions/{sid}/more"))
         .header(reqwest::header::COOKIE, &cookie)
@@ -764,6 +777,25 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
         .await
         .unwrap();
     assert_eq!(more["ok"], json!(true));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let snap_after_more: Value = client
+        .get(format!("{base}/api/search/sessions/{sid}/snapshot"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let confirmed_after_more = snap_after_more["confirmed"].as_array().unwrap();
+    assert!(confirmed_after_more.len() > initial_order.len(), "Wave 2 /more appends additional items");
+    for (idx, wid) in initial_order.iter().enumerate() {
+        assert_eq!(
+            confirmed_after_more[idx]["cluster"]["workId"].as_str(),
+            Some(wid.as_str()),
+            "Wave 1 card positions must remain 100% stable after Wave 2 /more"
+        );
+    }
 
     // Test 12: Cancel running search session cleanly
     let started2: Value = client
@@ -796,7 +828,7 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
     assert_eq!(cancel_res["cancelled"], json!(true));
 
     // Test 14: Recommendation refresh strictly enforces blocked tags & UCM category exclusions!
-    let rec_res: Value = client
+    let mut rec_res: Value = client
         .post(format!("{base}/api/recommendations/refresh?wait=1"))
         .header(reqwest::header::COOKIE, &cookie)
         .json(&json!({"wait": true}))
@@ -807,6 +839,24 @@ async fn progressive_streaming_fast_vs_slow_stability_merge_cancel_rec_blocks_an
         .await
         .unwrap();
     assert_eq!(rec_res["ok"], json!(true));
+    if rec_res["snapshot"].is_null() {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let polled: Value = client
+                .get(format!("{base}/api/recommendations"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !polled["snapshot"].is_null() {
+                rec_res = polled;
+                break;
+            }
+        }
+    }
     let rec_items = rec_res["snapshot"]["items"].as_array().unwrap();
     assert!(!rec_items.is_empty(), "recommendation snapshot generated");
     for it in rec_items {

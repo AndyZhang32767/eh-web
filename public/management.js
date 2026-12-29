@@ -216,7 +216,7 @@ function cacheSettingsPanel() {
   const legImage = makeLegendRow('cache-seg-image', '图片缓存');
   const legCover = makeLegendRow('cache-seg-cover', '封面缓存');
   const legPath = makeLegendRow('cache-seg-path', '路径缓存');
-  const legUgi = makeLegendRow('cache-seg-ugi', 'UGI 作品索引（软上限 64 MB）');
+  const legUgi = makeLegendRow('cache-seg-ugi', 'UGI 作品索引');
   const legVisual = makeLegendRow('cache-seg-visual', '视觉 Embedding 缓存');
   const legSearch = makeLegendRow('cache-seg-search', '搜索与推荐缓存');
   const legFree = makeLegendRow('cache-seg-free', '剩余空间');
@@ -247,8 +247,6 @@ function cacheSettingsPanel() {
     const covBytes = Number(data?.coverBytes) || 0;
     const pathBytes = Number(data?.pathBytes) || 0;
     const ugiBytes = Number(data?.ugiBytes) || 0;
-    const ugiLogical = Number(data?.ugiLogicalBytes) || 0;
-    const ugiFreelist = Number(data?.ugiFreelistBytes) || 0;
     const visBytes = Number(data?.visualEmbeddingBytes ?? data?.visualCacheBytes) || 0;
     const visCount = Number(data?.visualEmbeddingCount) || 0;
     const searchBytes = (Number(data?.searchCacheBytes) || 0) + (Number(data?.recSnapshotBytes) || 0);
@@ -289,15 +287,11 @@ function cacheSettingsPanel() {
     const folders = Number(data?.folders) || 0;
     const covers = Number(data?.covers) || 0;
     const paths = Number(data?.paths) || 0;
-    const ugiProt = Number(data?.ugiProtectedWorks) || 0;
-    const ugiTemp = Number(data?.ugiTemporaryWorks) || 0;
+    const ugiTotal = (Number(data?.ugiProtectedWorks) || 0) + (Number(data?.ugiTemporaryWorks) || 0);
     legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders} 项` : '');
     legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers} 项` : '');
     legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths} 项` : '');
-    legUgi.val.textContent = fmtDetail(
-      ugiBytes,
-      ` · 逻辑 ${formatCacheBytes(ugiLogical)}${ugiFreelist ? ` / 空闲页 ${formatCacheBytes(ugiFreelist)}` : ''} · 受保护 ${ugiProt} / 临时 ${ugiTemp}`,
-    );
+    legUgi.val.textContent = fmtDetail(ugiBytes, ` · ${ugiTotal} 项`);
     legVisual.val.textContent = fmtDetail(visBytes, visCount ? ` · ${visCount} 项` : '');
     legSearch.val.textContent = fmtDetail(searchBytes);
     legFree.val.textContent = fmtDetail(freeBytes);

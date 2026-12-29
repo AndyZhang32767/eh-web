@@ -4004,6 +4004,8 @@ dialog.m3-dialog {
 }
 
 /* Unified 6-Field Work Card (Desktop Grid & Mobile/Compact List) */
+.work-card { cursor: pointer; }
+.work-card .work-card-title { color: inherit; text-decoration: none; }
 .work-card .work-card-thumb { position: relative; }
 .work-cover-fallback {
   width: 100%;
