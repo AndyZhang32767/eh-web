@@ -86,6 +86,7 @@ pub struct JconLibrary {
     decrypt_data: FnDecryptData,
     decrypt_domain_server: FnDecryptDomainServer,
     scramble_num: FnScrambleNum,
+    parse_likes: Option<unsafe extern "C" fn(*const u8, usize) -> i64>,
     media_path: FnMediaPath,
 }
 
@@ -228,6 +229,7 @@ impl JconLibrary {
                     decrypt_data: load_sym(handle, "jcon_decrypt_data")?,
                     decrypt_domain_server: load_sym(handle, "jcon_decrypt_domain_server")?,
                     scramble_num: load_sym(handle, "jcon_scramble_num")?,
+                    parse_likes: load_opt_sym(handle, "jcon_parse_likes"),
                     media_path: load_sym(handle, "jcon_media_path")?,
                 })
             })()
@@ -425,6 +427,12 @@ impl JconLibrary {
                     }
                 };
                 Ok(json!(num))
+            }
+            "parseLikes" => {
+                let Some(parse) = self.parse_likes else { return Ok(Value::Null) };
+                let text = args["text"].as_str().unwrap_or("");
+                let n = unsafe { parse(text.as_ptr(), text.len()) };
+                Ok(if n >= 0 { json!(n) } else { Value::Null })
             }
             "mediaPath" => {
                 let kind = args["kind"].as_u64().unwrap_or(0) as u32;

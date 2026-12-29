@@ -476,9 +476,61 @@ pub fn evaluate_candidate_tags(
     }
 }
 
-/// Enriches up to `max_requests` candidates that lack tags/category metadata concurrently
-/// within a strict wall-clock time budget. Prefers lightweight `preview` (e.g. JM `rawAlbum`
-/// without chapter image list) and falls back to `gallery` detail only when `preview` lacks tags.
+pub(super) fn needs_likes(g: &GallerySummary) -> bool {
+    matches!(g.provider_id.as_str(), "jm" | "jmcomic") && super::admission::popularity(g).is_none()
+}
+
+fn merge_likes(g: &mut GallerySummary, value: Option<&serde_json::Value>) {
+    if needs_likes(g) && let Some(n) = value.and_then(serde_json::Value::as_u64) {
+        g.extra.insert("likes".into(), n.into());
+    }
+}
+
+pub(super) const LIKE_BATCH: usize = 12;
+pub(super) type PendingPage = (Vec<GallerySummary>, Option<String>);
+
+// Keep the real upstream cursor with the tail, including on the last native page.
+pub(super) fn split_like_batch(
+    cards: &mut Vec<GallerySummary>,
+    next: &mut Option<String>,
+) -> Option<PendingPage> {
+    if cards.len() <= LIKE_BATCH || !cards.iter().any(needs_likes) {
+        return None;
+    }
+    Some((cards.split_off(LIKE_BATCH), next.replace("pending".into())))
+}
+
+#[cfg(test)]
+mod likes_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn keep_jm_tail_and_preserve_real_cursor() {
+        for cursor in [None, Some("mb:next".to_owned())] {
+            let mut next = cursor.clone();
+            let mut page: Vec<_> = (0..25).map(|i| GallerySummary::from_legacy_value(
+                "jm", i, json!({"gid": i.to_string(), "likes": null, "favorites": 999}),
+            )).collect();
+            let mut ids = Vec::new();
+            loop {
+                let tail = split_like_batch(&mut page, &mut next);
+                ids.extend(page.iter().map(|g| g.native_rank));
+                let Some(pending) = tail else { break };
+                assert_eq!(next.as_deref(), Some("pending"));
+                (page, next) = pending;
+            }
+            assert_eq!(next, cursor);
+            assert_eq!(ids, (0..25).collect::<Vec<_>>());
+            assert!(needs_likes(&page[0]));
+            merge_likes(&mut page[0], Some(&json!(0)));
+            assert!(!needs_likes(&page[0]));
+            assert_eq!(page[0].extra["likes"], 0);
+        }
+    }
+}
+
+/// Enrich candidates within the request budget using preview or full gallery metadata.
 pub async fn enrich_candidates_budgeted(
     app: &App,
     candidates: &mut [GallerySummary],
@@ -525,7 +577,7 @@ pub async fn enrich_candidates_budgeted(
                         .extra
                         .get("tags")
                         .is_some_and(|v| !crate::search::tag_normalize::parse_provider_tags_value(v).is_empty());
-                    if has_tags {
+                    if has_tags || (matches!(pid.as_str(), "jm" | "jmcomic") && !needs_likes(&card)) {
                         return (idx, Some(card), None);
                     }
                 }
@@ -548,6 +600,7 @@ pub async fn enrich_candidates_budgeted(
             done += 1;
             let g = &mut candidates[idx];
             if let Some(card) = card_opt {
+                merge_likes(g, card.extra.get("likes"));
                 if g.category.is_none() && card.category.is_some() {
                     g.category = card.category;
                 }
@@ -565,6 +618,7 @@ pub async fn enrich_candidates_budgeted(
                 }
             } else if let Some(detail) = detail_opt {
                 let d = &detail.data;
+                merge_likes(g, d.get("likes"));
                 if g.category.is_none()
                     && let Some(cat) = d["category"].as_str().filter(|s| !s.trim().is_empty())
                 {

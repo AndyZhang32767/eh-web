@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0pre5';
+const VERSION = '2.0.0pre6';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -314,6 +314,31 @@ function nativeImageProxy(rawUrl) {
   return `api/img?url=${eh.urlEncode(rawUrl)}&site=jm`;
 }
 
+function albumLikes(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  try {
+    const parsed = jcon('parseLikes', { text });
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  } catch { /* older host */ }
+  return /^\d+(,\d{3})*$/.test(text) ? countU64(text) : null;
+}
+
+function webLikes(gid) {
+  if (!/^\d+$/.test(gid)) return null;
+  try {
+    const response = JSON.parse(eh.http(JSON.stringify({
+      method: 'GET', url: 'https://18comic.vip/album/' + gid,
+      timeoutMs: 2200, followRedirects: true,
+    })));
+    if (!response.ok) return null;
+    const html = String(response.text || '');
+    const match = /<[^<>]*\b(?:id|class)\s*=\s*["'][^"']*\blabel-loveicon\b[^"']*["'][^<>]*>/i.exec(html);
+    return match ? albumLikes(html.slice(match.index, match.index + 512)) : null;
+  } catch { return null; }
+}
+
 function buildCard(item, imgHost) {
   const gid = idStr(item?.id) || idStr(item?.aid);
   const title = String(item?.name || item?.title || '').trim();
@@ -323,7 +348,8 @@ function buildCard(item, imgHost) {
     : Array.isArray(item.author) ? String(item.author[0] || '').trim() : '';
   const category = String(item?.category?.title || item?.category_sub?.title || (typeof item?.category === 'string' ? item.category : '') || '18comic').trim();
   const thumb = albumCoverUrl(imgHost, gid, item.image || item.thumb || '');
-  const favCount = countU64(item.likes ?? item.favorite_count ?? item.favorites);
+  const likes = albumLikes(item.likes);
+  const favCount = likes ?? countU64(item.favorite_count ?? item.favorites);
   return {
     gid,
     token: gid,
@@ -334,7 +360,7 @@ function buildCard(item, imgHost) {
     category,
     uploader: author || null,
     rating: null,
-    likes: countU64(item.likes),
+    likes,
     favorites: favCount,
   };
 }
@@ -778,7 +804,7 @@ function handleGallery(gid, token) {
   const info = { '车号': `JM${gid}` };
   if (chapters.length > 1) info['章节数'] = chapters.length;
   if (album?.total_views) info['浏览量'] = album.total_views;
-  const likes = countU64(album?.likes);
+  const likes = albumLikes(album?.likes) ?? webLikes(gid);
   if (likes !== null) info['喜欢数'] = likes;
   const desc = String(album?.description || '').trim();
   if (desc) info['简介'] = desc;
@@ -795,6 +821,7 @@ function handleGallery(gid, token) {
     info,
     pages: thumbs.length,
     rating: null,
+    likes,
     ratingCount: 0,
     favorited,
     favoriteName: favorited ? '已收藏' : null,
@@ -1143,6 +1170,7 @@ globalThis.plugin = {
         const album = Object.assign({}, rawAlbum(albumId), { id: albumId });
         const card = buildCard(album, imgHost);
         if (!card) throw httpError(502, 'Invalid JM album');
+        if (card.likes === null) card.likes = webLikes(albumId);
         if (isPhoto) card.token = gid;
         // Include album native tags/authors/works/actors on preview so unified search
         // can verify fuzzy tag recall in 1 single fast request (no chapter image fetch)!

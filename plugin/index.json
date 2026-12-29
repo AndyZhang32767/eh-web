@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-29T16:30:40Z",
+    "updatedAt":  "2026-12-29T18:09:59Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -28,7 +28,7 @@
                         "id":  "jm",
                         "shortName":  "JM",
                         "name":  "18comic (JM)",
-                        "version":  "2.0.0pre5",
+                        "version":  "2.0.0pre6",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "3051e28286b1c409f8a1a40bf2f54949c6bad9b2a951502acbc69bdcdc7d7a7f",
-                        "size":  179985,
+                        "sha256":  "35be545e0323ebb5e7a72be8bfb8cc02933c69cc1828ab5958414c28370b1bdb",
+                        "size":  184624,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],
@@ -46,8 +46,8 @@
                                                "name":  "jcon",
                                                "path":  "bin/windows-x64/jcon.dll",
                                                "abiVersion":  2,
-                                               "sha256":  "c779e8c16b05ffffd555353070aa7918a36ecf276e468600fbe86078f7af4255",
-                                               "size":  131072
+                                               "sha256":  "c2b78b831c63d4ec265dd146de305aceea78463de0768914ae337c8171def011",
+                                               "size":  134656
                                            }
                                        ]
                     },

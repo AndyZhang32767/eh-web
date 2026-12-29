@@ -1243,7 +1243,7 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
                     favorites: Some(120),
                     posted: None,
                     native_rank: rank,
-                    extra: Map::from_iter([("likes".into(), json!(220))]), // No tags in search list!
+                    extra: Map::new(), // JM search cards provide neither likes nor tags.
                 };
                 Ok(SearchResult {
                     provider_id: "jm".into(),
@@ -1268,6 +1268,7 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
             let gid = gid.to_owned();
             Box::pin(async move {
                 let mut extra = Map::new();
+                extra.insert("likes".into(), json!(220));
                 // Alternate between flat string tags (preview style) and grouped tag objects (gallery style)
                 if gid == "90011" || gid == "90013" {
                     extra.insert(
@@ -1487,6 +1488,11 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
         "expected all 5 unique works (90001 deduped + 90011..90014) confirmed after enrichment, got {}",
         confirmed.len()
     );
+    for work in confirmed {
+        assert_eq!(work["cluster"]["representative"]["likes"], 220);
+        assert_eq!(work["score"]["qualityKnown"], true);
+        assert_eq!(work["score"]["popularityKnown"], true);
+    }
     let unique_gids: std::collections::HashSet<&str> = confirmed
         .iter()
         .filter_map(|w| w["cluster"]["representative"]["gid"].as_str())

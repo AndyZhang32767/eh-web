@@ -105,6 +105,7 @@ pub struct FssSearchResponse {
     pub query: String,
     pub sort_mode: SortMode,
     pub page: usize,
+    pub admission_tier: usize,
     pub has_more: bool,
     pub utd_version: Option<String>,
     pub confirmed: Vec<RankedWorkResult>,
@@ -127,7 +128,10 @@ struct CachedSession {
     providers: Vec<String>,
     categories: CategoryFilter,
     sort_mode: SortMode,
+    tiers: super::admission::SearchTiers,
+    overflow: [std::collections::VecDeque<RankedWorkResult>; 2],
     cursor: FederatedCursor,
+    pending_recall: HashMap<String, super::filtering::PendingPage>,
     budget: super::admission::Budget,
     emitted_work_ids: HashSet<String>,
     pages: HashMap<usize, FssSearchResponse>,
@@ -335,7 +339,7 @@ pub async fn run_fss_search(
     }
 
     // Retrieve existing cursor & emitted Work IDs when paginating an existing session
-    let (session_id, incoming_cursor, mut emitted_work_ids, mut budget) = {
+    let (session_id, incoming_cursor, mut emitted_work_ids, mut budget, mut pending_recall, mut tiers, mut overflow) = {
         let guard = app.search_sessions.sessions.lock().unwrap();
         if let Some(ref sid) = req.session_id
             && !req.force_refresh
@@ -347,6 +351,9 @@ pub async fn run_fss_search(
                 existing.cursor.clone(),
                 existing.emitted_work_ids.clone(),
                 existing.budget,
+                existing.pending_recall.clone(),
+                existing.tiers.clone(),
+                existing.overflow.clone(),
             )
         } else {
             (
@@ -354,6 +361,9 @@ pub async fn run_fss_search(
                 FederatedCursor::new(),
                 HashSet::new(),
                 super::admission::Budget::default(),
+                HashMap::new(),
+                super::admission::SearchTiers::default(),
+                Default::default(),
             )
         }
     };
@@ -362,12 +372,16 @@ pub async fn run_fss_search(
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(1_500, 30_000));
 
     // Step 1-4: Plan per-provider queries (UTD + Stage-1 UCM pushdown) & recall concurrently
-    let recall_tasks = target_providers.iter().map(|pid| {
+    let active = target_providers.iter().filter(|pid| {
+        !matches!(incoming_cursor.cursors.get(*pid), Some(None))
+    });
+    let recall_tasks = active.map(|pid| {
         let app = app.clone();
         let pid = pid.clone();
         let query_str = req.query.clone();
         let cat_filter = req.categories.clone();
         let cursor_opt = incoming_cursor.get(&pid).map(ToOwned::to_owned);
+        let pending = pending_recall.remove(&pid);
         let sort_mode = req.sort_mode;
         async move {
             let p_start = Instant::now();
@@ -397,6 +411,9 @@ pub async fn run_fss_search(
                 .map(|p| p.limitations.clone())
                 .unwrap_or_default();
 
+            if let Some((cards, cursor)) = pending {
+                return (pid, plan, opt_report, cards, cursor, 0, limitations, None);
+            }
             let pushdown = plan_native_category_pushdown(&caps.catalog, &cat_filter);
 
             // Build 1..N recall queries (multiple if single-category provider needs multiple include branches!)
@@ -508,7 +525,13 @@ pub async fn run_fss_search(
     let mut possible_raw: Vec<(GallerySummary, Vec<String>, f64)> = Vec::new();
     let mut total_enriched = 0usize;
 
-    for (pid, plan, opt_report, mut galleries, next_cur, latency, limitations, err) in recalled_batches {
+    for (pid, plan, opt_report, mut galleries, mut next_cur, latency, limitations, err) in recalled_batches {
+        if !is_exact_title_or_id_query(&req.query)
+            && let Some(tail) = super::filtering::split_like_batch(&mut galleries, &mut next_cur)
+        {
+            pending_recall.insert(pid.clone(), tail);
+        }
+        tiers.failed |= err.is_some();
         next_cursor.set(&pid, next_cur.clone());
         let recalled_count = galleries.len();
         if let Some(ref e) = err
@@ -551,6 +574,7 @@ pub async fn run_fss_search(
             );
             let tag_ev = evaluate_candidate_tags(&app.utd, g, resolved_tags, strict_native);
             if tag_ev.needs_enrichment
+                || (!is_exact_title_or_id_query(&req.query) && super::filtering::needs_likes(g))
                 || (cat_res.is_unknown() && !req.categories.is_empty() && cat_dec != CategoryDecision::Pass)
             {
                 needs_enrich[i] = true;
@@ -563,7 +587,7 @@ pub async fn run_fss_search(
             let (enrich_max, enrich_ms) = if strict_native {
                 (4, 2500)
             } else {
-                (12, 5500)
+                (super::filtering::LIKE_BATCH, 5500)
             };
             total_enriched += enrich_candidates_budgeted(
                 app,
@@ -690,9 +714,6 @@ pub async fn run_fss_search(
             .into_iter()
             .filter(|cl| !emitted_work_ids.contains(&cl.work_id))
             .filter_map(|cl| {
-                if !ranking_cfg.exact_title_query && !super::admission::eligible(&cl, &cfg) {
-                    return None;
-                }
                 let rep = &cl.representative;
                 let key = (rep.provider_id.clone(), rep.gid.clone());
                 let base_tag_rel = score_map.get(&key).copied().unwrap_or(0.8);
@@ -748,29 +769,37 @@ pub async fn run_fss_search(
     };
 
     let now_ms = now();
-    let mut confirmed_ranked = rank_works(
-        build_rankables(confirmed_clusters, &confirmed_score_map, "confirmed"),
-        now_ms,
-        &ranking_cfg,
+    let exact = ranking_cfg.exact_title_query;
+    let mut confirmed = tiers.collect(
+        build_rankables(confirmed_clusters, &confirmed_score_map, "confirmed"), &cfg, exact,
     );
-
-
-    let mut possible_ranked = rank_works(
-        build_rankables(possible_clusters, &possible_score_map, "possible"),
-        now_ms,
-        &ranking_cfg,
+    let mut possible = tiers.collect(
+        build_rankables(possible_clusters, &possible_score_map, "possible"), &cfg, exact,
     );
+    let buffered = !confirmed.is_empty() || !possible.is_empty() || overflow.iter().any(|q| !q.is_empty());
+    for work in tiers.take(next_cursor.has_more(), buffered, page_size) {
+        if emitted_work_ids.contains(&work.cluster.work_id) {
+            continue;
+        }
+        if work.tag_match_status == "confirmed" {
+            confirmed.push(work);
+        } else {
+            possible.push(work);
+        }
+    }
+    let mut confirmed_ranked = rank_works(confirmed, now_ms, &ranking_cfg);
+    let mut possible_ranked = rank_works(possible, now_ms, &ranking_cfg);
     if !ranking_cfg.exact_title_query {
         let mut policy = fss_cfg["admission"].clone();
         policy["timeoutMs"] = serde_json::json!(req.timeout_ms.unwrap_or(15000).clamp(1500, 30000));
         let p = &policy;
-        for batch in [&mut confirmed_ranked, &mut possible_ranked] {
-            let mut candidates = std::mem::take(batch).into_iter();
+        for (queue, batch) in overflow.iter_mut().zip([&mut confirmed_ranked, &mut possible_ranked]) {
+            queue.extend(batch.drain(..));
+            let mut seen = HashSet::new();
+            queue.retain(|w| !emitted_work_ids.contains(&w.cluster.work_id) && seen.insert(w.cluster.work_id.clone()));
             while batch.len() < page_size {
-                let mut chunk: Vec<_> = candidates
-                    .by_ref()
-                    .take((page_size - batch.len()).max(3))
-                    .collect();
+                let n = (page_size - batch.len()).min(queue.len());
+                let mut chunk: Vec<_> = queue.drain(..n).collect();
                 if chunk.is_empty() {
                     break;
                 }
@@ -798,7 +827,8 @@ pub async fn run_fss_search(
         query: req.query.clone(),
         sort_mode: req.sort_mode,
         page,
-        has_more: next_cursor.has_more(),
+        admission_tier: tiers.level,
+        has_more: next_cursor.has_more() || tiers.has_more() || overflow.iter().any(|q| !q.is_empty()),
         utd_version: app.utd.meta().map(|m| m.version),
         confirmed: confirmed_ranked,
         possible_matches: possible_ranked,
@@ -823,14 +853,20 @@ pub async fn run_fss_search(
             providers: target_providers,
             categories: req.categories,
             sort_mode: req.sort_mode,
+            tiers: Default::default(),
+            overflow: Default::default(),
             cursor: next_cursor.clone(),
+            pending_recall: HashMap::new(),
             budget: Default::default(),
             emitted_work_ids: HashSet::new(),
             pages: HashMap::new(),
             approx_bytes: 0,
         });
         entry.last_accessed = now_ms;
+        entry.tiers = tiers;
+        entry.overflow = overflow;
         entry.cursor = next_cursor;
+        entry.pending_recall = pending_recall;
         entry.budget = budget;
         entry.emitted_work_ids = emitted_work_ids;
         entry.pages.insert(page, response.clone());

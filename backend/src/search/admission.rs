@@ -1,8 +1,8 @@
-use super::relevance::RankedWorkResult;
+use super::relevance::{RankableWork, RankedWorkResult};
 use crate::{App, gallery_index::UgiWorkCluster, models::GallerySummary};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 pub fn settings(v: &Value) -> Value {
@@ -63,7 +63,10 @@ fn metric(site: &str, rating: Option<f64>, count: Option<f64>, p: &Value) -> Opt
 }
 
 pub fn score(cl: &UgiWorkCluster, cfg: &Value) -> Option<f64> {
-    let p = &cfg["search"]["admission"];
+    score_with_policy(cl, &cfg["search"]["admission"])
+}
+
+fn score_with_policy(cl: &UgiWorkCluster, p: &Value) -> Option<f64> {
     let g = &cl.representative;
     if let Some((margin, stars)) = metric(&g.provider_id, g.rating, popularity(g), p) {
         return (margin >= 0.).then_some(stars);
@@ -85,6 +88,69 @@ pub fn score(cl: &UgiWorkCluster, cfg: &Value) -> Option<f64> {
         .filter(|(margin, _)| *margin >= 0.)
         .map(|(_, stars)| stars)
         .reduce(f64::max)
+}
+
+/// Hold lower-quality candidates locally until every provider and the current
+/// display buffer are exhausted. Missing metrics never count as numeric zero.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SearchTiers {
+    queues: [VecDeque<RankableWork>; 3],
+    pub level: usize,
+    pub failed: bool,
+}
+
+impl SearchTiers {
+    pub fn collect(
+        &mut self,
+        works: Vec<RankableWork>,
+        cfg: &Value,
+        exact: bool,
+    ) -> Vec<RankableWork> {
+        if exact {
+            return works;
+        }
+        let mut policy = settings(&cfg["search"]["admission"]);
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for work in works {
+            if eligible(&work.cluster, cfg) {
+                ready.push(work);
+            } else {
+                waiting.push(work);
+            }
+        }
+        for (level, likes, stars) in [(1, 100., 3.), (2, 0., 0.)] {
+            for (key, limit) in [("jm", likes), ("eh", stars), ("ex", stars)] {
+                policy[key] = json!(policy[key].as_f64().unwrap_or(limit).min(limit));
+            }
+            let mut rest = Vec::new();
+            for mut work in waiting {
+                if let Some(score) = score_with_policy(&work.cluster, &policy) {
+                    work.raw_rating = Some(score);
+                    self.queues[level].push_back(work);
+                } else {
+                    rest.push(work);
+                }
+            }
+            waiting = rest;
+        }
+        ready
+    }
+
+    pub fn has_more(&self) -> bool {
+        !self.failed && self.queues.iter().any(|q| !q.is_empty())
+    }
+
+    pub fn take(&mut self, upstream: bool, buffered: bool, limit: usize) -> Vec<RankableWork> {
+        if upstream || buffered || !self.has_more() {
+            return Vec::new();
+        }
+        while self.queues[self.level].is_empty() {
+            self.level += 1;
+        }
+        let queue = &mut self.queues[self.level];
+        queue.drain(..limit.min(queue.len())).collect()
+    }
 }
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -354,6 +420,52 @@ pub async fn screen_queue(app: &App, items: &mut Vec<RankedWorkResult>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiers_wait_for_all_providers_and_buffers() {
+        fn work(site: &str, id: &str, value: Value) -> RankableWork {
+            let card = GallerySummary::from_legacy_value(site, 0, value);
+            let cl = serde_json::from_value(json!({
+                "workId":id, "canonicalTitle":id, "authors":[], "isCollection":false,
+                "representative":card, "editions":[], "sources":[], "languages":[], "containsWorkIds":[]
+            })).unwrap();
+            RankableWork::basic(cl, 1.)
+        }
+        let mut tiers = SearchTiers::default();
+        let cfg = Value::Null;
+        let first = tiers.collect(vec![
+            work("jm", "high", json!({"likes":200})),
+            work("jm", "mid", json!({"likes":100})),
+            work("jm", "low", json!({"likes":0})),
+            work("jm", "unknown", json!({"likes":null})),
+        ], &cfg, false);
+        assert_eq!(first.len(), 1);
+        let mut cursor = crate::search::FederatedCursor::new();
+        cursor.set("jm", None);
+        cursor.set("eh", Some("next".into()));
+        assert!(tiers.take(cursor.has_more(), false, 10).is_empty());
+        let last = tiers.collect(vec![
+            work("eh", "top", json!({"rating":4.0})),
+            work("eh", "middle", json!({"rating":3.0})),
+            work("ex", "bottom", json!({"rating":0.0})),
+        ], &cfg, false);
+        assert_eq!(last.len(), 1);
+        cursor.set("eh", None);
+        assert!(tiers.take(cursor.has_more(), true, 10).is_empty());
+        assert_eq!(tiers.level, 0);
+        let mut failed = tiers.clone();
+        failed.failed = true;
+        assert!(failed.take(false, false, 10).is_empty());
+        assert_eq!(tiers.take(false, false, 1)[0].cluster.work_id, "mid");
+        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "middle");
+        assert_eq!(tiers.level, 1);
+        let low = tiers.take(false, false, 10);
+        assert_eq!(tiers.level, 2);
+        assert_eq!(low.len(), 2);
+        assert_eq!(low[0].cluster.work_id, "low");
+        assert_eq!(low[1].cluster.work_id, "bottom");
+        assert!(!tiers.has_more());
+    }
+
     #[test]
     fn merged_quality_uses_one_source() {
         let mut cl:UgiWorkCluster=serde_json::from_value(json!({

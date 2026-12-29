@@ -53,7 +53,6 @@ use tokio::sync::{broadcast, watch};
 pub const STREAM_PROTOCOL_VERSION: u32 = 1;
 const MAX_STREAM_SESSIONS: usize = 32;
 const STREAM_TTL_MS: u64 = 30 * 60 * 1000;
-const RESERVE_BUFFER_PAGES: usize = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +73,7 @@ pub struct StreamMetrics {
     pub total_latency_ms: Option<u64>,
     pub batch_latencies_ms: Vec<u64>,
     pub provider_first_response_ms: HashMap<String, u64>,
+    pub admission_tier: usize,
     pub total_requests: u64,
     pub duplicate_merged_count: usize,
 }
@@ -86,6 +86,7 @@ impl Default for StreamMetrics {
             total_latency_ms: None,
             batch_latencies_ms: Vec::new(),
             provider_first_response_ms: HashMap::new(),
+            admission_tier: 0,
             total_requests: 0,
             duplicate_merged_count: 0,
         }
@@ -125,11 +126,13 @@ struct StreamSessionInner {
     timeout: Duration,
     utd_version: Option<String>,
     cursor: FederatedCursor,
+    pending_recall: HashMap<String, super::filtering::PendingPage>,
     /// Works already emitted to the frontend (keyed by Work ID -> latest RankedWorkResult).
     emitted_order: Vec<String>,
     emitted_works: HashMap<String, RankedWorkResult>,
     /// Gallery `(provider_id, gid)` -> Work ID map for O(1) duplicate / edition merge detection.
     gallery_to_work: HashMap<(String, String), String>,
+    tiers: super::admission::SearchTiers,
     policy: Value,
     budget: super::admission::Budget,
     /// Ranked confirmed works awaiting pagination.
@@ -214,7 +217,7 @@ impl LiveStreamSession {
             .cloned()
             .collect();
         let last_seq = st.events.last().map(|e| e.seq).unwrap_or(0);
-        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more();
+        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more() || st.tiers.has_more();
         (st.status.clone(), slice, last_seq, has_more)
     }
 
@@ -229,7 +232,7 @@ impl LiveStreamSession {
         let mut statuses: Vec<FssProviderStatus> = st.provider_statuses.values().cloned().collect();
         statuses.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
         let last_seq = st.events.last().map(|e| e.seq).unwrap_or(0);
-        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more();
+        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more() || st.tiers.has_more();
         StreamSessionSnapshot {
             session_id: st.session_id.clone(),
             status: st.status.clone(),
@@ -352,6 +355,7 @@ struct ProviderRecallOutput {
 }
 
 async fn recall_single_provider(
+    session: Arc<LiveStreamSession>,
     app: App,
     pid: String,
     query_str: String,
@@ -402,8 +406,11 @@ async fn recall_single_provider(
         .map(|p| p.limitations.clone())
         .unwrap_or_default();
 
+    let pending = session.inner.lock().unwrap().pending_recall.remove(&pid);
     let pushdown = plan_native_category_pushdown(&caps.catalog, &cat_filter);
-    let branch_cat_vals: Vec<Option<String>> = if pushdown.branch_values.is_empty() {
+    let branch_cat_vals: Vec<Option<String>> = if pending.is_some() {
+        Vec::new()
+    } else if pushdown.branch_values.is_empty() {
         vec![None]
     } else {
         pushdown.branch_values.into_iter().map(Some).collect()
@@ -415,6 +422,10 @@ async fn recall_single_provider(
     let mut first_err: Option<ProviderError> = None;
     let mut req_count = 0u64;
 
+    if let Some((cards, cursor)) = pending {
+        recalled = cards;
+        next_cur = cursor;
+    }
     for cat_val in branch_cat_vals {
         req_count += 1;
         let mut raw = HashMap::new();
@@ -483,8 +494,14 @@ async fn recall_single_provider(
     }
 
     let latency = p_start.elapsed().as_millis() as u64;
-    app.provider_stats
-        .record_request(&pid, latency, first_err.is_none(), false);
+    if req_count > 0 {
+        app.provider_stats.record_request(&pid, latency, first_err.is_none(), false);
+    }
+    if !is_exact_title_query(&query_str)
+        && let Some(tail) = super::filtering::split_like_batch(&mut recalled, &mut next_cur)
+    {
+        session.inner.lock().unwrap().pending_recall.insert(pid.clone(), tail);
+    }
 
     ProviderRecallOutput {
         provider_id: pid,
@@ -572,6 +589,8 @@ async fn filter_provider_output(
             );
             let tag_ev = evaluate_candidate_tags(&app.utd, g, &resolved_tags, strict_native);
             if tag_ev.needs_enrichment
+                || (out.plan.as_ref().is_none_or(|p| !is_exact_title_query(&p.raw_query))
+                    && super::filtering::needs_likes(g))
                 || (cat_res.is_unknown() && !categories.is_empty() && cat_dec != CategoryDecision::Pass)
             {
                 needs_enrich[i] = true;
@@ -579,7 +598,7 @@ async fn filter_provider_output(
         }
         if needs_enrich.iter().any(|&b| b) {
             let eff_budget = if !strict_native {
-                enrich_budget.max(12)
+                enrich_budget.max(super::filtering::LIKE_BATCH)
             } else {
                 enrich_budget
             };
@@ -677,6 +696,7 @@ async fn filter_provider_output(
 /// pool of raw galleries from one or more providers, returning `(ranked_works, merged_dup_count)`.
 #[allow(clippy::too_many_arguments)]
 fn aggregate_and_rank_combined(
+    session: &LiveStreamSession,
     app: &App,
     user_scope: &str,
     user_profile: &UserPreferenceProfile,
@@ -707,9 +727,6 @@ fn aggregate_and_rank_combined(
     let rankables: Vec<RankableWork> = clusters
         .into_iter()
         .filter_map(|cl| {
-            if !ranking_cfg.exact_title_query && !super::admission::eligible(&cl, &cfg) {
-                return None;
-            }
             let rep = &cl.representative;
             let key = (rep.provider_id.clone(), rep.gid.clone());
             let base_rel = score_map.get(&key).copied().unwrap_or(0.8);
@@ -766,12 +783,16 @@ fn aggregate_and_rank_combined(
             })
         })
         .collect();
-    (rank_works(rankables, now(), ranking_cfg), merged_dups)
+    let ready = session.inner.lock().unwrap().tiers.collect(
+        rankables, &cfg, ranking_cfg.exact_title_query,
+    );
+    (rank_works(ready, now(), ranking_cfg), merged_dups)
 }
 
 /// Processes a single provider recall batch (used by Stage-3 `/more` expansion).
 #[allow(clippy::too_many_arguments)]
 async fn process_provider_output(
+    session: &LiveStreamSession,
     app: &App,
     user_scope: &str,
     user_profile: &UserPreferenceProfile,
@@ -792,6 +813,7 @@ async fn process_provider_output(
     let (status, confirmed_raw, possible_raw, resolved_tags, next_cur, req_count) =
         filter_provider_output(app, categories, enrich_budget, out).await;
     let (mut confirmed_ranked, _) = aggregate_and_rank_combined(
+        session,
         app,
         user_scope,
         user_profile,
@@ -804,6 +826,7 @@ async fn process_provider_output(
         "confirmed",
     );
     let (mut possible_ranked, _) = aggregate_and_rank_combined(
+        session,
         app,
         user_scope,
         user_profile,
@@ -980,9 +1003,11 @@ pub fn start_streaming_search(
             timeout,
             utd_version: utd_version.clone(),
             cursor: FederatedCursor::new(),
+            pending_recall: HashMap::new(),
             emitted_order: Vec::new(),
             emitted_works: HashMap::new(),
             gallery_to_work: HashMap::new(),
+            tiers: Default::default(),
             policy: if is_exact_title_query(&req.query) {
                 json!({"color":false,"bypass":true})
             } else {
@@ -1082,6 +1107,7 @@ async fn run_streaming_stage1_and_stage2(
     for pid in &target_providers {
         session.emit("provider_started", json!({ "providerId": pid }));
         futs.push(recall_single_provider(
+            session.clone(),
             app.clone(),
             pid.clone(),
             query_str.clone(),
@@ -1126,6 +1152,7 @@ async fn run_streaming_stage1_and_stage2(
         {
             let mut st = session.inner.lock().unwrap();
             st.cursor.set(&pid, next_cur);
+            st.tiers.failed |= !p_status.ok || p_status.error.is_some();
             st.provider_statuses.insert(pid.clone(), p_status.clone());
             st.metrics.total_requests += req_count;
             st.metrics
@@ -1164,6 +1191,7 @@ async fn run_streaming_stage1_and_stage2(
     let mut full_cfg = base_ranking_cfg.clone();
     full_cfg.stage = RankingStage::Full;
     let (mut wave1_confirmed, merged_dups) = aggregate_and_rank_combined(
+        &session,
         &app,
         &user_scope,
         &user_profile,
@@ -1176,6 +1204,7 @@ async fn run_streaming_stage1_and_stage2(
         "confirmed",
     );
     let (mut wave1_possible, _) = aggregate_and_rank_combined(
+        &session,
         &app,
         &user_scope,
         &user_profile,
@@ -1195,12 +1224,6 @@ async fn run_streaming_stage1_and_stage2(
     let mut first = true;
     while first || !wave1_confirmed.is_empty() || !wave1_possible.is_empty() {
         let begin = Instant::now();
-        if !first {
-            let st = session.inner.lock().unwrap();
-            if st.reserve_buffer.len() >= RESERVE_BUFFER_PAGES * page_size {
-                break;
-            }
-        }
         let n = if first { page_size.min(3) } else { page_size };
         let mut confirmed: Vec<_> = wave1_confirmed
             .drain(..n.min(wave1_confirmed.len()))
@@ -1268,7 +1291,7 @@ async fn run_streaming_stage1_and_stage2(
                 st.reserve_buffer.clear();
             }
         }
-        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more();
+        let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more() || st.tiers.has_more();
         st.status = if has_more && st.reserve_buffer.len() >= st.page_size {
             "paused".into()
         } else {
@@ -1370,7 +1393,6 @@ fn emit_expansion_batch(
             .fold(f64::INFINITY, f64::min);
 
         let max_emit_now = page_size;
-        let max_reserve = page_size * RESERVE_BUFFER_PAGES;
         let mut reserved: HashSet<_> = st
             .reserve_buffer
             .iter()
@@ -1406,7 +1428,7 @@ fn emit_expansion_batch(
             }
 
             if new_items.len() < max_emit_now
-                && st.emitted_order.len() < page_size * 2
+                && (st.metrics.admission_tier > 0 || st.emitted_order.len() < page_size * 2)
                 && st.budget.accept(&item, &policy)
             {
                 let wid = item.cluster.work_id.clone();
@@ -1414,7 +1436,8 @@ fn emit_expansion_batch(
                 st.emitted_order.push(wid.clone());
                 st.emitted_works.insert(wid, item.clone());
                 new_items.push(item);
-            } else if st.reserve_buffer.len() < max_reserve {
+            } else {
+                // Keep the entire current page ahead of lower admission tiers.
                 st.reserve_buffer.push(item);
             }
         }
@@ -1533,7 +1556,9 @@ pub async fn request_more_results(
                 .iter()
                 .filter_map(|pid| st.cursor.get(pid).map(|c| (pid.clone(), c.to_owned())))
                 .collect();
-            let will_fetch = need_fetch && !active_cursors.is_empty();
+            let can_relax = popped.is_empty() && st.reserve_buffer.is_empty()
+                && !st.cursor.has_more() && st.tiers.has_more();
+            let will_fetch = can_relax || (need_fetch && !active_cursors.is_empty());
             if will_fetch {
                 st.status = "running".into();
             }
@@ -1613,6 +1638,30 @@ pub async fn request_more_results(
                 max_top_popular_ratio: 0.45,
                 mmr_lambda: 0.78,
             };
+            // No new upstream requests while draining a lower tier.
+            if cursors.is_empty() {
+                let works = {
+                    let mut st = sess_bg.inner.lock().unwrap();
+                    let upstream = st.cursor.has_more();
+                    let buffered = !st.reserve_buffer.is_empty();
+                    let batch = st.tiers.take(upstream, buffered, page_size);
+                    st.metrics.admission_tier = st.tiers.level;
+                    batch.into_iter().filter(|w| !st.emitted_works.contains_key(&w.cluster.work_id)
+                        && !st.possible_ids.contains(&w.cluster.work_id)).collect::<Vec<_>>()
+                };
+                let (confirmed, possible) = works.into_iter().partition(|w| w.tag_match_status == "confirmed");
+                let mut confirmed = rank_works(confirmed, now(), &ranking_cfg);
+                let mut possible = rank_works(possible, now(), &ranking_cfg);
+                let policy = &fss_cfg["admission"];
+                tokio::select! {
+                    _ = cancel_rx.changed() => return,
+                    _ = async {
+                        super::admission::inspect(&app_bg, &mut confirmed, policy).await;
+                        super::admission::inspect(&app_bg, &mut possible, policy).await;
+                    } => {}
+                }
+                emit_expansion_batch(&sess_bg, confirmed, possible, page_size, 0);
+            }
             let user_profile = app_bg.preferences.get_profile(&scope_owned);
             let user_signals = derive_user_signals(&app_bg, user_id.as_deref());
             let read_keys = collect_read_keys(&app_bg, user_id.as_deref());
@@ -1621,6 +1670,7 @@ pub async fn request_more_results(
             let mut futs = FuturesUnordered::new();
             for (pid, cur) in cursors {
                 futs.push(recall_single_provider(
+                    sess_bg.clone(),
                     app_bg.clone(),
                     pid,
                     query_str.clone(),
@@ -1641,6 +1691,7 @@ pub async fn request_more_results(
                 let t0 = Instant::now();
                 let pid = out.provider_id.clone();
                 let output = process_provider_output(
+                    &sess_bg,
                     &app_bg,
                     &scope_owned,
                     &user_profile,
@@ -1659,6 +1710,7 @@ pub async fn request_more_results(
                 {
                     let mut st = sess_bg.inner.lock().unwrap();
                     st.cursor.set(&pid, next_cur);
+                    st.tiers.failed |= !p_status.ok || p_status.error.is_some();
                     st.provider_statuses.insert(pid.clone(), p_status);
                     st.metrics.total_requests += req_count;
                 }
@@ -1677,7 +1729,7 @@ pub async fn request_more_results(
                     if st.status != "cancelled" {
                         st.status = "completed".into();
                     }
-                    let has_more = st.cursor.has_more() || !st.reserve_buffer.is_empty();
+                    let has_more = st.cursor.has_more() || !st.reserve_buffer.is_empty() || st.tiers.has_more();
                     (
                         has_more,
                         st.metrics.clone(),
