@@ -45,6 +45,7 @@ const discoveryState = {
   lastProviders: null,
   lastCategoryStates: null, // Map<id, 'any'|'include'|'exclude'>
   lastUnknownPolicy: 'exclude',
+  metricDisplay: localStorage.getItem('workMetricDisplay') || 'rating', // 'rating' | 'favorites'
   confirmed: [],
   possible: [],
   providerStatuses: new Map(),
@@ -302,17 +303,32 @@ function buildUnifiedWorkCard(ranked, onSplit) {
     }, extraSourcesCount > 0 ? `+${extraSourcesCount} 来源` : `${totalGalleries} 版本`)
     : null;
 
-  // 4. Category (original `.cat.c-*` pill)
-  const categoryPill = h('span', { class: `cat ${catInfo.cssClass}` }, catInfo.label);
+  // 4. Category (legacy distinct colored rounded-rectangle `.badge.cat.c-*`)
+  const categoryPill = h('span', { class: `badge cat ${catInfo.cssClass} work-cat-badge` }, catInfo.label);
 
-  // 5. Rating (star + value + voter count if genuinely reported; "暂无评分" if missing)
+  // 5. Rating or Favorites (switchable; falls back cleanly without ever fabricating values)
   const hasRating = typeof rep.rating === 'number' && Number.isFinite(rep.rating) && rep.rating > 0;
   const voterCount = typeof rep.ratingCount === 'number' && rep.ratingCount > 0 ? rep.ratingCount : null;
-  const ratingNode = hasRating
-    ? h('span', { class: 'work-rating', 'data-no-i18n': 'true' },
+  const favCount = typeof rep.favorites === 'number' && Number.isFinite(rep.favorites) && rep.favorites >= 0
+    ? rep.favorites
+    : null;
+  const fmtFavs = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  const preferFavs = discoveryState.metricDisplay === 'favorites';
+
+  let metricNode;
+  if (preferFavs && favCount !== null) {
+    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: hasRating ? `评分 ★ ${rep.rating.toFixed(2)}` : '收藏数' },
+      `♥ ${fmtFavs(favCount)}`);
+  } else if (hasRating) {
+    metricNode = h('span', { class: 'work-metric work-rating', 'data-no-i18n': 'true', title: favCount !== null ? `收藏数 ♥ ${fmtFavs(favCount)}` : undefined },
       `★ ${rep.rating.toFixed(2)}`,
-      voterCount ? h('small', { class: 'muted' }, ` (${voterCount})`) : null)
-    : h('span', { class: 'work-rating is-empty muted' }, '暂无评分');
+      voterCount ? h('small', { class: 'muted' }, ` (${voterCount})`) : null);
+  } else if (favCount !== null && favCount > 0) {
+    metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: '收藏数' },
+      `♥ ${fmtFavs(favCount)}`);
+  } else {
+    metricNode = h('span', { class: 'work-metric work-rating is-empty muted' }, preferFavs ? '暂无收藏' : '暂无评分');
+  }
 
   // 6. Pages (actual pages of current edition; "—" if missing)
   const hasPages = typeof rep.pages === 'number' && Number.isFinite(rep.pages) && rep.pages > 0;
@@ -329,17 +345,17 @@ function buildUnifiedWorkCard(ranked, onSplit) {
     onclick: () => { discoveryState.scrollY = window.scrollY; },
   }, fullTitle);
 
+  const sourceRow = h('div', { class: 'work-source-row' }, sourceBadge, multiSourceBtn);
+  const catRow = h('div', { class: 'work-cat-row' }, categoryPill);
+  const rightStack = h('div', { class: 'work-right-stack' }, pagesNode, metricNode);
+
   return h('article', { class: 'card work-card', 'data-work-id': cl.workId || '' },
     coverWrap,
     h('div', { class: 'body work-card-body' },
       titleLink,
-      h('div', { class: 'work-card-row work-card-meta-top' },
-        categoryPill,
-        sourceBadge,
-        multiSourceBtn),
-      h('div', { class: 'work-card-row work-card-meta-bottom' },
-        ratingNode,
-        pagesNode)));
+      sourceRow,
+      catRow,
+      rightStack));
 }
 
 /**
@@ -385,6 +401,15 @@ function buildUnifiedFilterDrawer(opts) {
     h('option', { value: 'include', selected: getUnknownPolicy() === 'include' }, '未知分类：允许展示'));
   unknownSelect.addEventListener('change', () => setUnknownPolicy(unknownSelect.value));
 
+  const metricSelect = h('select', { class: 'unified-metric-select', 'aria-label': '评价栏显示' },
+    h('option', { value: 'rating', selected: discoveryState.metricDisplay !== 'favorites' }, '优先显示评价（无评价时显示收藏数）'),
+    h('option', { value: 'favorites', selected: discoveryState.metricDisplay === 'favorites' }, '优先显示收藏数'));
+  metricSelect.addEventListener('change', () => {
+    discoveryState.metricDisplay = metricSelect.value;
+    localStorage.setItem('workMetricDisplay', metricSelect.value);
+    opts.onMetricChange?.();
+  });
+
   const providerChips = enabledProviders.map((p) => {
     const pInfo = resolveProviderBadgeInfo(p.id);
     const chip = h('button', {
@@ -407,7 +432,7 @@ function buildUnifiedFilterDrawer(opts) {
     return chip;
   });
 
-  // Restore original EH-style category chips (`.m3-filter-chip.cat-chip.c-*`) with 3-state toggle!
+  // Restore legacy distinct colored rounded-rectangle category chips (`.m3-filter-chip.cat.c-*`)
   const catButtons = new Map();
   const syncCatBtn = (cat) => {
     const btn = catButtons.get(cat.id);
@@ -424,7 +449,7 @@ function buildUnifiedFilterDrawer(opts) {
   const catChips = UCM_CATEGORIES.map((cat) => {
     const btn = h('button', {
       type: 'button',
-      class: `m3-filter-chip cat-chip ${cat.cssClass} ucm-orig-chip`,
+      class: `m3-filter-chip cat ${cat.cssClass} ucm-orig-chip`,
       'data-cat': cat.id,
       title: '单击循环：不限 / +包含 / −排除',
       onclick() {
@@ -475,7 +500,8 @@ function buildUnifiedFilterDrawer(opts) {
         h('div', { class: 'filters' }, ...providerChips)),
       h('div', { class: 'filter-section filter-values' },
         h('label', {}, '排序方式', sortSelect),
-        h('label', {}, '未知分类处理', unknownSelect)),
+        h('label', {}, '未知分类处理', unknownSelect),
+        h('label', {}, '列表/卡片指标显示', metricSelect)),
       h('div', { class: 'row filter-actions' }, resetBtn, applyBtn)));
 
   return panel;
@@ -612,6 +638,13 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     getSortMode: () => sortMode,
     setSortMode: (v) => { sortMode = v; },
     fssSettings,
+    onMetricChange: () => {
+      if (activeTab === 'for-you' && discoveryState.recSnapshot?.items?.length) {
+        resultsGrid.replaceChildren(...discoveryState.recSnapshot.items.map((it) => buildUnifiedWorkCard(it)));
+      } else if (activeTab === 'search' && discoveryState.confirmed.length) {
+        resultsGrid.replaceChildren(...discoveryState.confirmed.map((it) => buildUnifiedWorkCard(it)));
+      }
+    },
     onApply: () => {
       const q = (typeof searchTokens !== 'undefined' ? searchTokens.value() : '').trim() || discoveryState.lastQuery || '';
       discoveryState.lastCategoryStates = new Map(catStates);
