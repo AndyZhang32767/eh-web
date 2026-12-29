@@ -24,7 +24,9 @@ use crate::gallery_index::fingerprint::{
     FINGERPRINT_ALGO_VERSION, OrbFeatureCache, compare_basic_fingerprints, compare_covers_with_orb,
     extract_basic_from_gray, standardize_cover_bytes,
 };
-use crate::gallery_index::identity::{MatchCandidateInfo, MatchDecision, evaluate_pair};
+use crate::gallery_index::identity::{
+    MatchCandidateInfo, MatchDecision, evaluate_pair, has_page_count_conflict,
+};
 use crate::gallery_index::title_parser::{ParsedTitle, enrich_with_utd, parse_title};
 use crate::models::GallerySummary;
 use crate::utd::UtdService;
@@ -1085,6 +1087,7 @@ impl UgiService {
             anchor_provider_id: String,
             anchor_native_id: String,
             anchor_cover_url_key: String,
+            anchor_pages: Option<u32>,
             fp: BasicCoverFingerprint,
         }
 
@@ -1098,9 +1101,12 @@ impl UgiService {
                     .prepare(
                         "SELECT w.work_id, w.scan_seq, w.canonical_title, w.volume_or_chapter, w.is_collection,
                                 a.anchor_provider_id, a.anchor_native_id, a.anchor_cover_url_key,
-                                a.feature_blob, a.valid_block_mask, a.algo_version, a.width, a.height
+                                a.feature_blob, a.valid_block_mask, a.algo_version, a.width, a.height,
+                                g.pages
                          FROM work_anchor_fingerprints a
                          JOIN works w ON w.work_id = a.work_id
+                         LEFT JOIN galleries g
+                           ON g.provider_id = a.anchor_provider_id AND g.native_id = a.anchor_native_id
                          WHERE a.algo_version = ?1
                          ORDER BY w.scan_seq ASC, w.work_id ASC",
                     )
@@ -1111,6 +1117,7 @@ impl UgiService {
                     let ver: i64 = r.get(10)?;
                     let w: i64 = r.get(11)?;
                     let h: i64 = r.get(12)?;
+                    let anchor_pages: Option<u32> = r.get(13)?;
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
@@ -1125,12 +1132,13 @@ impl UgiService {
                         ver,
                         w,
                         h,
+                        anchor_pages,
                     ))
                 })
                 .map_err(|e| error(500, e.to_string()))?
                 .flatten()
                 .filter_map(
-                    |(wid, seq, title, vol, coll, ap, an, auk, blob, mask, ver, w, h)| {
+                    |(wid, seq, title, vol, coll, ap, an, auk, blob, mask, ver, w, h, anchor_pages)| {
                         let fp = BasicCoverFingerprint::from_raw_bytes(
                             &blob,
                             mask as u16,
@@ -1147,6 +1155,7 @@ impl UgiService {
                             anchor_provider_id: ap,
                             anchor_native_id: an,
                             anchor_cover_url_key: auk,
+                            anchor_pages,
                             fp,
                         })
                     },
@@ -1173,6 +1182,14 @@ impl UgiService {
                     anchor_parsed.is_collection = true;
                 }
                 if has_chapter_or_volume_conflict(&parsed, &anchor_parsed) {
+                    continue;
+                }
+                // Hard merge guard: if page counts differ by >= 12 pages, forcibly skip and
+                // continue searching subsequent works in scan order!
+                if has_page_count_conflict(
+                    input.pages.or(parsed.pages),
+                    row.anchor_pages.or(anchor_parsed.pages),
+                ) {
                     continue;
                 }
 
@@ -1693,6 +1710,12 @@ impl UgiService {
                         continue;
                     }
                     if has_chapter_or_volume_conflict(&info.parsed, &cl.anchor.parsed) {
+                        continue;
+                    }
+                    if has_page_count_conflict(
+                        info.pages.or(info.parsed.pages),
+                        cl.anchor.pages.or(cl.anchor.parsed.pages),
+                    ) {
                         continue;
                     }
                     let ev = compare_basic_fingerprints(new_fp, anchor_fp, cover_threshold);

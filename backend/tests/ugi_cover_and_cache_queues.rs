@@ -844,3 +844,134 @@ fn dynamic_proportional_quotas_borrowing_per_category_queues_over_quota_pop_out_
     assert!(!ugi.evict_work_cache_entry(&prot_out.work_id), "Pop Out refuses to evict protected Work");
     let _ = temp_out;
 }
+
+#[test]
+fn page_diff_12_or_more_blocks_merge_and_continues_searching_subsequent_candidates() {
+    use eh_web::models::GallerySummary;
+    use eh_web::search::ranking::{WrrfConfig, fuse_weighted_rrf};
+    use serde_json::Map;
+
+    let dir = tempfile::tempdir().unwrap();
+    let utd = UtdService::open_dir(dir.path().to_path_buf());
+    let ugi = UgiService::open_dir(dir.path().to_path_buf());
+
+    // 1. Cover Image Match (`match_and_register_cover`):
+    //    Work A (20p) and Work B (35p) share the exact same cover artwork.
+    //    Because |35 - 20| = 15 >= 12, Work B MUST NOT merge with Work A.
+    //    Incoming Work C (33p) with the same cover skips Work A (|33 - 20| = 13 >= 12)
+    //    and continues scanning in scan order to merge with Work B (|33 - 35| = 2 < 12)!
+    let shared_cover = encode_png(&make_synthetic_cover(1234, 256, 256));
+    let wa = ugi
+        .match_and_register_cover(
+            &utd,
+            &CoverScanInput {
+                scan_order: 1,
+                provider_id: "eh".into(),
+                native_id: "p20".into(),
+                token: "t1".into(),
+                title: "[PageAuthor] Same Cover Short Edition".into(),
+                pages: Some(20),
+                language: Some("japanese".into()),
+                cover_url: None,
+                cover_bytes: Some(shared_cover.clone()),
+                protected: false,
+            },
+            Some(0.75),
+            None,
+            None,
+        )
+        .unwrap();
+    let wb = ugi
+        .match_and_register_cover(
+            &utd,
+            &CoverScanInput {
+                scan_order: 2,
+                provider_id: "nh".into(),
+                native_id: "p35".into(),
+                token: "t2".into(),
+                title: "[PageAuthor] Same Cover Extended Edition".into(),
+                pages: Some(35),
+                language: Some("chinese".into()),
+                cover_url: None,
+                cover_bytes: Some(shared_cover.clone()),
+                protected: false,
+            },
+            Some(0.75),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_ne!(wa.work_id, wb.work_id, "15-page diff (>=12) must block cover merge");
+
+    let wc = ugi
+        .match_and_register_cover(
+            &utd,
+            &CoverScanInput {
+                scan_order: 3,
+                provider_id: "jm".into(),
+                native_id: "p33".into(),
+                token: "t3".into(),
+                title: "[PageAuthor] Same Cover Extended CN".into(),
+                pages: Some(33),
+                language: Some("chinese".into()),
+                cover_url: None,
+                cover_bytes: Some(shared_cover.clone()),
+                protected: false,
+            },
+            Some(0.75),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        wc.work_id, wb.work_id,
+        "Work C (33p) must skip Work A (20p, diff=13>=12) and continue matching Work B (35p, diff=2<12)"
+    );
+
+    // 2. Text/Metadata Aggregation (`aggregate_candidates`):
+    //    Boundary check: diff == 12 does NOT merge; diff == 11 DOES merge; skips first incompatible cluster!
+    let mk_g = |pid: &str, gid: &str, title: &str, pages: u64| GallerySummary {
+        provider_id: pid.into(),
+        gid: gid.into(),
+        token: format!("tok_{gid}"),
+        title: title.into(),
+        title_jpn: None,
+        thumb: None,
+        category: Some("Doujinshi".into()),
+        language: Some("chinese".into()),
+        uploader: None,
+        pages: Some(pages),
+        rating: Some(4.5),
+        favorites: Some(50),
+        posted: None,
+        native_rank: 0,
+        extra: Map::new(),
+    };
+
+    let clusters = ugi.aggregate_candidates(
+        &utd,
+        &[
+            (mk_g("eh", "m1", "[SameArtist] Identical Title Work", 20), vec![], None),
+            (mk_g("nh", "m2", "[SameArtist] Identical Title Work", 32), vec![], None), // diff=12 -> separate!
+            (mk_g("jm", "m3", "[SameArtist] Identical Title Work", 43), vec![], None), // vs 20p diff=23 (skip), vs 32p diff=11 -> merges with m2!
+        ],
+    );
+    assert_eq!(clusters.len(), 2, "20p and 32p must stay separate (diff=12), while 43p skips 20p and merges with 32p (diff=11)");
+    let c_short = clusters.iter().find(|c| c.representative.gid == "m1").unwrap();
+    let c_long = clusters.iter().find(|c| c.representative.gid == "m2").unwrap();
+    assert_eq!(c_short.sources, vec!["eh"]);
+    assert!(c_long.sources.contains(&"nh".to_string()) && c_long.sources.contains(&"jm".to_string()));
+
+    // 3. WRRF Title Dedup (`fuse_weighted_rrf`):
+    let fused = fuse_weighted_rrf(
+        &[
+            ("eh".into(), 1.0, vec![mk_g("eh", "r1", "[SameArtist] WRRF Same Title", 20)]),
+            ("nh".into(), 1.0, vec![mk_g("nh", "r2", "[SameArtist] WRRF Same Title", 36)]),
+            ("jm".into(), 1.0, vec![mk_g("jm", "r3", "[SameArtist] WRRF Same Title", 34)]),
+        ],
+        WrrfConfig::default(),
+    );
+    assert_eq!(fused.len(), 2, "WRRF must not merge 20p with 36p (diff=16>=12), and 34p must continue to merge with 36p");
+    let r_long = fused.iter().find(|x| x.gallery.gid == "r2").unwrap();
+    assert!(r_long.sources.contains(&"nh".to_string()) && r_long.sources.contains(&"jm".to_string()));
+}

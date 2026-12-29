@@ -14,6 +14,18 @@ pub const WEIGHT_FINGERPRINT: f64 = 0.15;
 pub const WEIGHT_SERIES: f64 = 0.10;
 pub const WEIGHT_PAGES: f64 = 0.05;
 pub const WEIGHT_CIRCLE: f64 = 0.05;
+/// Hard merge guard: if both works have known positive page counts differing by >= 12 pages,
+/// forcibly refuse merging so matching continues to subsequent candidates.
+pub const MAX_MERGE_PAGE_DIFF: u32 = 12;
+
+/// Returns `true` when both items have known positive page counts and differ by >= 12 pages.
+#[inline]
+pub fn has_page_count_conflict(pages_a: Option<u32>, pages_b: Option<u32>) -> bool {
+    matches!(
+        (pages_a, pages_b),
+        (Some(pa), Some(pb)) if pa > 0 && pb > 0 && pa.abs_diff(pb) >= MAX_MERGE_PAGE_DIFF
+    )
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -319,9 +331,29 @@ pub fn evaluate_pair(a: &MatchCandidateInfo, b: &MatchCandidateInfo) -> MatchEva
         };
     }
 
-    // Pages alignment (allow small tolerance for cover/credit pages added by scanlators)
+    // HARD CONFLICT 4: Page count difference >= 12 pages -> forcibly do NOT merge,
+    // allowing the caller to continue searching subsequent candidates!
     let pages_a = a.pages.or(a.parsed.pages);
     let pages_b = b.pages.or(b.parsed.pages);
+    if has_page_count_conflict(pages_a, pages_b) {
+        let diff = pages_a.unwrap().abs_diff(pages_b.unwrap());
+        return MatchEvaluation {
+            decision: MatchDecision::Rejected,
+            score: 0.0,
+            same_edition: false,
+            title_score: title_sim,
+            author_matched,
+            circle_matched,
+            fingerprint_matched,
+            series_aligned: false,
+            pages_aligned: false,
+            conflict_reason: Some(format!(
+                "页数相差 {diff} 页（>= {MAX_MERGE_PAGE_DIFF} 页），强制不合并"
+            )),
+        };
+    }
+
+    // Pages alignment (allow small tolerance for cover/credit pages added by scanlators)
     let pages_aligned = match (pages_a, pages_b) {
         (Some(pa), Some(pb)) if pa > 0 && pb > 0 => {
             let diff = pa.abs_diff(pb);

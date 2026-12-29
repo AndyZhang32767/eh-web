@@ -3,6 +3,7 @@
 //! All ranking weights and cross-provider fusion policies live in the core search engine,
 //! keeping individual Providers focused purely on returning native-ranked results.
 
+use crate::gallery_index::identity::has_page_count_conflict;
 use crate::models::GallerySummary;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -65,7 +66,7 @@ pub fn fuse_weighted_rrf(
     let k = config.k.max(1.0);
     let mut fused: Vec<RankedItem> = Vec::new();
     let mut exact_index: HashMap<(String, String), usize> = HashMap::new();
-    let mut title_index: HashMap<String, usize> = HashMap::new();
+    let mut title_index: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (provider_id, raw_weight, items) in provider_batches {
         let weight = raw_weight.clamp(0.0, 10.0);
@@ -91,18 +92,24 @@ pub fn fuse_weighted_rrf(
                 None
             };
             if let Some(ref tk) = title_key
-                && let Some(&idx) = title_index.get(tk)
+                && let Some(cands) = title_index.get(tk)
             {
-                fused[idx].score += contribution;
-                if !fused[idx].sources.contains(provider_id) {
-                    fused[idx].sources.push(provider_id.clone());
+                let item_pages = item.pages.map(|p| p as u32);
+                if let Some(&idx) = cands.iter().find(|&&i| {
+                    let cand_pages = fused[i].gallery.pages.map(|p| p as u32);
+                    !has_page_count_conflict(item_pages, cand_pages)
+                }) {
+                    fused[idx].score += contribution;
+                    if !fused[idx].sources.contains(provider_id) {
+                        fused[idx].sources.push(provider_id.clone());
+                    }
+                    continue;
                 }
-                continue;
             }
             let idx = fused.len();
             exact_index.insert(exact_key, idx);
             if let Some(tk) = title_key {
-                title_index.insert(tk, idx);
+                title_index.entry(tk).or_default().push(idx);
             }
             fused.push(RankedItem {
                 gallery: item.clone(),
