@@ -26,9 +26,13 @@ use crate::search::optimizer::{
 };
 use crate::search::pagination::FederatedCursor;
 use crate::search::planner::ProviderQueryPlan;
+use crate::search::preferences::{
+    derive_user_signals, evaluate_author_preference, evaluate_language_and_reading_cost,
+    evaluate_tag_fit,
+};
 use crate::search::relevance::{
-    ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingWeights, SortMode,
-    rank_works,
+    ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,
+    RankingWeights, RecommendationWeights, SortMode, rank_works,
 };
 use crate::providers::capabilities::TagSearchType;
 use crate::{App, Result, error, now};
@@ -218,6 +222,8 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         _ => "exclude",
     };
     let weights: RankingWeights = serde_json::from_value(s["rankingWeights"].clone()).unwrap_or_default();
+    let rec_weights: RecommendationWeights =
+        serde_json::from_value(s["recommendationWeights"].clone()).unwrap_or_default();
     let exploration: ExplorationRatios =
         serde_json::from_value(s["exploration"].clone()).unwrap_or_default();
     let personalization = s["personalizationEnabled"].as_bool().unwrap_or(true);
@@ -239,6 +245,7 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         "defaultExcludedCategories": default_excluded,
         "unknownCategoryPolicy": unknown_policy,
         "rankingWeights": weights,
+        "recommendationWeights": rec_weights,
         "exploration": exploration,
         "personalizationEnabled": personalization,
         "decayAlpha": decay_alpha,
@@ -601,14 +608,22 @@ pub async fn run_fss_search(
 
     let ranking_cfg = RankingConfig {
         weights: serde_json::from_value(fss_cfg["rankingWeights"].clone()).unwrap_or_default(),
+        recommendation_weights: serde_json::from_value(fss_cfg["recommendationWeights"].clone())
+            .unwrap_or_default(),
         exploration: serde_json::from_value(fss_cfg["exploration"].clone()).unwrap_or_default(),
         sort_mode: req.sort_mode,
+        ranking_mode: RankingMode::Search,
+        stage: RankingStage::Full,
         personalization_enabled: fss_cfg["personalizationEnabled"].as_bool().unwrap_or(true),
         decay_alpha: fss_cfg["decayAlpha"].as_f64().unwrap_or(0.35),
         decay_tau_days: fss_cfg["decayTauDays"].as_f64().unwrap_or(30.0),
         exact_title_query: is_exact_title_or_id_query(&req.query),
         max_top_popular_ratio: 0.45,
+        mmr_lambda: 0.78,
     };
+
+    let user_profile = app.preferences.get_profile(&user_scope);
+    let user_signals = derive_user_signals(app, user);
 
     let build_rankables = |clusters: Vec<UgiWorkCluster>,
                            score_map: &HashMap<(String, String), f64>,
@@ -617,10 +632,22 @@ pub async fn run_fss_search(
         clusters
             .into_iter()
             .filter(|cl| !emitted_work_ids.contains(&cl.work_id))
-            .map(|cl| {
+            .filter_map(|cl| {
                 let rep = &cl.representative;
                 let key = (rep.provider_id.clone(), rep.gid.clone());
-                let tag_rel = score_map.get(&key).copied().unwrap_or(0.8);
+                let base_tag_rel = score_map.get(&key).copied().unwrap_or(0.8);
+                let tag_eval =
+                    evaluate_tag_fit(&app.utd, &user_profile, &user_signals, &cl, base_tag_rel, &[]);
+                let auth_eval =
+                    evaluate_author_preference(&app.utd, &user_profile, &user_signals, &cl);
+                if tag_eval.blocked || auth_eval.blocked {
+                    return None;
+                }
+                let lang_eval = evaluate_language_and_reading_cost(&user_profile, &cl);
+                let vis_eval = app
+                    .preferences
+                    .evaluate_visual_style(&user_scope, &user_profile, None);
+
                 let pw = app.providers.search_weight(&cfg, &rep.provider_id);
                 let exp = app.exposure.get(&user_scope, &cl.work_id);
                 let is_read = exp.as_ref().is_some_and(|e| e.last_read_at.is_some())
@@ -637,11 +664,18 @@ pub async fn run_fss_search(
                 let published_ms = rep.extra.get("postedAt").and_then(|v| v.as_u64());
                 let raw_rating = rep.rating;
 
-                RankableWork {
+                Some(RankableWork {
                     cluster: cl,
-                    tag_relevance: tag_rel,
+                    tag_relevance: tag_eval.target_tag_fit,
                     relevance_rank_signal: None,
                     provider_weight: pw,
+                    visual_style_score: vis_eval.known.then_some(vis_eval.score),
+                    other_tag_combo_score: tag_eval
+                        .other_tag_combo_known
+                        .then_some(tag_eval.other_tag_combo_fit),
+                    author_pref_score: auth_eval.known.then_some(auth_eval.score),
+                    language_cost_score: lang_eval.known.then_some(lang_eval.score),
+                    exploration_value: None,
                     raw_rating,
                     rating_count,
                     raw_popularity: pop,
@@ -650,7 +684,7 @@ pub async fn run_fss_search(
                     has_local_download: has_dl,
                     is_read,
                     tag_match_status: match_label.to_owned(),
-                }
+                })
             })
             .collect()
     };

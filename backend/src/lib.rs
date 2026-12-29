@@ -178,6 +178,7 @@ pub struct StateData {
     utd: Arc<utd::UtdService>,
     ugi: Arc<gallery_index::UgiService>,
     exposure: Arc<search::ExposureService>,
+    preferences: Arc<search::PreferenceService>,
     search_sessions: Arc<search::SearchSessionStore>,
     provider_stats: Arc<search::ProviderStatsTracker>,
     scheduler: Arc<search::SearchScheduler>,
@@ -1001,6 +1002,12 @@ async fn handle(
             {
                 next["rankingWeights"] = json!(parsed);
             }
+            if let Some(rw) = body.get("recommendationWeights")
+                && let Ok(parsed) =
+                    serde_json::from_value::<search::RecommendationWeights>(rw.clone())
+            {
+                next["recommendationWeights"] = json!(parsed);
+            }
             if let Some(ex) = body.get("exploration")
                 && let Ok(parsed) = serde_json::from_value::<search::ExplorationRatios>(ex.clone())
             {
@@ -1046,6 +1053,47 @@ async fn handle(
                 let n = app.exposure.record_impressions(user_scope, &ids)?;
                 json!({ "ok": true, "recorded": n, "enabled": true })
             }
+        }
+        (&Method::GET, ["preferences", "profile"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let profile = app.preferences.get_profile(user_scope);
+            json!({
+                "profile": profile,
+                "visualModelAvailable": app.preferences.visual_model_available(),
+                "visualModelName": app.preferences.visual_model_name(),
+                "visualCacheBytes": app.preferences.visual_cache_bytes(),
+            })
+        }
+        (&Method::POST, ["preferences", "profile"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let incoming: search::UserPreferenceProfile =
+                serde_json::from_value(body.clone())
+                    .map_err(|e| error(400, format!("偏好配置无效：{e}")))?;
+            let saved = app.preferences.save_profile(user_scope, incoming)?;
+            json!({ "ok": true, "profile": saved })
+        }
+        (&Method::POST, ["preferences", "feedback"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let saved = app.preferences.apply_feedback(
+                user_scope,
+                string(&body["kind"]),
+                string(&body["value"]),
+                string(&body["action"]),
+            )?;
+            json!({ "ok": true, "profile": saved })
+        }
+        (&Method::POST, ["preferences", "visual", "clear"]) => {
+            let user_scope = user.unwrap_or("admin");
+            let scope = if user.is_none() && body["all"].as_bool() == Some(true) {
+                None
+            } else {
+                Some(user_scope)
+            };
+            app.preferences.clear_visual_cache(scope)?;
+            json!({
+                "ok": true,
+                "visualCacheBytes": app.preferences.visual_cache_bytes(),
+            })
         }
         (&Method::POST, ["search", "exposure", "clear"]) => {
             let user_scope = user.unwrap_or("admin");
@@ -1726,6 +1774,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let utd = Arc::new(utd::UtdService::open_dir(data_dir.clone()));
     let ugi = Arc::new(gallery_index::UgiService::open_dir(data_dir.clone()));
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
+    let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
     let search_sessions = Arc::new(search::SearchSessionStore::new());
     let provider_stats = Arc::new(search::ProviderStatsTracker::new());
     let scheduler = Arc::new(search::SearchScheduler::new());
@@ -1752,6 +1801,7 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         utd,
         ugi,
         exposure,
+        preferences,
         search_sessions,
         provider_stats,
         scheduler,
@@ -1912,6 +1962,7 @@ mod tests {
             utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
+            preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),

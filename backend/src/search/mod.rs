@@ -12,6 +12,7 @@ pub mod filtering;
 pub mod optimizer;
 pub mod pagination;
 pub mod planner;
+pub mod preferences;
 pub mod query;
 pub mod ranking;
 pub mod relevance;
@@ -37,11 +38,18 @@ pub use planner::{
     ProviderQueryPlan, QueryOperator, ResolvedTag, SearchBranch, SearchBranchCursor,
     effective_tag_search, plan_query,
 };
+pub use preferences::{
+    AuthorPreferenceEvaluation, DerivedUserSignals, LanguageReadingCostEvaluation,
+    NoopVisualStyleAnalyzer, PreferenceService, TagFitEvaluation, UserPreferenceProfile,
+    VisualStyleAnalyzer, VisualStyleEvaluation, derive_user_signals, evaluate_author_preference,
+    evaluate_language_and_reading_cost, evaluate_tag_fit,
+};
 pub use query::NormalizedQuery;
 pub use ranking::{RankedItem, WrrfConfig, fuse_weighted_rrf};
 pub use relevance::{
-    ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingWeights,
-    ScoreBreakdown, SortMode, bayesian_quality_score, normalize_provider_popularities, rank_works,
+    ExplorationRatios, RankableWork, RankedWorkResult, RankingConfig, RankingMode, RankingStage,
+    RankingWeights, RecommendationWeights, ScoreBreakdown, SortMode, bayesian_quality_score,
+    mmr_rerank, normalize_provider_popularities, rank_works,
 };
 pub use scheduler::{
     BranchExecutionState, BranchFetchError, FusedBranchResult, MultiBranchCursor, SchedulerConfig,

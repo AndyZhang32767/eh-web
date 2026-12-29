@@ -469,16 +469,19 @@ pub(super) fn status(app: &App) -> Value {
     let used_bytes = cache.total_bytes();
     let ugi_stats = app.ugi.stats();
     let search_cache_bytes = app.search_sessions.approx_bytes();
+    let visual_cache_bytes = app.preferences.visual_cache_bytes();
     let exposure_bytes = app.exposure.disk_bytes();
     let total_used_bytes = used_bytes
         .saturating_add(ugi_stats.disk_bytes)
-        .saturating_add(search_cache_bytes);
+        .saturating_add(search_cache_bytes)
+        .saturating_add(visual_cache_bytes);
     let free_bytes = max_bytes.saturating_sub(total_used_bytes);
     let reclaimable_bytes = cache
         .image_bytes
         .saturating_add(cache.cover_bytes)
         .saturating_add(cache.path_bytes)
         .saturating_add(search_cache_bytes)
+        .saturating_add(visual_cache_bytes)
         .saturating_add(ugi_stats.reclaimable_bytes_est);
     json!({
         "usedBytes": total_used_bytes,
@@ -493,6 +496,7 @@ pub(super) fn status(app: &App) -> Value {
         "ugiReclaimableBytes": ugi_stats.reclaimable_bytes_est,
         "ugiOverSoftCap": ugi_stats.protected_over_soft_cap,
         "searchCacheBytes": search_cache_bytes,
+        "visualCacheBytes": visual_cache_bytes,
         "exposureBytes": exposure_bytes,
         "reclaimableBytes": reclaimable_bytes,
         "freeBytes": free_bytes,
@@ -545,6 +549,7 @@ pub(super) fn clear(app: &App) -> Result<Value> {
     cache.path_bytes = 0;
     drop(cache);
     app.search_sessions.clear();
+    let _ = app.preferences.clear_visual_cache(None);
     let _ = app.ugi.clear_reclaimable();
     Ok(status(app))
 }
@@ -966,6 +971,7 @@ mod tests {
             utd: Arc::new(utd::UtdService::open_dir(dir.to_path_buf())),
             ugi: Arc::new(gallery_index::UgiService::open_dir(dir.to_path_buf())),
             exposure: Arc::new(search::ExposureService::open_dir(dir.to_path_buf())),
+            preferences: Arc::new(search::PreferenceService::open_dir(dir.to_path_buf())),
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             scheduler: Arc::new(search::SearchScheduler::new()),
