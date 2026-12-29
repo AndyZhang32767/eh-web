@@ -1217,6 +1217,7 @@ function fssSettingsPanel() {
   const alphaInput = h('input', { type: 'number', min: 0, max: 0.75, step: 0.05 });
   const tauInput = h('input', { type: 'number', min: 1, max: 365, step: 1 });
   const concInput = h('input', { type: 'number', min: 1, max: 8, step: 1 });
+  const coverMatchInput = h('input', { type: 'number', min: 50, max: 99, step: 1 });
   const exclBoxes = new Map();
   const exclGroup = h('div', { class: 'user-sites-grid' },
     ...UCM_CATEGORIES.map((c) => {
@@ -1239,7 +1240,8 @@ function fssSettingsPanel() {
     h('div', { class: 'filter-values' },
       h('label', {}, '衰减强度 α (0–0.75)', alphaInput),
       h('label', {}, '恢复周期 τ（天）', tauInput),
-      h('label', {}, '最大并发数 (1–8)', concInput)),
+      h('label', {}, '最大并发数 (1–8)', concInput),
+      h('label', {}, '封面图像匹配阈值（%，默认 75）', coverMatchInput)),
     status,
     h('div', { class: 'row' }, saveBtn, clearExpBtn));
 
@@ -1250,6 +1252,7 @@ function fssSettingsPanel() {
     alphaInput.value = s.decayAlpha ?? 0.35;
     tauInput.value = s.decayTauDays ?? 30;
     concInput.value = s.maxConcurrency ?? 3;
+    coverMatchInput.value = Math.round((s.coverMatchThreshold ?? 0.75) * 100);
     const ex = new Set(s.defaultExcludedCategories || []);
     for (const [id, cb] of exclBoxes.entries()) cb.checked = ex.has(id);
     saveBtn.disabled = false;
@@ -1273,6 +1276,7 @@ function fssSettingsPanel() {
           decayAlpha: Number(alphaInput.value),
           decayTauDays: Number(tauInput.value),
           maxConcurrency: Number(concInput.value),
+          coverMatchThreshold: Math.min(0.99, Math.max(0.50, Number(coverMatchInput.value) / 100)),
         },
         withSite: false,
       });

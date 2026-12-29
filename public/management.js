@@ -222,8 +222,12 @@ function cacheSettingsPanel() {
   const legFree = makeLegendRow('cache-seg-free', '剩余空间');
   const legendGrid = h('div', { class: 'cache-legend-grid' },
     legImage.row, legCover.row, legPath.row, legUgi.row, legVisual.row, legSearch.row, legFree.row);
+  const quotaDetails = h('details', { class: 'cache-quota-details' },
+    h('summary', { class: 'muted' }, '查看各类别动态比例配额与独立队列统计'));
+  const quotaList = h('div', { class: 'cache-quota-list' });
+  quotaDetails.append(quotaList);
   const usageRow = h('div', { class: 'cache-usage-head' },
-    h('span', { class: 'muted' }, '全局动态缓存占用（各类缓存共享全局空间）'),
+    h('span', { class: 'muted' }, '全局动态缓存占用（各类别按动态软比例共享全局空间）'),
     usageText);
   const schedulerLine = h('p', { class: 'muted cache-scheduler-meta' });
   const protectedLine = h('p', { class: 'muted cache-scheduler-meta' });
@@ -233,7 +237,7 @@ function cacheSettingsPanel() {
   const status = h('p', { role: 'status', class: 'muted' });
   const form = h('form', { class: 'form' },
     h('div', { class: 'cache-usage-box' },
-      usageRow, meter, legendGrid, schedulerLine, protectedLine, modelLine, reclaimNote, ugiWarn),
+      usageRow, meter, legendGrid, quotaDetails, schedulerLine, protectedLine, modelLine, reclaimNote, ugiWarn),
     h('label', {}, '全局缓存空间上限（MB，默认 768，0 为关闭图片缓存）', maxMb),
     status,
     h('div', { class: 'row' }, save, clearUgiBtn, clearBtn));
@@ -308,12 +312,33 @@ function cacheSettingsPanel() {
     modelLine.textContent = `模型权重独立占用：${formatCacheBytes(modelBytes)}（独立管理，不计入临时缓存上限）`;
     reclaimNote.textContent = `当前可释放空间：${formatCacheBytes(reclaimBytes)}（清理缓存不会删除阅读历史、收藏、下载文件、个人偏好及受保护的作品关联）`;
 
-    const overCap = Boolean(data?.protectedOverGlobalCap || data?.ugiOverSoftCap);
+    const dotById = {
+      image: 'cache-seg-image',
+      cover: 'cache-seg-cover',
+      path: 'cache-seg-path',
+      ugi: 'cache-seg-ugi',
+      visual_embedding: 'cache-seg-visual',
+      search: 'cache-seg-search',
+    };
+    const perTypes = Array.isArray(sched.perType) ? sched.perType : [];
+    quotaList.replaceChildren(...perTypes.map((pt) => {
+      const actualPct = ((Number(pt.actualRatio) || 0) * 100).toFixed(1);
+      const targetPct = ((Number(pt.targetRatio) || 0) * 100).toFixed(0);
+      const cls = dotById[pt.id] || 'cache-seg-free';
+      return h('div', { class: 'cache-quota-row' },
+        h('div', { class: 'cache-quota-head' },
+          h('span', { class: `cache-dot ${cls}`, 'aria-hidden': 'true' }),
+          h('strong', {}, pt.label || pt.id),
+          h('span', { class: 'cache-quota-nums', 'data-no-i18n': 'true' },
+            `${formatCacheBytes(pt.bytes)} (${actualPct}% / 目标 ${targetPct}%)`)),
+        h('div', { class: 'cache-quota-sub muted', 'data-no-i18n': 'true' },
+          `对象 ${pt.count ?? 0} · 可释放 ${formatCacheBytes(pt.reclaimableBytes)} · 受保护 ${formatCacheBytes(pt.protectedBytes)} · 试用 ${pt.probationCount ?? 0} / 高价值 ${pt.protectedCount ?? 0} · 累计淘汰 ${pt.evictions ?? 0}`));
+    }));
+
+    const overCap = Boolean(data?.protectedOverGlobalCap);
     ugiWarn.hidden = !overCap;
     if (data?.protectedOverGlobalCap) {
       ugiWarn.textContent = '提示：受保护数据已超过当前全局缓存上限，系统不会删除历史/收藏/下载或活跃保护数据以满足上限。';
-    } else if (data?.ugiOverSoftCap) {
-      ugiWarn.textContent = '提示：受保护的作品身份数据已超过 UGI 64 MB 软上限，系统不会破坏历史/收藏/下载关联。';
     }
 
     if (syncInput && Number.isFinite(mb)) {

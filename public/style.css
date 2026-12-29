@@ -4238,6 +4238,45 @@ dialog.m3-dialog {
 }
 
 /* Legacy-Colored Rounded-Rectangle UCM Category Chips in Advanced Search */
+.cache-quota-details {
+  margin-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
+  padding-top: 6px;
+}
+.cache-quota-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.cache-quota-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.cache-quota-row {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-container-high) 70%, transparent);
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 50%, transparent);
+  display: grid;
+  gap: 2px;
+}
+.cache-quota-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.cache-quota-nums {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.cache-quota-sub {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 button.m3-filter-chip.ucm-orig-chip {
   border-radius: 8px;
   border-color: color-mix(in srgb, var(--category, var(--outline)) 68%, transparent);

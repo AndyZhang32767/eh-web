@@ -239,6 +239,10 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         .as_u64()
         .filter(|v| (1..=8).contains(v))
         .unwrap_or(3);
+    let cover_match_threshold = s["coverMatchThreshold"]
+        .as_f64()
+        .filter(|v| v.is_finite() && (0.50..=0.99).contains(v))
+        .unwrap_or(crate::gallery_index::fingerprint::DEFAULT_COVER_MATCH_THRESHOLD);
 
     serde_json::json!({
         "mode": mode,
@@ -251,6 +255,7 @@ pub fn saved_fss_settings(cfg: &serde_json::Value) -> serde_json::Value {
         "decayAlpha": decay_alpha,
         "decayTauDays": decay_tau_days,
         "maxConcurrency": max_concurrency,
+        "coverMatchThreshold": cover_match_threshold,
     })
 }
 

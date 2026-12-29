@@ -502,22 +502,35 @@ pub(crate) fn reconcile_with_manager(
     mgr.reconcile_visual_embeddings_on_disk();
 }
 
-/// External non-SLRU bytes counted inside the unified global budget (zero double-counting).
-pub(crate) fn external_used_bytes(app: &App) -> u64 {
+/// External non-SLRU bytes counted inside the unified global budget (zero double-counting),
+/// alongside per-category breakdown for proportional Global Pop Out scheduling.
+pub(crate) fn external_used_breakdown(app: &App) -> (u64, Vec<(&'static str, u64)>) {
     let path_bytes = app.cache.lock().unwrap().path_bytes;
     let ugi_bytes = app.ugi.disk_bytes();
     let search_bytes = app
         .search_sessions
         .approx_bytes()
-        .saturating_add(app.stream_sessions.approx_bytes());
-    let rec_bytes = app.recommendations.disk_bytes();
-    path_bytes
+        .saturating_add(app.stream_sessions.approx_bytes())
+        .saturating_add(app.recommendations.disk_bytes());
+    let total = path_bytes
         .saturating_add(ugi_bytes)
-        .saturating_add(search_bytes)
-        .saturating_add(rec_bytes)
+        .saturating_add(search_bytes);
+    (
+        total,
+        vec![
+            ("path", path_bytes),
+            ("ugi", ugi_bytes),
+            ("search", search_bytes),
+        ],
+    )
 }
 
-/// Applies Weighted SLRU Pop Out evictions to disk and keeps legacy `ImageCache` queues in sync.
+pub(crate) fn external_used_bytes(app: &App) -> u64 {
+    external_used_breakdown(app).0
+}
+
+/// Applies per-category Weighted SLRU Pop Out evictions to disk and keeps legacy `ImageCache`
+/// queues in sync. Evicting a cover file NEVER deletes its UGI fingerprint!
 pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::EvictedObject]) {
     if evicted.is_empty() {
         return;
@@ -527,6 +540,7 @@ pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::Evicte
     let mut queue_changed = false;
     let mut covers_changed = false;
     let mut routes_changed = false;
+    let mut ugi_work_ids: Vec<String> = Vec::new();
     for item in evicted {
         match item.cache_type.as_str() {
             "image" => {
@@ -541,6 +555,7 @@ pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::Evicte
                 }
             }
             "cover" => {
+                // Evict only the cover file; persisted 176 B UGI fingerprints remain valid!
                 let ckey = item.key.strip_prefix("cov:").unwrap_or(&item.key);
                 if let Some(pos) = cache.cover_queue.iter().position(|c| c.key == ckey) {
                     let removed = cache.cover_queue.remove(pos).unwrap();
@@ -549,6 +564,11 @@ pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::Evicte
                         routes_changed = true;
                     }
                     covers_changed = true;
+                }
+            }
+            "ugi" => {
+                if let Some(wid) = item.key.strip_prefix("ugi:wk:") {
+                    ugi_work_ids.push(wid.to_owned());
                 }
             }
             _ => {}
@@ -563,19 +583,39 @@ pub(crate) fn apply_evictions(app: &App, evicted: &[crate::cache_manager::Evicte
     if routes_changed {
         cache.save_routes();
     }
+    drop(cache);
+    for wid in ugi_work_ids {
+        let _ = app.ugi.evict_work_cache_entry(&wid);
+    }
 }
 
-/// Runs a high-watermark (95% -> 85%) batched Weighted SLRU Pop Out sweep when needed.
+/// Runs a high-watermark (95% -> 85%) batched proportional Global Pop Out sweep when needed.
 pub(crate) fn sweep_if_high_watermark(app: &App, keep_keys: &[&str]) -> usize {
     let max_bytes = max_bytes_for(saved_max_mb(&app.config()));
     if max_bytes == 0 {
         return 0;
     }
-    let ext = external_used_bytes(app);
-    let evicted = app.cache_mgr.pop_out_to_target(ext, max_bytes, None, keep_keys);
+    let (ext, breakdown) = external_used_breakdown(app);
+    let evicted =
+        app.cache_mgr
+            .pop_out_with_external_breakdown(ext, &breakdown, max_bytes, None, keep_keys);
     let count = evicted.len();
     if count > 0 {
         apply_evictions(app, &evicted);
+    }
+    // If global pressure is still above Low Watermark and UGI has reclaimable temporary data
+    // exceeding its 12% dynamic soft target, reclaim a batch of temporary UGI entries cleanly.
+    let low_bytes = ((max_bytes as f64) * crate::cache_manager::LOW_WATERMARK_RATIO) as u64;
+    let ugi_target = ((max_bytes as f64) * crate::cache_manager::QUOTA_UGI) as u64;
+    let ugi_disk = app.ugi.disk_bytes();
+    let total_now = {
+        let c = app.cache.lock().unwrap();
+        c.total_bytes()
+    }
+    .saturating_add(ugi_disk)
+    .saturating_add(app.cache_mgr.visual_embedding_stats().0);
+    if total_now > low_bytes && ugi_disk > ugi_target {
+        let _ = app.ugi.evict_reclaimable_batch(128);
     }
     count
 }
@@ -592,7 +632,6 @@ pub(crate) fn spawn_watermark_sweeper(app: App) -> tokio::task::JoinHandle<()> {
                 continue;
             }
             let _ = sweep_if_high_watermark(&app, &[]);
-            let _ = app.ugi.enforce_soft_limit();
         }
     })
 }
@@ -618,6 +657,7 @@ pub(crate) fn status(app: &App) -> Value {
         .saturating_add(app.stream_sessions.approx_bytes());
     let (visual_emb_bytes, visual_emb_count) = app.cache_mgr.visual_embedding_stats();
     let rec_snapshot_bytes = app.recommendations.disk_bytes();
+    let combined_search_bytes = search_cache_bytes.saturating_add(rec_snapshot_bytes);
     let model_weights_bytes = app.preferences.model_weights_bytes();
     let exposure_bytes = app.exposure.disk_bytes();
 
@@ -625,23 +665,34 @@ pub(crate) fn status(app: &App) -> Value {
         .saturating_add(cover_bytes)
         .saturating_add(path_bytes)
         .saturating_add(ugi_stats.disk_bytes)
-        .saturating_add(search_cache_bytes)
-        .saturating_add(visual_emb_bytes)
-        .saturating_add(rec_snapshot_bytes);
+        .saturating_add(combined_search_bytes)
+        .saturating_add(visual_emb_bytes);
 
     let ugi_protected_bytes = ugi_stats
         .disk_bytes
         .saturating_sub(ugi_stats.reclaimable_bytes_est);
+    let ugi_total_items = (ugi_stats.protected_works + ugi_stats.temporary_works) as usize;
 
     let diag = app.cache_mgr.diagnostics(
         total_used_bytes,
         ugi_protected_bytes,
         max_bytes,
         &[
-            ("path", path_bytes, paths),
-            ("ugi_temp", ugi_stats.reclaimable_bytes_est, ugi_stats.temporary_works as usize),
-            ("search_session", search_cache_bytes, usize::from(search_cache_bytes > 0)),
-            ("rec_snapshot", rec_snapshot_bytes, usize::from(rec_snapshot_bytes > 0)),
+            ("path", path_bytes, paths, path_bytes, 0),
+            (
+                "ugi",
+                ugi_stats.disk_bytes,
+                ugi_total_items,
+                ugi_stats.reclaimable_bytes_est,
+                ugi_protected_bytes,
+            ),
+            (
+                "search",
+                combined_search_bytes,
+                usize::from(search_cache_bytes > 0) + usize::from(rec_snapshot_bytes > 0),
+                combined_search_bytes,
+                0,
+            ),
         ],
     );
 
@@ -658,12 +709,11 @@ pub(crate) fn status(app: &App) -> Value {
         "ugiBytes": ugi_stats.disk_bytes,
         "ugiLogicalBytes": ugi_stats.logical_bytes,
         "ugiFreelistBytes": ugi_stats.freelist_bytes,
-        "ugiSoftLimitBytes": ugi_stats.soft_limit_bytes,
         "ugiMemCacheBytes": ugi_stats.mem_cache_bytes,
         "ugiProtectedWorks": ugi_stats.protected_works,
         "ugiTemporaryWorks": ugi_stats.temporary_works,
+        "ugiFingerprints": ugi_stats.fingerprint_count,
         "ugiReclaimableBytes": ugi_stats.reclaimable_bytes_est,
-        "ugiOverSoftCap": ugi_stats.protected_over_soft_cap,
         "searchCacheBytes": search_cache_bytes,
         "visualCacheBytes": visual_emb_bytes,
         "visualEmbeddingBytes": visual_emb_bytes,
@@ -695,14 +745,17 @@ pub(crate) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
     }
     app.patch(json!({"cache": {"maxMb": max_mb}}))?;
     let max_bytes = max_bytes_for(max_mb);
-    let ext = external_used_bytes(app);
-    let evicted = app
-        .cache_mgr
-        .pop_out_to_target(ext, max_bytes, Some(max_bytes), &[]);
+    let (ext, breakdown) = external_used_breakdown(app);
+    let evicted = app.cache_mgr.pop_out_with_external_breakdown(
+        ext,
+        &breakdown,
+        max_bytes,
+        Some(max_bytes),
+        &[],
+    );
     apply_evictions(app, &evicted);
     if max_bytes == 0 {
         let mut cache = app.cache.lock().unwrap();
-        // Keep pinned folders/covers intact; clear unpinned metadata when 0 MB disables image cache
         if cache.queue.is_empty() && cache.cover_queue.is_empty() {
             cache.routes.clear();
             let _ = fs::remove_file(cache.dir.join(QUEUE_FILE));
@@ -711,7 +764,6 @@ pub(crate) fn set_max_mb(app: &App, max_mb: u64) -> Result<Value> {
             cache.path_bytes = 0;
         }
     }
-    let _ = app.ugi.enforce_soft_limit();
     Ok(status(app))
 }
 
@@ -872,17 +924,21 @@ pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
         (covers_dir, existing_bytes)
     };
 
-    // Atomic pre-write capacity reservation via GlobalCacheManager (Weighted SLRU Pop Out if needed)
+    // Atomic pre-write capacity reservation via GlobalCacheManager (Proportional Pop Out if needed)
     let delta = new_size.saturating_sub(existing_bytes);
     let reservation = if delta > 0 {
-        let ext = external_used_bytes(app);
+        let (ext, breakdown) = external_used_breakdown(app);
         match app.cache_mgr.try_reserve(delta, ext, max_bytes) {
             Some(r) => Some(r),
             None => {
                 let target = max_bytes.saturating_sub(delta);
-                let evicted =
-                    app.cache_mgr
-                        .pop_out_to_target(ext, max_bytes, Some(target), &[&obj_key]);
+                let evicted = app.cache_mgr.pop_out_with_external_breakdown(
+                    ext,
+                    &breakdown,
+                    max_bytes,
+                    Some(target),
+                    &[&obj_key],
+                );
                 apply_evictions(app, &evicted);
                 let ext2 = external_used_bytes(app);
                 match app.cache_mgr.try_reserve(delta, ext2, max_bytes) {
@@ -952,6 +1008,19 @@ pub(crate) fn put_cover(app: &App, url: &str, mime: &str, bytes: &[u8]) {
         res.commit();
     }
     let _ = sweep_if_high_watermark(app, &[&obj_key]);
+
+    // Asynchronously extract & persist the 176 B cover fingerprint into UGI without blocking
+    // cover delivery or search first paint! Reuses existing fingerprints automatically.
+    let ugi_bg = app.ugi.clone();
+    let url_owned = url.to_owned();
+    let bytes_owned = bytes.to_vec();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = ugi_bg.cache_cover_url_fingerprint(&url_owned, &bytes_owned);
+        });
+    } else {
+        let _ = ugi_bg.cache_cover_url_fingerprint(&url_owned, &bytes_owned);
+    }
 }
 
 pub(crate) fn read_page(
@@ -1034,14 +1103,18 @@ pub(crate) fn put_page(
     let obj_key = image_cache_key(&album);
     let delta = new_size.saturating_sub(existing_bytes);
     let reservation = if delta > 0 {
-        let ext = external_used_bytes(app);
+        let (ext, breakdown) = external_used_breakdown(app);
         match app.cache_mgr.try_reserve(delta, ext, max_bytes) {
             Some(r) => Some(r),
             None => {
                 let target = max_bytes.saturating_sub(delta);
-                let evicted =
-                    app.cache_mgr
-                        .pop_out_to_target(ext, max_bytes, Some(target), &[&obj_key]);
+                let evicted = app.cache_mgr.pop_out_with_external_breakdown(
+                    ext,
+                    &breakdown,
+                    max_bytes,
+                    Some(target),
+                    &[&obj_key],
+                );
                 apply_evictions(app, &evicted);
                 let ext2 = external_used_bytes(app);
                 match app.cache_mgr.try_reserve(delta, ext2, max_bytes) {

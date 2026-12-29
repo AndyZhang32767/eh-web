@@ -640,7 +640,7 @@ async fn history_migration_768mb_cache_ugi_protection_and_fss_http_session_resto
     // Verify UGI soft-cap eviction preserves protected works while clearing temporary ones
     let ugi_dir = tempfile::tempdir().unwrap();
     let utd_empty = UtdService::open_dir(ugi_dir.path().to_path_buf());
-    let ugi = UgiService::open_dir_with_limit(ugi_dir.path().to_path_buf(), 1024);
+    let ugi = UgiService::open_dir(ugi_dir.path().to_path_buf());
     let prot_wid = ugi
         .register_protected_gallery(&utd_empty, "eh", "999", "tok", "[Author] Protected Read", Some(20), Some("chinese"))
         .unwrap();
@@ -705,7 +705,14 @@ async fn history_migration_768mb_cache_ugi_protection_and_fss_http_session_resto
         .await
         .unwrap();
     assert_eq!(cache_st["maxMb"], 768);
-    assert_eq!(cache_st["ugiSoftLimitBytes"], 64 * 1024 * 1024);
+    assert!(cache_st["ugiSoftLimitBytes"].is_null(), "old fixed 64 MB UGI cap removed");
+    let ugi_pt = cache_st["scheduler"]["perType"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ugi")
+        .expect("ugi proportional quota entry present");
+    assert!((ugi_pt["targetRatio"].as_f64().unwrap() - 0.12).abs() < 1e-6);
     assert!(cache_st["ugiProtectedWorks"].as_u64().unwrap_or(0) >= 1);
 
     // Clear UGI temp data endpoint succeeds and keeps history protected work intact!

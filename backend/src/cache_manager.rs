@@ -1,26 +1,31 @@
-//! Global Dynamic Cache Manager (Weighted SLRU + High/Low Watermarks + Atomic Reservation + Pinning).
+//! Global Dynamic Cache Manager (Per-Category Weighted SLRU Pop Queues + Proportional Global Pop Out).
 //!
-//! Incrementally upgrades EH Web's existing Queue Pop Out cache mechanism into a unified
-//! dynamic cache scheduler:
-//! - Single shared global budget (default 768 MB, no fixed per-category quotas).
-//! - Weighted SLRU with two logical queues: `Probation` (new entries) and `Protected`
-//!   (repeated genuine accesses). Background prefetches / bulk scans NEVER inflate access
-//!   frequency or promote entries to `Protected`.
-//! - Composite eviction priority scoring across all 8 dimensions: recency, time-decayed
-//!   effective frequency, byte size, network fetch cost, local compute cost, type base weight,
-//!   TTL expiration, and active task pin/reference count.
-//! - High Watermark (95%) / Low Watermark (85%) / Hard Limit (100%) with atomic pre-write
-//!   space reservation (`SpaceReservation` RAII guard) and graceful streaming degradation.
-//! - Reference-counted `PinGuard` protection for active tasks; permanent business data
-//!   (history, favorites, downloads, preferences, protected UGI links, model weights) is
-//!   strictly off-limits to cache eviction.
-//! - Extensible plugin cache type registration & recomputable Visual Embedding cache keyed
-//!   by `(content_id, model_version, preprocess_version)`.
+//! Incrementally upgrades EH Web's existing Queue Pop Out cache mechanism:
+//! - Single shared global budget (default 768 MB, user-configurable) with **dynamic soft
+//!   proportional quotas** (no reserved physical space, no independent hard caps):
+//!     * `image`            : 55% (422.40 MB @ 768 MB)
+//!     * `cover`            : 20% (153.60 MB @ 768 MB)
+//!     * `path`             :  2% ( 15.36 MB @ 768 MB)
+//!     * `ugi`              : 12% ( 92.16 MB @ 768 MB)  [UGI index + 176 B cover fingerprints]
+//!     * `visual_embedding` :  8% ( 61.44 MB @ 768 MB)
+//!     * `search`           :  3% ( 23.04 MB @ 768 MB)  [search sessions + rec snapshots]
+//! - Any category may freely borrow unused capacity when global usage is below High Watermark (95%).
+//! - Each category owns an independent logical Weighted SLRU Pop Queue (`probation` + `protected`
+//!   ordered MRU head -> LRU tail) + Pin protection + per-category eviction statistics.
+//! - Global Pop Out Scheduler (95% High -> 85% Low, 100% Hard Limit):
+//!     1. Purges expired/invalid entries first.
+//!     2. Computes `actual_bytes / target_quota_bytes` per category.
+//!     3. Prioritizes the most over-quota category, popping the lowest-value unpinned object
+//!        from that category's Pop Queue first.
+//!     4. Falls back to other categories only when over-quota categories have no safely
+//!        evictable items left.
+//! - Permanent business data (history, favorites, downloads, preferences, protected UGI links,
+//!   manually confirmed/split relations, model weights) is strictly protected from eviction.
 
 use crate::now;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,10 +33,35 @@ use std::sync::{Arc, Mutex};
 pub const HIGH_WATERMARK_RATIO: f64 = 0.95;
 pub const LOW_WATERMARK_RATIO: f64 = 0.85;
 pub const PROTECTED_SOFT_RATIO: f64 = 0.60;
+
+pub const QUOTA_IMAGE: f64 = 0.55;
+pub const QUOTA_COVER: f64 = 0.20;
+pub const QUOTA_PATH: f64 = 0.02;
+pub const QUOTA_UGI: f64 = 0.12;
+pub const QUOTA_VISUAL: f64 = 0.08;
+pub const QUOTA_SEARCH: f64 = 0.03;
+
 const SLRU_INDEX_FILE: &str = "_slru_index.json";
 const VISUAL_EMB_DIR: &str = "_visual_embeddings";
-const PROMOTE_HIT_THRESHOLD: f64 = 2.0;
+const PROMOTE_HIT_THRESHOLD: f64 = 1.85;
 const FREQ_DECAY_HALF_LIFE_MS: f64 = 6.0 * 3600.0 * 1000.0; // 6 hours
+
+pub fn ugi_work_cache_key(work_id: &str) -> String {
+    format!("ugi:wk:{work_id}")
+}
+
+/// Normalizes legacy cache type IDs into the 6 canonical cache categories (plus plugin types).
+pub fn canonical_cache_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ugi_temp" | "ugi_index" | "ugi" => "ugi".into(),
+        "search_session" | "rec_snapshot" | "search" => "search".into(),
+        "visual_embedding" | "visual" => "visual_embedding".into(),
+        "image" => "image".into(),
+        "cover" => "cover".into(),
+        "path" => "path".into(),
+        other => other.to_owned(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +75,8 @@ pub enum QueueTier {
 pub struct CacheTypeMeta {
     pub id: String,
     pub label: String,
+    /// Dynamic soft proportional quota target in `[0.0, 1.0]` (non-hard; steers eviction priority).
+    pub target_ratio: f64,
     /// Relative retention weight (higher = more valuable to retain).
     pub base_weight: f64,
     /// Network refetch cost in `[0.0, 1.0]`.
@@ -68,10 +100,8 @@ pub struct CacheObjectMeta {
     /// Time-decayed genuine user access frequency (background prefetch does NOT increment this!).
     pub decayed_freq: f64,
     pub ttl_ms: Option<u64>,
-    /// Optional relative path inside cache directory for automatic disk cleanup on Pop Out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rel_path: Option<String>,
-    /// True if `rel_path` is a directory (e.g., an album folder).
     #[serde(default)]
     pub is_dir: bool,
 }
@@ -93,10 +123,17 @@ pub struct TypeUsageSummary {
     pub id: String,
     pub label: String,
     pub bytes: u64,
+    pub actual_ratio: f64,
+    pub target_ratio: f64,
+    pub target_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub protected_bytes: u64,
     pub count: usize,
     pub probation_count: usize,
     pub protected_count: usize,
     pub pinned_bytes: u64,
+    pub evictions: u64,
+    pub evicted_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,10 +174,39 @@ struct PersistedSlruIndex {
     entries: Vec<CacheObjectMeta>,
 }
 
+/// Independent per-category Weighted SLRU Pop Queue (head = MRU, tail = LRU / first Pop Out).
+#[derive(Default)]
+struct CategoryQueue {
+    probation: VecDeque<String>,
+    protected: VecDeque<String>,
+    evictions: u64,
+    evicted_bytes: u64,
+}
+
+impl CategoryQueue {
+    fn remove_key(&mut self, key: &str) {
+        if let Some(pos) = self.probation.iter().position(|k| k == key) {
+            self.probation.remove(pos);
+        }
+        if let Some(pos) = self.protected.iter().position(|k| k == key) {
+            self.protected.remove(pos);
+        }
+    }
+
+    fn push_front(&mut self, tier: QueueTier, key: String) {
+        self.remove_key(&key);
+        match tier {
+            QueueTier::Probation => self.probation.push_front(key),
+            QueueTier::Protected => self.protected.push_front(key),
+        }
+    }
+}
+
 struct ManagerInner {
     cache_dir: PathBuf,
     types: HashMap<String, CacheTypeMeta>,
     entries: HashMap<String, CacheObjectMeta>,
+    queues: HashMap<String, CategoryQueue>,
     pins: HashMap<String, usize>,
     reserved_bytes: u64,
     total_evictions: u64,
@@ -149,8 +215,31 @@ struct ManagerInner {
     dirty_since_save: usize,
 }
 
-/// Unified dynamic cache scheduler shared across image pages, covers, routes, UGI temporary
-/// entries, search/recommendation sessions, visual embeddings, and plugin caches.
+impl ManagerInner {
+    fn rebuild_queues_from_entries(&mut self) {
+        self.queues.clear();
+        for tid in self.types.keys() {
+            self.queues.insert(tid.clone(), CategoryQueue::default());
+        }
+        let mut sorted: Vec<&CacheObjectMeta> = self.entries.values().collect();
+        // Sort newest-accessed first so push_back builds MRU head -> LRU tail!
+        sorted.sort_by(|a, b| {
+            b.last_accessed_at
+                .cmp(&a.last_accessed_at)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        for e in sorted {
+            let q = self.queues.entry(e.cache_type.clone()).or_default();
+            match e.tier {
+                QueueTier::Probation => q.probation.push_back(e.key.clone()),
+                QueueTier::Protected => q.protected.push_back(e.key.clone()),
+            }
+        }
+    }
+}
+
+/// Unified dynamic cache scheduler with independent per-category Pop Queues and
+/// proportional soft-quota Global Pop Out.
 pub struct GlobalCacheManager {
     inner: Mutex<ManagerInner>,
 }
@@ -168,7 +257,6 @@ impl SpaceReservation {
         self.bytes
     }
 
-    /// Consumes the reservation after the cache write has been registered into `GlobalCacheManager`.
     pub fn commit(mut self) {
         if self.active {
             self.active = false;
@@ -203,6 +291,7 @@ fn default_cache_types() -> HashMap<String, CacheTypeMeta> {
         CacheTypeMeta {
             id: "image".into(),
             label: "图片缓存".into(),
+            target_ratio: QUOTA_IMAGE,
             base_weight: 1.0,
             network_cost: 0.70,
             compute_cost: 0.25,
@@ -212,6 +301,7 @@ fn default_cache_types() -> HashMap<String, CacheTypeMeta> {
         CacheTypeMeta {
             id: "cover".into(),
             label: "封面缓存".into(),
+            target_ratio: QUOTA_COVER,
             base_weight: 1.35,
             network_cost: 0.55,
             compute_cost: 0.15,
@@ -221,6 +311,7 @@ fn default_cache_types() -> HashMap<String, CacheTypeMeta> {
         CacheTypeMeta {
             id: "path".into(),
             label: "路径缓存".into(),
+            target_ratio: QUOTA_PATH,
             base_weight: 1.15,
             network_cost: 0.10,
             compute_cost: 0.10,
@@ -228,39 +319,33 @@ fn default_cache_types() -> HashMap<String, CacheTypeMeta> {
             builtin: true,
         },
         CacheTypeMeta {
-            id: "ugi_temp".into(),
-            label: "UGI 临时索引".into(),
-            base_weight: 1.10,
-            network_cost: 0.20,
-            compute_cost: 0.45,
-            default_ttl_ms: Some(7 * 24 * 3600 * 1000),
-            builtin: true,
-        },
-        CacheTypeMeta {
-            id: "search_session".into(),
-            label: "搜索会话缓存".into(),
-            base_weight: 0.90,
-            network_cost: 0.45,
-            compute_cost: 0.25,
-            default_ttl_ms: Some(30 * 60 * 1000),
-            builtin: true,
-        },
-        CacheTypeMeta {
-            id: "rec_snapshot".into(),
-            label: "推荐快照缓存".into(),
-            base_weight: 1.25,
-            network_cost: 0.65,
-            compute_cost: 0.35,
-            default_ttl_ms: Some(24 * 3600 * 1000),
+            id: "ugi".into(),
+            label: "UGI 作品索引及图像指纹".into(),
+            target_ratio: QUOTA_UGI,
+            base_weight: 1.30,
+            network_cost: 0.25,
+            compute_cost: 0.60,
+            default_ttl_ms: None,
             builtin: true,
         },
         CacheTypeMeta {
             id: "visual_embedding".into(),
             label: "视觉 Embedding 缓存".into(),
+            target_ratio: QUOTA_VISUAL,
             base_weight: 1.85,
             network_cost: 0.10,
             compute_cost: 0.92,
             default_ttl_ms: Some(30 * 24 * 3600 * 1000),
+            builtin: true,
+        },
+        CacheTypeMeta {
+            id: "search".into(),
+            label: "搜索及推荐缓存".into(),
+            target_ratio: QUOTA_SEARCH,
+            base_weight: 1.05,
+            network_cost: 0.50,
+            compute_cost: 0.30,
+            default_ttl_ms: Some(24 * 3600 * 1000),
             builtin: true,
         },
     ];
@@ -268,7 +353,7 @@ fn default_cache_types() -> HashMap<String, CacheTypeMeta> {
 }
 
 /// Computes the deterministic visual embedding cache key from content ID, model version,
-/// and preprocessing pipeline version (Section 5).
+/// and preprocessing pipeline version.
 pub fn visual_embedding_cache_key(
     content_id: &str,
     model_version: &str,
@@ -291,28 +376,32 @@ impl GlobalCacheManager {
         if let Ok(bytes) = fs::read(&index_path)
             && let Ok(persisted) = serde_json::from_slice::<PersistedSlruIndex>(&bytes)
         {
-            for e in persisted.entries {
+            for mut e in persisted.entries {
+                e.cache_type = canonical_cache_type(&e.cache_type);
                 entries.insert(e.key.clone(), e);
             }
         }
+        let mut inner = ManagerInner {
+            cache_dir,
+            types: default_cache_types(),
+            entries,
+            queues: HashMap::new(),
+            pins: HashMap::new(),
+            reserved_bytes: 0,
+            total_evictions: 0,
+            total_evicted_bytes: 0,
+            last_sweep_at: None,
+            dirty_since_save: 0,
+        };
+        inner.rebuild_queues_from_entries();
         let mgr = Self {
-            inner: Mutex::new(ManagerInner {
-                cache_dir,
-                types: default_cache_types(),
-                entries,
-                pins: HashMap::new(),
-                reserved_bytes: 0,
-                total_evictions: 0,
-                total_evicted_bytes: 0,
-                last_sweep_at: None,
-                dirty_since_save: 0,
-            }),
+            inner: Mutex::new(inner),
         };
         mgr.reconcile_visual_embeddings_on_disk();
         mgr
     }
 
-    /// Registers a custom plugin cache type dynamically (Section 1).
+    /// Registers a custom plugin cache type dynamically.
     pub fn register_plugin_type(
         &self,
         id: &str,
@@ -322,7 +411,7 @@ impl GlobalCacheManager {
         compute_cost: f64,
         default_ttl_ms: Option<u64>,
     ) {
-        let clean_id = id.trim().to_ascii_lowercase();
+        let clean_id = canonical_cache_type(id);
         if clean_id.is_empty() {
             return;
         }
@@ -330,8 +419,9 @@ impl GlobalCacheManager {
         st.types.insert(
             clean_id.clone(),
             CacheTypeMeta {
-                id: clean_id,
+                id: clean_id.clone(),
                 label: label.trim().to_owned(),
+                target_ratio: 0.05,
                 base_weight: base_weight.clamp(0.2, 5.0),
                 network_cost: network_cost.clamp(0.0, 1.0),
                 compute_cost: compute_cost.clamp(0.0, 1.0),
@@ -339,9 +429,10 @@ impl GlobalCacheManager {
                 builtin: false,
             },
         );
+        st.queues.entry(clean_id).or_default();
     }
 
-    /// Reconciles visual embedding files on disk after startup or crash recovery (Section 8).
+    /// Reconciles visual embedding files on disk after startup or crash recovery.
     pub fn reconcile_visual_embeddings_on_disk(&self) {
         let mut st = self.inner.lock().unwrap();
         let dir = st.cache_dir.join(VISUAL_EMB_DIR);
@@ -362,7 +453,6 @@ impl GlobalCacheManager {
                 }
             }
         }
-        // Drop stale visual_embedding entries no longer on disk
         st.entries
             .retain(|k, v| v.cache_type != "visual_embedding" || disk_files.contains_key(k));
         let ts = now();
@@ -390,10 +480,9 @@ impl GlobalCacheManager {
                     is_dir: false,
                 });
         }
+        st.rebuild_queues_from_entries();
     }
 
-    /// Synchronizes an existing on-disk cache object (image album folder, cover file, or plugin
-    /// file) into the Weighted SLRU index during startup migration or crash recovery.
     pub fn sync_existing_object(
         &self,
         key: &str,
@@ -402,19 +491,22 @@ impl GlobalCacheManager {
         rel_path: Option<String>,
         is_dir: bool,
     ) {
+        let ctype = canonical_cache_type(cache_type);
         let mut st = self.inner.lock().unwrap();
         let ts = now();
-        let default_ttl = st.types.get(cache_type).and_then(|t| t.default_ttl_ms);
+        let default_ttl = st.types.get(&ctype).and_then(|t| t.default_ttl_ms);
+        let is_new = !st.entries.contains_key(key);
         st.entries
             .entry(key.to_owned())
             .and_modify(|e| {
+                e.cache_type = ctype.clone();
                 e.bytes = bytes;
                 e.rel_path = rel_path.clone();
                 e.is_dir = is_dir;
             })
             .or_insert(CacheObjectMeta {
                 key: key.to_owned(),
-                cache_type: cache_type.to_owned(),
+                cache_type: ctype.clone(),
                 bytes,
                 tier: QueueTier::Probation,
                 created_at: ts,
@@ -424,18 +516,32 @@ impl GlobalCacheManager {
                 rel_path,
                 is_dir,
             });
+        if is_new {
+            st.queues
+                .entry(ctype)
+                .or_default()
+                .push_front(QueueTier::Probation, key.to_owned());
+        }
     }
 
-    /// Removes stale SLRU entries of a specific `cache_type` whose keys are no longer on disk.
-    pub fn retain_keys_for_type(&self, cache_type: &str, live_keys: &std::collections::HashSet<String>) {
+    pub fn retain_keys_for_type(
+        &self,
+        cache_type: &str,
+        live_keys: &std::collections::HashSet<String>,
+    ) {
+        let ctype = canonical_cache_type(cache_type);
         let mut st = self.inner.lock().unwrap();
         st.entries
-            .retain(|k, v| v.cache_type != cache_type || live_keys.contains(k));
+            .retain(|k, v| v.cache_type != ctype || live_keys.contains(k));
+        if let Some(q) = st.queues.get_mut(&ctype) {
+            q.probation.retain(|k| live_keys.contains(k));
+            q.protected.retain(|k| live_keys.contains(k));
+        }
     }
 
-    /// Registers or updates an object in the Weighted SLRU scheduler.
-    /// Brand-new objects ALWAYS enter `QueueTier::Probation` so bulk writes never flush
-    /// already-promoted `Protected` objects!
+    /// Registers or updates an object in its category's independent Pop Queue.
+    /// Brand-new objects ALWAYS enter the MRU front of `QueueTier::Probation` so bulk writes
+    /// never flush already-promoted `Protected` objects!
     pub fn register_write(
         &self,
         key: &str,
@@ -445,34 +551,44 @@ impl GlobalCacheManager {
         is_dir: bool,
         ttl_override_ms: Option<u64>,
     ) {
+        let ctype = canonical_cache_type(cache_type);
         let mut st = self.inner.lock().unwrap();
         let ts = now();
-        let ttl = ttl_override_ms.or_else(|| st.types.get(cache_type).and_then(|t| t.default_ttl_ms));
-        st.entries
-            .entry(key.to_owned())
-            .and_modify(|e| {
-                e.bytes = bytes;
-                e.last_accessed_at = ts;
-                if rel_path.is_some() {
-                    e.rel_path = rel_path.clone();
-                }
-                e.is_dir = is_dir;
-                if ttl_override_ms.is_some() {
-                    e.ttl_ms = ttl;
-                }
-            })
-            .or_insert(CacheObjectMeta {
-                key: key.to_owned(),
-                cache_type: cache_type.to_owned(),
-                bytes,
-                tier: QueueTier::Probation,
-                created_at: ts,
-                last_accessed_at: ts,
-                decayed_freq: 1.0,
-                ttl_ms: ttl,
-                rel_path,
-                is_dir,
-            });
+        let ttl = ttl_override_ms.or_else(|| st.types.get(&ctype).and_then(|t| t.default_ttl_ms));
+        let tier = if let Some(e) = st.entries.get_mut(key) {
+            e.cache_type = ctype.clone();
+            e.bytes = bytes;
+            e.last_accessed_at = ts;
+            if rel_path.is_some() {
+                e.rel_path = rel_path;
+            }
+            e.is_dir = is_dir;
+            if ttl_override_ms.is_some() {
+                e.ttl_ms = ttl;
+            }
+            e.tier
+        } else {
+            st.entries.insert(
+                key.to_owned(),
+                CacheObjectMeta {
+                    key: key.to_owned(),
+                    cache_type: ctype.clone(),
+                    bytes,
+                    tier: QueueTier::Probation,
+                    created_at: ts,
+                    last_accessed_at: ts,
+                    decayed_freq: 1.0,
+                    ttl_ms: ttl,
+                    rel_path,
+                    is_dir,
+                },
+            );
+            QueueTier::Probation
+        };
+        st.queues
+            .entry(ctype)
+            .or_default()
+            .push_front(tier, key.to_owned());
         st.dirty_since_save += 1;
         if st.dirty_since_save >= 8 {
             Self::persist_locked(&mut st);
@@ -481,26 +597,33 @@ impl GlobalCacheManager {
 
     /// Records an access to an existing cache object.
     ///
-    /// - When `is_background == true` (prefetch / bulk scan): does NOT increment frequency and
-    ///   does NOT promote from `Probation` to `Protected` (Section 2)!
-    /// - When `is_background == false` (genuine user access): applies exponential time decay
-    ///   to `decayed_freq`, adds `1.0`, and promotes to `Protected` once `decayed_freq >= 2.0`.
+    /// - When `is_background == true`: does NOT increment frequency, does NOT move to MRU head,
+    ///   and does NOT promote from `Probation` to `Protected`.
+    /// - When `is_background == false`: updates `last_accessed_at`, increments time-decayed
+    ///   frequency, moves the entry to the **MRU front** of its category queue, and promotes to
+    ///   `Protected` once `decayed_freq >= 2.0`.
     pub fn record_access(&self, key: &str, is_background: bool) {
-        let mut st = self.inner.lock().unwrap();
-        let Some(entry) = st.entries.get_mut(key) else {
-            return;
-        };
         if is_background {
             return;
         }
-        let ts = now();
-        let dt = ts.saturating_sub(entry.last_accessed_at) as f64;
-        let decay = (-dt * std::f64::consts::LN_2 / FREQ_DECAY_HALF_LIFE_MS).exp();
-        entry.decayed_freq = (entry.decayed_freq * decay + 1.0).min(100.0);
-        entry.last_accessed_at = ts;
-        if entry.tier == QueueTier::Probation && entry.decayed_freq >= PROMOTE_HIT_THRESHOLD {
-            entry.tier = QueueTier::Protected;
-        }
+        let mut st = self.inner.lock().unwrap();
+        let Some((ctype, new_tier)) = st.entries.get_mut(key).map(|entry| {
+            let ts = now();
+            let dt = ts.saturating_sub(entry.last_accessed_at) as f64;
+            let decay = (-dt * std::f64::consts::LN_2 / FREQ_DECAY_HALF_LIFE_MS).exp();
+            entry.decayed_freq = (entry.decayed_freq * decay + 1.0).min(100.0);
+            entry.last_accessed_at = ts;
+            if entry.tier == QueueTier::Probation && entry.decayed_freq >= PROMOTE_HIT_THRESHOLD {
+                entry.tier = QueueTier::Protected;
+            }
+            (entry.cache_type.clone(), entry.tier)
+        }) else {
+            return;
+        };
+        st.queues
+            .entry(ctype)
+            .or_default()
+            .push_front(new_tier, key.to_owned());
         st.dirty_since_save += 1;
         if st.dirty_since_save >= 12 {
             Self::persist_locked(&mut st);
@@ -510,14 +633,33 @@ impl GlobalCacheManager {
     pub fn remove_entry(&self, key: &str) -> Option<CacheObjectMeta> {
         let mut st = self.inner.lock().unwrap();
         let removed = st.entries.remove(key);
-        if removed.is_some() {
+        if let Some(ref e) = removed {
+            if let Some(q) = st.queues.get_mut(&e.cache_type) {
+                q.remove_key(key);
+            }
             st.dirty_since_save += 1;
         }
         removed
     }
 
-    /// Pins a cache object while an active task (reading, search, refresh) is using it (Section 4).
-    /// Returns an RAII `PinGuard` that automatically unpins on drop.
+    /// Returns the ordered keys (head = MRU -> tail = LRU) of a specific category's Pop Queue.
+    pub fn category_queue_order(&self, cache_type: &str, tier: QueueTier) -> Vec<String> {
+        let ctype = canonical_cache_type(cache_type);
+        let st = self.inner.lock().unwrap();
+        let Some(q) = st.queues.get(&ctype) else {
+            return Vec::new();
+        };
+        match tier {
+            QueueTier::Probation => q.probation.iter().cloned().collect(),
+            QueueTier::Protected => q.protected.iter().cloned().collect(),
+        }
+    }
+
+    pub fn entry_decayed_freq(&self, key: &str) -> Option<f64> {
+        self.inner.lock().unwrap().entries.get(key).map(|e| e.decayed_freq)
+    }
+
+    /// Pins a cache object while an active task is using it.
     pub fn pin(self: &Arc<Self>, key: &str) -> PinGuard {
         {
             let mut st = self.inner.lock().unwrap();
@@ -544,13 +686,8 @@ impl GlobalCacheManager {
         self.inner.lock().unwrap().pins.contains_key(key)
     }
 
-    /// Atomically reserves `requested_bytes` prior to writing a cache object (Section 3).
-    ///
-    /// - `external_used_bytes`: non-SLRU-tracked bytes counted in the global cap (e.g. protected UGI
-    ///   disk bytes + path metadata + search sessions).
-    /// - If `total_used + reserved + requested_bytes <= max_bytes`, succeeds immediately.
-    /// - Returns `None` if `max_bytes == 0` or `requested_bytes > max_bytes` or headroom is
-    ///   insufficient even after accounting for evictable items (caller gracefully skips caching!).
+    /// Atomically reserves `requested_bytes` prior to writing a cache object.
+    /// Category soft quotas NEVER block writes when global space is available!
     pub fn try_reserve(
         self: &Arc<Self>,
         requested_bytes: u64,
@@ -585,11 +722,13 @@ impl GlobalCacheManager {
         self.inner.lock().unwrap().reserved_bytes
     }
 
-    /// Computes retention score for an object (LOWER score => popped out FIRST).
-    /// Combines all 8 dimensions: recency, decayed frequency, size, network cost, compute cost,
-    /// type base weight, TTL expiration, and tier (Probation vs Protected).
-    fn retention_score(entry: &CacheObjectMeta, meta: Option<&CacheTypeMeta>, now_ms: u64) -> f64 {
-        // Expired TTL objects get -inf so they are always evicted first!
+    /// Computes retention score for an object within its category Pop Queue (LOWER => popped FIRST).
+    fn retention_score(
+        entry: &CacheObjectMeta,
+        meta: Option<&CacheTypeMeta>,
+        queue_tail_rank: f64, // 0.0 at tail (oldest), 1.0 at head (MRU)
+        now_ms: u64,
+    ) -> f64 {
         if let Some(ttl) = entry.ttl_ms
             && now_ms.saturating_sub(entry.created_at) >= ttl
         {
@@ -606,27 +745,54 @@ impl GlobalCacheManager {
         let compute_cost = meta.map(|m| m.compute_cost).unwrap_or(0.2);
         let rebuild_factor = 1.0 + 0.8 * net_cost + 1.2 * compute_cost;
 
-        // Larger objects yield more freed space per eviction (inverse log-KB weighting)
         let size_kb = (entry.bytes as f64 / 1024.0).max(1.0);
         let size_penalty = 1.0 / (std::f64::consts::E + size_kb).ln();
 
-        // Protected tier enjoys a significant retention multiplier over Probation
         let tier_mult = match entry.tier {
             QueueTier::Protected => 2.5,
             QueueTier::Probation => 1.0,
         };
 
-        type_weight * rebuild_factor * tier_mult * (0.45 * recency + 0.55 * (1.0 + eff_freq).ln()) * size_penalty
+        // Combine recency, queue position (head=MRU > tail=LRU), decayed frequency, size & cost
+        type_weight
+            * rebuild_factor
+            * tier_mult
+            * (0.30 * recency + 0.25 * (0.2 + 0.8 * queue_tail_rank) + 0.45 * (1.0 + eff_freq).ln())
+            * size_penalty
     }
 
-    /// Checks whether total usage has crossed the High Watermark (95%) and executes batched
-    /// Weighted SLRU Pop Out down to the Low Watermark (85%) or an explicit `target_bytes`.
+    /// Global Proportional Pop Out Scheduler (Section 8):
     ///
-    /// Also demotes stale `Protected` entries back to `Probation` when `Protected` exceeds its
-    /// soft share (`PROTECTED_SOFT_RATIO`) so old high-value entries gracefully age out.
+    /// - When global space is below High Watermark (95%), NO eviction runs regardless of whether
+    ///   any individual category exceeds its soft target quota (categories freely borrow capacity!).
+    /// - At High Watermark (>= 95%) or explicit reservation pressure:
+    ///     1. Evicts all expired TTL entries across all categories first.
+    ///     2. Computes `actual_bytes / target_quota_bytes` for every category.
+    ///     3. Selects the most over-quota category (`ratio > 1.0`) that has evictable entries,
+    ///        and pops the lowest retention-value unpinned object from that category's Pop Queue.
+    ///     4. Repeats until `total_used <= target_bytes` (default 85% Low Watermark).
+    ///     5. Falls back to the globally lowest-value evictable object across other categories
+    ///        only if over-quota categories have no safely evictable entries remaining.
     pub fn pop_out_to_target(
         &self,
         external_used_bytes: u64,
+        max_bytes: u64,
+        explicit_target_bytes: Option<u64>,
+        keep_keys: &[&str],
+    ) -> Vec<EvictedObject> {
+        self.pop_out_with_external_breakdown(
+            external_used_bytes,
+            &[],
+            max_bytes,
+            explicit_target_bytes,
+            keep_keys,
+        )
+    }
+
+    pub fn pop_out_with_external_breakdown(
+        &self,
+        external_used_bytes: u64,
+        external_by_type: &[(&str, u64)],
         max_bytes: u64,
         explicit_target_bytes: Option<u64>,
         keep_keys: &[&str],
@@ -635,7 +801,6 @@ impl GlobalCacheManager {
         let ts = now();
 
         if max_bytes == 0 {
-            // Respect 0 MB semantics: pop all non-pinned image/cover/visual objects
             let keys: Vec<String> = st
                 .entries
                 .keys()
@@ -645,6 +810,11 @@ impl GlobalCacheManager {
             let mut evicted = Vec::new();
             for k in keys {
                 if let Some(e) = st.entries.remove(&k) {
+                    if let Some(q) = st.queues.get_mut(&e.cache_type) {
+                        q.remove_key(&k);
+                        q.evictions += 1;
+                        q.evicted_bytes = q.evicted_bytes.saturating_add(e.bytes);
+                    }
                     evicted.push(EvictedObject {
                         key: e.key,
                         cache_type: e.cache_type,
@@ -673,8 +843,6 @@ impl GlobalCacheManager {
             .saturating_add(external_used_bytes)
             .saturating_add(st.reserved_bytes);
 
-        // If no explicit target was provided, only trigger batch Pop Out when >= High Watermark (95%)
-        // OR when expired TTL items exist.
         let has_expired = st.entries.values().any(|e| {
             e.ttl_ms
                 .is_some_and(|ttl| ts.saturating_sub(e.created_at) >= ttl)
@@ -683,7 +851,7 @@ impl GlobalCacheManager {
             return Vec::new();
         }
 
-        // Demote oldest unused Protected items back to Probation if Protected > 60% of budget
+        // Demote oldest tail Protected items per category when Protected exceeds its soft share
         let protected_cap = ((max_bytes as f64) * PROTECTED_SOFT_RATIO) as u64;
         let mut protected_bytes: u64 = st
             .entries
@@ -692,14 +860,14 @@ impl GlobalCacheManager {
             .map(|e| e.bytes)
             .sum();
         if protected_bytes > protected_cap {
-            let mut prot_keys: Vec<(String, u64)> = st
+            let mut prot_keys: Vec<(String, String, u64)> = st
                 .entries
                 .values()
                 .filter(|e| e.tier == QueueTier::Protected)
-                .map(|e| (e.key.clone(), e.last_accessed_at))
+                .map(|e| (e.key.clone(), e.cache_type.clone(), e.last_accessed_at))
                 .collect();
-            prot_keys.sort_by_key(|(_, last)| *last);
-            for (k, _) in prot_keys {
+            prot_keys.sort_by_key(|(_, _, last)| *last);
+            for (k, ctype, _) in prot_keys {
                 if protected_bytes <= protected_cap {
                     break;
                 }
@@ -708,52 +876,142 @@ impl GlobalCacheManager {
                     e.decayed_freq = (e.decayed_freq * 0.5).min(1.5);
                     protected_bytes = protected_bytes.saturating_sub(e.bytes);
                 }
+                if let Some(q) = st.queues.get_mut(&ctype) {
+                    q.remove_key(&k);
+                    q.probation.push_back(k);
+                }
             }
         }
 
-        // Rank all non-pinned, non-kept candidates by retention score ascending (lowest popped first)
-        let mut candidates: Vec<(String, f64, bool)> = st
+        let mut evicted = Vec::new();
+
+        // Step 1: Purge all expired TTL entries across all categories first!
+        let expired_keys: Vec<String> = st
             .entries
             .values()
             .filter(|e| {
                 !st.pins.contains_key(&e.key)
                     && !keep_keys.iter().any(|kk| *kk == e.key.as_str())
+                    && e.ttl_ms
+                        .is_some_and(|ttl| ts.saturating_sub(e.created_at) >= ttl)
             })
-            .map(|e| {
-                let score = Self::retention_score(e, st.types.get(&e.cache_type), ts);
-                let expired = score.is_infinite() && score.is_sign_negative();
-                (e.key.clone(), score, expired)
-            })
+            .map(|e| e.key.clone())
             .collect();
-
-        candidates.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-
-        let mut evicted = Vec::new();
-        for (key, _, is_expired) in candidates {
-            if !is_expired && total_used <= target_bytes {
-                break;
-            }
-            if let Some(e) = st.entries.remove(&key) {
+        for k in expired_keys {
+            if let Some(e) = st.entries.remove(&k) {
                 slru_used = slru_used.saturating_sub(e.bytes);
                 total_used = slru_used
                     .saturating_add(external_used_bytes)
                     .saturating_add(st.reserved_bytes);
+                if let Some(q) = st.queues.get_mut(&e.cache_type) {
+                    q.remove_key(&k);
+                    q.evictions += 1;
+                    q.evicted_bytes = q.evicted_bytes.saturating_add(e.bytes);
+                }
                 evicted.push(EvictedObject {
                     key: e.key,
                     cache_type: e.cache_type,
                     bytes: e.bytes,
                     rel_path: e.rel_path,
                     is_dir: e.is_dir,
-                    reason: if is_expired {
-                        "ttl_expired".into()
-                    } else {
-                        "weighted_slru_pop_out".into()
-                    },
+                    reason: "ttl_expired".into(),
                 });
+            }
+        }
+
+        // Track current per-category byte totals (SLRU + external breakdown)
+        let mut cat_bytes: HashMap<String, u64> = HashMap::new();
+        for e in st.entries.values() {
+            *cat_bytes.entry(e.cache_type.clone()).or_insert(0) += e.bytes;
+        }
+        for &(tid, b) in external_by_type {
+            *cat_bytes.entry(canonical_cache_type(tid)).or_insert(0) += b;
+        }
+
+        // Step 2–6: Iteratively pick the most over-quota category and pop its lowest-value item
+        while total_used > target_bytes {
+            // Find all categories that still have at least one unpinned, non-kept evictable object
+            let mut best_over_quota: Option<(String, f64)> = None;
+            let mut evictable_cats: Vec<String> = Vec::new();
+
+            for (cid, q) in &st.queues {
+                let has_evictable = q.probation.iter().chain(q.protected.iter()).any(|k| {
+                    st.entries.contains_key(k)
+                        && !st.pins.contains_key(k)
+                        && !keep_keys.iter().any(|kk| *kk == k.as_str())
+                });
+                if !has_evictable {
+                    continue;
+                }
+                evictable_cats.push(cid.clone());
+                let target_ratio = st
+                    .types
+                    .get(cid)
+                    .map(|m| m.target_ratio)
+                    .unwrap_or(0.05)
+                    .max(0.01);
+                let target_quota = (max_bytes as f64) * target_ratio;
+                let actual = *cat_bytes.get(cid).unwrap_or(&0) as f64;
+                let ratio = actual / target_quota.max(1.0);
+                if ratio > 1.0
+                    && best_over_quota
+                        .as_ref()
+                        .is_none_or(|(prev_id, prev_r)| ratio > *prev_r || ((ratio - *prev_r).abs() < 1e-9 && cid < prev_id))
+                {
+                    best_over_quota = Some((cid.clone(), ratio));
+                }
+            }
+
+            if evictable_cats.is_empty() {
+                break;
+            }
+
+            // Pick victim key: from the most over-quota category first, otherwise lowest-value globally
+            let victim_key: Option<(String, &'static str)> = if let Some((over_cat, _)) = best_over_quota {
+                Self::pick_victim_in_category(&st, &over_cat, keep_keys, ts)
+                    .map(|k| (k, "over_quota_pop_out"))
+            } else {
+                let mut best_global: Option<(String, f64)> = None;
+                for cid in &evictable_cats {
+                    if let Some((k, score)) =
+                        Self::pick_victim_with_score_in_category(&st, cid, keep_keys, ts)
+                        && best_global
+                            .as_ref()
+                            .is_none_or(|(pk, ps)| score < *ps || ((score - *ps).abs() < 1e-12 && k < *pk))
+                    {
+                        best_global = Some((k, score));
+                    }
+                }
+                best_global.map(|(k, _)| (k, "weighted_slru_pop_out"))
+            };
+
+            let Some((key, reason)) = victim_key else {
+                break;
+            };
+
+            if let Some(e) = st.entries.remove(&key) {
+                slru_used = slru_used.saturating_sub(e.bytes);
+                total_used = slru_used
+                    .saturating_add(external_used_bytes)
+                    .saturating_add(st.reserved_bytes);
+                if let Some(cb) = cat_bytes.get_mut(&e.cache_type) {
+                    *cb = cb.saturating_sub(e.bytes);
+                }
+                if let Some(q) = st.queues.get_mut(&e.cache_type) {
+                    q.remove_key(&key);
+                    q.evictions += 1;
+                    q.evicted_bytes = q.evicted_bytes.saturating_add(e.bytes);
+                }
+                evicted.push(EvictedObject {
+                    key: e.key,
+                    cache_type: e.cache_type,
+                    bytes: e.bytes,
+                    rel_path: e.rel_path,
+                    is_dir: e.is_dir,
+                    reason: reason.into(),
+                });
+            } else {
+                break;
             }
         }
 
@@ -765,6 +1023,57 @@ impl GlobalCacheManager {
         }
 
         evicted
+    }
+
+    fn pick_victim_in_category(
+        st: &ManagerInner,
+        cat_id: &str,
+        keep_keys: &[&str],
+        ts: u64,
+    ) -> Option<String> {
+        Self::pick_victim_with_score_in_category(st, cat_id, keep_keys, ts).map(|(k, _)| k)
+    }
+
+    fn pick_victim_with_score_in_category(
+        st: &ManagerInner,
+        cat_id: &str,
+        keep_keys: &[&str],
+        ts: u64,
+    ) -> Option<(String, f64)> {
+        let q = st.queues.get(cat_id)?;
+        let meta = st.types.get(cat_id);
+
+        // Prefer popping from Probation queue first; fall back to Protected only if Probation has no evictable entry
+        for queue in [&q.probation, &q.protected] {
+            let len = queue.len();
+            let mut best: Option<(String, f64)> = None;
+            // Iterate from tail (LRU) toward head (MRU)
+            for (rev_idx, k) in queue.iter().rev().enumerate() {
+                if st.pins.contains_key(k) || keep_keys.iter().any(|kk| *kk == k.as_str()) {
+                    continue;
+                }
+                let Some(entry) = st.entries.get(k) else {
+                    continue;
+                };
+                // 0.0 at tail (oldest/first to evict), 1.0 at head (MRU)
+                let tail_rank = if len <= 1 {
+                    0.0
+                } else {
+                    (rev_idx as f64) / ((len - 1) as f64)
+                };
+                let score = Self::retention_score(entry, meta, tail_rank, ts);
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, ps)| score < *ps)
+                {
+                    best = Some((k.clone(), score));
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+        None
     }
 
     /// Reads a cached recomputable Visual Embedding vector by `(content_id, model_version, preprocess_version)`.
@@ -791,7 +1100,7 @@ impl GlobalCacheManager {
     }
 
     /// Writes a recomputable Visual Embedding vector into the unified global cache with
-    /// atomic reservation & Weighted SLRU tracking (no fixed quota, high retention weight!).
+    /// atomic reservation & Weighted SLRU tracking (dynamic 8% soft quota, borrows freely!).
     pub fn put_visual_embedding(
         self: &Arc<Self>,
         content_id: &str,
@@ -817,16 +1126,16 @@ impl GlobalCacheManager {
             return false;
         };
         let size = encoded.len() as u64;
-        // Pre-write reservation (evict via Pop Out first if needed)
         let reservation = match self.try_reserve(size, external_used_bytes, max_bytes) {
             Some(r) => r,
             None => {
                 let target = max_bytes.saturating_sub(size);
-                let evicted = self.pop_out_to_target(external_used_bytes, max_bytes, Some(target), &[&key]);
+                let evicted =
+                    self.pop_out_to_target(external_used_bytes, max_bytes, Some(target), &[&key]);
                 self.delete_evicted_disk_files(&evicted);
                 match self.try_reserve(size, external_used_bytes, max_bytes) {
                     Some(r) => r,
-                    None => return false, // Graceful degradation: skip persistent cache
+                    None => return false,
                 }
             }
         };
@@ -864,7 +1173,6 @@ impl GlobalCacheManager {
         true
     }
 
-    /// Invalidates all visual embeddings that do not match the active model/preprocess version.
     pub fn invalidate_visual_embeddings(&self, keep_model: Option<&str>) -> usize {
         let dir = {
             let st = self.inner.lock().unwrap();
@@ -929,6 +1237,7 @@ impl GlobalCacheManager {
         let _ = fs::remove_dir_all(&dir);
         let pinned: std::collections::HashSet<String> = st.pins.keys().cloned().collect();
         st.entries.retain(|k, _| pinned.contains(k));
+        st.rebuild_queues_from_entries();
         Self::persist_locked(&mut st);
     }
 
@@ -939,7 +1248,7 @@ impl GlobalCacheManager {
 
     fn persist_locked(st: &mut ManagerInner) {
         let snapshot = PersistedSlruIndex {
-            version: 1,
+            version: 2,
             entries: st.entries.values().cloned().collect(),
         };
         let path = st.cache_dir.join(SLRU_INDEX_FILE);
@@ -949,12 +1258,17 @@ impl GlobalCacheManager {
         }
     }
 
+    /// Returns complete scheduler diagnostics including per-category actual/target ratios,
+    /// reclaimable/protected bytes, Probation/Protected queue counts, and cumulative evictions.
+    ///
+    /// `category_overrides`: `(id, actual_bytes, count, reclaimable_bytes, protected_bytes)`
+    /// for externally accounted categories (`path`, `ugi`, `search`) or authoritative disk sizes.
     pub fn diagnostics(
         &self,
         total_used_bytes: u64,
         protected_bytes: u64,
         max_bytes: u64,
-        extra_type_counts: &[(&str, u64, usize)],
+        category_overrides: &[(&str, u64, usize, u64, u64)],
     ) -> SchedulerDiagnostics {
         let st = self.inner.lock().unwrap();
         let high_bytes = ((max_bytes as f64) * HIGH_WATERMARK_RATIO) as u64;
@@ -968,16 +1282,24 @@ impl GlobalCacheManager {
             .types
             .values()
             .map(|t| {
+                let q = st.queues.get(&t.id);
                 (
                     t.id.clone(),
                     TypeUsageSummary {
                         id: t.id.clone(),
                         label: t.label.clone(),
                         bytes: 0,
+                        actual_ratio: 0.0,
+                        target_ratio: t.target_ratio,
+                        target_bytes: ((max_bytes as f64) * t.target_ratio) as u64,
+                        reclaimable_bytes: 0,
+                        protected_bytes: 0,
                         count: 0,
                         probation_count: 0,
                         protected_count: 0,
                         pinned_bytes: 0,
+                        evictions: q.map(|x| x.evictions).unwrap_or(0),
+                        evicted_bytes: q.map(|x| x.evicted_bytes).unwrap_or(0),
                     },
                 )
             })
@@ -993,16 +1315,24 @@ impl GlobalCacheManager {
                 pinned_bytes = pinned_bytes.saturating_add(e.bytes);
                 pinned_count += 1;
             }
+            let q = st.queues.get(&e.cache_type);
             let row = by_type
                 .entry(e.cache_type.clone())
                 .or_insert_with(|| TypeUsageSummary {
                     id: e.cache_type.clone(),
                     label: e.cache_type.clone(),
                     bytes: 0,
+                    actual_ratio: 0.0,
+                    target_ratio: 0.05,
+                    target_bytes: ((max_bytes as f64) * 0.05) as u64,
+                    reclaimable_bytes: 0,
+                    protected_bytes: 0,
                     count: 0,
                     probation_count: 0,
                     protected_count: 0,
                     pinned_bytes: 0,
+                    evictions: q.map(|x| x.evictions).unwrap_or(0),
+                    evicted_bytes: q.map(|x| x.evicted_bytes).unwrap_or(0),
                 });
             row.bytes = row.bytes.saturating_add(e.bytes);
             row.count += 1;
@@ -1013,19 +1343,52 @@ impl GlobalCacheManager {
             }
             if is_pin {
                 row.pinned_bytes = row.pinned_bytes.saturating_add(e.bytes);
+                row.protected_bytes = row.protected_bytes.saturating_add(e.bytes);
+            } else {
+                row.reclaimable_bytes = row.reclaimable_bytes.saturating_add(e.bytes);
             }
         }
 
-        // Merge externally accounted categories (path, ugi_temp, search_session, rec_snapshot)
-        for &(tid, bytes, count) in extra_type_counts {
-            if let Some(row) = by_type.get_mut(tid) {
-                row.bytes = row.bytes.saturating_add(bytes);
-                row.count = row.count.saturating_add(count);
+        // Apply authoritative disk/external statistics for categories like `path`, `ugi`, `search`
+        for &(tid, bytes, count, reclaimable, prot) in category_overrides {
+            let cid = canonical_cache_type(tid);
+            if let Some(row) = by_type.get_mut(&cid) {
+                row.bytes = bytes;
+                row.count = count.max(row.count);
+                row.reclaimable_bytes = reclaimable;
+                row.protected_bytes = prot.saturating_add(row.pinned_bytes).min(bytes);
             }
         }
 
+        for row in by_type.values_mut() {
+            row.actual_ratio = if max_bytes > 0 {
+                (row.bytes as f64) / (max_bytes as f64)
+            } else {
+                0.0
+            };
+        }
+
+        const CANON_ORDER: [&str; 6] = [
+            "image",
+            "cover",
+            "path",
+            "ugi",
+            "visual_embedding",
+            "search",
+        ];
         let mut per_type: Vec<TypeUsageSummary> = by_type.into_values().collect();
-        per_type.sort_by(|a, b| a.id.cmp(&b.id));
+        per_type.sort_by(|a, b| {
+            let ia = CANON_ORDER
+                .iter()
+                .position(|&x| x == a.id)
+                .unwrap_or(CANON_ORDER.len());
+            let ib = CANON_ORDER
+                .iter()
+                .position(|&x| x == b.id)
+                .unwrap_or(CANON_ORDER.len());
+            ia.cmp(&ib).then_with(|| a.id.cmp(&b.id))
+        });
+
         let mut registered_types: Vec<CacheTypeMeta> = st.types.values().cloned().collect();
         registered_types.sort_by(|a, b| a.id.cmp(&b.id));
 

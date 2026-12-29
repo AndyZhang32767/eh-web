@@ -1100,6 +1100,13 @@ async fn handle(
             {
                 next["maxConcurrency"] = json!(c);
             }
+            if let Some(th) = body.get("coverMatchThreshold").and_then(Value::as_f64)
+                && th.is_finite()
+                && (0.50..=0.99).contains(&th)
+            {
+                next["coverMatchThreshold"] = json!(th);
+                app.ugi.set_cover_match_threshold(th);
+            }
             app.patch(json!({ "search": next }))?;
             search::saved_fss_settings(&app.config())
         }
@@ -1969,6 +1976,9 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let plugins = Arc::new(plugins::PluginManager::new(plugin_dir));
     let utd = Arc::new(utd::UtdService::open_dir(data_dir.clone()));
     let ugi = Arc::new(gallery_index::UgiService::open_dir(data_dir.clone()));
+    if let Some(th) = search::saved_fss_settings(&cfg)["coverMatchThreshold"].as_f64() {
+        ugi.set_cover_match_threshold(th);
+    }
     let exposure = Arc::new(search::ExposureService::open_dir(data_dir.clone()));
     let preferences = Arc::new(search::PreferenceService::open_dir(data_dir.clone()));
     let priority = Arc::new(search::TaskPriorityCoordinator::default());
