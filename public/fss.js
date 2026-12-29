@@ -1524,11 +1524,20 @@ function visualModelSettingsPanel() {
       infoBox,
       status,
       h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn),
-      h('p', { class: 'muted' }, '从历史列表末尾向前逐条读取当前账号的记录，按从旧到新的顺序用封面向量重建个人偏好画像。'),
-      h('button', {
-        id: 'modelHistoryRebuild', type: 'button', class: 'primary',
-        onclick: () => void document.getElementById('visualProfileMap').rebuildHistory(),
-      }, '生成历史画像'),
+      h('p', { class: 'muted' }, '可分别执行增量历史向量回填、刷新二维画像图，或基于已有学习样本原子重建用户画像。'),
+      h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px' } },
+        h('button', {
+          id: 'modelHistoryImport', type: 'button', class: 'primary',
+          onclick: () => void document.getElementById('visualProfileMap')?.startHistoryImport?.(),
+        }, '从阅读历史生成向量'),
+        h('button', {
+          id: 'modelRefreshMap', type: 'button',
+          onclick: () => void document.getElementById('visualProfileMap')?.refreshProfileMap?.(),
+        }, '刷新画像图'),
+        h('button', {
+          id: 'modelRebuildProfile', type: 'button',
+          onclick: () => void document.getElementById('visualProfileMap')?.rebuildUserProfile?.(),
+        }, '重建用户画像')),
       h('p', { id: 'modelHistoryStatus', class: 'muted', role: 'status' })));
 }
 

@@ -34,10 +34,11 @@ function visualProfileMapPanel() {
     return btn;
   };
 
-  const rebuildBtn = h('button', { type: 'button', class: 'primary', onclick: () => void triggerRebuildFromHistory() }, '生成历史画像');
+  const importHistoryBtn = h('button', { type: 'button', class: 'primary', onclick: () => void startHistoryImport() }, '从阅读历史生成向量');
+  const rebuildProfileBtn = h('button', { type: 'button', onclick: () => void triggerRebuildProfile() }, '重建用户画像');
   const resetViewBtn = h('button', { type: 'button', onclick: () => resetViewport() }, '重置视角');
-  const refitBtn = h('button', { type: 'button', onclick: () => void fetchViz(true) }, 'Procrustes 对齐重投影');
-  const refreshBtn = h('button', { type: 'button', onclick: () => void fetchViz(false) }, '刷新画像图');
+  const refitBtn = h('button', { type: 'button', onclick: () => void fetchViz(true, true) }, 'Procrustes 对齐重投影');
+  const refreshBtn = h('button', { type: 'button', onclick: () => void fetchViz(false, true) }, '刷新画像图');
   const pcaBanner = h('div', { class: 'profile-viz-pca-banner muted' });
 
   controlsBar.append(
@@ -46,10 +47,39 @@ function visualProfileMapPanel() {
     mkToggleChip('direction', '运动方向'),
     mkToggleChip('trajectory', '历史轨迹'),
     h('span', { class: 'profile-viz-spacer' }),
-    rebuildBtn,
-    resetViewBtn,
+    importHistoryBtn,
+    refreshBtn,
+    rebuildProfileBtn,
     refitBtn,
-    refreshBtn);
+    resetViewBtn);
+
+  // Live background history backfill progress panel (Section 8 & 10)
+  const importBadge = h('span', { class: 'user-site-badge' }, '空闲');
+  const importStageEl = h('span', { class: 'muted' }, '');
+  const importTimingEl = h('span', { class: 'muted profile-viz-time-label', 'data-no-i18n': 'true' }, '');
+  const importBarFill = h('div', { class: 'history-import-bar-fill' });
+  const importBarTrack = h('div', { class: 'history-import-bar-track' }, importBarFill);
+  const importMetricsGrid = h('div', { class: 'history-import-stats' });
+  const pauseImportBtn = h('button', { type: 'button', onclick: () => void controlHistoryImport('pause') }, '暂停');
+  const resumeImportBtn = h('button', { type: 'button', class: 'primary', onclick: () => void controlHistoryImport('resume') }, '继续');
+  const cancelImportBtn = h('button', { type: 'button', class: 'm3-danger-btn', onclick: () => void controlHistoryImport('cancel') }, '取消');
+  const retryImportBtn = h('button', { type: 'button', onclick: () => void controlHistoryImport('retry-failed') }, '重试失败记录');
+  const importErrorEl = h('p', { class: 'muted history-import-err', hidden: true });
+  const importPanel = h('div', { class: 'history-import-panel', hidden: true },
+    h('div', { class: 'history-import-head' },
+      h('div', { class: 'row', style: { gap: '8px', alignItems: 'center' } },
+        h('strong', {}, '历史向量回填任务'),
+        importBadge,
+        importStageEl),
+      importTimingEl),
+    importBarTrack,
+    importMetricsGrid,
+    importErrorEl,
+    h('div', { class: 'row history-import-actions' },
+      pauseImportBtn,
+      resumeImportBtn,
+      cancelImportBtn,
+      retryImportBtn));
 
   const legendBar = h('div', { class: 'profile-viz-legend', 'aria-label': '图例' },
     h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-pos' }), '正向样本'),
@@ -57,7 +87,8 @@ function visualProfileMapPanel() {
     h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-neu' }), '中性样本'),
     h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-cluster' }), '长期中心'),
     h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-cur' }), '当前兴趣重心'),
-    h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-traj' }), '历史轨迹'),
+    h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-traj' }), '实时轨迹'),
+    h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-traj-est' }), '历史估算轨迹'),
     h('span', { class: 'viz-leg' }, h('i', { class: 'viz-dot viz-dir' }), '近期运动方向'));
 
   const canvas = h('canvas', { class: 'profile-viz-canvas', 'aria-label': '视觉偏好向量空间散点图' });
@@ -91,6 +122,7 @@ function visualProfileMapPanel() {
   const vizBody = h('div', { class: 'profile-viz-body' },
     headerDesc,
     controlsBar,
+    importPanel,
     pcaBanner,
     legendBar,
     canvasWrap,
@@ -107,6 +139,9 @@ function visualProfileMapPanel() {
   let vizData = null;
   let timelineIdx = 0;
   let playTimer = null;
+  let importPollTimer = null;
+  let lastSeenVizRevision = 0;
+  let currentImportTask = null;
   let selectedTagKey = null;
   let selectedItem = null; // { kind: 'sample' | 'cluster', id }
   let hoveredItem = null;
@@ -117,6 +152,18 @@ function visualProfileMapPanel() {
 
   const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString() : '—');
   const fmtPct = (r) => `${(Number(r || 0) * 100).toFixed(1)}%`;
+  const fmtDuration = (ms) => {
+    const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
+  };
+  const reliabilityLabel = (rel) => ({
+    REALTIME: '实时记录',
+    HISTORY_ESTIMATED: '历史估算',
+    UNKNOWN: '进度未知',
+  }[rel] || '实时记录');
 
   function resetViewport() {
     view = { panX: 0, panY: 0, zoom: 1.0 };
@@ -177,8 +224,9 @@ function visualProfileMapPanel() {
       return;
     }
     const modeStr = fr.mode || 'GENERAL';
+    const relStr = reliabilityLabel(fr.sourceReliability);
     const tagStr = (fr.topTags || []).slice(0, 3).map((t) => t.label).join(' / ');
-    timelineLabel.textContent = `${fmtTime(fr.timestampMs)} · ${fr.sampleCount} 样本 · ${modeStr}${fr.markerLabel ? ` · [${fr.markerLabel}]` : ''}${tagStr ? ` · ${tagStr}` : ''}`;
+    timelineLabel.textContent = `${fmtTime(fr.timestampMs)} · ${fr.sampleCount} 样本 · ${modeStr} · ${relStr}${fr.markerLabel ? ` · [${fr.markerLabel}]` : ''}${tagStr ? ` · ${tagStr}` : ''}`;
   }
 
   function worldToScreen(wx, wy, w, hPx) {
@@ -211,6 +259,7 @@ function visualProfileMapPanel() {
       current: '#f5c542',
       currentGlow: 'rgba(245,197,66,0.34)',
       traj: '#f0be38',
+      trajEst: '#d99a3e',
       dir: '#39c472',
       highlight: '#ff9800',
     };
@@ -304,7 +353,7 @@ function visualProfileMapPanel() {
       ctx.restore();
     }
 
-    // 3. Historical interest trajectory (yellow line with progressive old -> new opacity)
+    // 3. Historical interest trajectory (solid yellow = realtime, dashed amber = history-estimated)
     if (toggles.trajectory) {
       const traj = (vizData.trajectory || []).filter((n) => n.timestampMs <= cutoffTs);
       if (traj.length >= 2) {
@@ -313,11 +362,13 @@ function visualProfileMapPanel() {
           const p1 = traj[i];
           const [x0, y0] = worldToScreen(p0.x, p0.y, w, hPx);
           const [x1, y1] = worldToScreen(p1.x, p1.y, w, hPx);
+          const isEstimated = p1.sourceReliability === 'HISTORY_ESTIMATED' || p1.sourceReliability === 'UNKNOWN';
           ctx.save();
-          ctx.strokeStyle = col.traj;
-          ctx.globalAlpha = Math.max(0.22, p1.alpha * 0.9);
-          ctx.lineWidth = 2.2;
-          if (p1.mode === 'RECOVERY') ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = isEstimated ? col.trajEst : col.traj;
+          ctx.globalAlpha = Math.max(0.22, p1.alpha * (isEstimated ? 0.8 : 0.92));
+          ctx.lineWidth = isEstimated ? 2.0 : 2.3;
+          if (p1.mode === 'RECOVERY') ctx.setLineDash([4, 3]);
+          else if (isEstimated) ctx.setLineDash([7, 4]);
           ctx.beginPath();
           ctx.moveTo(x0, y0);
           ctx.lineTo(x1, y1);
@@ -592,6 +643,7 @@ function visualProfileMapPanel() {
         favorite: '收藏',
         dislike: '不喜欢',
         click: '点击',
+        history_unknown: '历史（进度未知）',
       };
       const tagPills = (s.ownTags || []).length
         ? h('div', { class: 'viz-tag-pills' },
@@ -613,9 +665,11 @@ function visualProfileMapPanel() {
       inspectorBox.replaceChildren(
         h('div', { class: 'viz-inspector-head' },
           h('strong', { 'data-no-i18n': 'true' }, s.title || s.workId),
-          h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, (s.source || '').toUpperCase())),
+          h('div', { class: 'row', style: { gap: '6px' } },
+            h('span', { class: 'user-site-badge' }, reliabilityLabel(s.sourceReliability)),
+            h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, (s.source || '').toUpperCase()))),
         h('p', { class: 'muted' },
-          `反馈：${fbMap[s.feedbackType] || s.feedbackType} · 页数：${s.pages ?? '—'} · 原始权重：${s.rawWeight} · 当前有效权重：${s.effectiveWeight} · 时间：${fmtTime(s.timestampMs)}`),
+          `反馈：${fbMap[s.feedbackType] || s.feedbackType} · 已读/总页数：${s.pagesViewed ?? '—'}/${s.pages ?? '—'} · 原始权重：${s.rawWeight} · 当前有效权重：${s.effectiveWeight} · 时间：${fmtTime(s.timestampMs)}`),
         extraImpact,
         h('div', { class: 'viz-inspector-tags' }, h('span', { class: 'muted' }, '作品主要 Tag：'), tagPills));
       return;
@@ -720,13 +774,13 @@ function visualProfileMapPanel() {
       emptyOverlay.replaceChildren(
         h('strong', {}, vizData.status === 'empty' ? '暂无视觉偏好画像数据' : '向量样本数量不足，暂无法生成二维投影'),
         h('p', { class: 'muted' },
-          `当前仅有 ${have} 个含 DINOv2 视觉向量的反馈样本（至少需要 ${need} 个真实样本以建立稳定 PCA 投影基准，系统不会生成随机模拟坐标）。可点击下方按钮立即追溯历史记录封面并生成历史画像。`),
+          `当前仅有 ${have} 个含 DINOv2 视觉向量的反馈样本（至少需要 ${need} 个真实样本以建立稳定 PCA 投影基准，系统不会生成随机模拟坐标）。可点击下方按钮在后台从阅读历史增量提取封面向量。`),
         h('div', { class: 'row', style: { justifyContent: 'center', marginTop: '6px' } },
           h('button', {
             type: 'button',
             class: 'primary',
-            onclick: () => void triggerRebuildFromHistory(),
-          }, '立即生成历史画像')));
+            onclick: () => void startHistoryImport(),
+          }, '从阅读历史生成向量')));
     } else {
       emptyOverlay.hidden = true;
       const p = vizData.projection;
@@ -877,68 +931,259 @@ function visualProfileMapPanel() {
     ro.observe(canvasWrap);
   }
 
-  root.rebuildHistory = triggerRebuildFromHistory;
-  async function triggerRebuildFromHistory() {
-    const modelButton = document.getElementById('modelHistoryRebuild');
+  const statusLabels = {
+    idle: '空闲',
+    running: '进行中',
+    paused: '已暂停',
+    completed: '已完成',
+    cancelled: '已取消',
+    failed: '失败',
+  };
+  const stageLabels = {
+    idle: '',
+    scanning_history: '扫描阅读历史',
+    enriching_metadata: '补全作品元数据',
+    extracting_embeddings: '提取 DINOv2 视觉向量',
+    updating_profile: '按时序更新用户画像',
+    paused: '已保存检查点，可随时恢复',
+    completed: '后台回填已完成',
+    cancelled: '任务已取消（已提交样本保留）',
+    failed: '任务异常终止',
+  };
+
+  function stopImportPolling() {
+    if (importPollTimer) {
+      clearInterval(importPollTimer);
+      importPollTimer = null;
+    }
+  }
+
+  function renderImportStatus(task) {
+    currentImportTask = task || null;
+    const modelStatus = document.getElementById('modelHistoryStatus');
+    const modelImportBtn = document.getElementById('modelHistoryImport');
+    if (!task || task.status === 'idle') {
+      importPanel.hidden = true;
+      importHistoryBtn.disabled = false;
+      if (modelImportBtn) modelImportBtn.disabled = false;
+      return;
+    }
+
+    importPanel.hidden = false;
+    const isRunning = task.status === 'running';
+    const isPaused = task.status === 'paused';
+    const pct = task.total > 0 ? Math.min(100, Math.round((task.processed / task.total) * 100)) : 0;
+
+    importBadge.textContent = statusLabels[task.status] || task.status;
+    importStageEl.textContent = stageLabels[task.stage] || task.stage || '';
+    const etaPart = isRunning && typeof task.etaMs === 'number' ? ` · 预计剩余 ${fmtDuration(task.etaMs)}` : '';
+    importTimingEl.textContent = `${task.processed}/${task.total} (${pct}%) · 已耗时 ${fmtDuration(task.elapsedMs)}${etaPart}`;
+    importBarFill.style.width = `${pct}%`;
+    importBarFill.dataset.state = task.status;
+
+    importMetricsGrid.replaceChildren(
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `总计 ${task.total}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `已处理 ${task.processed}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `跳过 ${task.skipped}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `补全元数据 ${task.metadataEnriched}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `获取封面 ${task.coversFetched}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `复用向量 ${task.embeddingsReused}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `新提取向量 ${task.embeddingsComputed}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `新增样本 ${task.samplesAdded}`),
+      h('span', { class: 'history-import-chip', 'data-no-i18n': 'true' }, `补全样本 ${task.samplesEnriched}`),
+      h('span', { class: `history-import-chip${task.failed > 0 ? ' is-warn' : ''}`, 'data-no-i18n': 'true' }, `失败 ${task.failed}`));
+
+    if (task.lastError) {
+      importErrorEl.hidden = false;
+      importErrorEl.textContent = `最近错误：${task.lastError}`;
+    } else {
+      importErrorEl.hidden = true;
+      importErrorEl.textContent = '';
+    }
+
+    importHistoryBtn.disabled = isRunning;
+    if (modelImportBtn) modelImportBtn.disabled = isRunning;
+    pauseImportBtn.hidden = !isRunning;
+    resumeImportBtn.hidden = !isPaused;
+    cancelImportBtn.hidden = !(isRunning || isPaused);
+    retryImportBtn.hidden = isRunning || !(task.failedRetryable > 0);
+
+    if (modelStatus) {
+      modelStatus.textContent = `历史回填：${statusLabels[task.status] || task.status} · ${task.processed}/${task.total}（复用 ${task.embeddingsReused} / 新提取 ${task.embeddingsComputed} / 失败 ${task.failed}）`;
+    }
+
+    // Progressive Canvas refresh whenever backend advances vizRevision (preserving pan/zoom/selection!)
+    const rev = Number(task.vizRevision || 0);
+    if (rev > lastSeenVizRevision) {
+      lastSeenVizRevision = rev;
+      void fetchViz(false, true);
+    }
+    if (!isRunning) {
+      stopImportPolling();
+    }
+  }
+
+  function ensureImportPolling() {
+    if (importPollTimer) return;
+    importPollTimer = setInterval(() => {
+      if (!document.body.contains(root)) {
+        stopImportPolling();
+        return;
+      }
+      void pollImportStatus();
+    }, 1200);
+  }
+
+  async function pollImportStatus() {
+    try {
+      const res = await api('/profile/history-import/status', { withSite: false });
+      const task = res?.task;
+      if (!task) return;
+      const wasRunning = currentImportTask?.status === 'running';
+      renderImportStatus(task);
+      if (task.status === 'running') {
+        ensureImportPolling();
+      } else if (wasRunning && task.status === 'completed') {
+        await fetchViz(false, true);
+        toast('历史向量回填已完成');
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }
+
+  async function startHistoryImport() {
+    if (currentImportTask?.status === 'running') {
+      toast('后台历史向量生成任务正在运行');
+      return;
+    }
+    if (currentImportTask?.status === 'paused') {
+      await controlHistoryImport('resume');
+      return;
+    }
+    statusMsg.textContent = '正在启动后台历史向量增量回填任务…';
+    try {
+      const res = await api('/profile/history-import/start', {
+        method: 'POST',
+        body: {},
+        withSite: false,
+      });
+      statusMsg.textContent = '';
+      if (res?.task) {
+        renderImportStatus(res.task);
+        if (res.task.status === 'running') ensureImportPolling();
+      }
+      toast('已启动后台历史向量生成任务，离开此页面仍会继续运行');
+    } catch (e) {
+      statusMsg.textContent = '启动失败：' + e.message;
+      toast('启动失败：' + e.message);
+    }
+  }
+
+  async function controlHistoryImport(action) {
+    try {
+      const res = await api(`/profile/history-import/${action}`, {
+        method: 'POST',
+        body: {},
+        withSite: false,
+      });
+      if (res?.task) {
+        renderImportStatus(res.task);
+        if (res.task.status === 'running') ensureImportPolling();
+      }
+      if (action === 'pause') toast('已暂停历史向量生成任务');
+      else if (action === 'resume') toast('已从断点恢复历史向量生成任务');
+      else if (action === 'cancel') toast('已取消任务（已学习的样本已保留）');
+      else if (action === 'retry-failed') toast('已开始重试失败的历史记录');
+    } catch (e) {
+      toast('操作失败：' + e.message);
+    }
+  }
+
+  async function triggerRebuildProfile() {
     const modelStatus = document.getElementById('modelHistoryStatus');
     const showStatus = (message) => {
       statusMsg.textContent = message;
       if (modelStatus) modelStatus.textContent = message;
     };
     if (!await m3Confirm(
-      '将按时间从旧到新追溯当前账号的全部阅读历史封面、提取视觉向量并替换原有历史画像（不会删除阅读历史、收藏或下载）。确定立即生成？',
-      { title: '生成历史画像', confirmText: '开始生成' },
+      '将根据当前账号已有的全部学习样本（含实时记录与历史估算样本）重新计算兴趣权重、视觉偏好中心、聚类与运动轨迹，并保留 CTR 校准记录与历史数据。若缺少有效向量将保留原画像。确定重建？',
+      { title: '重建用户画像', confirmText: '确认重建' },
     )) return;
-    if (rebuildBtn.disabled) return;
-    if (modelButton) modelButton.disabled = true;
+    if (rebuildProfileBtn.disabled) return;
     stopPlayback();
-    rebuildBtn.disabled = true;
+    rebuildProfileBtn.disabled = true;
     refitBtn.disabled = true;
     refreshBtn.disabled = true;
-    showStatus('正在按时间从旧到新追溯历史记录封面并提取 DINOv2 视觉向量，请稍候…');
+    showStatus('正在根据已有学习样本重建用户画像…');
     try {
       const lang = encodeURIComponent(window.i18n?.current || 'zh-CN');
-      const res = await api(`/profile/rebuild-from-history?lang=${lang}`, {
+      const res = await api(`/profile/rebuild?lang=${lang}`, {
         method: 'POST',
         body: {},
         withSite: false,
       });
       if (res.visualization) {
         vizData = res.visualization;
-        resetViewport();
         renderAll();
       } else {
-        await fetchViz(false);
+        await fetchViz(false, true);
       }
-      const r = res.report || {};
-      const summary = `历史画像生成完成：扫描 ${r.historyScanned ?? 0} 条历史，追溯封面 ${r.coversResolved ?? 0} 张（复用向量 ${r.embeddingsReused ?? 0} / 新提取 ${r.embeddingsComputed ?? 0}，失败 ${r.coversFailed ?? 0}）。`;
-      showStatus(summary);
-      toast('历史画像已重新生成');
+      showStatus('用户画像已原子重建完成。');
+      toast('用户画像已重建');
     } catch (e) {
-      showStatus('生成失败：' + e.message);
-      toast('生成历史画像失败：' + e.message);
+      showStatus('重建失败：' + e.message);
+      toast('重建用户画像失败：' + e.message);
     } finally {
-      if (modelButton) modelButton.disabled = false;
-      rebuildBtn.disabled = false;
+      rebuildProfileBtn.disabled = false;
       refitBtn.disabled = false;
       refreshBtn.disabled = false;
     }
   }
 
-  async function fetchViz(refit = false) {
+  root.startHistoryImport = startHistoryImport;
+  root.refreshProfileMap = () => fetchViz(false, true);
+  root.rebuildUserProfile = triggerRebuildProfile;
+  root.rebuildHistory = startHistoryImport;
+
+  async function fetchViz(refit = false, preserveView = true) {
     stopPlayback();
+    const prevSelected = preserveView ? selectedItem : null;
     statusMsg.textContent = refit ? '正在执行 Procrustes 对齐重投影…' : '正在加载视觉偏好画像…';
     try {
       const lang = encodeURIComponent(window.i18n?.current || 'zh-CN');
       vizData = await api(`/profile/visualization?lang=${lang}${refit ? '&refit=1' : ''}`, { withSite: false });
       statusMsg.textContent = '';
+      if (!preserveView) resetViewport();
       renderAll();
+      // Preserve active inspector selection across incremental refreshes!
+      if (prevSelected && vizData?.status === 'ready') {
+        const hit = hitTargets.find((t) => t.kind === prevSelected.kind && t.id === prevSelected.id);
+        if (hit) {
+          selectedItem = prevSelected;
+          renderInspector(hit);
+          renderCanvas();
+        }
+      }
       if (refit) toast('已完成 PCA 投影基准 Procrustes 对齐');
     } catch (e) {
       statusMsg.textContent = '加载失败：' + e.message;
     }
   }
 
-  void fetchViz(false);
+  // Restore any active/paused background job state on mount (without starting a duplicate job!)
+  void (async () => {
+    try {
+      const res = await api('/profile/history-import/status', { withSite: false });
+      if (res?.task) {
+        lastSeenVizRevision = Number(res.task.vizRevision || 0);
+        renderImportStatus(res.task);
+        if (res.task.status === 'running') ensureImportPolling();
+      }
+    } catch {
+      // Ignore if unavailable
+    }
+    await fetchViz(false, true);
+  })();
   return root;
 }
