@@ -936,13 +936,11 @@ let lastSavedSearch = { key: '', ts: 0 };
 function saveSearchHistory(query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return;
-  const site = currentSite();
-  const bucket = window.ProviderRegistry?.meta(site)?.searchBucket || site;
-  const key = `${bucket}:${trimmed.toLowerCase()}`;
+  const key = trimmed.toLowerCase();
   const now = Date.now();
   if (lastSavedSearch.key === key && now - lastSavedSearch.ts < 1500) return;
   lastSavedSearch = { key, ts: now };
-  const req = api('/search-history', { method: 'POST', body: { query: trimmed } }).catch(() => {});
+  const req = api('/search-history', { method: 'POST', body: { query: trimmed }, withSite: false }).catch(() => {});
   pendingSearchSave = pendingSearchSave.then(() => req, () => req);
 }
 

@@ -2079,30 +2079,9 @@ async fn handle(
             history::store(app, user, &body)?
         }
         (&Method::POST, ["history", "remove"]) => history::remove(app, user, &body)?,
-        (&Method::GET, ["search-history"]) => {
-            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
-                q(&query, "site")
-            } else {
-                site
-            };
-            history::search_entries(app, user, bucket_site)?
-        }
-        (&Method::POST, ["search-history"]) => {
-            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
-                q(&query, "site")
-            } else {
-                site
-            };
-            history::store_search(app, user, bucket_site, &body)?
-        }
-        (&Method::POST, ["search-history", "remove"]) => {
-            let bucket_site = if user.is_none() && !q(&query, "site").is_empty() {
-                q(&query, "site")
-            } else {
-                site
-            };
-            history::remove_search(app, user, bucket_site, &body)?
-        }
+        (&Method::GET, ["search-history"]) => history::search_entries(app, user)?,
+        (&Method::POST, ["search-history"]) => history::store_search(app, user, &body)?,
+        (&Method::POST, ["search-history", "remove"]) => history::remove_search(app, user, &body)?,
         (&Method::POST, ["search-history", "clear"]) => history::clear_search(app, user)?,
         (&Method::GET, ["admin", "history-settings"]) => history::settings(app),
         (&Method::POST, ["admin", "history-settings"]) => history::set_limit(app, &body)?,

@@ -4,6 +4,7 @@ const DEFAULT_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MIN_SEARCH_LIMIT: u64 = 1;
 pub const SCHEMA_VERSION: u64 = 2;
+pub const SEARCH_SCHEMA_VERSION: u64 = 3;
 
 /// Atomic, idempotent schema migration for `history.json` (run BEFORE truncation!).
 ///
@@ -57,24 +58,96 @@ pub fn migrate_history_file(path: &Path) -> Result<Value> {
     Ok(history)
 }
 
+/// Merge `"entries"` plus any legacy per-site bucket arrays (`eh`, `nh`, `jm`, `ht`, …)
+/// into one unified, case-insensitively deduplicated list ordered newest-first.
+fn merge_search_entries(obj: &serde_json::Map<String, Value>) -> Vec<Value> {
+    let mut by_key: std::collections::HashMap<String, (String, u64)> =
+        std::collections::HashMap::new();
+    let mut ingest = |arr: &[Value]| {
+        for entry in arr {
+            let Some(raw) = entry["query"].as_str() else {
+                continue;
+            };
+            let query = raw.trim();
+            if query.is_empty() {
+                continue;
+            }
+            let time = entry["time"].as_u64().unwrap_or(0);
+            let k = query.to_lowercase();
+            match by_key.get_mut(&k) {
+                Some((existing_q, existing_t)) => {
+                    if time > *existing_t {
+                        *existing_q = query.to_owned();
+                        *existing_t = time;
+                    }
+                }
+                None => {
+                    by_key.insert(k, (query.to_owned(), time));
+                }
+            }
+        }
+    };
+    if let Some(arr) = obj.get("entries").and_then(Value::as_array) {
+        ingest(arr);
+    }
+    for (key, val) in obj {
+        if matches!(key.as_str(), "schemaVersion" | "limit" | "entries") {
+            continue;
+        }
+        if let Some(arr) = val.as_array() {
+            ingest(arr);
+        }
+    }
+    let mut items: Vec<(String, u64)> = by_key.into_values().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items
+        .into_iter()
+        .map(|(query, time)| json!({"query": query, "time": time}))
+        .collect()
+}
+
+fn normalize_search_doc(search: &mut Value) -> bool {
+    let Some(obj) = search.as_object_mut() else {
+        return false;
+    };
+    let has_legacy_buckets = obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "schemaVersion" | "limit" | "entries"));
+    let needs_entries = !obj.get("entries").is_some_and(Value::is_array);
+    if !has_legacy_buckets && !needs_entries {
+        return false;
+    }
+    let merged = merge_search_entries(obj);
+    let limit_val = obj.get("limit").cloned();
+    obj.clear();
+    obj.insert("schemaVersion".into(), json!(SEARCH_SCHEMA_VERSION));
+    if let Some(lim) = limit_val {
+        obj.insert("limit".into(), lim);
+    }
+    obj.insert("entries".into(), Value::Array(merged));
+    true
+}
+
 /// Atomic, idempotent schema migration for `search_history.json` (run BEFORE truncation!).
-/// Never overwrites raw historical search expressions with new UTD syntax.
+/// Merges legacy per-site buckets (`eh`/`nh`/`jm`/`ht`) into a single unified `"entries"` array
+/// without altering raw historical search expressions.
 pub fn migrate_search_history_file(path: &Path) -> Result<Value> {
     let existed = path.is_file();
     let mut search = read(
         path,
-        json!({"schemaVersion": SCHEMA_VERSION, "limit": DEFAULT_SEARCH_LIMIT, "eh": [], "nh": [], "jm": [], "ht": []}),
+        json!({"schemaVersion": SEARCH_SCHEMA_VERSION, "limit": DEFAULT_SEARCH_LIMIT, "entries": []}),
     )?;
     if !search.is_object() {
         return Err(error(500, "无法读取搜索记录"));
     }
     let current_ver = search["schemaVersion"].as_u64().unwrap_or(1);
-    if current_ver < SCHEMA_VERSION {
+    let migrated_buckets = normalize_search_doc(&mut search);
+    if current_ver < SEARCH_SCHEMA_VERSION || migrated_buckets {
         let backup = PathBuf::from(format!("{}.v{current_ver}.bak", path.display()));
-        if existed && !backup.exists() {
+        if existed && current_ver < SEARCH_SCHEMA_VERSION && !backup.exists() {
             fs::copy(path, &backup)?;
         }
-        search["schemaVersion"] = json!(SCHEMA_VERSION);
+        search["schemaVersion"] = json!(SEARCH_SCHEMA_VERSION);
         if existed {
             if let Err(e) = save(path, &search) {
                 if backup.exists() {
@@ -338,7 +411,7 @@ pub(super) fn store(app: &App, user: Option<&str>, body: &Value) -> Result<Value
     Ok(json!({"ok":true}))
 }
 
-// ---------- search history (per-provider bucket) ----------
+// ---------- search history (unified across all sources) ----------
 
 fn search_limit(search: &Value) -> usize {
     search["limit"]
@@ -355,37 +428,34 @@ pub(super) fn load_search(dir: &Path) -> Result<Value> {
     }
     let limit = search_limit(&search);
     search["limit"] = json!(limit);
-    if !search["eh"].is_array() {
-        search["eh"] = json!([]);
+    if !search["entries"].is_array() {
+        search["entries"] = json!([]);
     }
-    if let Some(obj) = search.as_object_mut() {
-        for (key, val) in obj.iter_mut() {
-            if matches!(key.as_str(), "schemaVersion" | "limit") {
-                continue;
-            }
-            if let Some(arr) = val.as_array_mut() {
-                arr.truncate(limit);
-            }
-        }
+    if let Some(arr) = search["entries"].as_array_mut() {
+        arr.truncate(limit);
     }
     Ok(search)
 }
 
 fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value)) -> Result<()> {
-    let buckets = app.providers.search_buckets();
     let apply = |next: &mut Value| {
+        normalize_search_doc(next);
         change(next);
         let limit = search_limit(next);
-        for bucket in &buckets {
-            if !next[bucket.as_str()].is_array() {
-                next[bucket.as_str()] = json!([]);
-            }
-            next[bucket.as_str()].as_array_mut().unwrap().truncate(limit);
+        if !next["entries"].is_array() {
+            next["entries"] = json!([]);
         }
+        next["entries"].as_array_mut().unwrap().truncate(limit);
         Ok(())
     };
     if let Some(id) = user {
-        return users::update_record(app, id, "search", json!({"eh":[]}), apply);
+        return users::update_record(
+            app,
+            id,
+            "search",
+            json!({"schemaVersion": SEARCH_SCHEMA_VERSION, "entries": []}),
+            apply,
+        );
     }
     let mut search = app.search_history.lock().unwrap();
     let mut next = search.clone();
@@ -397,18 +467,14 @@ fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value))
     Ok(())
 }
 
-pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Result<Value> {
-    let bucket = app.providers.search_bucket(site);
-    let syntax_jm = app
-        .providers
-        .capabilities(site)
-        .is_some_and(|c| c.search.syntax_mode == "jm");
+pub(super) fn search_entries(app: &App, user: Option<&str>) -> Result<Value> {
     let items: Vec<(String, u64)> = {
-        let search = match user {
-            Some(id) => users::read_record(app, id, "search", json!({}))?,
+        let mut search = match user {
+            Some(id) => users::read_record(app, id, "search", json!({"entries": []}))?,
             None => app.search_history.lock().unwrap().clone(),
         };
-        search[bucket.as_str()]
+        normalize_search_doc(&mut search);
+        search["entries"]
             .as_array()
             .into_iter()
             .flatten()
@@ -428,8 +494,6 @@ pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Resul
             .map(|(query, time)| {
                 let labels = if query.starts_with("#/paste/") {
                     json!([])
-                } else if syntax_jm {
-                    tags::jm_history_labels(&query)
                 } else {
                     tags::history_labels(app, &query)
                 };
@@ -439,24 +503,14 @@ pub(super) fn search_entries(app: &App, user: Option<&str>, site: &str) -> Resul
     ))
 }
 
-pub(super) fn store_search(
-    app: &App,
-    user: Option<&str>,
-    site: &str,
-    body: &Value,
-) -> Result<Value> {
+pub(super) fn store_search(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
     let raw = string(&body["query"]).trim().to_owned();
     let paste = raw.starts_with("#/paste/");
     let limit = if paste { 16384 } else { 500 };
     if raw.is_empty() || raw.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
     }
-    let bucket = app.providers.search_bucket(site);
-    let syntax_jm = app
-        .providers
-        .capabilities(site)
-        .is_some_and(|c| c.search.syntax_mode == "jm");
-    let resolved = if paste || syntax_jm {
+    let resolved = if paste {
         raw
     } else {
         tags::resolve_local(app, &raw).trim().to_owned()
@@ -466,29 +520,23 @@ pub(super) fn store_search(
     }
     let stamp = now();
     update_search(app, user, |search| {
-        if !search[bucket.as_str()].is_array() {
-            search[bucket.as_str()] = json!([]);
+        if !search["entries"].is_array() {
+            search["entries"] = json!([]);
         }
-        let arr = search[bucket.as_str()].as_array_mut().unwrap();
+        let arr = search["entries"].as_array_mut().unwrap();
         arr.retain(|entry| !string(&entry["query"]).eq_ignore_ascii_case(&resolved));
         arr.insert(0, json!({"query":resolved,"time":stamp}));
     })?;
     Ok(json!({"ok":true}))
 }
 
-pub(super) fn remove_search(
-    app: &App,
-    user: Option<&str>,
-    site: &str,
-    body: &Value,
-) -> Result<Value> {
+pub(super) fn remove_search(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
     let query = string(&body["query"]).trim().to_owned();
     if query.is_empty() {
         return Err(error(400, "搜索关键词无效"));
     }
-    let bucket = app.providers.search_bucket(site);
     update_search(app, user, |search| {
-        if let Some(arr) = search[bucket.as_str()].as_array_mut() {
+        if let Some(arr) = search["entries"].as_array_mut() {
             arr.retain(|entry| string(&entry["query"]) != query);
         }
     })?;
@@ -496,11 +544,8 @@ pub(super) fn remove_search(
 }
 
 pub(super) fn clear_search(app: &App, user: Option<&str>) -> Result<Value> {
-    let buckets = app.providers.search_buckets();
     update_search(app, user, |search| {
-        for bucket in &buckets {
-            search[bucket.as_str()] = json!([]);
-        }
+        search["entries"] = json!([]);
     })?;
     Ok(json!({"ok":true}))
 }
@@ -510,43 +555,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_buckets_separate_eh_ex_nh_jm_and_ht() {
-        let mgr = providers::build_default_registry();
-        assert_eq!(mgr.search_bucket("eh"), "eh");
-        assert_eq!(mgr.search_bucket("ex"), "eh");
-        assert_eq!(mgr.search_bucket("nh"), "nh");
-        assert_eq!(mgr.search_bucket("jm"), "jm");
-        assert_eq!(mgr.search_bucket("ht"), "ht");
-    }
-
-    #[test]
-    fn load_search_defaults_enforces_min_without_upper_cap() {
+    fn load_search_merges_legacy_buckets_and_enforces_min_limit() {
         let dir = tempfile::tempdir().unwrap();
         let initial = load_search(dir.path()).unwrap();
         assert_eq!(DEFAULT_SEARCH_LIMIT, 10);
         assert_eq!(
             initial,
-            json!({"schemaVersion":SCHEMA_VERSION,"limit":DEFAULT_SEARCH_LIMIT,"eh":[],"nh":[],"jm":[],"ht":[]})
+            json!({"schemaVersion":SEARCH_SCHEMA_VERSION,"limit":DEFAULT_SEARCH_LIMIT,"entries":[]})
         );
 
+        // Legacy v2 per-site bucket file migrates into a unified deduplicated entries list.
         std::fs::write(
             dir.path().join("search_history.json"),
             json!({
+                "schemaVersion": 2,
                 "limit": 0,
-                "eh": [{"query":"a","time":2},{"query":"b","time":1}],
-                "nh": [{"query":"c","time":2},{"query":"d","time":1}],
-                "jm": [{"query":"+e","time":2},{"query":"f","time":1}],
-                "ht": [{"query":"g","time":2},{"query":"h","time":1}]
+                "eh": [{"query":"alpha","time":10},{"query":"dup","time":5}],
+                "nh": [{"query":"DUP","time":30},{"query":"beta","time":20}],
+                "jm": [{"query":"+gamma","time":40}],
+                "ht": [{"query":"delta","time":25}]
             })
             .to_string(),
         )
         .unwrap();
         let clamped_min = load_search(dir.path()).unwrap();
+        assert_eq!(clamped_min["schemaVersion"], SEARCH_SCHEMA_VERSION);
         assert_eq!(clamped_min["limit"], 1);
-        assert_eq!(clamped_min["eh"].as_array().unwrap().len(), 1);
-        assert_eq!(clamped_min["nh"].as_array().unwrap().len(), 1);
-        assert_eq!(clamped_min["jm"].as_array().unwrap().len(), 1);
-        assert_eq!(clamped_min["ht"].as_array().unwrap().len(), 1);
+        assert_eq!(clamped_min["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(clamped_min["entries"][0]["query"], "+gamma");
+        assert!(clamped_min.get("eh").is_none());
+        assert!(clamped_min.get("nh").is_none());
+        assert!(clamped_min.get("jm").is_none());
+        assert!(clamped_min.get("ht").is_none());
+
+        // Verify persisted file retained all merged unique entries prior to truncation and created v2 backup.
+        assert!(dir.path().join("search_history.json.v2.bak").is_file());
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("search_history.json")).unwrap())
+                .unwrap();
+        let disk_queries: Vec<&str> = on_disk["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["query"].as_str().unwrap())
+            .collect();
+        assert_eq!(disk_queries, vec!["+gamma", "DUP", "delta", "beta", "alpha"]);
 
         let entries: Vec<_> = (0..12)
             .map(|i| json!({"query": format!("q{i}"), "time": i}))
@@ -554,20 +607,15 @@ mod tests {
         std::fs::write(
             dir.path().join("search_history.json"),
             json!({
+                "schemaVersion": SEARCH_SCHEMA_VERSION,
                 "limit": 50,
-                "eh": entries,
-                "nh": entries,
-                "jm": entries,
-                "ht": entries
+                "entries": entries
             })
             .to_string(),
         )
         .unwrap();
         let high_limit = load_search(dir.path()).unwrap();
         assert_eq!(high_limit["limit"], 50);
-        assert_eq!(high_limit["eh"].as_array().unwrap().len(), 12);
-        assert_eq!(high_limit["nh"].as_array().unwrap().len(), 12);
-        assert_eq!(high_limit["jm"].as_array().unwrap().len(), 12);
-        assert_eq!(high_limit["ht"].as_array().unwrap().len(), 12);
+        assert_eq!(high_limit["entries"].as_array().unwrap().len(), 12);
     }
 }

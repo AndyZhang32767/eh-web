@@ -150,7 +150,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
         if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
-        const entries = await api('/search-history', { signal: controller.signal });
+        const entries = await api('/search-history', { signal: controller.signal, withSite: false });
         if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
         const opening = !isOpen || list.hidden;
         ++motionGen;
@@ -201,7 +201,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
               ev.stopPropagation();
               removeBtn.disabled = true;
               try {
-                await api('/search-history/remove', { method: 'POST', body: { query: entry.query } });
+                await api('/search-history/remove', { method: 'POST', body: { query: entry.query }, withSite: false });
                 if (document.activeElement === input && extra.isEmpty?.()) showHistory(true);
               } catch {
                 removeBtn.disabled = false;
