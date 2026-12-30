@@ -7,7 +7,9 @@ use crate::providers::capabilities::{
     CompiledConversionRule, FallbackPolicy, LanguageFilterMode, SearchCapabilities,
     TagOperatorSupport, TagSearchCapabilities, TagSearchType,
 };
-use crate::utd::{EvidenceKind, MatchKind, UtdResolution, UtdService, normalize_namespace};
+use crate::utd::{
+    EvidenceKind, MatchKind, UtdResolution, UtdService, normalize_namespace, sanitize_fuzzy_term,
+};
 use crate::{Result, error, token_regex};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +36,10 @@ pub struct ResolvedTag {
     /// Expanded native tag/keyword candidates for this single token (OR within this token).
     pub expanded_terms: Vec<String>,
     pub mapping_missing: bool,
+    /// True in fuzzy mode (e.g. JM) when UTD has no native binding for this tag and we fell back
+    /// to a sanitized tag translation, which must be formatted as `+<TRANSLATION>` per JM rules.
+    #[serde(default)]
+    pub fallback_translation: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -626,6 +632,7 @@ pub fn plan_query(
                     evidence,
                     expanded_terms: expanded,
                     mapping_missing,
+                    fallback_translation: false,
                 });
             }
         }
@@ -742,6 +749,7 @@ pub fn plan_query(
                     evidence,
                     expanded_terms: expanded,
                     mapping_missing,
+                    fallback_translation: false,
                 });
             }
         }
@@ -755,6 +763,11 @@ pub fn plan_query(
                 };
                 // Resolve against "jm" when available so bound JM native terms are always prioritized first!
                 let res = utd.resolve(source_site, "jm", &lookup_input);
+                let has_jm_native = !res.jm_entries.is_empty()
+                    || res
+                        .concepts
+                        .iter()
+                        .any(|c| c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate));
                 let fuzzy_terms = utd.extract_fuzzy_terms(&res, &ts.language_preferences, max_terms);
 
                 let concept_ids: Vec<String> = res.concepts.iter().map(|c| c.id.clone()).collect();
@@ -769,8 +782,13 @@ pub fn plan_query(
 
                 let mapping_missing = expanded.is_empty();
                 if mapping_missing {
-                    // Unknown tag: keep original input keyword cleanly!
-                    expanded.push(tok.value.clone());
+                    // Unknown tag: sanitize emoji, punctuation, and tabs before JM `+<TRANSLATION>` search!
+                    let cleaned = sanitize_fuzzy_term(&tok.value);
+                    if !cleaned.is_empty() {
+                        expanded.push(cleaned);
+                    } else {
+                        expanded.push(tok.value.clone());
+                    }
                 }
 
                 resolved_tags.push(ResolvedTag {
@@ -784,6 +802,7 @@ pub fn plan_query(
                     evidence,
                     expanded_terms: expanded,
                     mapping_missing,
+                    fallback_translation: !has_jm_native,
                 });
             }
         }
@@ -931,6 +950,7 @@ fn build_branches(
                 let formatted = if ts.search_type == TagSearchType::Fuzzy
                     && and_groups.len() == 1
                     && or_groups.is_empty()
+                    && !g.fallback_translation
                 {
                     term.trim().replace('"', "")
                 } else {
@@ -977,7 +997,7 @@ fn build_branches(
                 truncated = true;
                 break;
             }
-            let formatted = if ts.search_type == TagSearchType::Fuzzy {
+            let formatted = if ts.search_type == TagSearchType::Fuzzy && !g.fallback_translation {
                 term.trim().replace('"', "")
             } else {
                 format_term_with_op(term, QueryOperator::And, ops, quote_spaces)

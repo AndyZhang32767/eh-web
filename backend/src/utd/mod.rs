@@ -704,7 +704,7 @@ impl UtdService {
         let mut seen: HashSet<String> = HashSet::new();
 
         let mut push_term = |out: &mut Vec<FuzzyTerm>, term: &str, language: &str, kind: EvidenceKind, ns: &str| {
-            let cleaned = strip_search_decorations(term);
+            let cleaned = sanitize_fuzzy_term(term);
             let trimmed = cleaned.trim();
             if trimmed.is_empty() || out.len() >= cap {
                 return;
@@ -935,25 +935,59 @@ impl UtdService {
     }
 }
 
-/// Strips emoji, variation selectors, and zero-width joiners that appear in some EhTagTranslation
-/// / UTD labels (e.g. `精灵🧝‍♀️`, `眼镜👓`) so fuzzy site search (such as JM) never fails on emoji!
-fn strip_search_decorations(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| {
-            let cp = c as u32;
-            // Exclude ZWJ, variation selectors, combining enclosing keycap, and emoji blocks
-            !matches!(
+/// Strips emoji, variation selectors, ZWJ, tabs/control characters, and ASCII/CJK/fullwidth
+/// punctuation from tag translations (e.g. `精灵🧝‍♀️`, `眼镜👓`, `黑丝（过膝）\t🖤！`)
+/// so fuzzy site search (such as JM `+<TRANSLATION>`) never fails on decorative symbols!
+pub fn sanitize_fuzzy_term(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for c in raw.chars() {
+        let cp = c as u32;
+        // Skip tabs, newlines, and other control chars
+        if c == '\t' || c.is_control() {
+            continue;
+        }
+        // Skip ZWJ, variation selectors, combining enclosing keycap, and emoji/symbol blocks
+        if matches!(
+            cp,
+            0x200D
+                | 0xFE0E..=0xFE0F
+                | 0x20E3
+                | 0x2300..=0x23FF
+                | 0x2600..=0x27BF
+                | 0x2B00..=0x2BFF
+                | 0x1F000..=0x1FAFF
+        ) {
+            continue;
+        }
+        // Skip ASCII, Latin-1 symbol/punctuation, General Punctuation, CJK & fullwidth punctuation
+        if c.is_ascii_punctuation()
+            || matches!(
                 cp,
-                0x200D
-                    | 0xFE0E..=0xFE0F
-                    | 0x20E3
-                    | 0x2600..=0x27BF
-                    | 0x1F000..=0x1FAFF
+                0x00A1..=0x00BF
+                    | 0x2000..=0x206F
+                    | 0x3000..=0x303F
+                    | 0xFE10..=0xFE1F
+                    | 0xFE30..=0xFE6F
+                    | 0xFF01..=0xFF0F
+                    | 0xFF1A..=0xFF20
+                    | 0xFF3B..=0xFF40
+                    | 0xFF5B..=0xFF65
             )
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+        {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push(c);
+        prev_space = false;
+    }
+    out.trim().to_owned()
 }
 
 pub fn default_fuzzy_language_prefs(ns: &str) -> Vec<String> {

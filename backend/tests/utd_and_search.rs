@@ -1024,7 +1024,7 @@ fn jm_fuzzy_cartesian_expands_all_tag_variants_without_cramming_or_emoji() {
             .unwrap();
         }
 
-        // `female:unmapped special` -> no JM term and no zh-CN -> falls back to `unmapped special` (unquoted!)
+        // `female:unmapped special` -> no JM term and no zh-CN -> falls back to `+unmapped special` (unquoted!)
         conn.execute(
             "INSERT INTO concept VALUES('female:unmapped special','female','unmapped special',NULL,NULL)",
             [],
@@ -1037,6 +1037,23 @@ fn jm_fuzzy_cartesian_expands_all_tag_variants_without_cramming_or_emoji() {
         .unwrap();
         conn.execute(
             "INSERT INTO native VALUES('eh','female','unmapped special','female:unmapped special','source')",
+            [],
+        )
+        .unwrap();
+
+        // `female:knee high` -> uncovered by JM, zh-CN translation has emoji + punctuation + tab
+        conn.execute(
+            "INSERT INTO concept VALUES('female:knee high','female','knee high','黑丝（过膝）\t🖤！/长筒',NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO alias VALUES(?1,?2,'female:knee high','ehtag','knee high')",
+            rusqlite::params![norm("knee high"), fold("knee high")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO native VALUES('eh','female','knee high','female:knee high','source')",
             [],
         )
         .unwrap();
@@ -1102,10 +1119,27 @@ fn jm_fuzzy_cartesian_expands_all_tag_variants_without_cramming_or_emoji() {
         }
     }
 
-    // 4. Untranslated concept falls back cleanly without literal double-quotes on JM
+    // 4. Uncovered concepts strip emoji, punctuation & tabs and format as `+<TRANSLATION>` on JM
     let fallback = plan_query(&utd, "jm", &jm_caps, "female:\"unmapped special\"", "eh").unwrap();
     let fb_qs: Vec<&str> = fallback.branches.iter().map(|b| b.native_query.as_str()).collect();
-    assert_eq!(fb_qs, vec!["unmapped special"]);
+    assert_eq!(fb_qs, vec!["+unmapped special"]);
+
+    let uncovered_tr = plan_query(&utd, "jm", &jm_caps, "female:\"knee high\"", "eh").unwrap();
+    let tr_qs: Vec<&str> = uncovered_tr.branches.iter().map(|b| b.native_query.as_str()).collect();
+    assert_eq!(tr_qs, vec!["+黑丝过膝长筒"]);
+
+    let combined_uncovered = plan_query(&utd, "jm", &jm_caps, "female:glasses female:\"knee high\"", "eh").unwrap();
+    let comb_qs: std::collections::HashSet<&str> = combined_uncovered
+        .branches
+        .iter()
+        .map(|b| b.native_query.as_str())
+        .collect();
+    assert_eq!(
+        comb_qs,
+        ["+眼鏡 +黑丝过膝长筒", "+眼镜 +黑丝过膝长筒"]
+            .into_iter()
+            .collect()
+    );
 }
 
 // ============================================================================
