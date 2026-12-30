@@ -194,6 +194,123 @@ function convertQuery(s) {
   return tokens.map(convertTerm).filter(Boolean).join(' ');
 }
 
+function formatNhNativeTarget(negate, ns, name) {
+  const clean = String(name || '').replace(/"/g, '').trim();
+  if (!clean) return null;
+  const n = String(ns || '').toLowerCase();
+  if (['tag', 'artist', 'parody', 'character', 'group', 'language', 'category'].includes(n)) {
+    return quoteTerm(negate, n, clean);
+  }
+  return quoteTerm(negate, 'tag', clean);
+}
+
+function planNhBranches(ehQuery, hostUtdTerms) {
+  const tokens = String(ehQuery || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
+  if (!tokens.length) return [''];
+  let utdTerms = Array.isArray(hostUtdTerms) && hostUtdTerms.length ? hostUtdTerms : null;
+  if (!utdTerms && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
+    try {
+      utdTerms = JSON.parse(eh.utdResolve('nh', JSON.stringify(tokens)) || '[]');
+    } catch { utdTerms = null; }
+  }
+  const utdByRaw = new Map();
+  if (Array.isArray(utdTerms)) {
+    for (const item of utdTerms) {
+      if (item?.raw && !utdByRaw.has(item.raw)) utdByRaw.set(item.raw, item);
+    }
+  }
+
+  const MAX_BRANCHES = 8;
+  const andGroups = [];
+  const orGroups = [];
+  const excludes = [];
+
+  for (const tok of tokens) {
+    if (tok.toUpperCase() === 'OR') continue;
+    const utd = utdByRaw.get(tok);
+    const isExclude = utd ? utd.operator === 'exclude' : tok.startsWith('-');
+    const isOr = utd ? utd.operator === 'or' : tok.startsWith('~');
+    const negate = isExclude ? '-' : '';
+
+    let candidates = [];
+    if (Array.isArray(utd?.targets) && utd.targets.length) {
+      const seen = new Set();
+      for (const t of utd.targets) {
+        const formatted = formatNhNativeTarget(negate, t.ns, t.name);
+        if (formatted && !seen.has(formatted)) {
+          seen.add(formatted);
+          candidates.push(formatted);
+        }
+        if (candidates.length >= 4) break;
+      }
+    } else {
+      const fallback = convertTerm(tok);
+      if (fallback) candidates.push(fallback);
+    }
+    if (!candidates.length) continue;
+    if (isExclude) {
+      excludes.push(...candidates);
+    } else if (isOr) {
+      orGroups.push(candidates);
+    } else {
+      andGroups.push(candidates);
+    }
+  }
+
+  const branches = [];
+  const seen = new Set();
+  const push = (parts) => {
+    const q = [...parts, ...excludes].filter(Boolean).join(' ').trim();
+    if (!q || seen.has(q) || branches.length >= MAX_BRANCHES) return;
+    seen.add(q);
+    branches.push(q);
+  };
+
+  if (andGroups.length) {
+    let combos = [[]];
+    for (const grp of andGroups) {
+      const next = [];
+      for (const prefix of combos) {
+        for (const t of grp) {
+          next.push([...prefix, t]);
+          if (next.length >= MAX_BRANCHES) break;
+        }
+        if (next.length >= MAX_BRANCHES) break;
+      }
+      combos = next;
+    }
+    if (orGroups.length) {
+      const flatOr = orGroups.flat();
+      for (const base of combos) {
+        for (const ot of flatOr) push([...base, ot]);
+      }
+    } else {
+      for (const base of combos) push(base);
+    }
+  } else if (orGroups.length) {
+    for (const grp of orGroups) {
+      for (const t of grp) push([t]);
+    }
+  } else if (excludes.length) {
+    push([]);
+  }
+  return branches.length ? branches : [''];
+}
+
+function decodeNhCursor(raw) {
+  const s = String(raw || '');
+  if (!s.startsWith('nh_mb:')) return null;
+  try {
+    const obj = JSON.parse(eh.base64Decode(s.slice(6)));
+    if (obj && Array.isArray(obj.pages)) return obj;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function encodeNhCursor(state) {
+  return 'nh_mb:' + eh.base64Encode(JSON.stringify(state));
+}
+
 function countryTerms(codes) {
   if (!codes) return [];
   const selected = new Set();
@@ -312,27 +429,86 @@ function handleSearch(params) {
     const data = getJson('/galleries/popular');
     items = Array.isArray(data) ? data : [];
   } else {
-    const terms = [];
-    const searchVal = String(raw.search || '');
-    const tagVal = String(raw.tag || '');
-    if (searchVal) {
-      terms.push(convertQuery(resolvedSearch || searchVal));
-    } else if (kind === 'tag' && tagVal) {
-      const idx = tagVal.indexOf(':');
-      const ns = idx > 0 ? tagVal.slice(0, idx) : 'tag';
-      const name = (idx > 0 ? tagVal.slice(idx + 1) : tagVal).replace(/["$]/g, '');
-      terms.push(convertQuery(`${ns}:"${name}"`));
-    }
-    terms.push(...countryTerms(raw.countries || ''));
+    const searchVal = String(params?.ehQuery || resolvedSearch || raw.search || '').trim();
+    const tagVal = String(raw.tag || '').trim();
+    const effectiveInput = searchVal || (kind === 'tag' ? tagVal : '');
+    const suffixTerms = [...countryTerms(raw.countries || '')];
     const minP = parsePageNum(raw, 'minPages');
     const maxP = parsePageNum(raw, 'maxPages');
     if (minP !== null && maxP !== null && minP > maxP) {
       throw httpError(400, '请输入有效的页数范围，最少页数应小于或等于最多页数');
     }
-    if (minP !== null) terms.push(`pages:>=${minP}`);
-    if (maxP !== null) terms.push(`pages:<=${maxP}`);
-    const text = terms.map((t) => t.trim()).filter(Boolean).join(' ');
+    if (minP !== null) suffixTerms.push(`pages:>=${minP}`);
+    if (maxP !== null) suffixTerms.push(`pages:<=${maxP}`);
+    const suffix = suffixTerms.join(' ').trim();
 
+    const branches = effectiveInput
+      ? planNhBranches(effectiveInput, params?.utdTerms).map((b) => [b, suffix].filter(Boolean).join(' ').trim())
+      : [suffix];
+
+    if (branches.length > 1) {
+      const incoming = decodeNhCursor(raw.next);
+      const pages = branches.map((_, i) => (incoming && Number.isInteger(incoming.pages[i]) ? incoming.pages[i] : 1));
+      const exhausted = branches.map((_, i) => Boolean(incoming?.exhausted?.[i]));
+      const activeIdx = [];
+      const reqs = [];
+      const headers = { Accept: 'application/json', 'User-Agent': UA };
+      const apiKey = getApiKey();
+      if (apiKey) headers.Authorization = `Key ${apiKey}`;
+      for (let i = 0; i < branches.length; i++) {
+        if (exhausted[i]) continue;
+        activeIdx.push(i);
+        const q = branches[i] || 'pages:>0';
+        const url = `${API_BASE}/search?query=${eh.urlEncode(q)}&page=${pages[i]}&sort=${eh.urlEncode(sort)}`;
+        reqs.push({ method: 'GET', url, headers, timeoutMs: 25000, followRedirects: true });
+      }
+      if (!activeIdx.length) {
+        return { galleries: [], next: null, prev: null, favCats: [], notice: '没有更多结果' };
+      }
+      const resps = JSON.parse(eh.httpBatch(JSON.stringify(reqs), JSON.stringify({ concurrency: Math.min(4, reqs.length) })));
+      const perBranch = [];
+      let anyOk = false;
+      for (let k = 0; k < activeIdx.length; k++) {
+        const idx = activeIdx[k];
+        const r = resps[k];
+        if (!r || !r.ok) continue;
+        anyOk = true;
+        try {
+          const data = JSON.parse(r.text || '{}');
+          const list = Array.isArray(data?.result) ? data.result : [];
+          const tp = Number(data?.num_pages) || 1;
+          perBranch.push(list.map(buildCard).filter(Boolean));
+          if (pages[idx] < tp) pages[idx] += 1;
+          else exhausted[idx] = true;
+        } catch { exhausted[idx] = true; }
+      }
+      if (!anyOk) throw httpError(502, 'nhentai 多分支搜索失败');
+      const galleries = [];
+      const seen = new Set();
+      let round = 0;
+      let added = true;
+      while (added) {
+        added = false;
+        for (const list of perBranch) {
+          if (round < list.length) {
+            added = true;
+            const c = list[round];
+            if (!seen.has(c.gid)) { seen.add(c.gid); galleries.push(c); }
+          }
+        }
+        round += 1;
+      }
+      const hasMore = exhausted.some((ex) => !ex);
+      return {
+        galleries,
+        next: hasMore ? encodeNhCursor({ pages, exhausted }) : null,
+        prev: null,
+        favCats: [],
+        notice: galleries.length ? null : '没有找到匹配的画廊',
+      };
+    }
+
+    const text = branches[0] || '';
     const data = (!text && sort === 'date')
       ? getJson('/galleries', [['page', String(page)], ['per_page', '25']])
       : getJson('/search', [['query', text || 'pages:>0'], ['page', String(page)], ['sort', sort]]);

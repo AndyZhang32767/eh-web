@@ -323,7 +323,7 @@ function buildCard(raw, router) {
 
 // ---------- Search query parser & set algebra ----------
 
-function parseSearchTerm(rawToken, chineseCandidates) {
+function parseSearchTerm(rawToken, chineseCandidates, utdEntry) {
   let tok = String(rawToken || '').trim();
   if (!tok || tok.toUpperCase() === 'OR') return null;
   let isOr = false;
@@ -332,6 +332,24 @@ function parseSearchTerm(rawToken, chineseCandidates) {
   if (tok.startsWith('-')) { isNeg = true; tok = tok.slice(1); }
   if (tok.startsWith('~')) { isOr = true; tok = tok.slice(1); }
   if (tok.startsWith('+')) tok = tok.slice(1);
+  if (tok.startsWith('weak:')) tok = tok.slice(5);
+
+  if (Array.isArray(utdEntry?.targets) && utdEntry.targets.length) {
+    const langTarget = utdEntry.targets.find((t) => String(t?.ns || '').toLowerCase() === 'language');
+    if (langTarget && utdEntry.targets.every((t) => String(t?.ns || '').toLowerCase() === 'language')) {
+      return { isOr, isNeg, kind: 'language', area: 'tag', value: String(langTarget.name || '') };
+    }
+    const cands = utdEntry.targets
+      .map((t) => {
+        const tns = String(t?.ns || '').toLowerCase();
+        const tname = String(t?.name || '').trim();
+        return tname ? (tns ? `${tns}:${tname}` : tname) : '';
+      })
+      .filter(Boolean);
+    if (cands.length) {
+      return { isOr, isNeg, kind: 'candidates', area: 'tag', value: cands };
+    }
+  }
 
   const colon = tok.indexOf(':');
   let ns = '';
@@ -508,10 +526,22 @@ function handleSearch(params) {
     throw httpError(400, '请输入有效的页数范围');
   }
 
-  const combinedText = params?.resolvedSearch || String(raw.search || raw.tag || '').trim();
+  const combinedText = String(params?.ehQuery || params?.resolvedSearch || raw.search || raw.tag || '').trim();
   const tokens = combinedText
     ? (combinedText.match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [])
     : [];
+  let utdTerms = Array.isArray(params?.utdTerms) && params.utdTerms.length ? params.utdTerms : null;
+  if (!utdTerms && tokens.length && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
+    try {
+      utdTerms = JSON.parse(eh.utdResolve('ht', JSON.stringify(tokens)) || '[]');
+    } catch { utdTerms = null; }
+  }
+  const utdByRaw = new Map();
+  if (Array.isArray(utdTerms)) {
+    for (const item of utdTerms) {
+      if (item?.raw && !utdByRaw.has(item.raw)) utdByRaw.set(item.raw, item);
+    }
+  }
   // Each required group is an OR of paths. Intersect separate groups.
   const groups = [];
   const negative = [];
@@ -524,7 +554,7 @@ function handleSearch(params) {
       joinNext = true;
       continue;
     }
-    const term = parseSearchTerm(tok, params?.chineseCandidates || {});
+    const term = parseSearchTerm(tok, params?.chineseCandidates || {}, utdByRaw.get(tok));
     if (!term) throw httpError(400, '标签无效');
     if (term.isNeg || term.isOr) {
       if (joinNext) throw httpError(400, 'OR 后需要普通标签');

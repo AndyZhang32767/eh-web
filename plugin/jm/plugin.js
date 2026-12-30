@@ -287,6 +287,233 @@ function getApi(epKind, queryPairs, useContentSecret) {
   return requestApiOnDomain(apiDomain(), 'GET', epKind, queryPairs || [], null, Boolean(useContentSecret)).data;
 }
 
+function getApiBatch(epKind, queryPairsList, useContentSecret) {
+  if (!Array.isArray(queryPairsList) || !queryPairsList.length) return [];
+  const host = apiDomain();
+  const path = epKind === EP_FORUM ? '/forum' : jcon('endpoint', { kind: epKind });
+  const ua = jcon('userAgent');
+  const cookieStr = buildCookieHeader();
+  const baseTs = Math.max(1, Math.floor(Date.now() / 1000));
+  const reqs = queryPairsList.map((queryPairs, idx) => {
+    let url = `https://${host}${path}`;
+    if (queryPairs && queryPairs.length) {
+      url += '?' + queryPairs.map(([k, v]) => `${eh.urlEncode(String(k))}=${eh.urlEncode(String(v))}`).join('&');
+    }
+    const ts = baseTs + idx;
+    const sig = jcon('buildHeadersVer', {
+      ts,
+      version: runtimeVersion || '',
+      useContentSecret: Boolean(useContentSecret),
+    });
+    const headers = {
+      'User-Agent': ua,
+      token: sig.token,
+      tokenparam: sig.tokenparam,
+      'X-Requested-With': 'com.JMComic3.app',
+      Accept: '*/*',
+    };
+    if (cookieStr) headers.Cookie = cookieStr;
+    return { method: 'GET', url, headers, timeoutMs: 22000, followRedirects: true };
+  });
+  const resps = JSON.parse(eh.httpBatch(JSON.stringify(reqs), JSON.stringify({ concurrency: Math.min(6, reqs.length) })));
+  return resps.map((resp, idx) => {
+    const ts = baseTs + idx;
+    if (!resp || (resp.error && !resp.status)) {
+      return { ok: false, error: resp?.error || `连接 18comic (${host}) 失败` };
+    }
+    extractCookies(resp.setCookies || []);
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, error: `18comic HTTP ${resp.status}` };
+    }
+    try {
+      const envelope = JSON.parse(resp.text || 'null');
+      if (Number(envelope?.code) !== 200) {
+        return { ok: false, error: `18comic 错误码 ${envelope?.errorMsg || envelope?.msg || envelope?.code}` };
+      }
+      let data = envelope.data;
+      if (typeof data === 'string' && data.length > 0) {
+        data = JSON.parse(jcon('decryptData', { ts, data }));
+      }
+      return { ok: true, data };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) };
+    }
+  });
+}
+
+function sanitizeJmTerm(raw) {
+  let s = String(raw || '');
+  // Strip tabs, control chars, emoji/pictographs, variation selectors, ZWJ, ASCII & CJK/fullwidth punctuation
+  s = s.replace(/[\t\r\n\u0000-\u001F\u007F\u200D\uFE0E\uFE0F\u20E3]/g, '');
+  s = s.replace(/[\u2600-\u27BF\u2B00-\u2BFF\u3000-\u303F\uFF00-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]/g, '');
+  s = s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
+  s = s.replace(/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/g, '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function tokenizeEhQuery(q) {
+  return String(q || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
+}
+
+function parseEhToken(rawTok) {
+  let rest = String(rawTok || '').trim();
+  if (!rest) return null;
+  let operator = 'and';
+  while (rest) {
+    if (rest.startsWith('~')) { operator = 'or'; rest = rest.slice(1); }
+    else if (rest.startsWith('-')) { operator = 'exclude'; rest = rest.slice(1); }
+    else if (rest.startsWith('+')) { rest = rest.slice(1); }
+    else break;
+  }
+  if (rest.startsWith('weak:')) rest = rest.slice(5);
+  const stripped = rest.replace(/"/g, '').trim().replace(/\$+$/, '').trim();
+  const colon = stripped.indexOf(':');
+  let ns = null;
+  let name = stripped;
+  if (colon > 0) {
+    ns = stripped.slice(0, colon).trim().toLowerCase();
+    name = stripped.slice(colon + 1).trim();
+  }
+  if (!name) return null;
+  return { raw: rawTok.trim(), operator, ns, name };
+}
+
+function planJmBranches(ehQuery, hostUtdTerms) {
+  const tokens = tokenizeEhQuery(ehQuery);
+  if (!tokens.length) return [];
+  let utdTerms = Array.isArray(hostUtdTerms) && hostUtdTerms.length ? hostUtdTerms : null;
+  if (!utdTerms && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
+    try {
+      utdTerms = JSON.parse(eh.utdResolve('jm', JSON.stringify(tokens)) || '[]');
+    } catch { utdTerms = null; }
+  }
+  const utdByRaw = new Map();
+  if (Array.isArray(utdTerms)) {
+    for (const item of utdTerms) {
+      if (item?.raw && !utdByRaw.has(item.raw)) utdByRaw.set(item.raw, item);
+    }
+  }
+
+  const MAX_TARGETS = 4;
+  const MAX_BRANCHES = 12;
+  const SKIP_NS = new Set(['language', 'l', 'uploader', 'reclass', 'r', 'favnote', 'comment', 'gid']);
+
+  const andGroups = [];
+  const orGroups = [];
+  const excludeTerms = [];
+
+  for (const rawTok of tokens) {
+    if (rawTok.toUpperCase() === 'OR') continue;
+    const utd = utdByRaw.get(rawTok);
+    const parsed = parseEhToken(rawTok);
+    if (!parsed) continue;
+    const ns = (utd?.ns || parsed.ns || '').toLowerCase();
+    const op = utd?.operator || parsed.operator || 'and';
+
+    // Skip language tags (JM is Chinese-primary) and unsupported EH-only metadata predicates
+    if (ns && SKIP_NS.has(ns)) continue;
+    if (!ns && utd?.matched && Array.isArray(utd.conceptIds) && utd.conceptIds.length
+        && utd.conceptIds.every((id) => String(id).startsWith('language:'))) {
+      continue;
+    }
+
+    const terms = [];
+    const seen = new Set();
+    let fallbackTranslation = false;
+
+    if (Array.isArray(utd?.targets) && utd.targets.length) {
+      for (const t of utd.targets) {
+        const val = String(t?.name || '').trim();
+        if (!val) continue;
+        const key = val.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        terms.push(val);
+        if (terms.length >= MAX_TARGETS) break;
+      }
+    } else if (utd?.cn || utd?.tw) {
+      // Uncovered tag fallback rule: strip emoji, punctuation, tabs and emit `+<TRANSLATION>`
+      fallbackTranslation = true;
+      const cleaned = sanitizeJmTerm(utd.cn || utd.tw);
+      if (cleaned) terms.push(cleaned);
+    } else {
+      const cleaned = ns ? sanitizeJmTerm(parsed.name) : parsed.name.trim();
+      if (cleaned) {
+        terms.push(cleaned);
+        if (ns) fallbackTranslation = true;
+      }
+    }
+
+    if (!terms.length) continue;
+    if (op === 'exclude') {
+      for (const t of terms) excludeTerms.push(`-${t}`);
+    } else if (op === 'or') {
+      orGroups.push({ terms, fallbackTranslation });
+    } else {
+      andGroups.push({ terms, fallbackTranslation });
+    }
+  }
+
+  const fmtAnd = (term, forcePlus) => (forcePlus ? `+${term}` : term);
+  const branches = [];
+  const seenQ = new Set();
+  const pushBranch = (parts) => {
+    const all = [...parts, ...excludeTerms].filter(Boolean);
+    const q = all.join(' ').trim();
+    if (!q || seenQ.has(q) || branches.length >= MAX_BRANCHES) return;
+    seenQ.add(q);
+    branches.push(q);
+  };
+
+  if (andGroups.length) {
+    const forcePlus = andGroups.length > 1 || andGroups.some((g) => g.fallbackTranslation || g.terms.length > 1);
+    let combos = [[]];
+    for (const g of andGroups) {
+      const next = [];
+      for (const prefix of combos) {
+        for (const t of g.terms) {
+          next.push([...prefix, fmtAnd(t, forcePlus || g.fallbackTranslation)]);
+          if (next.length >= MAX_BRANCHES) break;
+        }
+        if (next.length >= MAX_BRANCHES) break;
+      }
+      combos = next;
+    }
+    if (orGroups.length) {
+      const orTerms = orGroups.flatMap((g) => g.terms);
+      for (const base of combos) {
+        for (const ot of orTerms) {
+          pushBranch([...base, `+${ot}`]);
+        }
+      }
+    } else {
+      for (const base of combos) pushBranch(base);
+    }
+  } else if (orGroups.length) {
+    for (const g of orGroups) {
+      for (const t of g.terms) pushBranch([fmtAnd(t, g.fallbackTranslation)]);
+    }
+  } else if (excludeTerms.length) {
+    pushBranch([]);
+  }
+
+  return branches;
+}
+
+function decodeJmCursor(raw) {
+  const s = String(raw || '');
+  if (!s.startsWith('jm_mb:')) return null;
+  try {
+    const obj = JSON.parse(eh.base64Decode(s.slice(6)));
+    if (obj && Array.isArray(obj.pages)) return obj;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function encodeJmCursor(state) {
+  return 'jm_mb:' + eh.base64Encode(JSON.stringify(state));
+}
+
 function ensureSetting() {
   const host = apiDomain();
   if (settingCache && settingCache.apiDomain === host && Date.now() - settingCache.fetchedAt < CACHE_TTL_MS) {
@@ -723,20 +950,15 @@ function handleSearch(params) {
     mp: 'mp', tf: 'tf',
   };
   const sort = sortMap[String(raw.sort || '')] || 'mr';
-  let search = String(raw.search || '').trim();
+  let search = String(params?.ehQuery || raw.search || '').trim();
   if (!search && kind === 'tag') {
-    const tag = String(raw.tag || '').trim();
-    const idx = tag.indexOf(':');
-    search = (idx > 0 ? tag.slice(idx + 1) : tag).replace(/["$]/g, '');
+    search = String(raw.tag || '').trim();
   }
 
   if (search) {
     const jmNum = search.match(/^jm([1-9]\d{0,9})$/i);
-    const data = jmNum ? { redirect_aid: jmNum[1] }
-      : getApi(EP_SEARCH, [['search_query', search], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
-    const redir = idStr(data?.redirect_aid);
-    if (redir) {
-      const album = rawAlbum(redir);
+    if (jmNum) {
+      const album = rawAlbum(jmNum[1]);
       const c = buildCard(album, imgHost);
       return {
         galleries: c ? [c] : [],
@@ -746,16 +968,103 @@ function handleSearch(params) {
         notice: c ? null : '找不到指定车号本子',
       };
     }
-    const items = Array.isArray(data?.content) ? data.content : Array.isArray(data?.list) ? data.list : [];
-    const total = countU64(data?.total) || 0;
-    const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
-    return {
-      galleries,
-      next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
-      prev: page > 1 ? String(page - 1) : null,
-      favCats: [],
-      notice: galleries.length ? null : '18comic 上没有符合条件的本子',
-    };
+
+    const branches = planJmBranches(search, params?.utdTerms);
+    if (!branches.length) {
+      // Query consisted solely of stripped tokens (e.g. `language:chinese$`) -> fall through to category browse
+      search = '';
+    } else if (branches.length === 1) {
+      const data = getApi(EP_SEARCH, [['search_query', branches[0]], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
+      const redir = idStr(data?.redirect_aid);
+      if (redir) {
+        const album = rawAlbum(redir);
+        const c = buildCard(album, imgHost);
+        return {
+          galleries: c ? [c] : [],
+          next: null,
+          prev: null,
+          favCats: [],
+          notice: c ? null : '找不到指定车号本子',
+        };
+      }
+      const items = Array.isArray(data?.content) ? data.content : Array.isArray(data?.list) ? data.list : [];
+      const total = countU64(data?.total) || 0;
+      const galleries = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+      return {
+        galleries,
+        next: hasNextPage(page, items.length, total) ? String(page + 1) : null,
+        prev: page > 1 ? String(page - 1) : null,
+        favCats: [],
+        notice: galleries.length ? null : '18comic 上没有符合条件的本子',
+      };
+    } else {
+      // Multi-branch Cartesian product: execute all active branches concurrently via `eh.httpBatch`
+      const incoming = decodeJmCursor(raw.next);
+      const pages = branches.map((_, i) => (incoming && Number.isInteger(incoming.pages[i]) ? incoming.pages[i] : 1));
+      const exhausted = branches.map((_, i) => Boolean(incoming?.exhausted?.[i]));
+      const activeIndices = [];
+      const reqPairs = [];
+      for (let i = 0; i < branches.length; i++) {
+        if (exhausted[i]) continue;
+        activeIndices.push(i);
+        reqPairs.push([['search_query', branches[i]], ['page', String(pages[i])], ['o', sort], ['main_tag', '0']]);
+      }
+      if (!activeIndices.length) {
+        return { galleries: [], next: null, prev: null, favCats: [], notice: '没有更多结果' };
+      }
+      const outcomes = getApiBatch(EP_SEARCH, reqPairs, false);
+      const perBranch = [];
+      let anySuccess = false;
+      let firstErr = '';
+      for (let k = 0; k < activeIndices.length; k++) {
+        const idx = activeIndices[k];
+        const out = outcomes[k];
+        if (!out?.ok) {
+          if (!firstErr) firstErr = out?.error || '18comic 搜索失败';
+          continue;
+        }
+        anySuccess = true;
+        const data = out.data;
+        const items = Array.isArray(data?.content) ? data.content : Array.isArray(data?.list) ? data.list : [];
+        const total = countU64(data?.total) || 0;
+        const cards = items.map((it) => buildCard(it, imgHost)).filter(Boolean);
+        perBranch.push(cards);
+        if (hasNextPage(pages[idx], items.length, total)) {
+          pages[idx] += 1;
+        } else {
+          exhausted[idx] = true;
+        }
+      }
+      if (!anySuccess) throw httpError(502, firstErr || '18comic 搜索失败');
+
+      // Round-robin interleave & deduplicate by gid across all concurrent branches
+      const galleries = [];
+      const seen = new Set();
+      let round = 0;
+      let added = true;
+      while (added) {
+        added = false;
+        for (const list of perBranch) {
+          if (round < list.length) {
+            added = true;
+            const card = list[round];
+            if (!seen.has(card.gid)) {
+              seen.add(card.gid);
+              galleries.push(card);
+            }
+          }
+        }
+        round += 1;
+      }
+      const hasMore = exhausted.some((ex) => !ex);
+      return {
+        galleries,
+        next: hasMore ? encodeJmCursor({ pages, exhausted }) : null,
+        prev: null,
+        favCats: [],
+        notice: galleries.length ? null : '18comic 上没有符合条件的本子',
+      };
+    }
   }
 
   const cat = /^[a-zA-Z0-9_]{1,32}$/.test(String(raw.cats || '')) ? String(raw.cats) : '0';
