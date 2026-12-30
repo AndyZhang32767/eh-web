@@ -1943,8 +1943,8 @@ function recommendationSettingsPanel(sharedRecSettingsPromise = null) {
   const queueLimitIn = mkNum(20, 1000, 10);
   const embedTargetIn = mkNum(5, 60, 1);
   const maturityIn = mkNum(1, 500, 1);
-  const validReadIn = mkNum(5, 100, 1);
-  const satPagesIn = mkNum(10, 300, 1);
+  const validReadIn = mkNum(21, 100, 1);
+  const satPagesIn = mkNum(21, 300, 1);
   const ctrPosIn = mkNum(1, 50, 0.5);
   const ctrNegIn = mkNum(0.5, 25, 0.5);
   const ctrMinImpIn = mkNum(10, 2000, 10);
@@ -1968,7 +1968,7 @@ function recommendationSettingsPanel(sharedRecSettingsPromise = null) {
     queueLimitIn.value = t.queueLimit ?? 200;
     embedTargetIn.value = t.embeddingHitTarget ?? 20;
     maturityIn.value = t.maturitySampleCount ?? 20;
-    validReadIn.value = t.validReadPages ?? 18;
+    validReadIn.value = t.validReadPages ?? 21;
     satPagesIn.value = t.saturationPages ?? 40;
     ctrPosIn.value = +((t.ctrPositiveThreshold ?? 0.05) * 100).toFixed(2);
     ctrNegIn.value = +((t.ctrNegativeThreshold ?? 0.02) * 100).toFixed(2);
@@ -1998,7 +1998,7 @@ function recommendationSettingsPanel(sharedRecSettingsPromise = null) {
       h('label', {}, '推荐队列上限', queueLimitIn),
       h('label', {}, 'Embedding 累计命中目标', embedTargetIn),
       h('label', {}, '画像成熟样本量', maturityIn),
-      h('label', {}, '有效阅读页数', validReadIn),
+      h('label', {}, '有效样本最低作品总页数', validReadIn),
       h('label', {}, '兴趣评分饱和页数', satPagesIn),
       h('label', {}, 'CTR 正反馈阈值 (%)', ctrPosIn),
       h('label', {}, 'CTR 负反馈阈值 (%)', ctrNegIn),
@@ -2026,7 +2026,7 @@ function recommendationSettingsPanel(sharedRecSettingsPromise = null) {
             queueLimit: Number(queueLimitIn.value) || 200,
             embeddingHitTarget: Number(embedTargetIn.value) || 20,
             maturitySampleCount: Number(maturityIn.value) || 20,
-            validReadPages: Number(validReadIn.value) || 18,
+            validReadPages: Number(validReadIn.value) || 21,
             saturationPages: Number(satPagesIn.value) || 40,
             ctrPositiveThreshold: (Number(ctrPosIn.value) || 5) / 100,
             ctrNegativeThreshold: (Number(ctrNegIn.value) || 2) / 100,

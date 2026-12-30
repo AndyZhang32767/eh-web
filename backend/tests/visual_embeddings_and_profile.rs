@@ -433,56 +433,26 @@ fn t03_embedding_and_cover_pop_decoupled_from_user_profile() {
 fn t04_reading_interest_scoring_boundaries() {
     let cfg = ProfileTuningConfig::default();
 
-    assert_eq!(
-        compute_reading_interest_score(0, 50, true, &cfg).interest_score,
-        0.0
-    );
-    assert_eq!(
-        compute_reading_interest_score(1, 50, true, &cfg).interest_score,
-        -1.0
-    );
-    assert_eq!(
-        compute_reading_interest_score(3, 50, true, &cfg).interest_score,
-        -0.6
-    );
-    assert_eq!(
-        compute_reading_interest_score(5, 50, true, &cfg).interest_score,
-        -0.2
-    );
-    assert_eq!(
-        compute_reading_interest_score(2, 50, false, &cfg).interest_score,
-        0.0
-    );
-    assert_eq!(
-        compute_reading_interest_score(6, 50, true, &cfg).interest_score,
-        0.0
-    );
-    assert_eq!(
-        compute_reading_interest_score(12, 50, true, &cfg).interest_score,
-        0.0
-    );
-
-    let r13 = compute_reading_interest_score(13, 50, true, &cfg);
-    let r17 = compute_reading_interest_score(17, 50, true, &cfg);
-    assert!(r13.interest_score >= 0.09 && r13.interest_score <= 0.11);
-    assert!(r17.interest_score >= 0.30 && r17.interest_score <= 0.41);
-    assert!(!r17.is_valid_sample);
-
-    let r18 = compute_reading_interest_score(18, 60, true, &cfg);
-    let r40 = compute_reading_interest_score(40, 60, true, &cfg);
-    let r120 = compute_reading_interest_score(120, 200, true, &cfg);
-    assert_eq!(r18.interest_score, 0.5);
-    assert!(r18.is_valid_sample);
-    assert_eq!(r40.interest_score, 1.0);
-    assert_eq!(r120.interest_score, 1.0, "Score must cap at +1.0 above 40 pages");
-
+    assert_eq!(cfg.valid_read_pages, 21);
+    for (pages, total, expected) in [
+        (2, 30, -0.857), (7, 30, -0.5), (14, 30, 0.0), (18, 30, 0.0),
+        (19, 30, 0.125), (20, 30, 0.25), (21, 30, 0.325), (25, 30, 0.625),
+        (21, 21, 1.0), (30, 30, 1.0), (30, 50, 0.625), (40, 50, 1.0), (50, 50, 1.0),
+    ] {
+        let r = compute_reading_interest_score(pages, total, true, &cfg);
+        assert!(r.is_valid_sample);
+        assert_eq!(r.interest_score, expected);
+    }
+    for (pages, total) in [(0, 30), (2, 0), (2, 20), (20, 20)] {
+        assert!(!compute_reading_interest_score(pages, total, true, &cfg).is_valid_sample);
+    }
     let r25_end = compute_reading_interest_score(25, 25, true, &cfg);
     assert_eq!(r25_end.interest_score, 1.0);
     assert!(r25_end.completed && r25_end.is_valid_sample);
 }
 
 #[test]
-fn t05_short_work_less_than_18_pages_handling() {
+fn t05_short_work_less_than_21_pages_handling() {
     let dir = temp_dir("t05_short");
     let svc = DynamicUserProfileService::open_dir(dir.clone());
     let cfg = ProfileTuningConfig::default();
@@ -527,7 +497,7 @@ fn t05_short_work_less_than_18_pages_handling() {
     assert!(out_done.is_short_completion && out_done.interest_score > 0.0);
     assert_eq!(
         prof.valid_sample_count, 0,
-        "Short completion must not inflate 18p maturity samples"
+        "Short completion must not inflate 21p maturity samples"
     );
     assert_eq!(prof.interest_counts.short_read_completions, 1);
 
@@ -560,7 +530,7 @@ fn t06_same_work_cumulative_unique_pages_and_negative_to_positive_correction() {
         )
         .unwrap();
     assert_eq!(out_jump.unique_pages, 1);
-    assert!(!out_jump.is_valid_sample);
+    assert!(out_jump.is_valid_sample);
 
     // Session 1: exits after 2 pages -> negative contribution
     let (r1, p1) = svc
@@ -583,7 +553,7 @@ fn t06_same_work_cumulative_unique_pages_and_negative_to_positive_correction() {
     assert!(r1.interest_score < 0.0);
     assert!(p1.tag_weights["female:catgirl"].weight < 0.0);
 
-    // Session 2: continues pages 3..=8 -> neutral 0
+    // Session 2: continues pages 3..=8 -> weaker negative
     let (r2, _) = svc
         .record_reading_progress(
             "u1",
@@ -602,7 +572,7 @@ fn t06_same_work_cumulative_unique_pages_and_negative_to_positive_correction() {
         )
         .unwrap();
     assert_eq!(r2.unique_pages, 8);
-    assert_eq!(r2.interest_score, 0.0);
+    assert_eq!(r2.interest_score, -0.429);
 
     // Session 3: continues pages 9..=22 -> 22 unique pages (valid positive sample = 1 work!)
     let (r3, p3) = svc
@@ -623,10 +593,10 @@ fn t06_same_work_cumulative_unique_pages_and_negative_to_positive_correction() {
         )
         .unwrap();
     assert_eq!(r3.unique_pages, 22);
-    assert!(r3.is_valid_sample && r3.interest_score > 0.5);
+    assert!(r3.is_valid_sample && r3.interest_score == 0.4);
     assert_eq!(
-        p3.valid_sample_count, 1,
-        "Multi-session read of same work counts as ONE valid sample"
+        p3.valid_sample_count, 2,
+        "One jump work and one multi-session work count once each"
     );
     assert!(
         p3.tag_weights["female:catgirl"].weight > 0.0,
@@ -1429,7 +1399,7 @@ async fn t20_first_startup_history_bootstrap_and_skip_when_empty() {
         let _ = std::fs::remove_dir_all(&plugin_dir);
     }
 
-    // Subcase B: Pre-existing reading history (>= 18 pages) on first startup -> seeds initial profile!
+    // Subcase B: Pre-existing reading history (>= 21 pages) on first startup -> seeds initial profile!
     {
         let dir = temp_dir("t20_seeded");
         let plugin_dir = temp_dir("t20_seeded_p");
@@ -1515,7 +1485,7 @@ async fn t20_first_startup_history_bootstrap_and_skip_when_empty() {
         }
         assert_eq!(
             valid_samples, 6,
-            "First startup with 6 reading history entries (>=18 pages) must bootstrap initial profile"
+            "First startup with 6 reading history entries (>=21 pages) must bootstrap initial profile"
         );
 
         let _ = stop_tx.send(());

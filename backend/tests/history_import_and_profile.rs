@@ -578,8 +578,8 @@ async fn scenario_07_legacy_history_missing_total_or_progress_is_unknown() {
     assert!(prof.negative_centers.is_empty(), "must not misclassify missing-total page=3 as negative exit");
 }
 
-/// Scenario 8: Short work (< 18 pages) completion uses existing short-work positive rule and
-/// does NOT inflate the 18-page maturity `valid_sample_count`.
+/// Scenario 8: Short work (< 21 pages) completion uses existing short-work positive rule and
+/// does NOT inflate the 21-page maturity `valid_sample_count`.
 #[tokio::test]
 async fn scenario_08_short_work_completion() {
     let dir = tempfile::tempdir().unwrap();
@@ -598,7 +598,7 @@ async fn scenario_08_short_work_completion() {
     assert_eq!(done.status, "completed");
 
     let prof = app.user_profiles.get("u8");
-    assert_eq!(prof.valid_sample_count, 0, "short works do not count toward 18-page maturity");
+    assert_eq!(prof.valid_sample_count, 0, "short works do not count toward 21-page maturity");
     assert_eq!(prof.interest_counts.short_read_completions, 1);
     assert_eq!(prof.representative_samples.len(), 1);
     assert_eq!(prof.representative_samples[0].kind, "short_complete");

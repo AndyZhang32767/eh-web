@@ -98,7 +98,7 @@ fn def_batch_size() -> usize { 20 }
 fn def_queue_limit() -> usize { 200 }
 fn def_embed_target() -> usize { 20 }
 fn def_maturity() -> u64 { 20 }
-fn def_valid_read_pages() -> u32 { 18 }
+fn def_valid_read_pages() -> u32 { 21 }
 fn def_saturation_pages() -> u32 { 40 }
 fn def_ctr_pos() -> f64 { 0.05 }
 fn def_ctr_neg() -> f64 { 0.02 }
@@ -134,7 +134,7 @@ impl ProfileTuningConfig {
         self.queue_limit = self.queue_limit.clamp(self.batch_size, 1000);
         self.embedding_hit_target = self.embedding_hit_target.clamp(5, 60);
         self.maturity_sample_count = self.maturity_sample_count.clamp(1, 500);
-        self.valid_read_pages = self.valid_read_pages.clamp(5, 100);
+        self.valid_read_pages = self.valid_read_pages.clamp(21, 100);
         self.saturation_pages = self.saturation_pages.clamp(self.valid_read_pages, 300);
         self.ctr_negative_threshold = self.ctr_negative_threshold.clamp(0.005, 0.25);
         self.ctr_positive_threshold = self
@@ -632,111 +632,30 @@ pub struct ReadingScoreOutcome {
     pub unique_pages: u32,
 }
 
-/// Exact Section 5.1 & 5.2 interest curve:
-/// - `0` pages -> `0.0` (no effective behavior)
-/// - Short works (`0 < total_pages < valid_read_pages`):
-///     * Early exit is NOT penalized (`0.0`).
-///     * Full completion (`unique_pages >= total_pages`) yields positive short-work feedback (`+0.35`),
-///       and does NOT count toward the 18-page maturity sample threshold.
-/// - Normal works (`total_pages == 0 || total_pages >= valid_read_pages`):
-///     * `1..=5` pages active exit: `-1.0` at 1 page ramping linearly to `-0.2` at 5 pages.
-///     * `6..=12` pages: `0.0` (medium interest).
-///     * `13..=17` pages: `+0.1` at 13 ramping linearly to `+0.4` at 17.
-///     * `18..=cap` (`cap = min(total_pages, saturation_pages)` if `total_pages >= 18`, else `saturation_pages=40`):
-///       `+0.5` at 18 ramping linearly to `+1.0` at `cap` (capped at `+1.0` above 40 pages!).
-///     * Counts as a valid positive reading sample once `unique_pages >= valid_read_pages` (18).
+/// Eligibility depends on work length. Score only distinct, actually viewed pages.
 pub fn compute_reading_interest_score(
     unique_pages: u32,
     total_pages: u32,
-    active_exit: bool,
+    _active_exit: bool,
     cfg: &ProfileTuningConfig,
 ) -> ReadingScoreOutcome {
-    let valid_min = cfg.valid_read_pages.max(6);
-    let sat_max = cfg.saturation_pages.max(valid_min);
     let completed = total_pages > 0 && unique_pages >= total_pages;
-
-    if unique_pages == 0 {
+    if unique_pages == 0 || total_pages < cfg.valid_read_pages.max(21) {
         return ReadingScoreOutcome {
-            interest_score: 0.0,
+            interest_score: if completed { 0.35 } else { 0.0 },
             is_valid_sample: false,
-            is_short_completion: false,
-            completed: false,
-            unique_pages: 0,
-        };
-    }
-
-    // Section 5.2: Short works (< 18 pages)
-    if total_pages > 0 && total_pages < valid_min {
-        if completed {
-            return ReadingScoreOutcome {
-                interest_score: 0.35,
-                is_valid_sample: false,
-                is_short_completion: true,
-                completed: true,
-                unique_pages,
-            };
-        }
-        return ReadingScoreOutcome {
-            interest_score: 0.0,
-            is_valid_sample: false,
-            is_short_completion: false,
-            completed: false,
+            is_short_completion: completed,
+            completed,
             unique_pages,
         };
     }
 
-    // Section 5.1: Normal / long works
-    if unique_pages <= 5 {
-        let score = if active_exit {
-            // 1 -> -1.0, 2 -> -0.8, 3 -> -0.6, 4 -> -0.4, 5 -> -0.2
-            (-1.0 + 0.2 * f64::from(unique_pages - 1)).clamp(-1.0, -0.2)
-        } else {
-            0.0
-        };
-        return ReadingScoreOutcome {
-            interest_score: score,
-            is_valid_sample: false,
-            is_short_completion: false,
-            completed: false,
-            unique_pages,
-        };
-    }
-
-    if unique_pages <= 12 {
-        return ReadingScoreOutcome {
-            interest_score: 0.0,
-            is_valid_sample: false,
-            is_short_completion: false,
-            completed: false,
-            unique_pages,
-        };
-    }
-
-    if unique_pages < valid_min {
-        // 13..=17 (or up to valid_min - 1): +0.1 .. +0.4
-        let span = (valid_min - 13).max(1) as f64;
-        let frac = ((unique_pages - 13) as f64 / span).clamp(0.0, 1.0);
-        let score = 0.1 + 0.3 * frac;
-        return ReadingScoreOutcome {
-            interest_score: (score * 1000.0).round() / 1000.0,
-            is_valid_sample: false,
-            is_short_completion: false,
-            completed: false,
-            unique_pages,
-        };
-    }
-
-    // >= valid_read_pages (18): valid positive reading sample!
-    let cap = if total_pages >= valid_min && total_pages < sat_max {
-        total_pages
-    } else {
-        sat_max
-    };
-    let score = if cap <= valid_min || unique_pages >= cap {
-        1.0
-    } else {
-        let frac = ((unique_pages - valid_min) as f64 / (cap - valid_min) as f64).clamp(0.0, 1.0);
-        0.5 + 0.5 * frac
+    let cap = total_pages.min(cfg.saturation_pages.max(21));
+    let score = match unique_pages {
+        1..=13 => f64::from(unique_pages) / 14.0 - 1.0,
+        14..=18 => 0.0,
+        19..=20 => f64::from(unique_pages - 18) / 8.0,
+        _ => 0.25 + 0.75 * f64::from(unique_pages.min(cap) - 20) / f64::from(cap - 20),
     };
 
     ReadingScoreOutcome {
@@ -1361,15 +1280,13 @@ impl DynamicUserProfileService {
         let prev_completed = state.completed;
         let prev_contrib = state.cumulative_contribution;
 
-        // Calculate delta contribution cleanly (reverses prior negative if user later reads >= 18 pages!)
-        let mut target_read_score = outcome.interest_score;
-        if outcome.completed && outcome.is_valid_sample {
-            target_read_score = (target_read_score + 0.15).min(1.15);
-        }
+        // Replace prior progress by delta. Repeated early exits and neutral
+        // progress must never turn into a positive repeat-read bonus.
+        let target_read_score = outcome.interest_score;
         let mut delta = target_read_score - prev_score;
-
-        // Repeat valid reading session bonus (+2.0, subject to per-work cap!)
-        let is_repeat_valid = prev_valid && outcome.is_valid_sample && !ev.viewed_pages.is_empty() && delta.abs() < 1e-6;
+        let is_repeat_valid = prev_valid && outcome.is_valid_sample && prev_completed
+            && outcome.completed && ev.active_exit && !ev.viewed_pages.is_empty()
+            && delta.abs() < 1e-6;
         if is_repeat_valid {
             state.valid_read_sessions += 1;
             delta = WEIGHT_REPEAT_VALID_READ;

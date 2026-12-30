@@ -378,7 +378,7 @@ fn rebuild_from_history_replays_oldest_to_newest_and_replaces_old_profile() {
             gallery_id: "middle_neutral".into(),
             category: None,
             cover_url: None,
-            pages_viewed: Some(8), // 6..12 -> neutral
+            pages_viewed: Some(16), // 14..18 -> neutral
             total_pages: Some(30),
             timestamp_ms: base_ts + 150_000,
             tags: vec!["other:neutral_tag".into()],
@@ -437,7 +437,7 @@ fn rebuild_from_history_replays_oldest_to_newest_and_replaces_old_profile() {
     assert!(!replaced.tag_weights.contains_key("other:old_stale_tag"));
     assert!(replaced.tag_weights.contains_key("female:schoolgirl"));
     assert!(replaced.tag_weights.contains_key("female:elf"));
-    assert_eq!(replaced.valid_sample_count, 3);
+    assert_eq!(replaced.valid_sample_count, 4);
     assert_eq!(replaced.representative_samples.len(), 4);
 
     // Strictly oldest -> newest order!

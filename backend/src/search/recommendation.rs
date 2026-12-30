@@ -372,6 +372,8 @@ pub fn accumulate_and_publish_hits(
             .then_with(|| a.cluster.work_id.cmp(&b.cluster.work_id))
     });
 
+    // Cross-round merging orders by score first. Restore diversity before slicing.
+    let mut pool = super::relevance::mmr_rerank(pool, 0.74);
     let take_n = pool.len().min(publish_n);
     let remaining_buffer = pool.split_off(take_n);
     let to_publish = pool;
@@ -898,6 +900,37 @@ pub async fn refresh_recommendations(
     }
 }
 
+async fn candidate_embedding(app: &App, url: String, limit: u64) -> Option<Vec<f32>> {
+    let key = crate::gallery_index::cover_url_key(&url);
+    let app_c = app.clone();
+    let local_url = url.clone();
+    let cached = tokio::task::spawn_blocking(move || {
+        crate::cache::read_cover_with_mode(&app_c, &local_url, true)
+    }).await.ok().flatten();
+    let bytes = match cached {
+        Some((bytes, _)) => bytes,
+        None => crate::providers::eh::client::fetch_cover_bytes(app, &url).await.ok()?.0,
+    };
+    let vector = app.visual.embed_bytes(bytes).await.ok()?;
+    if !super::user_profile::is_valid_compatible_embedding(&vector, None, None) {
+        return None;
+    }
+    let _ = app.cache_mgr.put_visual_embedding(
+        &key, DINOV2_MODEL_VERSION, DINOV2_PREPROCESS_VERSION, vector.clone(),
+        crate::cache::external_used_bytes(app), limit,
+    );
+    Some(vector)
+}
+
+fn visual_hit(item: &RankedWorkResult) -> bool {
+    item.score.visual_style_known && item.score.visual_style > 0.5 && item.score.visual_style <= 1.0
+}
+
+fn visual_weight(base: f64, known: usize, total: usize, blend: f64) -> f64 {
+    let coverage = known as f64 / total.max(1) as f64;
+    base * coverage * blend.clamp(0.0, 1.0)
+}
+
 async fn run_recommendation_pipeline(
     app: &App,
     user: Option<&str>,
@@ -1023,11 +1056,26 @@ async fn run_recommendation_pipeline(
             }
         }
     }
+    // Discount recently repeated queries across providers. Unused tags recover over 24 h.
+    let now_ms = now();
+    let recall_priority = |query: &str, weight: f64| {
+        let pressure = q_state.query_history.values()
+            .filter(|h| h.channel == "tag_combo" && h.query == query)
+            .map(|h| {
+                let age = now_ms.saturating_sub(h.last_searched_at) as f64 / 86_400_000.0;
+                let recent = (1.0 - age).max(0.0);
+                recent * (h.run_count.min(12) as f64).sqrt() / (0.5 + h.yield_score(now_ms))
+            }).sum::<f64>();
+        weight / (1.0 + pressure)
+    };
+    for (tag, weight) in &mut active_tags {
+        *weight = recall_priority(tag, *weight);
+    }
     active_tags.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     if !is_cold_start || use_personalized_recall {
         for (tag, _) in active_tags.iter().take(3) {
-            for pid in enabled_providers.iter().take(2) {
+            for pid in &enabled_providers {
                 let mut raw = HashMap::new();
                 raw.insert("search".into(), tag.clone());
                 push_branch("tag_combo", pid, tag, raw);
@@ -1039,12 +1087,12 @@ async fn run_recommendation_pipeline(
             .tag_combo_weights
             .iter()
             .filter(|(_, w)| w.weight > 0.4)
-            .map(|(k, w)| (k, w.weight))
+            .map(|(k, w)| (k, recall_priority(&k.replace('|', " "), w.weight)))
             .collect();
         combos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         for (pair, _) in combos.into_iter().take(2) {
             let query_pair = pair.replace('|', " ");
-            for pid in enabled_providers.iter().take(2) {
+            for pid in &enabled_providers {
                 let mut raw = HashMap::new();
                 raw.insert("search".into(), query_pair.clone());
                 push_branch("tag_combo", pid, &query_pair, raw);
@@ -1081,7 +1129,7 @@ async fn run_recommendation_pipeline(
             } else {
                 format!("artist:\"{author}\"")
             };
-            for pid in enabled_providers.iter().take(2) {
+            for pid in &enabled_providers {
                 let mut raw = HashMap::new();
                 raw.insert("search".into(), q_author.clone());
                 push_branch("favorite_authors", pid, &q_author, raw);
@@ -1138,7 +1186,16 @@ async fn run_recommendation_pipeline(
         });
         planned_branches.sort_by_key(|b| b.1 == "new_exploration");
     }
-    planned_branches.truncate(MAX_RECALL_REQUESTS_PER_ROUND);
+    // Interleave by site, preserving yield order within each provider.
+    let mut slots = HashMap::<String, usize>::new();
+    let mut schedule: Vec<_> = planned_branches.into_iter().map(|branch| {
+        let slot = slots.entry(branch.2.clone()).or_default();
+        *slot += 1;
+        (*slot, branch)
+    }).collect();
+    schedule.sort_by_key(|(slot, _)| *slot);
+    let planned_branches = schedule.into_iter().take(MAX_RECALL_REQUESTS_PER_ROUND)
+        .map(|(_, branch)| branch);
 
     let mut raw_candidates: Vec<(String, GallerySummary, Vec<String>)> = Vec::new();
     let mut seen_gallery = HashSet::new();
@@ -1152,6 +1209,7 @@ async fn run_recommendation_pipeline(
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
         }
+        let original_query = raw_map.get("search").cloned();
         // When locked to English or Japanese, skip JM (Chinese-only platform) recall branches.
         if let Some(ref locked) = locked_lang {
             if locked != "chinese" && matches!(pid.as_str(), "jm" | "jmcomic") {
@@ -1202,8 +1260,8 @@ async fn run_recommendation_pipeline(
             }
         }
         requests_made += 1;
-        let query_label = raw_map
-            .get("search")
+        let query_label = original_query
+            .as_ref()
             .or_else(|| raw_map.get("type"))
             .cloned()
             .unwrap_or_default();
@@ -1330,7 +1388,8 @@ async fn run_recommendation_pipeline(
     let download_titles = collect_download_keys(app);
     let visual_active = rec_settings.visual_enabled
         && app.visual.is_ready()
-        && dyn_profile.personalization_blend() > 0.0;
+        && dyn_profile.personalization_blend() > 0.0
+        && (!dyn_profile.positive_long_centers.is_empty() || !dyn_profile.positive_short_centers.is_empty());
     let p_blend = dyn_profile.personalization_blend();
 
     let mut rankables: Vec<RankableWork> = Vec::new();
@@ -1373,13 +1432,13 @@ async fn run_recommendation_pipeline(
                 DINOV2_MODEL_VERSION,
                 DINOV2_PREPROCESS_VERSION,
                 true,
-            ) {
+            ).filter(|e| super::user_profile::is_valid_compatible_embedding(&e.vector, None, None)) {
                 let (vs, known) = DynamicUserProfileService::score_visual_for_profile(
                     &dyn_profile,
                     &entry.vector,
                 );
-                // Smoothly blend with neutral 0.5 during initial personalized ramp
-                known.then_some(0.5 * (1.0 - p_blend) + vs * p_blend)
+                // Apply maturity once, in the per-round visual weight.
+                known.then_some(vs)
             } else {
                 None
             }
@@ -1447,7 +1506,37 @@ async fn run_recommendation_pipeline(
         });
     }
 
-    let ranking_cfg = RankingConfig {
+    // Only infer after admission, language and block checks. Keep the number of
+    // outstanding covers bounded, even on a cold cache.
+    if visual_active {
+        let limit = crate::cache::saved_max_mb(&cfg).saturating_mul(1024 * 1024);
+        let missing: Vec<_> = rankables.iter().enumerate()
+            .filter(|(_, w)| w.visual_style_score.is_none()
+                && !existing_work_ids.contains(&w.cluster.work_id))
+            .filter_map(|(i, w)| Some((i, w.cluster.representative.thumb.clone()?)))
+            .take(rec_settings.tuning.embedding_hit_target.saturating_mul(3).min(60))
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut jobs = futures_util::stream::iter(missing)
+            .map(|(i, url)| async move {
+                let vector = tokio::time::timeout(Duration::from_secs(6),
+                    candidate_embedding(app, url, limit)).await.ok().flatten();
+                (i, vector)
+            }).buffer_unordered(2);
+        while let Ok(Some((i, vector))) = tokio::time::timeout_at(deadline, jobs.next()).await {
+            if let Some(vector) = vector {
+                let (score, known) = DynamicUserProfileService::score_visual_for_profile(
+                    &dyn_profile, &vector,
+                );
+                rankables[i].visual_style_score = known.then_some(score);
+            }
+            if priority >= TaskPriority::BackgroundRecommendation {
+                app.priority.wait_if_preempted(priority, None).await;
+            }
+        }
+    }
+    let known = rankables.iter().filter(|w| w.visual_style_score.is_some()).count();
+    let mut ranking_cfg = RankingConfig {
         weights: serde_json::from_value(fss_cfg["rankingWeights"].clone()).unwrap_or_default(),
         recommendation_weights: serde_json::from_value(fss_cfg["recommendationWeights"].clone())
             .unwrap_or_default(),
@@ -1463,6 +1552,10 @@ async fn run_recommendation_pipeline(
         mmr_lambda: 0.74,
     };
 
+    let weights = &mut ranking_cfg.recommendation_weights;
+    weights.cover_visual_style = visual_weight(
+        weights.cover_visual_style, known, rankables.len(), p_blend,
+    );
     let mut ranked_new = rank_works(rankables, now(), &ranking_cfg);
     for item in &mut ranked_new {
         if let Some(ch) = channel_by_work.get(&item.cluster.work_id) {
@@ -1473,15 +1566,31 @@ async fn run_recommendation_pipeline(
     }
 
     // Inspect ranked candidates in bounded chunks until the publication target is met.
+    if visual_active {
+        q_state.pending_hit_buffer.retain(visual_hit);
+        ranked_new.retain(visual_hit);
+    }
+    q_state.pending_hit_buffer.retain(|item| {
+        let cl = &item.cluster;
+        !existing_work_ids.contains(&cl.work_id)
+            && enabled_providers.contains(&cl.representative.provider_id)
+            && !evaluate_tag_fit(&app.utd, &profile, &signals, cl, 0.72, &[]).blocked
+            && !evaluate_author_preference(&app.utd, &profile, &signals, cl).blocked
+            && locked_lang.as_ref().is_none_or(|lang| cluster_matches_locked_language(cl, lang))
+    });
+    let mut seen_ids = existing_work_ids.clone();
     let mut pending = ranked_new.into_iter();
     let mut ranked_new = Vec::new();
-    let target = rec_settings
-        .tuning
-        .embedding_hit_target
-        .max(rec_settings.tuning.batch_size)
-        .min(rec_settings.tuning.queue_limit);
+    let target = if visual_active {
+        rec_settings.tuning.embedding_hit_target
+    } else {
+        rec_settings.tuning.batch_size
+    };
     let mut preview = super::admission::Budget::default();
-    let mut hits = 0;
+    q_state.pending_hit_buffer.retain(|item| {
+        seen_ids.insert(item.cluster.work_id.clone()) && preview.preview(item, &fss_cfg["admission"])
+    });
+    let mut hits = q_state.pending_hit_buffer.len();
     while hits < target {
         let mut batch: Vec<_> = pending
             .by_ref()
@@ -1492,10 +1601,14 @@ async fn run_recommendation_pipeline(
         }
         super::admission::inspect(app, &mut batch, &fss_cfg["admission"]).await;
         for item in batch {
-            if preview.preview(&item, &fss_cfg["admission"]) {
+            if existing_work_ids.contains(&item.cluster.work_id) {
+                ranked_new.push(item);
+            } else if seen_ids.insert(item.cluster.work_id.clone())
+                && preview.preview(&item, &fss_cfg["admission"])
+            {
                 hits += 1;
+                ranked_new.push(item);
             }
-            ranked_new.push(item);
         }
     }
     let new_unique_hits = ranked_new
@@ -1513,19 +1626,28 @@ async fn run_recommendation_pipeline(
     }
 
     // Section 8.1 & 8.2: Cumulative Hit Buffer + 20-Item Prepend Pop Queue (never overwrites!)
-    // On an empty initial queue (cold start or small test corpus), publish partial results so
-    // the homepage renders immediately; when a queue already exists, accumulate cleanly!
-    let force_partial = existing_queue.is_empty();
+    // Only general recommendations can publish a partial first batch.
+    let force_partial = !visual_active && existing_queue.is_empty();
     let mut outcome = accumulate_and_publish_hits(
         existing_queue,
         std::mem::take(&mut q_state.pending_hit_buffer),
         ranked_new,
-        rec_settings.tuning.embedding_hit_target,
+        target,
         rec_settings.tuning.batch_size,
         rec_settings.tuning.queue_limit,
         force_partial,
     );
 
+    // MMR may move a monochrome cover ahead of its permitted position.
+    // Select the first admissible item without disturbing the remaining order.
+    let mut budget = super::admission::Budget::default();
+    let count = outcome.published_count.min(outcome.queue.len());
+    for i in 0..count {
+        let Some(offset) = outcome.queue[i..count].iter()
+            .position(|w| budget.allows(w, &fss_cfg["admission"])) else { break };
+        outcome.queue[i..=i + offset].rotate_right(1);
+        budget.preview(&outcome.queue[i], &fss_cfg["admission"]);
+    }
     super::admission::screen_queue(app, &mut outcome.queue).await;
     q_state.pending_hit_buffer = outcome.remaining_buffer;
     q_state.last_round_requests = requests_made;
@@ -2402,5 +2524,18 @@ mod visual_schedule_tests {
         }));
         assert!(!invalid.visual_schedule_enabled);
         assert_eq!(invalid.visual_schedule_time, "03:00");
+    }
+}
+
+
+#[cfg(test)]
+mod recommendation_weight_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_and_profile_ramp_scale_visual_weight_once() {
+        assert_eq!(visual_weight(0.15, 0, 0, 1.0), 0.0);
+        assert_eq!(visual_weight(0.15, 10, 20, 0.5), 0.0375);
+        assert_eq!(visual_weight(0.15, 20, 20, 1.0), 0.15);
     }
 }
