@@ -3,14 +3,33 @@
  */
 
 :root {
-  /* M3 Shape Tokens */
-  --shape-xs: 4px;
+  /* Unified Shape Hierarchy (M3 Expressive + Desktop Native) */
+  --shape-xs: 6px;
   --shape-sm: 8px;
+  --shape-control: 10px;
   --shape-md: 12px;
+  --shape-card: 14px;
   --shape-lg: 16px;
+  --shape-panel: 16px;
+  --shape-dialog: 22px;
   --shape-xl: 28px;
   --shape-full: 9999px;
   --radius: var(--shape-md);
+
+  /* Unified Typography Tokens */
+  --type-title-lg: 20px;
+  --type-title-md: 16px;
+  --type-title-sm: 14px;
+  --type-body-md: 14px;
+  --type-body-sm: 13px;
+  --type-label-md: 13px;
+  --type-label-sm: 12px;
+
+  /* Desktop Density Tokens (overridden cleanly on <=640px mobile touch targets) */
+  --control-height: 36px;
+  --control-height-sm: 32px;
+  --list-item-height: 44px;
+  --hairline: color-mix(in srgb, var(--outline-variant) 58%, transparent);
 
   /* M3 Motion Easing Curves & Spring Defaults (overridden at runtime by AppMotion linear() springs) */
   --motion-spatial-fast: cubic-bezier(.175, .885, .32, 1.275);
@@ -1867,13 +1886,13 @@ button.btn-download-invalid:not(:disabled):hover {
 .fss-work-author { margin: 0; font-size: 12px; }
 .fss-work-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .fss-badge {
-  font-size: 11px; padding: 1px 6px; border-radius: var(--shape-sm);
-  background: var(--control); color: var(--muted); border: 1px solid var(--outline-variant);
+  font-size: 11px; padding: 1px 7px; border-radius: var(--shape-xs);
+  background: var(--surface-container-high); color: var(--secondary-text); border: 1px solid var(--hairline);
 }
-.fss-badge-source { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 35%, transparent); }
-.fss-badge-editions { color: #8b5cf6; border-color: rgba(139, 92, 246, 0.35); }
-.fss-badge-ok { color: #2e7d32; border-color: rgba(46, 125, 50, 0.35); }
-.fss-badge-warn { color: #b45309; border-color: rgba(180, 83, 9, 0.35); }
+.fss-badge-source { color: var(--accent-ink); border-color: color-mix(in srgb, var(--primary) 30%, transparent); }
+.fss-badge-editions { color: var(--on-secondary-container); background: var(--secondary-container); border-color: transparent; }
+.fss-badge-ok { color: var(--success); border-color: color-mix(in srgb, var(--success) 35%, transparent); }
+.fss-badge-warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }
 .fss-badge-read { opacity: 0.78; }
 .fss-work-foot { display: flex; align-items: center; justify-content: space-between; margin-top: auto; gap: 6px; }
 .fss-work-meta { font-size: 12px; }
@@ -4756,6 +4775,142 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
   display: grid;
   gap: 10px;
   justify-items: center;
+}
+
+/* ============================================================================
+ * Adaptive Desktop Design System (M3 Expressive + Desktop Native Density)
+ * Scoped to desktop viewports (>= 641px) and modern UI mode so mobile (<= 640px)
+ * touch layouts and "回到旧版" legacy UI remain 100% untouched.
+ * ============================================================================ */
+@media (min-width: 641px) {
+  :root:not([data-ui-mode="legacy"]) {
+    /* Refined desktop control density */
+    --control-height: 36px;
+    --control-height-sm: 32px;
+    --list-item-height: 44px;
+  }
+
+  /* 1. Tonal Surface Panels: prefer Surface Container hierarchy over heavy borders + shadows */
+  :root:not([data-ui-mode="legacy"]) .panel {
+    background: var(--surface-container-low);
+    border: 1px solid var(--hairline);
+    border-radius: var(--shape-panel);
+    box-shadow: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .panel .panel {
+    background: var(--surface-container);
+    border-color: transparent;
+    border-radius: var(--shape-md);
+  }
+  :root:not([data-ui-mode="legacy"]) .panel > h2 {
+    font-size: var(--type-title-md);
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    line-height: 1.35;
+  }
+
+  /* 2. Buttons & Icon Buttons: crisp 34-36px desktop rhythm, restrained borders */
+  :root:not([data-ui-mode="legacy"]) button {
+    min-height: var(--control-height);
+    padding: 6px 15px;
+    font-size: var(--type-label-md);
+    border-color: var(--hairline);
+  }
+  :root:not([data-ui-mode="legacy"]) button.m3-text-btn {
+    min-height: var(--control-height-sm);
+    padding: 5px 12px;
+    border-color: transparent;
+  }
+  :root:not([data-ui-mode="legacy"]) .icon-button {
+    width: var(--control-height);
+    height: var(--control-height);
+    min-width: var(--control-height);
+    min-height: var(--control-height);
+  }
+
+  /* 3. Form Controls, Outlined Text Fields & Selects: 10px radius, compact 42px desktop OTF */
+  :root:not([data-ui-mode="legacy"]) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  :root:not([data-ui-mode="legacy"]) select,
+  :root:not([data-ui-mode="legacy"]) textarea {
+    border-radius: var(--shape-control);
+    border-color: var(--outline-variant);
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-otf {
+    --otf-height: 42px;
+    min-height: 42px;
+    border-radius: var(--shape-control);
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-otf > input,
+  :root:not([data-ui-mode="legacy"]) .m3-otf > textarea {
+    padding: 10px 13px;
+    border-radius: var(--shape-control);
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-otf-outline {
+    border-radius: var(--shape-control);
+    border-color: var(--outline-variant);
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-select-trigger {
+    min-height: var(--control-height);
+    border-radius: var(--shape-control);
+    border-color: var(--outline-variant);
+    background: var(--surface-container-lowest);
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-menu {
+    border-radius: var(--shape-md);
+    border: 1px solid var(--hairline);
+    background: var(--surface-container-high);
+    box-shadow: var(--elev-2);
+    padding: 4px;
+  }
+  :root:not([data-ui-mode="legacy"]) .m3-list-item {
+    min-height: 36px;
+    border-radius: var(--shape-sm);
+    padding: 6px 12px;
+    font-size: var(--type-body-sm);
+  }
+
+  /* 4. Dialogs & Multi-Edition Picker: 22px radius, crisp tonal container */
+  :root:not([data-ui-mode="legacy"]) dialog.m3-dialog {
+    border-radius: var(--shape-dialog);
+    background: var(--surface-container-high);
+    border: 1px solid var(--hairline);
+    box-shadow: var(--elev-3);
+  }
+  :root:not([data-ui-mode="legacy"]) dialog.m3-dialog.fss-editions-dialog button.fss-editions-close {
+    width: var(--control-height);
+    min-height: var(--control-height);
+  }
+  :root:not([data-ui-mode="legacy"]) .fss-edition-gallery-row {
+    background: var(--surface-container-low);
+    border-color: var(--hairline);
+    border-radius: var(--shape-md);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  :root:not([data-ui-mode="legacy"]) .fss-edition-gallery-row:hover {
+    background: var(--surface-container);
+    border-color: var(--outline);
+  }
+
+  /* 5. Toast / Snackbar */
+  :root:not([data-ui-mode="legacy"]) #toast {
+    border-radius: var(--shape-md);
+    font-size: var(--type-body-sm);
+    padding: 10px 16px;
+    box-shadow: var(--elev-2);
+  }
+
+  /* 6. Checkboxes, Radios & Filter Chips */
+  :root:not([data-ui-mode="legacy"]) .checkbox-label {
+    gap: 8px;
+    font-size: var(--type-body-sm);
+  }
+  :root:not([data-ui-mode="legacy"]) button.m3-filter-chip {
+    min-height: var(--control-height-sm);
+    height: var(--control-height-sm);
+    padding: 0 12px;
+    border-radius: var(--shape-sm);
+    font-size: var(--type-label-sm);
+  }
 }
 .profile-viz-inspector {
   padding: 12px 14px;

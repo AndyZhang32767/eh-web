@@ -327,6 +327,7 @@ function renderSiteSwitch() {
 }
 
 function syncHeaderChrome(isLegacy) {
+  document.documentElement.dataset.uiMode = isLegacy ? 'legacy' : 'modern';
   const legacyLink = document.querySelector('[data-nav="legacy"]');
   if (legacyLink) {
     legacyLink.textContent = isLegacy ? '返回新版' : '回到旧版';
