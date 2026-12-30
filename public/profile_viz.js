@@ -98,20 +98,35 @@ function visualProfileMapPanel() {
   const emptyOverlay = h('div', { class: 'profile-viz-empty', hidden: true });
   const canvasWrap = h('div', { class: 'profile-viz-canvas-wrap' }, canvas, hoverTip, emptyOverlay);
 
-  // Timeline scrubber + play/pause controls (Section 8)
+  // Timeline scrubber + play/pause controls (M3 Expressive Slider, Section 8)
   const playBtn = h('button', { type: 'button', class: 'primary' }, '播放轨迹');
   const timelineRange = h('input', {
     type: 'range',
-    class: 'profile-viz-slider',
+    class: 'm3-slider-input',
     min: 0,
     max: 0,
+    step: 1,
     value: 0,
     'aria-label': '兴趣历史时间轴',
   });
+  const timelineTrackActive = h('span', { class: 'm3-slider-track-active', 'aria-hidden': 'true' });
+  const timelineTrackInactive = h('span', { class: 'm3-slider-track-inactive', 'aria-hidden': 'true' });
+  const timelineStopsEl = h('span', { class: 'm3-slider-stops', 'aria-hidden': 'true' });
+  const timelineHandle = h('span', { class: 'm3-slider-handle', 'aria-hidden': 'true' });
+  const timelineValueBubble = h('span', { class: 'm3-slider-value', 'aria-hidden': 'true' }, '1');
+  const timelineSliderWrap = h('div', { class: 'm3-slider profile-viz-m3-slider is-disabled' },
+    timelineTrackActive,
+    timelineTrackInactive,
+    timelineStopsEl,
+    timelineHandle,
+    timelineValueBubble,
+    timelineRange);
+  let timelineStopDots = [];
   const timelineLabel = h('span', { class: 'muted profile-viz-time-label', 'data-no-i18n': 'true' }, '—');
   const timelineMarkers = h('div', { class: 'profile-viz-milestones' });
   const timelineBar = h('div', { class: 'profile-viz-timeline', hidden: true },
-    h('div', { class: 'profile-viz-timeline-row' }, playBtn, timelineRange, timelineLabel),
+    h('div', { class: 'profile-viz-timeline-row' }, playBtn, timelineSliderWrap),
+    timelineLabel,
     timelineMarkers);
 
   // Detail inspector + Stats + Tag distribution panels (Sections 9 & 10)
@@ -208,17 +223,79 @@ function visualProfileMapPanel() {
         return;
       }
       timelineIdx += 1;
-      timelineRange.value = String(timelineIdx);
+      syncTimelineSlider(timelineIdx);
       syncTimelineLabel();
       renderCanvas();
     }, 650);
   });
 
+  function syncTimelineSlider(idx) {
+    const frames = vizData?.timeline || [];
+    const maxIdx = Math.max(0, frames.length - 1);
+    const clamped = Math.max(0, Math.min(Math.round(Number(idx) || 0), maxIdx));
+    timelineIdx = clamped;
+    timelineRange.max = String(maxIdx);
+    timelineRange.value = String(clamped);
+    timelineRange.disabled = maxIdx <= 0;
+    timelineSliderWrap.classList.toggle('is-disabled', maxIdx <= 0);
+    const pct = maxIdx <= 0 ? 0 : clamped / maxIdx;
+    timelineSliderWrap.style.setProperty('--slider-pct', String(pct));
+    timelineValueBubble.textContent = `${clamped + 1}/${frames.length || 1}`;
+    timelineRange.setAttribute('aria-valuetext', `第 ${clamped + 1} 帧，共 ${frames.length || 1} 帧`);
+    for (const dot of timelineStopDots) {
+      dot.classList.toggle('is-active', Number(dot.dataset.ratio) <= pct + 1e-6);
+    }
+  }
+
+  function scrubTimelineFromClientX(clientX) {
+    const frames = vizData?.timeline || [];
+    const maxIdx = Math.max(0, frames.length - 1);
+    if (maxIdx <= 0) return;
+    const rect = timelineSliderWrap.getBoundingClientRect();
+    if (!rect.width) return;
+    const inset = Math.min(10, rect.width / 4);
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left - inset) / (rect.width - 2 * inset)));
+    const nextIdx = Math.round(pct * maxIdx);
+    if (nextIdx !== timelineIdx) {
+      syncTimelineSlider(nextIdx);
+      syncTimelineLabel();
+      scheduleRenderCanvas();
+    }
+  }
+
+  let timelinePointerId = null;
+  timelineRange.addEventListener('pointerdown', (ev) => {
+    const frames = vizData?.timeline || [];
+    if (frames.length <= 1 || !ev.isPrimary || ev.button !== 0) return;
+    timelineRange.focus({ preventScroll: true });
+    stopPlayback();
+    timelinePointerId = ev.pointerId;
+    timelineSliderWrap.classList.add('is-dragging');
+    try { timelineRange.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    scrubTimelineFromClientX(ev.clientX);
+    ev.preventDefault();
+  });
+  timelineRange.addEventListener('pointermove', (ev) => {
+    if (timelinePointerId !== ev.pointerId) return;
+    scrubTimelineFromClientX(ev.clientX);
+  });
+  const endTimelineDrag = (ev) => {
+    if (timelinePointerId === null) return;
+    if (ev && ev.pointerId !== undefined && ev.pointerId !== timelinePointerId) return;
+    if (ev.type === 'pointerup') scrubTimelineFromClientX(ev.clientX);
+    try { timelineRange.releasePointerCapture(timelinePointerId); } catch { /* ignore */ }
+    timelinePointerId = null;
+    timelineSliderWrap.classList.remove('is-dragging');
+  };
+  timelineRange.addEventListener('pointerup', endTimelineDrag);
+  timelineRange.addEventListener('pointercancel', endTimelineDrag);
+  timelineRange.addEventListener('lostpointercapture', endTimelineDrag);
+
   timelineRange.addEventListener('input', () => {
     stopPlayback();
-    timelineIdx = Number(timelineRange.value) || 0;
+    syncTimelineSlider(Number(timelineRange.value) || 0);
     syncTimelineLabel();
-    renderCanvas();
+    scheduleRenderCanvas();
   });
 
   function currentFrame() {
@@ -826,9 +903,18 @@ function visualProfileMapPanel() {
 
       const frames = vizData.timeline || [];
       timelineBar.hidden = frames.length <= 1;
-      timelineRange.max = String(Math.max(0, frames.length - 1));
-      timelineIdx = Math.max(0, frames.length - 1);
-      timelineRange.value = String(timelineIdx);
+      timelineStopDots = [];
+      timelineStopsEl.replaceChildren();
+      if (frames.length > 1) {
+        const stopCount = frames.length <= 30 ? frames.length : 15;
+        for (let i = 0; i < stopCount; i++) {
+          const ratio = i / (stopCount - 1);
+          const dot = h('span', { class: 'm3-slider-stop', 'data-ratio': String(ratio), style: { '--stop-ratio': String(ratio) } });
+          timelineStopDots.push(dot);
+          timelineStopsEl.append(dot);
+        }
+      }
+      syncTimelineSlider(Math.max(0, frames.length - 1));
       syncTimelineLabel();
 
       const milestones = frames.filter((f) => f.marker);
@@ -838,8 +924,7 @@ function visualProfileMapPanel() {
           class: 'm3-filter-chip',
           onclick() {
             stopPlayback();
-            timelineIdx = f.index;
-            timelineRange.value = String(f.index);
+            syncTimelineSlider(f.index);
             syncTimelineLabel();
             renderCanvas();
           },

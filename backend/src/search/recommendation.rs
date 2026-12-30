@@ -95,6 +95,8 @@ pub struct RecommendationSettings {
     #[serde(default = "default_visual_schedule_time")]
     pub visual_schedule_time: String,
     #[serde(default)]
+    pub visual_schedule_times: Vec<String>,
+    #[serde(default)]
     pub tuning: ProfileTuningConfig,
 }
 
@@ -125,6 +127,7 @@ impl Default for RecommendationSettings {
             visual_enabled: false,
             visual_schedule_enabled: true,
             visual_schedule_time: default_visual_schedule_time(),
+            visual_schedule_times: vec![default_visual_schedule_time()],
             tuning: ProfileTuningConfig::default(),
         }
     }
@@ -168,9 +171,14 @@ pub fn saved_recommendation_settings(cfg: &Value) -> RecommendationSettings {
     s.tuning.clamp();
     s.pool_size = s.tuning.queue_limit;
     s.min_startup_interval_secs = s.min_startup_interval_secs.clamp(60, 86_400);
-    s.visual_schedule_time = parse_hhmm(&s.visual_schedule_time)
-        .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
-        .unwrap_or_else(default_visual_schedule_time);
+    s.visual_schedule_times = normalize_schedule_times(&s.visual_schedule_times);
+    if s.visual_schedule_times.is_empty() {
+        s.visual_schedule_times = normalize_schedule_times(std::slice::from_ref(&s.visual_schedule_time));
+        if s.visual_schedule_times.is_empty() {
+            s.visual_schedule_times.push(default_visual_schedule_time());
+        }
+    }
+    s.visual_schedule_time = s.visual_schedule_times[0].clone();
     s
 }
 
@@ -504,7 +512,7 @@ impl RecommendationService {
         if settings.visual_enabled && settings.visual_schedule_enabled {
             st.next_scheduled_at = compute_next_scheduled_unix_ms(
                 now(),
-                std::slice::from_ref(&settings.visual_schedule_time),
+                &settings.visual_schedule_times,
             );
         } else {
             st.next_scheduled_at = None;
@@ -1962,6 +1970,7 @@ pub async fn run_daily_visual_preference_computation(
                 .store(false, Ordering::Release);
             let mut st = app.recommendations.visual_status.lock().unwrap();
             st.state = "idle".into();
+            drop(st);
             return Ok(app.recommendations.visual_status(&settings));
         }
         app.priority.acquire_background_slot().await
@@ -1979,6 +1988,12 @@ pub async fn run_daily_visual_preference_computation(
         }
     }
 
+    let _ = fs::create_dir_all(&app.recommendations.cache_dir);
+    let progress_path = app.recommendations.cache_dir.join("visual_history_progress.json");
+    let mut progress: HashMap<String, HashMap<String, u64>> = fs::read(&progress_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
     let mut processed_users = 0usize;
     let mut total_computed = 0usize;
     let mut last_err: Option<String> = None;
@@ -1988,39 +2003,59 @@ pub async fn run_daily_visual_preference_computation(
             let _ = app.priority.wait_if_preempted(priority, None).await;
         }
         let hist_val = match user_opt.as_deref() {
-            Some(id) => crate::users::read_record(app, id, "history", json!({"entries":[]}))
-                .unwrap_or_else(|_| json!({"entries":[]})),
+            Some(id) => match crate::users::read_record(app, id, "history", json!({"entries":[]})) {
+                Ok(history) => history,
+                Err(err) => {
+                    last_err = Some(err.1);
+                    continue;
+                }
+            },
             None => app.history.lock().unwrap().clone(),
         };
-        let mut thumb_by_work: HashMap<String, String> = HashMap::new();
-        for e in hist_val["entries"].as_array().into_iter().flatten().take(200) {
+        let completed = progress.entry(scope.clone()).or_default();
+        let mut history = HashMap::new();
+        let mut seen = HashSet::new();
+        for e in hist_val["entries"].as_array().into_iter().flatten() {
+            let time = e["time"].as_u64().unwrap_or(0);
             let site = e["site"].as_str().unwrap_or("eh").trim();
-            let gid = e["gid"].as_str().unwrap_or("").trim();
-            let thumb = e["thumb"].as_str().unwrap_or("").trim();
-            if gid.is_empty() || thumb.is_empty() {
+            let Some(gid) = e["gid"].as_str().map(str::trim).filter(|id| !id.is_empty())
+                .map(str::to_owned).or_else(|| e["gid"].as_u64().map(|id| id.to_string())) else {
+                continue;
+            };
+            let key = format!("{site}:{gid}");
+            seen.insert(key.clone());
+            if completed.get(&key).is_some_and(|previous| *previous >= time) {
                 continue;
             }
+            let thumb = e["thumb"].as_str().unwrap_or("").trim();
             let wid = e["workId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or_else(|| app.ugi.lookup_work_id(site, gid))
-                .unwrap_or_else(|| format!("{site}:{gid}"));
-            thumb_by_work.entry(wid).or_insert_with(|| thumb.to_owned());
+                .or_else(|| app.ugi.lookup_work_id(site, &gid))
+                .unwrap_or_else(|| key.clone());
+            history.entry(wid).or_insert((time, thumb, key));
         }
-
+        completed.retain(|key, _| seen.contains(key));
+        if history.is_empty() {
+            continue;
+        }
         let prof = app.user_profiles.get(&scope);
         let mut patches: HashMap<String, Vec<f32>> = HashMap::new();
         let mut per_user_computed = 0usize;
         for sample in prof.representative_samples.iter().rev() {
+            let Some((time, thumb, key)) = history.get(&sample.work_id) else {
+                continue;
+            };
             if sample.embedding.is_some() {
+                completed.insert(key.clone(), *time);
                 continue;
             }
             let Some(thumb_url) = sample
                 .cover_url
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| thumb_by_work.get(&sample.work_id).map(String::as_str))
+                .or_else(|| (!thumb.is_empty()).then_some(*thumb))
             else {
                 continue;
             };
@@ -2080,18 +2115,20 @@ pub async fn run_daily_visual_preference_computation(
             }
         }
 
-        if !patches.is_empty() {
-            let _ = app.user_profiles.attach_embeddings_and_rebuild(
-                &scope,
-                &patches,
-                &settings.tuning,
-            );
-        } else if prof.representative_samples.iter().any(|s| s.embedding.is_some())
-            && prof.pca_basis.is_none()
-        {
-            let _ = app
-                .user_profiles
-                .rebuild_profile_from_existing_samples(&scope, &settings.tuning);
+        if patches.is_empty() {
+            continue;
+        }
+        if let Err(err) = app.user_profiles.attach_embeddings_and_rebuild(
+            &scope,
+            &patches,
+            &settings.tuning,
+        ) {
+            last_err = Some(err.1);
+            continue;
+        }
+        for work in patches.keys() {
+            let (time, _, key) = &history[work];
+            completed.insert(key.clone(), *time);
         }
         // Pre-warm visualization cache for default UI language so UI opens instantaneously
         let ui_lang = crate::saved_language(&cfg);
@@ -2107,6 +2144,9 @@ pub async fn run_daily_visual_preference_computation(
         processed_users += 1;
     }
 
+    if let Err(err) = crate::save(&progress_path, &progress) {
+        last_err = Some(err.1);
+    }
     // Release ONNX Runtime session RAM once the daily batch finishes!
     let _ = app.visual.unload();
 
@@ -2192,7 +2232,7 @@ pub fn spawn_recommendation_daemon(app: App) -> tokio::task::JoinHandle<()> {
                 let due_vis = count_due_schedule_slots(
                     now_ms,
                     last_vis,
-                    std::slice::from_ref(&settings.visual_schedule_time),
+                    &settings.visual_schedule_times,
                 );
                 if due_vis > 0 {
                     let _ = run_daily_visual_preference_computation(
@@ -2293,6 +2333,11 @@ mod visual_schedule_tests {
         assert!(custom.visual_enabled);
         assert!(custom.visual_schedule_enabled);
         assert_eq!(custom.visual_schedule_time, "04:05");
+        assert_eq!(custom.visual_schedule_times, ["04:05"]);
+        let multi = saved_recommendation_settings(&json!({
+            "recommendation": {"visualScheduleTimes": ["19:00", "4:5", "04:05"]}
+        }));
+        assert_eq!(multi.visual_schedule_times, ["04:05", "19:00"]);
 
         let invalid = saved_recommendation_settings(&json!({
             "recommendation": {

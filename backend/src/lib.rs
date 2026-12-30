@@ -1445,11 +1445,17 @@ async fn handle(
             if let Some(v) = body.get("visualScheduleEnabled").and_then(Value::as_bool) {
                 next.visual_schedule_enabled = v;
             }
-            if let Some(raw_time) = body.get("visualScheduleTime").and_then(Value::as_str) {
-                let Some(mins) = search::recommendation::parse_hhmm(raw_time) else {
-                    return Err(error(400, "请输入有效的视觉偏好每日计算时间（HH:MM）"));
+            if let Some(value) = body.get("visualScheduleTimes").or_else(|| body.get("visualScheduleTime")) {
+                let times = match value.as_str() {
+                    Some(time) => vec![time.to_owned()],
+                    None => serde_json::from_value::<Vec<String>>(value.clone())
+                        .map_err(|_| error(400, "请提供视觉偏好计算时间列表"))?,
                 };
-                next.visual_schedule_time = format!("{:02}:{:02}", mins / 60, mins % 60);
+                if times.is_empty() || times.len() > 12 || times.iter().any(|time| search::recommendation::parse_hhmm(time).is_none()) {
+                    return Err(error(400, "请填写 1 到 12 个有效的视觉偏好计算时间（HH:MM）"));
+                }
+                next.visual_schedule_times = search::normalize_schedule_times(&times);
+                next.visual_schedule_time = next.visual_schedule_times[0].clone();
             }
             if let Some(t_val) = body.get("tuning")
                 && let Ok(mut parsed) =

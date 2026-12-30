@@ -1598,7 +1598,7 @@ function fssSettingsPanel() {
 function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
   const enableCheck = h('input', { type: 'checkbox' });
   const visualSchedCheck = h('input', { type: 'checkbox' });
-  const visualTimeInput = h('input', { type: 'time', value: '03:00' });
+  const visualTimeInput = h('input', { type: 'text', value: '03:00', placeholder: '03:00, 12:00, 21:00' });
   const saveVisualSchedBtn = h('button', { type: 'button', class: 'primary' }, '保存视觉计算计划');
   const computeNowBtn = h('button', { type: 'button' }, '立即计算视觉偏好');
   const visualSchedInfo = h('p', { class: 'muted' });
@@ -1614,7 +1614,7 @@ function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
     if (recSettings) {
       enableCheck.checked = Boolean(recSettings.visualEnabled);
       visualSchedCheck.checked = recSettings.visualScheduleEnabled !== false;
-      visualTimeInput.value = recSettings.visualScheduleTime || '03:00';
+      visualTimeInput.value = recSettings.visualScheduleTimes?.join(', ') || recSettings.visualScheduleTime || '03:00';
     }
     const vs = visualStatus || {};
     const stateMap = { idle: '空闲', running: '后台计算中', failed: '上次计算失败' };
@@ -1674,14 +1674,14 @@ function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
         body: {
           visualEnabled: enableCheck.checked,
           visualScheduleEnabled: visualSchedCheck.checked,
-          visualScheduleTime: visualTimeInput.value || '03:00',
+          visualScheduleTimes: visualTimeInput.value.split(/[,，\s]+/).filter(Boolean),
         },
         withSite: false,
       });
       renderVisualSchedule(updated.settings, updated.visualStatus);
       computeNowBtn.disabled = !enableCheck.checked;
       status.textContent = enableCheck.checked
-        ? `已保存视觉推荐与每日定时计算计划（${updated.settings?.visualScheduleTime || '03:00'}）。`
+        ? `已保存视觉推荐与每日定时计算计划（${visualTimeInput.value}）。`
         : '已关闭视觉推荐（自动使用标签/作者/质量综合推荐）。';
       toast('视觉偏好设置已保存');
     } catch (e) {
@@ -1751,9 +1751,10 @@ function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
     h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small 8-bit ONNX 模型（独立于普通缓存管理）；视觉偏好在每日固定时间批量计算而非实时加载，避免影响搜索与浏览速度。'),
     h('div', { class: 'form' },
       h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
-      h('label', { class: 'checkbox-label' }, visualSchedCheck, '每日固定时间自动计算视觉偏好（非实时加载，节省运行时资源）'),
+      h('label', { class: 'checkbox-label' }, visualSchedCheck, '每日定时计算视觉偏好'),
       h('div', { class: 'filter-values' },
-        h('label', {}, '视觉偏好每日固定计算时刻（本地时区）', visualTimeInput)),
+        h('label', {}, '每日计算时刻（本地时区，HH:MM，逗号分隔，最多 12 个）', visualTimeInput)),
+      h('p', { class: 'muted' }, '首次计算处理已有阅读历史，之后只处理新增、重读和上次未完成的作品。'),
       visualSchedInfo,
       h('div', { class: 'row' }, saveVisualSchedBtn, computeNowBtn),
       infoBox,
