@@ -99,7 +99,22 @@ pub fn effective_tag_search(
     }
     // Backward compatibility for legacy plugins without `tagSearch`.
     if search_caps.syntax_mode == "jm" {
-        (TagSearchCapabilities::fuzzy(), true)
+        let mut ts = TagSearchCapabilities::specified(provider_id);
+        ts.fallback_policy = FallbackPolicy::UseSanitizedTranslation;
+        ts.operators = TagOperatorSupport {
+            and: true,
+            or: true,
+            exclude: true,
+            exact: false,
+            include_namespace: false,
+            quote_spaces: false,
+            and_prefix: Some("+".into()),
+            or_prefix: None,
+            exclude_prefix: "-".into(),
+            max_branches: 12,
+            max_terms_per_concept: 4,
+        };
+        (ts, true)
     } else {
         let src = if provider_id == "ex" { "eh" } else { provider_id };
         let mut ts = TagSearchCapabilities::specified(src);
@@ -262,13 +277,17 @@ fn format_specified_target(
     ops: &TagOperatorSupport,
 ) -> String {
     let val = name.trim();
-    let exact_suffix = if ops.exact || target_site == "eh" { "$" } else { "" };
-    let formatted_val = if val.contains(char::is_whitespace) {
+    let exact_suffix = if ops.exact || (target_site == "eh" && ops.include_namespace) {
+        "$"
+    } else {
+        ""
+    };
+    let formatted_val = if ops.quote_spaces && val.contains(char::is_whitespace) {
         format!("\"{val}{exact_suffix}\"")
     } else {
         format!("{val}{exact_suffix}")
     };
-    if ns.is_empty() {
+    if !ops.include_namespace || ns.is_empty() {
         formatted_val
     } else {
         format!("{ns}:{formatted_val}")
@@ -564,6 +583,7 @@ pub fn plan_query(
     match ts.search_type {
         TagSearchType::Specified => {
             let utd_source = ts.source.as_deref().unwrap_or("eh");
+            let max_terms = ops.max_terms_per_concept.clamp(1, 16);
             for tok in &tokens {
                 let lookup_input = match &tok.namespace {
                     Some(ns) => format!("{ns}:{}", tok.value),
@@ -578,8 +598,16 @@ pub fn plan_query(
                 for c in &res.concepts {
                     concept_ids.push(c.id.clone());
                     for t in &c.targets {
+                        if !ops.include_namespace && expanded.len() >= max_terms {
+                            break;
+                        }
                         let formatted = format_specified_target(utd_source, &t.namespace, &t.name, ops);
-                        if seen.insert(formatted.clone()) {
+                        let dedup_key = if ops.include_namespace {
+                            formatted.clone()
+                        } else {
+                            formatted.to_lowercase()
+                        };
+                        if seen.insert(dedup_key) {
                             expanded.push(formatted);
                         }
                         if !evidence.contains(&t.kind) {
@@ -589,6 +617,7 @@ pub fn plan_query(
                 }
 
                 let mapping_missing = expanded.is_empty();
+                let mut fallback_translation = false;
                 if mapping_missing {
                     if !concept_ids.is_empty() {
                         limitations.push(format!(
@@ -609,6 +638,27 @@ pub fn plan_query(
                                 expanded.push(format_specified_target("eh", &c.namespace, &c.en, ops));
                             } else {
                                 expanded.push(tok.value.clone());
+                            }
+                        }
+                        FallbackPolicy::UseSanitizedTranslation => {
+                            fallback_translation = true;
+                            let fuzzy_terms =
+                                utd.extract_fuzzy_terms(&res, &ts.language_preferences, max_terms);
+                            for ft in fuzzy_terms {
+                                if seen.insert(ft.term.to_lowercase()) {
+                                    expanded.push(ft.term);
+                                    if !evidence.contains(&ft.kind) {
+                                        evidence.push(ft.kind);
+                                    }
+                                }
+                            }
+                            if expanded.is_empty() {
+                                let cleaned = sanitize_fuzzy_term(&tok.value);
+                                if !cleaned.is_empty() {
+                                    expanded.push(cleaned);
+                                } else {
+                                    expanded.push(tok.value.clone());
+                                }
                             }
                         }
                         FallbackPolicy::SkipTerm => {}
@@ -632,7 +682,7 @@ pub fn plan_query(
                     evidence,
                     expanded_terms: expanded,
                     mapping_missing,
-                    fallback_translation: false,
+                    fallback_translation,
                 });
             }
         }
@@ -721,6 +771,10 @@ pub fn plan_query(
                                 expanded.push(tok.value.clone());
                             }
                         }
+                        FallbackPolicy::UseSanitizedTranslation => {
+                            let cleaned = sanitize_fuzzy_term(&tok.value);
+                            expanded.push(if cleaned.is_empty() { tok.value.clone() } else { cleaned });
+                        }
                         FallbackPolicy::SkipTerm => {}
                         FallbackPolicy::ErrorOnMissing => {
                             return Err(error(
@@ -756,18 +810,17 @@ pub fn plan_query(
 
         TagSearchType::Fuzzy => {
             let max_terms = ops.max_terms_per_concept.clamp(1, 12);
+            let target_site = ts.source.as_deref().unwrap_or(provider_id);
             for tok in &tokens {
                 let lookup_input = match &tok.namespace {
                     Some(ns) => format!("{ns}:{}", tok.value),
                     None => tok.value.clone(),
                 };
-                // Resolve against "jm" when available so bound JM native terms are always prioritized first!
-                let res = utd.resolve(source_site, "jm", &lookup_input);
-                let has_jm_native = !res.jm_entries.is_empty()
-                    || res
-                        .concepts
-                        .iter()
-                        .any(|c| c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate));
+                let res = utd.resolve(source_site, target_site, &lookup_input);
+                let has_native = res
+                    .concepts
+                    .iter()
+                    .any(|c| c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate));
                 let fuzzy_terms = utd.extract_fuzzy_terms(&res, &ts.language_preferences, max_terms);
 
                 let concept_ids: Vec<String> = res.concepts.iter().map(|c| c.id.clone()).collect();
@@ -782,7 +835,6 @@ pub fn plan_query(
 
                 let mapping_missing = expanded.is_empty();
                 if mapping_missing {
-                    // Unknown tag: sanitize emoji, punctuation, and tabs before JM `+<TRANSLATION>` search!
                     let cleaned = sanitize_fuzzy_term(&tok.value);
                     if !cleaned.is_empty() {
                         expanded.push(cleaned);
@@ -802,7 +854,7 @@ pub fn plan_query(
                     evidence,
                     expanded_terms: expanded,
                     mapping_missing,
-                    fallback_translation: !has_jm_native,
+                    fallback_translation: !has_native,
                 });
             }
         }
@@ -832,8 +884,10 @@ fn build_branches(
 ) -> Vec<SearchBranch> {
     let ops = &ts.operators;
     let max_branches = ops.max_branches.clamp(1, 24);
-    // Fuzzy keyword sites like JM (`18comic`) treat `"` as a literal character, NOT a phrase quote!
-    let quote_spaces = ts.search_type != TagSearchType::Fuzzy;
+    // Providers with `quote_spaces == false` (e.g. JM) treat `"` as a literal character, NOT a phrase quote!
+    let quote_spaces = ts.search_type != TagSearchType::Fuzzy && ops.quote_spaces;
+    let bare_single_term =
+        ts.search_type == TagSearchType::Fuzzy || (!ops.include_namespace && ops.and_prefix.is_some());
 
     // Collect excluded terms (always attached to every branch when exclude is supported).
     let mut exclude_parts = Vec::new();
@@ -947,7 +1001,7 @@ fn build_branches(
         for (rank_sum, parts, matched, ev) in &and_combos {
             for (t_idx, term) in g.expanded_terms.iter().enumerate() {
                 let mut np = parts.clone();
-                let formatted = if ts.search_type == TagSearchType::Fuzzy
+                let formatted = if bare_single_term
                     && and_groups.len() == 1
                     && or_groups.is_empty()
                     && !g.fallback_translation
@@ -997,7 +1051,7 @@ fn build_branches(
                 truncated = true;
                 break;
             }
-            let formatted = if ts.search_type == TagSearchType::Fuzzy && !g.fallback_translation {
+            let formatted = if bare_single_term && !g.fallback_translation {
                 term.trim().replace('"', "")
             } else {
                 format_term_with_op(term, QueryOperator::And, ops, quote_spaces)

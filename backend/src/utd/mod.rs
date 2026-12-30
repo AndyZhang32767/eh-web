@@ -1,7 +1,8 @@
 //! Native Rust SQLite client and lifecycle manager for the Universal Tag Database (UTD).
 //!
 //! - Uses bundled SQLite (`rusqlite`) with zero Python or external runtime dependencies.
-//! - Queries UTD's `concept`, `alias`, `native`, `jm_term`, and optional `jm_observed` / legacy `jm_projection` tables offline.
+//! - Queries UTD's unified `concept`, `alias`, and `native` (`eh` / `nh` / `ht` / `jm`) tables offline,
+//!   including `reviewed`, `translation`, `source`, `semantic`, and `projected` evidence kinds.
 //! - Downloads `manifest.json` + `utd.sqlite` from UTD GitHub Releases with streaming disk write,
 //!   SHA-256 verification, `PRAGMA integrity_check`, atomic file swap, and rollback on failure.
 
@@ -11,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,7 @@ pub enum EvidenceKind {
     Reviewed,
     Translation,
     Source,
+    Semantic,
     Projected,
     Candidate,
 }
@@ -121,6 +123,7 @@ impl EvidenceKind {
             "reviewed" => Self::Reviewed,
             "translation" => Self::Translation,
             "source" => Self::Source,
+            "semantic" => Self::Semantic,
             "projected" => Self::Projected,
             _ => Self::Candidate,
         }
@@ -131,6 +134,7 @@ impl EvidenceKind {
             Self::Reviewed => "reviewed",
             Self::Translation => "translation",
             Self::Source => "source",
+            Self::Semantic => "semantic",
             Self::Projected => "projected",
             Self::Candidate => "candidate",
         }
@@ -141,8 +145,9 @@ impl EvidenceKind {
             Self::Reviewed => 0,
             Self::Translation => 1,
             Self::Source => 2,
-            Self::Projected => 3,
-            Self::Candidate => 4,
+            Self::Semantic => 3,
+            Self::Projected => 4,
+            Self::Candidate => 5,
         }
     }
 }
@@ -224,7 +229,6 @@ pub struct UtdMeta {
 struct UtdState {
     conn: Option<Connection>,
     meta: Option<UtdMeta>,
-    has_jm_projection: bool,
     resolve_cache: HashMap<(String, String, String), UtdResolution>,
 }
 
@@ -241,7 +245,6 @@ impl UtdService {
             state: Mutex::new(UtdState {
                 conn: None,
                 meta: None,
-                has_jm_projection: false,
                 resolve_cache: HashMap::new(),
             }),
             update_lock: tokio::sync::Mutex::new(()),
@@ -326,10 +329,8 @@ impl UtdService {
         meta.jm_terms = jm_terms;
 
         let mut guard = self.state.lock().unwrap();
-        let has_jm_projection = table_exists(&conn, "jm_projection");
         guard.conn = Some(conn);
         guard.meta = Some(meta);
-        guard.has_jm_projection = has_jm_projection;
         guard.resolve_cache.clear();
         Ok(true)
     }
@@ -470,7 +471,6 @@ impl UtdService {
             if let Err(e) = fs::rename(&live_path, &bak_path) {
                 // Reopen previous DB on failure
                 if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
-                    guard.has_jm_projection = table_exists(&conn, "jm_projection");
                     guard.conn = Some(conn);
                     guard.meta = prev_meta;
                 }
@@ -490,9 +490,9 @@ impl UtdService {
         match swap_result {
             Ok(conn) => {
                 let _ = fs::remove_file(&bak_path);
-                guard.has_jm_projection = table_exists(&conn, "jm_projection");
                 guard.conn = Some(conn);
                 guard.meta = Some(meta);
+                guard.resolve_cache.clear();
                 Ok(())
             }
             Err(e) => {
@@ -502,7 +502,6 @@ impl UtdService {
                 if had_live && bak_path.is_file() {
                     let _ = fs::rename(&bak_path, &live_path);
                     if let Ok(conn) = open_and_verify_sqlite(&live_path, false) {
-                        guard.has_jm_projection = table_exists(&conn, "jm_projection");
                         guard.conn = Some(conn);
                         guard.meta = prev_meta;
                     }
@@ -586,13 +585,22 @@ impl UtdService {
         let mut matches: BTreeSet<String> = BTreeSet::new();
         let mut mode = "exact";
 
-        // 1. Direct native lookup when source & namespace are known
-        if !ns.is_empty() && src != "auto" {
-            matches = query_ids(
-                conn,
-                "SELECT DISTINCT id FROM native WHERE site = ?1 AND ns = ?2 AND (name = ?3 OR lower(name) = ?4)",
-                params![src, &ns, &value, &norm_val],
-            );
+        // 1. Direct native lookup when source is known (works with or without explicit namespace,
+        //    so bare native spellings like JM tags resolve directly through `native`).
+        if src != "auto" {
+            if !ns.is_empty() {
+                matches = query_ids(
+                    conn,
+                    "SELECT DISTINCT id FROM native WHERE site = ?1 AND ns = ?2 AND (name = ?3 OR lower(name) = ?4)",
+                    params![src, &ns, &value, &norm_val],
+                );
+            } else {
+                matches = query_ids(
+                    conn,
+                    "SELECT DISTINCT id FROM native WHERE site = ?1 AND (name = ?2 OR lower(name) = ?3)",
+                    params![src, &value, &norm_val],
+                );
+            }
         }
 
         // 2. Direct concept ID lookup (e.g., `female:big breasts` or `artist:foo`)
@@ -624,42 +632,35 @@ impl UtdService {
             }
         }
 
-        // 5. Direct jm_term lookup (for JM input or auto input)
-        let direct_jm = if matches!(src, "jm" | "auto") {
-            query_jm_entries(conn, &folded_val, &ns, src, &BTreeSet::new())
-        } else {
-            Vec::new()
-        };
-        if !direct_jm.is_empty() {
-            for e in &direct_jm {
-                for id in &e.ids {
-                    matches.insert(id.clone());
-                }
-            }
+        // 5. Fallback cross-site native lookup when `source == "auto"` (catches observed native
+        //    spellings such as JM tags/authors that exist in `native` without an exact alias row).
+        if matches.is_empty() && src == "auto" {
+            let found = if !ns.is_empty() {
+                query_ids(
+                    conn,
+                    "SELECT DISTINCT id FROM native WHERE ns = ?1 AND (name = ?2 OR lower(name) = ?3)",
+                    params![&ns, &value, &norm_val],
+                )
+            } else {
+                query_ids(
+                    conn,
+                    "SELECT DISTINCT id FROM native WHERE name = ?1 OR lower(name) = ?2",
+                    params![&value, &norm_val],
+                )
+            };
+            matches = filter_ns(found);
         }
 
-        // 6. Gather JM entries when target is JM or source is JM/auto
-        let jm_entries = if dst == "jm" || matches!(src, "jm" | "auto") {
-            query_jm_entries(conn, &folded_val, &ns, src, &matches)
-        } else {
-            Vec::new()
-        };
-
-        // 7. Build concepts + target mappings (preserving evidence kinds & lossy flags)
-        let has_jm_projection = guard.has_jm_projection;
+        // 6. Build concepts + target mappings uniformly from `native` (preserving evidence kinds & lossy flags)
         let mut concepts = Vec::with_capacity(matches.len());
         for uid in &matches {
-            if let Some(concept) = load_concept_with_targets(conn, uid, dst, has_jm_projection) {
+            if let Some(concept) = load_concept_with_targets(conn, uid, dst) {
                 concepts.push(concept);
             }
         }
 
         let status = if matches.is_empty() {
-            if !jm_entries.is_empty() {
-                MatchKind::JmOnly
-            } else {
-                MatchKind::Unknown
-            }
+            MatchKind::Unknown
         } else if matches.len() > 1 {
             MatchKind::Ambiguous
         } else if concepts.first().is_some_and(|c| c.targets.is_empty()) {
@@ -675,7 +676,7 @@ impl UtdService {
             status,
             match_mode: (!matches.is_empty()).then(|| mode.to_owned()),
             concepts,
-            jm_entries,
+            jm_entries: Vec::new(),
         };
         if guard.resolve_cache.len() >= 4096 {
             guard.resolve_cache.clear();
@@ -900,12 +901,12 @@ impl UtdService {
             }
         }
 
-        // 2. Native reverse lookup for sites with flattened namespaces (NH `tag`, HT `tag`, etc.)
+        // 2. Native reverse lookup for sites with flattened namespaces (NH `tag`, HT `tag`, JM `tag`, etc.)
         let site_key = if site == "ex" { "eh" } else { site };
         if let Ok((en, cn, tw)) = conn.query_row(
             "SELECT c.en, c.cn, c.tw FROM native n JOIN concept c ON c.id = n.id
              WHERE n.site = ?1 AND n.ns = ?2 AND lower(n.name) = ?3
-             ORDER BY CASE n.kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 ELSE 3 END
+             ORDER BY CASE n.kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 WHEN 'semantic' THEN 3 WHEN 'projected' THEN 4 ELSE 5 END
              LIMIT 1",
             params![site_key, &norm_ns, &norm_name],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
@@ -1056,7 +1057,6 @@ fn load_concept_with_targets(
     conn: &Connection,
     uid: &str,
     target_site: &str,
-    has_jm_projection: bool,
 ) -> Option<UtdConcept> {
     let (ns, en, cn, tw): (String, String, Option<String>, Option<String>) = conn
         .query_row(
@@ -1066,33 +1066,19 @@ fn load_concept_with_targets(
         )
         .ok()?;
 
-    // Look up Japanese projection/alias if present:
-    // - Legacy UTD (< v0.3.0): check `jm_projection` first (e.g. EhPanda ja.json), then fall back to `alias`.
-    // - UTD v0.3.0+ (`jm_projection` removed): directly use `alias` fallback.
-    let ja: Option<String> = if has_jm_projection {
-        conn.query_row(
-            "SELECT name FROM jm_projection WHERE id = ?1 AND language = 'ja'
-             ORDER BY CASE WHEN source LIKE '%ehpanda%' THEN 0 ELSE 1 END LIMIT 1",
-            params![uid],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-    } else {
-        None
-    }
-    .or_else(|| {
-        conn.query_row(
+    // Look up Japanese alias if present (e.g. EhPanda ja.json entries stored in `alias`).
+    let ja: Option<String> = conn
+        .query_row(
             "SELECT original FROM alias WHERE id = ?1 AND source LIKE '%ja%' LIMIT 1",
             params![uid],
             |r| r.get::<_, String>(0),
         )
-        .ok()
-    });
+        .ok();
 
     let mut targets = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT ns, name, kind FROM native WHERE site = ?1 AND id = ?2
-         ORDER BY CASE kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 ELSE 3 END, ns, name",
+         ORDER BY CASE kind WHEN 'reviewed' THEN 0 WHEN 'translation' THEN 1 WHEN 'source' THEN 2 WHEN 'semantic' THEN 3 WHEN 'projected' THEN 4 ELSE 5 END, ns, name",
     ) {
         if let Ok(rows) = stmt.query_map(params![target_site, uid], |r| {
             Ok((
@@ -1119,41 +1105,6 @@ fn load_concept_with_targets(
         }
     }
 
-    // Fallback candidate entries for JM when no explicit native mapping exists yet
-    if targets.is_empty()
-        && target_site == "jm"
-        && (matches!(ns.as_str(), "artist" | "character" | "parody") || FLAT_NS.contains(&ns.as_str()))
-    {
-        let out_ns = if FLAT_NS.contains(&ns.as_str()) {
-            "tag".to_owned()
-        } else {
-            ns.clone()
-        };
-        let mut seen = HashSet::new();
-        let candidates: Vec<&str> = if ns == "artist" {
-            [ja.as_deref(), Some(en.as_str())]
-                .into_iter()
-                .flatten()
-                .collect()
-        } else {
-            [tw.as_deref(), cn.as_deref(), Some(en.as_str())]
-                .into_iter()
-                .flatten()
-                .collect()
-        };
-        for cand in candidates {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                targets.push(NativeTarget {
-                    namespace: out_ns.clone(),
-                    name: trimmed.to_owned(),
-                    kind: EvidenceKind::Candidate,
-                    lossy: false,
-                });
-            }
-        }
-    }
-
     Some(UtdConcept {
         id: uid.to_owned(),
         namespace: ns,
@@ -1163,108 +1114,6 @@ fn load_concept_with_targets(
         ja,
         targets,
     })
-}
-
-fn query_jm_entries(
-    conn: &Connection,
-    folded_val: &str,
-    ns: &str,
-    source: &str,
-    matches: &BTreeSet<String>,
-) -> Vec<JmEntry> {
-    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
-
-    if matches!(source, "jm" | "auto") && !folded_val.is_empty() {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT ns, label FROM jm_term WHERE (spelling = ?1 OR label = ?1) AND (?2 = '' OR ns = ?2)",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![folded_val, ns], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for pair in rows.flatten() {
-                    keys.insert(pair);
-                }
-            }
-        }
-    }
-
-    for uid in matches {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT t.ns, t.label
-             FROM native n
-             JOIN jm_term t ON n.ns = t.ns AND n.name = t.name
-             WHERE n.site = 'jm' AND n.id = ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![uid], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for pair in rows.flatten() {
-                    keys.insert(pair);
-                }
-            }
-        }
-    }
-
-    let mut map: BTreeMap<(String, String), JmEntry> = BTreeMap::new();
-    for (n, key) in keys {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT name, translation, sources FROM jm_term WHERE ns = ?1 AND label = ?2")
-        {
-            if let Ok(rows) = stmt.query_map(params![&n, &key], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            }) {
-                for (name, label, origins_raw) in rows.flatten() {
-                    let entry = map
-                        .entry((n.clone(), name.clone()))
-                        .or_insert_with(|| JmEntry {
-                            namespace: n.clone(),
-                            name: name.clone(),
-                            translations: Vec::new(),
-                            sources: Vec::new(),
-                            ids: Vec::new(),
-                            kinds: Vec::new(),
-                        });
-                    if !entry.translations.contains(&label) {
-                        entry.translations.push(label);
-                    }
-                    if let Ok(origins) = serde_json::from_str::<Vec<String>>(&origins_raw) {
-                        for o in origins {
-                            if !entry.sources.contains(&o) {
-                                entry.sources.push(o);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for ((n, name), entry) in &mut map {
-        entry.translations.sort();
-        entry.sources.sort();
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT DISTINCT id, kind FROM native WHERE site = 'jm' AND ns = ?1 AND name = ?2")
-        {
-            if let Ok(rows) = stmt.query_map(params![n, name], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                let mut id_set = BTreeSet::new();
-                let mut kind_set = BTreeSet::new();
-                for (cid, kind) in rows.flatten() {
-                    id_set.insert(cid);
-                    kind_set.insert(EvidenceKind::from_db(&kind));
-                }
-                entry.ids = id_set.into_iter().collect();
-                entry.kinds = kind_set.into_iter().collect();
-            }
-        }
-    }
-
-    map.into_values().collect()
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -1293,9 +1142,8 @@ fn open_and_verify_sqlite(path: &Path, full_integrity: bool) -> Result<Connectio
         }
     }
 
-    // Core tables required across both legacy UTD (< v0.3.0 with `jm_projection`)
-    // and UTD v0.3.0+ (`jm_observed`, without `jm_projection`).
-    for table in ["concept", "alias", "native", "jm_term"] {
+    // Unified core tables required by UTD (`concept`, `alias`, `native` covering eh/nh/ht/jm).
+    for table in ["concept", "alias", "native"] {
         if !table_exists(&conn, table) {
             return Err(error(502, format!("UTD 数据库缺少必要数据表：{table}")));
         }
@@ -1310,10 +1158,11 @@ fn count_table(conn: &Connection, table: &str) -> rusqlite::Result<usize> {
 }
 
 fn count_jm_terms(conn: &Connection) -> rusqlite::Result<usize> {
-    let count: i64 =
-        conn.query_row("SELECT count(*) FROM (SELECT DISTINCT ns, name FROM jm_term)", [], |r| {
-            r.get(0)
-        })?;
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM (SELECT DISTINCT ns, name FROM native WHERE site = 'jm')",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(count.max(0) as usize)
 }
 
@@ -1427,4 +1276,111 @@ async fn stream_download_and_hash(
     }
     file.flush()?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::capabilities::{
+        FallbackPolicy, SearchCapabilities, TagOperatorSupport, TagSearchCapabilities,
+        TagSearchType,
+    };
+    use crate::search::planner::plan_query;
+
+    fn build_native_only_utd(dir: &Path) -> UtdService {
+        let db_path = dir.join("utd.sqlite");
+        let conn = Connection::open(&db_path).expect("create test utd.sqlite");
+        conn.execute_batch(
+            "CREATE TABLE concept(id TEXT PRIMARY KEY, ns TEXT, en TEXT, cn TEXT, tw TEXT);
+             CREATE TABLE alias(term TEXT, folded TEXT, id TEXT, source TEXT, original TEXT);
+             CREATE TABLE native(site TEXT, ns TEXT, name TEXT, id TEXT, kind TEXT);
+             CREATE INDEX lookup ON alias(term);
+             CREATE INDEX simplified ON alias(folded);
+             CREATE INDEX reverse_map ON native(site, ns, name);
+             CREATE INDEX forward_map ON native(id, site);
+
+             INSERT INTO concept VALUES ('parody:ryuuou no oshigoto', 'parody', 'ryuuou no oshigoto', '龙王的工作！', '龍王的工作！');
+             INSERT INTO alias VALUES ('龙王的工作!', '龙王的工作!', 'parody:ryuuou no oshigoto', 'cn', '龙王的工作！');
+             INSERT INTO native VALUES ('eh', 'parody', 'ryuuou no oshigoto', 'parody:ryuuou no oshigoto', 'source');
+             INSERT INTO native VALUES ('jm', 'parody', '龙王的工作', 'parody:ryuuou no oshigoto', 'translation');
+             INSERT INTO native VALUES ('jm', 'parody', '龍王的工作', 'parody:ryuuou no oshigoto', 'semantic');
+
+             INSERT INTO concept VALUES ('female:big breasts', 'female', 'big breasts', '巨乳', '巨乳');
+             INSERT INTO alias VALUES ('巨乳', '巨乳', 'female:big breasts', 'cn', '巨乳');
+             INSERT INTO native VALUES ('eh', 'female', 'big breasts', 'female:big breasts', 'source');
+             INSERT INTO native VALUES ('jm', 'tag', '巨乳', 'female:big breasts', 'translation');
+
+             INSERT INTO concept VALUES ('female:elf', 'female', 'elf', '精灵🧝‍♀️！', '精靈🧝‍♀️！');
+             INSERT INTO alias VALUES ('elf', 'elf', 'female:elf', 'en', 'elf');
+             INSERT INTO native VALUES ('eh', 'female', 'elf', 'female:elf', 'source');",
+        )
+        .expect("seed native-only UTD");
+        drop(conn);
+        UtdService::open_dir(dir.to_path_buf())
+    }
+
+    #[test]
+    fn jm_native_table_supports_semantic_multi_targets_reverse_lookup_and_sanitized_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let utd = build_native_only_utd(dir.path());
+        assert!(utd.is_loaded());
+        assert_eq!(utd.meta().unwrap().jm_terms, 3);
+
+        // 1. Forward lookup returns both translation & semantic JM native targets in priority order
+        let fwd = utd.resolve("auto", "jm", "龙王的工作！");
+        assert_eq!(fwd.status, MatchKind::Exact);
+        assert_eq!(fwd.concepts.len(), 1);
+        let names: Vec<(&str, EvidenceKind)> = fwd.concepts[0]
+            .targets
+            .iter()
+            .map(|t| (t.name.as_str(), t.kind))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("龙王的工作", EvidenceKind::Translation),
+                ("龍王的工作", EvidenceKind::Semantic),
+            ]
+        );
+
+        // 2. Reverse lookup of bare JM native spelling (no namespace, no jm_term table)
+        let rev = utd.resolve("jm", "eh", "龍王的工作");
+        assert_eq!(rev.status, MatchKind::Exact);
+        assert_eq!(rev.concepts[0].id, "parody:ryuuou no oshigoto");
+
+        // 3. Planner for JM (`specified`, `source: "jm"`, bare terms, Cartesian branches + sanitized fallback)
+        let mut sc = SearchCapabilities::default();
+        sc.syntax_mode = "jm".into();
+        sc.tag_search = Some(TagSearchCapabilities {
+            search_type: TagSearchType::Specified,
+            source: Some("jm".into()),
+            rules: Vec::new(),
+            fallback_policy: FallbackPolicy::UseSanitizedTranslation,
+            operators: TagOperatorSupport {
+                and: true,
+                or: true,
+                exclude: true,
+                exact: false,
+                include_namespace: false,
+                quote_spaces: false,
+                and_prefix: Some("+".into()),
+                or_prefix: None,
+                exclude_prefix: "-".into(),
+                max_branches: 12,
+                max_terms_per_concept: 4,
+            },
+            language_preferences: HashMap::new(),
+            concurrency: None,
+        });
+
+        let plan = plan_query(&utd, "jm", &sc, "龙王的工作！ 巨乳", "auto").expect("plan jm");
+        assert_eq!(plan.mode, TagSearchType::Specified);
+        let queries: Vec<&str> = plan.branches.iter().map(|b| b.native_query.as_str()).collect();
+        assert_eq!(queries, vec!["+龙王的工作 +巨乳", "+龍王的工作 +巨乳"]);
+
+        // Unmapped tag falls back to sanitized translation formatted as `+<TRANSLATION>`
+        let fb = plan_query(&utd, "jm", &sc, "female:elf", "auto").expect("plan jm fallback");
+        assert_eq!(fb.branches.len(), 1);
+        assert_eq!(fb.branches[0].native_query, "+精灵");
+    }
 }

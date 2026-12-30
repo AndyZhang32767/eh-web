@@ -970,11 +970,21 @@ async fn handle(
         (&Method::POST, ["admin", "settings"]) => {
             let mut patch = json!({});
             if let Some(step) = body.get("setupStep") {
-                if !matches!(
-                    step.as_str(),
-                    Some("remote" | "ssl" | "users" | "eh" | "nh" | "jm" | "downloads"
-                        | "appearance" | "window" | "done")
-                ) {
+                let step_str = step.as_str().unwrap_or("");
+                let is_core_step = matches!(
+                    step_str,
+                    "remote" | "ssl" | "users" | "eh" | "downloads" | "appearance" | "window"
+                        | "done"
+                );
+                let is_provider_step = !step_str.is_empty()
+                    && (app.providers.contains(step_str)
+                        || app.providers.ids().iter().any(|pid| {
+                            app.providers
+                                .capabilities(pid)
+                                .and_then(|c| c.auth.account_group)
+                                .is_some_and(|g| g == step_str)
+                        }));
+                if !is_core_step && !is_provider_step {
                     return Err(error(400, "Invalid setup step"));
                 }
                 patch["setupStep"] = step.clone();
@@ -1310,9 +1320,13 @@ async fn handle(
                 if let Some(snap) = &mut snapshot {
                     if let Some(locked) = profile.active_locked_language() {
                         snap.items.retain(|it| {
-                            search::preferences::cluster_matches_locked_language(
+                            let caps = app
+                                .providers
+                                .capabilities(&it.cluster.representative.provider_id);
+                            search::preferences::cluster_matches_locked_language_with_caps(
                                 &it.cluster,
                                 locked,
+                                caps.as_ref(),
                             )
                         });
                     }
@@ -2043,7 +2057,7 @@ async fn handle(
             {
                 let cloud = app.providers.cloud_history(app, hist_site).await;
                 if !cloud.is_empty() {
-                    history::entries_with_jm(app, &query, cloud)
+                    history::entries_with_cloud(app, &query, cloud)
                 } else {
                     history::entries(app, user, &query)?
                 }
@@ -2578,8 +2592,6 @@ fn config_with_defaults(saved: Value) -> Value {
         "remoteAccess":{"enabled":false,"port":8080,"tls":false},"downloadDirectory":"",
         "downloads":{"enabled":true,"concurrency":3,"resolution":0,"ascending":true},
         "reader":{"preload":5,"resolution":0},"cache":{"maxMb":cache::DEFAULT_MAX_MB},"retainedSessionDays":auth::DEFAULT_RETAINED_DAYS,"sessions":{},"retainedSessions":{},"users":{},"cookies":cookies(),"username":"",
-        "nh":{"apiKey":"","username":"","userId":null},
-        "jm":{"username":"","loginUsername":"","password":"","uid":"","avs":"","apiDomain":"","imgCdn":"","autoKeepAlive":false},
         "providers":{"enabled":{},"weights":{}},
         "recommendation":{"refreshOnStartup":true,"scheduleEnabled":true,"scheduleTimes":["08:00","12:00","18:00","22:00"],"minStartupIntervalSecs":900,"poolSize":48,"visualScheduleEnabled":true,"visualScheduleTime":"03:00"},
         "search":{"mode":"federated","defaultExcludedCategories":["cosplay","misc","image_set"],"unknownCategoryPolicy":"exclude","personalizationEnabled":true,"decayAlpha":0.35,"decayTauDays":30.0,"maxConcurrency":3}});
@@ -2587,11 +2599,17 @@ fn config_with_defaults(saved: Value) -> Value {
     if let Value::Object(fields) = saved {
         for (key, value) in fields {
             match key.as_str() {
-                "sslAccess" | "cookies" | "nh" | "jm" | "remoteAccess" | "downloads"
+                "sslAccess" | "cookies" | "remoteAccess" | "downloads"
                 | "reader" | "cache" | "providers" | "search" | "recommendation" => {
                     merge(&mut cfg[key], value);
                 }
-                _ => cfg[key] = value,
+                _ => {
+                    if cfg[&key].is_object() && value.is_object() {
+                        merge(&mut cfg[key], value);
+                    } else {
+                        cfg[key] = value;
+                    }
+                }
             }
         }
     }

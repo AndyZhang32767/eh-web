@@ -24,6 +24,9 @@ pub enum FallbackPolicy {
     KeepOriginal,
     SkipTerm,
     UseEhCanonical,
+    /// Falls back to a sanitized tag translation (emoji/punctuation/tabs stripped)
+    /// formatted with the provider's native AND operator (e.g. `+<TRANSLATION>`).
+    UseSanitizedTranslation,
     ErrorOnMissing,
 }
 
@@ -71,6 +74,12 @@ pub struct TagOperatorSupport {
     pub exclude: bool,
     #[serde(default)]
     pub exact: bool,
+    /// Whether `specified` targets include a `ns:` namespace prefix (default true; false for bare-tag sites like JM).
+    #[serde(default = "default_true")]
+    pub include_namespace: bool,
+    /// Whether values containing whitespace should be wrapped in double quotes (default true; false for sites like JM).
+    #[serde(default = "default_true")]
+    pub quote_spaces: bool,
     /// Optional native AND prefix (e.g. `"+"` for JM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub and_prefix: Option<String>,
@@ -108,6 +117,8 @@ impl Default for TagOperatorSupport {
             or: true,
             exclude: true,
             exact: false,
+            include_namespace: true,
+            quote_spaces: true,
             and_prefix: None,
             or_prefix: None,
             exclude_prefix: "-".into(),
@@ -201,6 +212,8 @@ impl TagSearchCapabilities {
                 or: true,
                 exclude: true,
                 exact: false,
+                include_namespace: false,
+                quote_spaces: false,
                 and_prefix: Some("+".into()),
                 or_prefix: None,
                 exclude_prefix: "-".into(),
@@ -389,6 +402,15 @@ pub struct CatalogCapabilities {
     /// Whether `popular` / `watched` views support sub-toolbars (e.g. JM weekly / promote tabs).
     #[serde(default)]
     pub sub_toolbars: bool,
+    /// True if list/search summaries may omit page counts and support lazy resolution via `/api/preview/:gid`.
+    #[serde(default)]
+    pub lazy_page_count: bool,
+    /// Implicit default language when a work carries no explicit language metadata (e.g. `"chinese"`, `"japanese"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    /// True if this provider's catalog is exclusively in `default_language` (skipped when locked to other languages).
+    #[serde(default)]
+    pub single_language_only: bool,
     /// Universal Category Mapping (UCM) rules mapping native site categories to canonical IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_mapping: Option<CategoryMappingCapabilities>,

@@ -45,7 +45,11 @@ impl NormalizedQuery {
         target_provider: &str,
         cursor: Option<String>,
     ) -> SearchQuery {
-        let countries = if self.source_site == "nh" {
+        let source_lang_param = app
+            .providers
+            .capabilities(&self.source_site)
+            .and_then(|c| c.search.language_param);
+        let countries = if source_lang_param.as_deref() == Some("countries") {
             self.languages.join(",")
         } else {
             String::new()
@@ -81,8 +85,19 @@ impl NormalizedQuery {
         }
         if !mapped_lang.is_empty() {
             raw.insert("lang".into(), mapped_lang);
-        } else if !self.languages.is_empty() && target_provider == "ht" {
-            raw.insert("lang".into(), self.languages[0].clone());
+        } else if !self.languages.is_empty()
+            && let Some(target_caps) = app.providers.capabilities(target_provider)
+            && let Some(lang_param) = target_caps.search.language_param.as_deref()
+            && lang_param != "countries"
+        {
+            let first = &self.languages[0];
+            let mapped_val = target_caps
+                .search
+                .language_param_map
+                .get(first)
+                .cloned()
+                .unwrap_or_else(|| first.clone());
+            raw.insert(lang_param.to_owned(), mapped_val);
         }
         if !self.sort.is_empty() {
             raw.insert("sort".into(), self.sort.clone());

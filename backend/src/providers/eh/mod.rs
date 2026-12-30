@@ -283,6 +283,9 @@ impl Provider for EhFamilyProvider {
                 single_category: false,
                 category_label: Some("画廊分类".into()),
                 sub_toolbars: false,
+                lazy_page_count: false,
+                default_language: Some("japanese".into()),
+                single_language_only: false,
                 category_mapping: Some(crate::search::categories::eh_category_mapping()),
             },
             search: SearchCapabilities {
@@ -326,6 +329,8 @@ impl Provider for EhFamilyProvider {
                         or: true,
                         exclude: true,
                         exact: true,
+                        include_namespace: true,
+                        quote_spaces: true,
                         and_prefix: None,
                         or_prefix: Some("~".into()),
                         exclude_prefix: "-".into(),

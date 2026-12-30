@@ -844,6 +844,14 @@ pub fn normalize_language_code(raw: &str) -> Option<String> {
 /// Strictly checks whether a clustered work matches the user's locked recommendation language
 /// (`"chinese" | "english" | "japanese"`).
 pub fn cluster_matches_locked_language(cluster: &UgiWorkCluster, locked: &str) -> bool {
+    cluster_matches_locked_language_with_caps(cluster, locked, None)
+}
+
+pub fn cluster_matches_locked_language_with_caps(
+    cluster: &UgiWorkCluster,
+    locked: &str,
+    provider_caps: Option<&crate::providers::capabilities::ProviderCapabilities>,
+) -> bool {
     let mut langs: Vec<String> = Vec::new();
     let mut push_lang = |raw: &str| {
         if let Some(norm) = normalize_language_code(raw)
@@ -883,16 +891,25 @@ pub fn cluster_matches_locked_language(cluster: &UgiWorkCluster, locked: &str) -
     if langs.iter().any(|l| l == locked) {
         return true;
     }
-    // Provider-specific implicit language defaults when explicit language metadata is absent:
-    // - JM (18comic) is a Chinese comic platform; works with no conflicting language tag are Chinese.
-    // - EH/EX omit `language:japanese` on native untranslated Japanese works.
+    // Provider-declared implicit language defaults when explicit language metadata is absent:
+    // - Single-language platforms (`single_language_only = true`, e.g. Chinese-only comic sites)
+    // - Multi-language platforms with a native default language (e.g. EH/EX Japanese when untranslated)
     if langs.is_empty() {
-        let pid = cluster.representative.provider_id.as_str();
-        if locked == "chinese" && matches!(pid, "jm" | "jmcomic") {
-            return true;
-        }
-        if locked == "japanese" && matches!(pid, "eh" | "ex") && !has_translated_tag {
-            return true;
+        if let Some(caps) = provider_caps {
+            if let Some(default_lang) = caps.catalog.default_language.as_deref() {
+                if default_lang.eq_ignore_ascii_case(locked) {
+                    return caps.catalog.single_language_only || !has_translated_tag;
+                }
+                return false;
+            }
+        } else {
+            let pid = cluster.representative.provider_id.as_str();
+            if locked == "chinese" && matches!(pid, "jm" | "jmcomic") {
+                return true;
+            }
+            if locked == "japanese" && matches!(pid, "eh" | "ex") && !has_translated_tag {
+                return true;
+            }
         }
     }
     false

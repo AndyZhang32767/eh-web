@@ -23,7 +23,7 @@ use crate::search::categories::{
     evaluate_category_filter_for_provider, plan_native_category_pushdown, resolve_gallery_category,
 };
 use crate::search::preferences::{
-    cluster_matches_locked_language, derive_user_signals, evaluate_author_preference,
+    cluster_matches_locked_language_with_caps, derive_user_signals, evaluate_author_preference,
     evaluate_language_and_reading_cost, evaluate_tag_fit,
 };
 use crate::search::priority::TaskPriority;
@@ -1210,12 +1210,18 @@ async fn run_recommendation_pipeline(
             app.priority.wait_if_preempted(priority, None).await;
         }
         let original_query = raw_map.get("search").cloned();
-        // When locked to English or Japanese, skip JM (Chinese-only platform) recall branches.
+        // When locked to another language, skip providers declared as single-language-only for a different language.
         if let Some(ref locked) = locked_lang {
-            if locked != "chinese" && matches!(pid.as_str(), "jm" | "jmcomic") {
-                continue;
-            }
             if let Some(caps) = app.providers.capabilities(&pid) {
+                if caps.catalog.single_language_only
+                    && caps
+                        .catalog
+                        .default_language
+                        .as_deref()
+                        .is_some_and(|dl| !dl.eq_ignore_ascii_case(locked))
+                {
+                    continue;
+                }
                 let lang_mode = caps.search.effective_language_filter_mode();
                 let inject_token = match (lang_mode, locked.as_str()) {
                     (crate::providers::capabilities::LanguageFilterMode::Advanced, l) => {
@@ -1412,10 +1418,11 @@ async fn run_recommendation_pipeline(
         if tag_eval.blocked || auth_eval.blocked {
             continue;
         }
-        if let Some(ref locked) = locked_lang
-            && !cluster_matches_locked_language(&cl, locked)
-        {
-            continue;
+        if let Some(ref locked) = locked_lang {
+            let caps = app.providers.capabilities(&cl.representative.provider_id);
+            if !cluster_matches_locked_language_with_caps(&cl, locked, caps.as_ref()) {
+                continue;
+            }
         }
 
         let lang_eval = evaluate_language_and_reading_cost(&profile, &cl);
@@ -1576,7 +1583,10 @@ async fn run_recommendation_pipeline(
             && enabled_providers.contains(&cl.representative.provider_id)
             && !evaluate_tag_fit(&app.utd, &profile, &signals, cl, 0.72, &[]).blocked
             && !evaluate_author_preference(&app.utd, &profile, &signals, cl).blocked
-            && locked_lang.as_ref().is_none_or(|lang| cluster_matches_locked_language(cl, lang))
+            && locked_lang.as_ref().is_none_or(|lang| {
+                let caps = app.providers.capabilities(&cl.representative.provider_id);
+                cluster_matches_locked_language_with_caps(cl, lang, caps.as_ref())
+            })
     });
     let mut seen_ids = existing_work_ids.clone();
     let mut pending = ranked_new.into_iter();
@@ -1619,10 +1629,14 @@ async fn run_recommendation_pipeline(
     // If language lock is active, purge any previously queued/buffered works in other languages.
     let mut existing_queue = existing_queue;
     if let Some(ref locked) = locked_lang {
-        existing_queue.retain(|w| cluster_matches_locked_language(&w.cluster, locked));
-        q_state
-            .pending_hit_buffer
-            .retain(|w| cluster_matches_locked_language(&w.cluster, locked));
+        existing_queue.retain(|w| {
+            let caps = app.providers.capabilities(&w.cluster.representative.provider_id);
+            cluster_matches_locked_language_with_caps(&w.cluster, locked, caps.as_ref())
+        });
+        q_state.pending_hit_buffer.retain(|w| {
+            let caps = app.providers.capabilities(&w.cluster.representative.provider_id);
+            cluster_matches_locked_language_with_caps(&w.cluster, locked, caps.as_ref())
+        });
     }
 
     // Section 8.1 & 8.2: Cumulative Hit Buffer + 20-Item Prepend Pop Queue (never overwrites!)

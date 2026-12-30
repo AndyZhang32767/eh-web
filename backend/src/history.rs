@@ -168,7 +168,7 @@ pub(super) fn entries(app: &App, user: Option<&str>, query: &Query) -> Result<Va
     Ok(json!(entries))
 }
 
-pub(super) fn entries_with_jm(app: &App, query: &Query, cloud: Vec<Value>) -> Value {
+pub(super) fn entries_with_cloud(app: &App, query: &Query, cloud: Vec<Value>) -> Value {
     let mut merged: Vec<Value> = {
         let history = app.history.lock().unwrap();
         history["entries"]
@@ -355,11 +355,18 @@ pub(super) fn load_search(dir: &Path) -> Result<Value> {
     }
     let limit = search_limit(&search);
     search["limit"] = json!(limit);
-    for bucket in ["eh", "nh", "jm", "ht"] {
-        if !search[bucket].is_array() {
-            search[bucket] = json!([]);
+    if !search["eh"].is_array() {
+        search["eh"] = json!([]);
+    }
+    if let Some(obj) = search.as_object_mut() {
+        for (key, val) in obj.iter_mut() {
+            if matches!(key.as_str(), "schemaVersion" | "limit") {
+                continue;
+            }
+            if let Some(arr) = val.as_array_mut() {
+                arr.truncate(limit);
+            }
         }
-        search[bucket].as_array_mut().unwrap().truncate(limit);
     }
     Ok(search)
 }
@@ -378,7 +385,7 @@ fn update_search(app: &App, user: Option<&str>, change: impl FnOnce(&mut Value))
         Ok(())
     };
     if let Some(id) = user {
-        return users::update_record(app, id, "search", json!({"eh":[],"nh":[],"jm":[],"ht":[]}), apply);
+        return users::update_record(app, id, "search", json!({"eh":[]}), apply);
     }
     let mut search = app.search_history.lock().unwrap();
     let mut next = search.clone();

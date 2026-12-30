@@ -584,7 +584,9 @@ async fn filter_provider_output(
     let strict_native = caps
         .as_ref()
         .and_then(|c| c.search.tag_search.as_ref())
-        .is_some_and(|ts| ts.search_type == TagSearchType::Specified);
+        .is_some_and(|ts| {
+            ts.search_type == TagSearchType::Specified && ts.operators.include_namespace
+        });
     let resolved_tags: Vec<ResolvedTag> = out
         .plan
         .as_ref()

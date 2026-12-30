@@ -404,6 +404,7 @@ pub fn resolve_tag_to_eh(
                 EvidenceKind::Reviewed => 1.0,
                 EvidenceKind::Translation => 0.95,
                 EvidenceKind::Source => 0.90,
+                EvidenceKind::Semantic => 0.88,
                 EvidenceKind::Projected => 0.75,
                 EvidenceKind::Candidate => 0.60,
             };
