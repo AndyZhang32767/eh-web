@@ -326,38 +326,19 @@ function renderSiteSwitch() {
   syncSiteSwitchPillEnds();
 }
 
-function syncHeaderChrome(isLegacy) {
-  document.documentElement.dataset.uiMode = isLegacy ? 'legacy' : 'modern';
-  const legacyLink = document.querySelector('[data-nav="legacy"]');
-  if (legacyLink) {
-    legacyLink.textContent = isLegacy ? '返回新版' : '回到旧版';
-    legacyLink.setAttribute('href', isLegacy ? '#/for-you' : '#/list?type=home&mode=legacy');
-  }
-  document.querySelectorAll('.legacy-nav-only').forEach((el) => {
-    if (!isLegacy) el.hidden = true;
-  });
+function syncHeaderChrome() {
+  delete document.documentElement.dataset.uiMode;
   const siteSwitch = document.getElementById('siteSwitch');
-  if (siteSwitch) siteSwitch.hidden = !isLegacy;
+  if (siteSwitch) siteSwitch.hidden = true;
   const searchEl = document.getElementById('searchInput');
-  if (searchEl && !isLegacy) {
+  if (searchEl) {
     searchEl.placeholder = '搜索标题、作者或标签';
   }
 }
 
 function updateSiteButtons(defaultSite) {
-  const container = document.getElementById('siteSwitch');
-  if (container && !container.childElementCount) renderSiteSwitch();
   const cur = currentSite(defaultSite);
-  const meta = window.ProviderRegistry?.meta(cur);
-  const cap = window.ProviderRegistry?.caps(cur);
   appearance.updateSite(cur, defaultSite);
-  document.querySelectorAll('.site-switch button').forEach((b) => {
-    const allowed = allowedSites.includes(b.dataset.site);
-    b.hidden = !allowed;
-    b.setAttribute('aria-pressed', String(allowed && b.dataset.site === cur));
-  });
-  syncSiteSwitchPillEnds();
-  // Top-left icon and title stay permanently fixed to EH Web (Requirement 1)
   for (const id of ['brandIcon', 'drawerIcon']) {
     const el = document.getElementById(id);
     if (el && el.getAttribute('src') !== 'app.ico') el.setAttribute('src', 'app.ico');
@@ -371,39 +352,12 @@ function updateSiteButtons(defaultSite) {
     brandLink.setAttribute('href', '#/for-you');
     brandLink.setAttribute('aria-label', 'EH Web 首页');
   }
-  const { path } = parseHash();
-  const isLegacy = path === '/list' || path === '/random';
-  syncHeaderChrome(isLegacy);
-  if (isLegacy) {
-    const popularNav = document.querySelector('[data-nav="popular"]');
-    if (popularNav) {
-      popularNav.hidden = cap?.catalog?.popular === false;
-      popularNav.textContent = meta?.nav?.popular || '热门';
-      popularNav.setAttribute('href', '#/list?type=popular');
-    }
-    const watchedNav = document.querySelector('[data-nav="watched"]');
-    if (watchedNav) {
-      const hasWatched = Boolean(cap?.catalog?.watched || cap?.catalog?.random);
-      const adminBlocked = !appAdmin && Boolean(cap?.subscription?.adminOnly);
-      watchedNav.hidden = !hasWatched || adminBlocked;
-      watchedNav.textContent = meta?.nav?.watched || '订阅';
-      watchedNav.setAttribute('href', meta?.nav?.watchedHref || '#/list?type=watched');
-    }
-    if (meta?.searchPlaceholder && searchInput) {
-      searchInput.placeholder = meta.searchPlaceholder;
-    }
-  }
+  syncHeaderChrome();
   const favNav = document.querySelector('[data-nav="favorites"]');
   if (favNav) {
-    if (isLegacy) {
-      favNav.hidden = cap?.favorites?.supported === false;
-      favNav.textContent = meta?.nav?.favorites || '收藏';
-      favNav.setAttribute('href', '#/list?type=favorites');
-    } else {
-      favNav.hidden = false;
-      favNav.textContent = '收藏';
-      favNav.setAttribute('href', '#/favorites');
-    }
+    favNav.hidden = false;
+    favNav.textContent = '收藏';
+    favNav.setAttribute('href', '#/favorites');
   }
   requestAnimationFrame(() => syncNavIndicator(false));
 }
@@ -626,20 +580,6 @@ const EXTRA_FILTERS = [
 ];
 const FILTER_KEYS = ['cats', 'types', 'lang', 'countries', 'sort', 'minRating', 'minPages', 'maxPages', ...EXTRA_FILTERS.map(([key]) => key)];
 
-function searchFilters(params) {
-  return window.ProviderRegistry?.buildSearchFilters(currentSite(), params, {
-    h,
-    filterKeys: FILTER_KEYS,
-    setOpen: setSearchFiltersOpen,
-    extractLangTokens: extractHtLanguageTokens,
-    onApply(query) {
-      const target = '/list?' + query;
-      if (location.hash === '#' + target) route({ forceBase: true });
-      else go(target);
-    },
-  }) || null;
-}
-
 function galleryText(value) {
   const text = typeof value === 'string' ? value.trim() : '';
   return /^(?:null\s*)+$/.test(text) ? '' : text;
@@ -756,276 +696,6 @@ function galleryCard(g, source = null) {
 }
 
 let searchNavigation;
-
-async function viewList(params, version = routeVersion) {
-  clearListObserver();
-  let activeParams = new URLSearchParams(params);
-  let subLoadSeq = 0;
-  let subResizeObserver = null;
-  const type = activeParams.get('type') || 'home';
-  const search = activeParams.get('search') || '';
-  if (searchNavigation === location.hash) void searchTokens.refresh();
-  else searchTokens.set(search || (activeParams.get('tag') || ''));
-  searchNavigation = undefined;
-  searchDirty = false;
-  if (!activeParams.has('next') && !activeParams.has('prev')) {
-    const recordQuery = (search || activeParams.get('tag') || '').trim();
-    if (recordQuery) saveSearchHistory(recordQuery);
-  }
-
-  const curSite = currentSite();
-  const curMeta = window.ProviderRegistry?.meta(curSite);
-  const curCap = window.ProviderRegistry?.caps(curSite);
-  const favSelect = h('select', { 'aria-label': '收藏夹', hidden: true });
-  const toolbar = type === 'favorites' && appAdmin && curCap?.favorites?.categories ? h('div', { class: 'results-toolbar' }, favSelect) : null;
-  const subBar = curCap?.catalog?.subToolbars && ['popular', 'watched'].includes(type) ? h('div', { class: 'jm-subtoolbar', hidden: true }) : null;
-  const advanced = (['home', 'watched', 'tag'].includes(type) || (curCap?.search?.filtersOnPopular && type === 'popular')) ? searchFilters(activeParams) : null;
-  const heading = {
-    home: curMeta?.nav?.home || '首页',
-    popular: curMeta?.nav?.popular || '热门',
-    watched: curMeta?.nav?.watched || '订阅',
-    favorites: curMeta?.nav?.favorites || '收藏',
-    tag: '标签：' + (activeParams.get('tag') || ''),
-  }[type] || '列表';
-  const results = h('div', {}, loading());
-  $main.replaceChildren(...[h('h1', { class: 'sr-only' }, heading), toolbar, subBar, advanced, results].filter(Boolean));
-  filterToggle.toggleAttribute('data-active', !!advanced && FILTER_KEYS.some((key) => activeParams.has(key)));
-  if (advanced) filterToggle.setAttribute('aria-controls', advanced.id);
-  setSearchFiltersOpen(openFiltersOnList && !!advanced);
-  openFiltersOnList = false;
-
-  const qs = new URLSearchParams(activeParams);
-  qs.set('type', type);
-  let data;
-  try {
-    data = await api('/list?' + qs);
-  } catch (e) {
-    if (version === routeVersion) results.replaceChildren(errorBox(e, () => viewList(params)));
-    return;
-  }
-  if (version !== routeVersion) return;
-
-  if (toolbar) {
-    favSelect.hidden = false;
-    const cur = activeParams.get('favcat') || 'all';
-    const hasAll = (data.favCats || []).some((c) => String(c.index) === '0');
-    if (!hasAll) favSelect.append(h('option', { value: 'all', selected: cur === 'all' }, '全部收藏'));
-    (data.favCats || []).forEach((c) => favSelect.append(h('option', { value: String(c.index), selected: cur === String(c.index) || (cur === 'all' && String(c.index) === '0') }, `${c.name} (${c.count})`)));
-    favSelect.addEventListener('change', () => {
-      const p = new URLSearchParams({ type: 'favorites' });
-      if (favSelect.value !== 'all' && favSelect.value !== '0') p.set('favcat', favSelect.value);
-      go('/list?' + p);
-    });
-  }
-
-  let io = null;
-  const disconnectIo = () => {
-    io?.disconnect();
-    io = null;
-  };
-  listCleanup = () => {
-    disconnectIo();
-    subResizeObserver?.disconnect();
-    subResizeObserver = null;
-  };
-
-  const renderResultsData = (resData, currentParams, reqSeq = subLoadSeq) => {
-    disconnectIo();
-    const grid = h('div', { id: 'galleryResults', class: `grid${state.galleryLayout === 'list' ? ' as-list' : ''}` });
-    const seen = new Set();
-    const appendGalleries = (items) => {
-      const frag = document.createDocumentFragment();
-      let added = 0;
-      for (const g of items) {
-        const key = `${g.gid}:${g.token}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        frag.append(galleryCard(g));
-        added++;
-      }
-      if (added) grid.append(frag);
-      return added;
-    };
-    appendGalleries(resData.galleries || []);
-
-    const footer = h('div', { class: 'list-load-more', role: 'status', 'aria-live': 'polite' });
-    let nextCursor = resData.next || null;
-    let loadingMore = false;
-    let loadFailed = false;
-    let loadError = null;
-
-    const renderFooter = () => {
-      if (loadingMore) {
-        footer.replaceChildren(
-          h('div', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
-          h('span', { class: 'muted' }, '正在加载下一页…'),
-        );
-      } else if (loadFailed) {
-        footer.replaceChildren(
-          h('span', { class: 'error' }, '加载下一页失败：' + (loadError?.message || '未知错误')),
-          h('button', { type: 'button', onclick: () => void loadNextPage(true) }, '重试'),
-        );
-      } else if (!nextCursor && seen.size > 0) {
-        footer.replaceChildren(h('span', { class: 'muted' }, '已加载全部内容'));
-      } else {
-        footer.replaceChildren();
-      }
-    };
-
-    const loadNextPage = async (manual = false) => {
-      if (!nextCursor || loadingMore || version !== routeVersion || reqSeq !== subLoadSeq) return;
-      if (!manual && (galleryLayer || readerLayer || loadFailed)) return;
-      loadingMore = true;
-      loadFailed = false;
-      loadError = null;
-      renderFooter();
-      const cursorUsed = nextCursor;
-      const nextQs = new URLSearchParams(currentParams);
-      nextQs.set('type', type);
-      nextQs.delete('prev');
-      nextQs.set('next', cursorUsed);
-      try {
-        const more = await api('/list?' + nextQs);
-        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
-        appendGalleries(more.galleries || []);
-        nextCursor = more.next && more.next !== cursorUsed ? more.next : null;
-        loadingMore = false;
-        renderFooter();
-        if (!nextCursor) {
-          disconnectIo();
-        } else {
-          requestAnimationFrame(() => {
-            if (version === routeVersion && reqSeq === subLoadSeq && !galleryLayer && !readerLayer && footer.isConnected
-                && footer.getBoundingClientRect().top <= window.innerHeight + 360) {
-              void loadNextPage();
-            }
-          });
-        }
-      } catch (e) {
-        if (version !== routeVersion || reqSeq !== subLoadSeq) return;
-        loadingMore = false;
-        loadFailed = true;
-        loadError = e;
-        renderFooter();
-      }
-    };
-
-    if (nextCursor) {
-      io = new IntersectionObserver((entries) => {
-        if (entries.some((en) => en.isIntersecting)) void loadNextPage();
-      }, { rootMargin: '0px 0px 420px 0px' });
-      io.observe(footer);
-    }
-
-    const content = [];
-    if (!seen.size) content.push(h('p', { class: 'muted' }, galleryText(resData.notice) || '没有结果'));
-    content.push(grid);
-    if (seen.size || nextCursor) {
-      renderFooter();
-      content.push(footer);
-    }
-    results.replaceChildren(...content);
-  };
-
-  const switchSubtoolbar = async (nextParams) => {
-    activeParams = new URLSearchParams(nextParams);
-    const destHash = '#/list?' + activeParams;
-    if (location.hash !== destHash) history.replaceState(history.state, '', destHash);
-    if (baseRoute && baseRoute.site === currentSite()) baseRoute.hash = normalizeHash(destHash);
-    const seq = ++subLoadSeq;
-    disconnectIo();
-    results.replaceChildren(loading());
-    const nextQs = new URLSearchParams(activeParams);
-    nextQs.set('type', type);
-    try {
-      const nextData = await api('/list?' + nextQs);
-      if (version !== routeVersion || seq !== subLoadSeq) return;
-      renderResultsData(nextData, activeParams, seq);
-    } catch (e) {
-      if (version === routeVersion && seq === subLoadSeq) {
-        results.replaceChildren(errorBox(e, () => void switchSubtoolbar(activeParams)));
-      }
-    }
-  };
-
-  const buildSubTabs = (items, activeId, onSelect) => {
-    const indicator = h('span', { class: 'nav-indicator jm-subtoolbar-indicator', 'aria-hidden': 'true' });
-    const tabsWrap = h('div', { class: 'jm-subtoolbar-tabs has-indicator', role: 'tablist' }, indicator);
-    let ready = false;
-    const syncIndicator = (animate = true) => {
-      const activeBtn = tabsWrap.querySelector('.jm-subtoolbar-tab.active');
-      ready = window.positionSlidingIndicator?.(tabsWrap, indicator, activeBtn, {
-        animate,
-        ready,
-        visible: true,
-      }) ?? false;
-    };
-    const tabButtons = items.map((item) => {
-      const isActive = String(item.id) === String(activeId);
-      const btn = h('button', {
-        type: 'button',
-        role: 'tab',
-        class: `jm-subtoolbar-tab${isActive ? ' active' : ''}`,
-        'aria-selected': String(isActive),
-        onclick() {
-          if (btn.classList.contains('active')) return;
-          tabButtons.forEach((b) => {
-            const on = b === btn;
-            b.classList.toggle('active', on);
-            b.setAttribute('aria-selected', String(on));
-          });
-          syncIndicator(true);
-          onSelect(item.id);
-        },
-      }, item.title);
-      return btn;
-    });
-    tabsWrap.append(...tabButtons);
-    if (typeof ResizeObserver === 'function') {
-      subResizeObserver?.disconnect();
-      subResizeObserver = new ResizeObserver(() => syncIndicator(false));
-      subResizeObserver.observe(tabsWrap);
-    }
-    return { tabsWrap, syncIndicator };
-  };
-
-  if (subBar && data.weekFilters) {
-    const wf = data.weekFilters;
-    subBar.hidden = false;
-    let curWeekId = String(wf.selectedId || '0');
-    let curWeekType = String(wf.selectedType || 'all');
-    if (wf.categories?.length) {
-      const weekSel = h('select', { 'aria-label': '每周期数' },
-        wf.categories.map((c) => h('option', { value: c.id, selected: String(c.id) === curWeekId }, c.title)));
-      weekSel.addEventListener('change', () => {
-        curWeekId = weekSel.value;
-        const p = new URLSearchParams({ type: 'popular', weekId: curWeekId });
-        if (curWeekType) p.set('weekType', curWeekType);
-        void switchSubtoolbar(p);
-      });
-      subBar.append(weekSel);
-    }
-    if (wf.types?.length) {
-      const { tabsWrap, syncIndicator } = buildSubTabs(wf.types, curWeekType, (nextType) => {
-        curWeekType = String(nextType);
-        void switchSubtoolbar(new URLSearchParams({ type: 'popular', weekId: curWeekId, weekType: curWeekType }));
-      });
-      subBar.append(tabsWrap);
-      requestAnimationFrame(() => syncIndicator(false));
-    }
-  }
-
-  if (subBar && data.promoteSections?.length) {
-    subBar.hidden = false;
-    const { tabsWrap, syncIndicator } = buildSubTabs(data.promoteSections, data.selectedPromoteId, (nextPromoteId) => {
-      void switchSubtoolbar(new URLSearchParams({ type: 'watched', promoteId: String(nextPromoteId) }));
-    });
-    subBar.append(tabsWrap);
-    requestAnimationFrame(() => syncIndicator(false));
-  }
-
-  renderResultsData(data, activeParams, subLoadSeq);
-}
 
 // ---------- gallery cache (shared with reader) ----------
 
@@ -1306,13 +976,8 @@ function tagSearchQuery(ns, name) {
 }
 
 function tagSearch(ns, name) {
-  if (window.ProviderRegistry?.caps(currentSite())?.search?.languageParam === 'lang' && ns === 'language') {
-    const lang = HT_LANG_ALIAS_MAP[String(name || '').trim().toLowerCase()];
-    if (lang) {
-      return '#/list?' + new URLSearchParams({ type: 'home', lang });
-    }
-  }
-  return '#/list?' + new URLSearchParams({ type: 'home', search: tagSearchQuery(ns, name) });
+  const q = ns ? (name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`) : String(name || '').trim();
+  return '#/search?' + new URLSearchParams({ q, run: '1' });
 }
 
 let pendingSearchSave = Promise.resolve();
@@ -1362,7 +1027,7 @@ async function viewGallery(gid, token, params, opts = {}) {
   const version = ++galleryVersion;
   const targetLayer = galleryLayer;
   const contentEl = targetLayer.contentEl;
-  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/list?type=home';
+  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/for-you';
   const back = backIcon(backHash, '返回', (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     if (targetLayer.openedFromBase && baseRoute && targetLayer.p === 0 && history.length > 1) {
@@ -3000,7 +2665,7 @@ async function openApp(session, beforeEnter) {
       dynamicProfile: settings.permissions?.dynamicProfile !== false,
     };
   const brandLink = document.querySelector('.topbar .brand');
-  if (brandLink) brandLink.setAttribute('href', appAdmin || appPermissions.dynamicLibrary ? '#/for-you' : '#/list?type=home');
+  if (brandLink) brandLink.setAttribute('href', '#/for-you');
   const fallbackSites = (window.ProviderRegistry?.enabled() || []).map((p) => p.id);
   allowedSites = Array.isArray(settings.allowedSites) && settings.allowedSites.length
     ? settings.allowedSites
@@ -3033,50 +2698,6 @@ async function openApp(session, beforeEnter) {
   }).catch(() => {});
 }
 
-async function viewRandom(opts = {}) {
-  const site = currentSite();
-  if (!window.ProviderRegistry?.caps(site)?.catalog?.random) {
-    return viewList(new URLSearchParams({ type: 'home' }));
-  }
-  setDrawer(false);
-  closeReaderLayer(false);
-  closeGalleryLayer(true);
-  const created = createViewLayer('gallery', Boolean(opts.noEnterAnim));
-  $layerHost.append(created.el);
-  galleryLayer = {
-    ...created,
-    site,
-    gid: '',
-    token: '',
-    hash: '#/random',
-    p: 0,
-    openedFromBase: Boolean(baseRoute),
-    updateProgress: null,
-  };
-  syncOverlayBodyState();
-  const version = ++galleryVersion;
-  const targetLayer = galleryLayer;
-  const backHash = baseRoute?.hash || galleryOrigin?.hash || '#/list?type=home';
-  const back = backIcon(backHash, '返回', (event) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    if (targetLayer.openedFromBase && baseRoute && history.length > 1) {
-      event.preventDefault();
-      history.back();
-    }
-  });
-  targetLayer.bar.replaceChildren(back);
-  targetLayer.contentEl.replaceChildren(loading());
-  try {
-    const data = await api('/random');
-    if (version !== galleryVersion || galleryLayer !== targetLayer) return;
-    location.replace(`#/g/${data.gid}/${data.token}`);
-  } catch (e) {
-    if (version === galleryVersion && galleryLayer === targetLayer) {
-      targetLayer.contentEl.replaceChildren(errorBox(e, () => viewRandom({ noEnterAnim: true })));
-    }
-  }
-}
-
 function normalizeHash(raw) {
   if (!raw || raw === '#' || raw === '#/') return '#/for-you';
   const body = raw.startsWith('#') ? raw.slice(1) : raw;
@@ -3088,13 +2709,8 @@ function normalizeHash(raw) {
   return canonical ? `#${path}?${canonical}` : '#' + path;
 }
 
-function navKeyFor(parts, params) {
+function navKeyFor(parts) {
   if (!parts.length || parts[0] === 'for-you' || parts[0] === 'search' || parts[0] === 'fss') return 'home';
-  if (parts[0] === 'random') return 'watched';
-  if (parts[0] === 'list') {
-    const t = params.get('type') || 'home';
-    return t === 'home' ? 'legacy' : t;
-  }
   return parts[0] === 'tags' ? 'admin' : parts[0];
 }
 
@@ -3114,16 +2730,18 @@ async function route(opts = {}) {
   const parts = path.split('/').filter(Boolean);
   const site = currentSite();
   const destHash = normalizeHash(location.hash);
-  if (!appAdmin && (['downloads', 'tags'].includes(parts[0])
-    || (parts[0] === 'list' && params.get('type') === 'watched' && ['eh', 'ex'].includes(site)))) {
-    return go('/list?type=home');
+  if (!appAdmin && ['downloads', 'tags'].includes(parts[0])) {
+    return go('/for-you');
   }
-  if (!appAdmin && !appPermissions.dynamicLibrary && (!parts.length || ['for-you', 'search', 'fss'].includes(parts[0]))) {
-    return go('/list?type=home');
+  if (parts[0] === 'list') {
+    if (params.get('type') === 'favorites') return go('/favorites');
+    const q = (params.get('search') || params.get('tag') || '').trim();
+    return q ? go('/search?' + new URLSearchParams({ q, run: '1' })) : go('/for-you');
   }
+  if (parts[0] === 'random') return go('/for-you');
 
   if (parts[0] === 'local-read' && parts.length >= 2) {
-    if (!appAdmin) return go('/list?type=home');
+    if (!appAdmin) return go('/for-you');
     setActiveNav(baseRoute?.navKey || 'downloads', false);
     return viewReader(parts[1], params.get('chapter') || 'local', params, {
       fromGallery: /^#\/local\//.test(opts.previousHash || ''),
@@ -3133,7 +2751,7 @@ async function route(opts = {}) {
   }
 
   if (parts[0] === 'local' && parts.length >= 2) {
-    if (!appAdmin) return go('/list?type=home');
+    if (!appAdmin) return go('/for-you');
     closeReaderLayer(false);
     setActiveNav(baseRoute?.navKey || 'downloads', false);
     if (document.activeElement === searchInput) searchInput.blur();
@@ -3156,12 +2774,6 @@ async function route(opts = {}) {
     });
   }
 
-  if (parts[0] === 'random' && site === 'nh') {
-    setActiveNav('watched', false);
-    if (document.activeElement === searchInput) searchInput.blur();
-    return viewRandom({ noEnterAnim: noEnter });
-  }
-
   if (parts[0] === 'g' && parts.length >= 3) {
     closeReaderLayer(false);
     setActiveNav(baseRoute?.navKey || '', false);
@@ -3172,11 +2784,10 @@ async function route(opts = {}) {
       galleryLayer.scrollEl.focus({ preventScroll: true });
       return;
     }
-    const fromBase = !galleryRoute.test(opts.previousHash || '')
-      || Boolean(opts.previousHash === '#/random' && baseRoute);
+    const fromBase = !galleryRoute.test(opts.previousHash || '');
     return viewGallery(parts[1], parts[2], params, {
       fromBase,
-      noEnterAnim: noEnter || opts.previousHash === '#/random',
+      noEnterAnim: noEnter,
     });
   }
 
@@ -3211,8 +2822,6 @@ async function route(opts = {}) {
   if (!parts.length || parts[0] === 'for-you') return viewDiscoveryHome('for-you', params);
   if (parts[0] === 'search' || parts[0] === 'fss') return viewDiscoveryHome('search', params);
   if (parts[0] === 'favorites') return viewUnifiedFavorites(params);
-  if (parts[0] === 'random') return viewRandom();
-  if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'paste') {
     const entries = pasteEntries(destHash);
     return entries ? viewPaste(entries) : go('/for-you');
@@ -3235,47 +2844,12 @@ document.getElementById('searchForm').addEventListener('submit', (ev) => {
   closeSearchSuggestions();
   if (searchForm.contains(document.activeElement)) document.activeElement.blur();
   window.syncEhSearchUi?.();
-  const current = parseHash();
-  const inLegacyList = (current.path === '/list' && current.params.get('type') !== 'favorites')
-    || (!appAdmin && !appPermissions.dynamicLibrary);
-  if (!inLegacyList) {
-    const dest = q ? `/search?q=${encodeURIComponent(q)}&run=1` : '/search?run=1';
-    if (location.hash === '#' + dest) {
-      route({ forceBase: true });
-    } else {
-      go(dest);
-    }
-    return;
+  const dest = q ? `/search?q=${encodeURIComponent(q)}&run=1` : '/search?run=1';
+  if (location.hash === '#' + dest) {
+    route({ forceBase: true });
+  } else {
+    go(dest);
   }
-  const query = new URLSearchParams({ type: 'home' });
-  let filterSource = current.path === '/list' ? current.params : null;
-  if (!filterSource && baseRoute?.hash.startsWith('#/list?')) {
-    filterSource = new URLSearchParams(baseRoute.hash.split('?')[1] || '');
-  }
-  if (filterSource) {
-    for (const key of FILTER_KEYS) if (filterSource.has(key)) query.set(key, filterSource.get(key));
-  }
-  if (currentSite() === 'ht' && q) {
-    const extracted = extractHtLanguageTokens(q);
-    if (extracted.lang) {
-      query.set('lang', extracted.lang);
-      if (extracted.cleaned) query.set('search', extracted.cleaned);
-      searchTokens.set(extracted.cleaned);
-    } else {
-      if (extracted.hasExplicitLangOp) query.delete('lang');
-      query.set('search', q);
-    }
-  } else if (q) {
-    query.set('search', q);
-  }
-  const destination = '/list?' + query;
-  const destFull = '#' + destination;
-  if (location.hash === destFull) {
-    if (searchDirty || galleryLayer || readerLayer) route({ forceBase: true });
-    return;
-  }
-  searchNavigation = destFull;
-  go(destination);
 });
 
 const searchInput = document.getElementById('searchInput');
@@ -3356,11 +2930,11 @@ filterToggle.addEventListener('click', () => {
     setSearchFiltersOpen(panel.hidden);
     return;
   }
-  const query = new URLSearchParams({ type: 'home' });
   const search = searchTokens.value().trim();
-  if (search) query.set('search', search);
+  const query = new URLSearchParams();
+  if (search) query.set('q', search);
   openFiltersOnList = true;
-  go('/list?' + query);
+  go(query.toString() ? '/search?' + query : '/search');
 });
 
 function setDrawer(open, focus = false) {
@@ -3385,20 +2959,12 @@ navArea.addEventListener('click', (event) => {
   if (!link) return;
   const navKey = link.dataset.nav;
   const site = currentSite();
-  if (navKey === 'watched' && site === 'nh' && location.hash === '#/random') {
-    event.preventDefault();
-    if (mobileLayout.matches) setDrawer(false, false);
-    void viewRandom();
-    return;
-  }
   const isSameActiveBase = !galleryLayer && !readerLayer
     && baseRoute && baseRoute.site === site && baseRoute.navKey === navKey;
   if (isSameActiveBase) {
     const destHash = normalizeHash(link.getAttribute('href') || '');
     const keepCurrentHome = navKey === 'home' && baseRoute.hash === destHash;
-    const keepCurrentTab = navKey !== 'home'
-      && navKey !== 'legacy'
-      && !(navKey === 'watched' && site === 'nh');
+    const keepCurrentTab = navKey !== 'home';
     if (keepCurrentHome || keepCurrentTab) {
       event.preventDefault();
       if (mobileLayout.matches) setDrawer(false, false);
@@ -3423,163 +2989,12 @@ async function checkSession() {
 setInterval(checkSession, 15_000);
 document.addEventListener('visibilitychange', checkSession);
 
-document.getElementById('siteSwitch')?.addEventListener('click', async (event) => {
-  if (Date.now() - siteSwitchJustDraggedAt < 250) return;
-  const b = event.target?.closest?.('button[data-site]');
-  if (!b) return;
-  const prev = currentSite();
-  const next = b.dataset.site;
-  if (prev === next || !allowedSites.includes(next)) return;
-  const seq = ++siteSwitchSeq;
-  const group = b.closest('.site-switch');
-  const existingFilters = document.getElementById('searchFilters');
-  const wasFiltersOpen = Boolean(existingFilters && !existingFilters.hidden);
-  const { path, params } = parseHash();
-  const baseParsed = baseRoute ? (() => {
-    const [bp, bqs] = baseRoute.hash.slice(1).split('?');
-    return { path: bp, params: new URLSearchParams(bqs || '') };
-  })() : null;
-  const rawSearch = searchTokens.value().trim()
-    || params.get('search') || params.get('tag')
-    || baseParsed?.params.get('search') || baseParsed?.params.get('tag') || '';
-  const prevCap = window.ProviderRegistry?.caps(prev);
-  const nextCap = window.ProviderRegistry?.caps(next);
-  const rawCountries = prevCap?.search?.languageParam === 'countries'
-    ? (() => {
-      const fromUrl = params.get('countries') || baseParsed?.params.get('countries') || '';
-      if (fromUrl) return fromUrl;
-      if (existingFilters) {
-        const langOpts = prevCap.search.languages || [];
-        const pressed = langOpts.map((l) => l.value)
-          .filter((k) => existingFilters.querySelector(`.country-chip.l-${k}[aria-pressed="true"]`));
-        if (pressed.length && pressed.length < langOpts.length) return pressed.join(',');
-      }
-      return '';
-    })()
-    : prevCap?.search?.languageParam === 'lang'
-      ? ({ chinese: 'cn', japanese: 'jp', english: 'us' })[params.get('lang') || baseParsed?.params.get('lang') || ''] || ''
-      : '';
-  const sameEhFamily = (prev === 'eh' || prev === 'ex') && (next === 'eh' || next === 'ex');
-
-  let mappedSearch = rawSearch;
-  let mappedCountries = '';
-  let mappedLang = '';
-  let mapNotice = '';
-  if (!sameEhFamily && (rawSearch || rawCountries)) {
-    try {
-      const qs = new URLSearchParams({ from: prev, site: next, q: rawSearch });
-      if (rawCountries) qs.set('countries', rawCountries);
-      const res = await api('/tags/map?' + qs, { withSite: false });
-      mappedSearch = (res.query || '').trim();
-      mappedCountries = (res.countries || '').trim();
-      mappedLang = (res.lang || '').trim();
-      if (res.dropped?.length) mapNotice = '已自动映射搜索标签，并忽略不兼容条件';
-      else if (res.mapped) mapNotice = '已自动映射搜索标签';
-    } catch { /* fall back to rawSearch */ }
-  }
-  if (seq !== siteSwitchSeq) return;
-
-  const applySwitch = () => {
-    state.site = next;
-    localStorage.setItem('site', state.site);
-    updateSiteButtons(serverDefaultSite);
-    window.animateConnectedButtonGroup?.(group, b);
-    const cur = parseHash();
-    const crossEngine = !sameEhFamily;
-    const syncListFilters = (keep) => {
-      const curFilters = document.getElementById('searchFilters');
-      if (curFilters) {
-        const fresh = searchFilters(keep);
-        fresh.hidden = !wasFiltersOpen;
-        curFilters.replaceWith(fresh);
-        filterToggle.setAttribute('aria-controls', fresh.id);
-        filterToggle.setAttribute('aria-expanded', String(wasFiltersOpen));
-        filterToggle.toggleAttribute('data-active', FILTER_KEYS.some((k) => keep.has(k)));
-      }
-    };
-    const resolveListType = (origType) => (
-      (!nextCap?.catalog?.watched && origType === 'watched')
-      || ((mappedSearch || mappedCountries || mappedLang) && (origType === 'popular' || (nextCap?.catalog?.subToolbars && origType === 'watched')))
-    ) ? 'home' : origType;
-    if (crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/') || cur.path === '/random')) {
-      clearOverlayStack(true);
-      baseRoute = null;
-      const origType = baseParsed?.path === '/list' ? (baseParsed.params.get('type') || 'home') : 'home';
-      const targetType = resolveListType(origType);
-      const keep = new URLSearchParams({ type: targetType });
-      if (mappedSearch) keep.set('search', mappedSearch);
-      if (nextCap?.search?.languageParam === 'countries' && mappedCountries) keep.set('countries', mappedCountries);
-      if (nextCap?.search?.languageParam === 'lang' && mappedLang) keep.set('lang', mappedLang);
-      if (mapNotice) toast(mapNotice);
-      const dest = '/list?' + keep;
-      suppressNextEnterAnim = true;
-      if (location.hash !== '#' + dest) go(dest);
-      else route({ forceBase: true, noEnterAnim: true });
-      return;
-    }
-    if (cur.path === '/list' || cur.path === '/') {
-      const origType = cur.params.get('type') || 'home';
-      const targetType = resolveListType(origType);
-      const keep = new URLSearchParams({ type: targetType });
-      if (!crossEngine) {
-        for (const key of FILTER_KEYS) if (cur.params.has(key)) keep.set(key, cur.params.get(key));
-      }
-      if (mappedSearch) keep.set('search', mappedSearch);
-      if (nextCap?.search?.languageParam === 'countries' && mappedCountries) keep.set('countries', mappedCountries);
-      if (nextCap?.search?.languageParam === 'lang' && mappedLang) keep.set('lang', mappedLang);
-      syncListFilters(keep);
-      openFiltersOnList = wasFiltersOpen;
-      if (mapNotice) toast(mapNotice);
-      const dest = '/list?' + keep;
-      suppressNextEnterAnim = true;
-      if (location.hash !== '#' + dest) {
-        baseRoute = null;
-        go(dest);
-      } else {
-        route({ forceBase: true, noEnterAnim: true });
-      }
-      return;
-    }
-    if (!crossEngine && (cur.path.startsWith('/g/') || cur.path.startsWith('/read/'))) {
-      const prevBaseHash = baseRoute?.hash;
-      baseRoute = null;
-      if (prevBaseHash) galleryOrigin = { hash: prevBaseHash, y: 0 };
-      if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
-      if (mapNotice) toast(mapNotice);
-      suppressNextEnterAnim = true;
-      route({ forceBase: true, noEnterAnim: true });
-      return;
-    }
-    if (rawSearch || rawCountries) searchTokens.set(mappedSearch);
-    if (mapNotice) toast(mapNotice);
-    openFiltersOnList = wasFiltersOpen;
-    const currentNormalized = normalizeHash(location.hash);
-    const sameBaseMounted = Boolean(!galleryLayer && !readerLayer && baseRoute && baseRoute.hash === currentNormalized);
-    if (sameBaseMounted && (cur.path === '/admin' || cur.path === '/tags') && $main.querySelector('.admin-content')) {
-      baseRoute.site = next;
-      const acctGroup = nextCap?.auth?.accountGroup;
-      if (acctGroup) {
-        const targetTab = document.getElementById(`tab-site-${acctGroup}`);
-        if (targetTab && targetTab.getAttribute('aria-selected') !== 'true') targetTab.click();
-      }
-      return;
-    }
-    if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide', '/favorites'].includes(cur.path)) {
-      baseRoute.site = next;
-      return;
-    }
-    suppressNextEnterAnim = true;
-    route({ forceBase: true, noEnterAnim: true, keepContent: true });
-  };
-  void appearance.transitionTheme(b, applySwitch, () => clearSiteCache(prev));
-});
-
 window.addEventListener('hashchange', async (event) => {
   if (!appAuthed) return;
   const previous = event.oldURL ? new URL(event.oldURL).hash : '';
   const destination = location.hash || '#/';
   if (galleryRoute.test(destination)) {
-    const prevOrigin = previous && previous !== '#/random' ? previous : (baseRoute?.hash || '#/');
+    const prevOrigin = previous || (baseRoute?.hash || '#/for-you');
     galleryOrigin = history.state?.ehGalleryOrigin || (galleryRoute.test(previous) ? galleryOrigin : { hash: prevOrigin, y: window.scrollY });
     if (galleryOrigin && !history.state?.ehGalleryOrigin) history.replaceState({ ...history.state, ehGalleryOrigin: galleryOrigin }, '');
   } else galleryOrigin = undefined;

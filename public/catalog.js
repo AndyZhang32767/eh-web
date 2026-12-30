@@ -733,7 +733,7 @@ function viewSearchGuide() {
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '搜索指引'), h('p', {}, '点击示例可直接搜索。中文标签可搭配命名空间，例如「语言:汉语」。'),
     h('ul', { class: 'search-examples' }, examples.map(([query, description]) => h('li', {},
-      h('a', { href: '#/list?' + new URLSearchParams({ type: 'home', search: query }) }, h('code', {}, query)),
+      h('a', { href: '#/search?' + new URLSearchParams({ q: query, run: '1' }) }, h('code', {}, query)),
       h('span', {}, description)))),
     h('a', { href: 'https://ehwiki.org/wiki/Searching', target: '_blank', rel: 'noopener noreferrer' }, 'EHWiki 完整搜索语法')));
 }
@@ -939,7 +939,7 @@ function myTagsPanel(hasAccount) {
     form.hidden = false;
     outlet.replaceChildren(result.tags.length ? h('ul', { class: 'mytag-list' }, result.tags.map((tag) => h('li', {},
       h('div', { class: 'history-info' },
-        tag.query ? h('a', { href: '#/list?' + new URLSearchParams({ search: tag.query }) }, tag.translation || tag.key) : tag.key,
+        tag.query ? h('a', { href: '#/search?' + new URLSearchParams({ q: tag.query, run: '1' }) }, tag.translation || tag.key) : tag.key,
         h('span', { class: 'muted' }, `${tag.key} · ${tag.watched ? '关注' : tag.hidden ? '隐藏' : '标记'} · 权重 ${tag.weight}${/^#[a-f\d]{6}$/i.test(tag.color) ? ` · ${tag.color}` : ''}`)),
       h('button', { type: 'button', onclick: async () => {
         if (await m3Confirm(`从站点账号移除标签「${tag.translation || tag.key}」？`, { title: '移除标签', confirmText: '移除', danger: true })) void change({ action: 'remove', id: tag.id });

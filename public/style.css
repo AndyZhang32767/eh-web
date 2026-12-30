@@ -4692,10 +4692,26 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
   gap: 6px;
 }
 
-/* Unified Favorites (New UI — independent of legacy #/list?type=favorites) */
+/* Unified Favorites (New UI) */
 .unified-fav-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+}
+.fav-content-host {
+  width: 100%;
+  min-width: 0;
+}
+.unified-fav-page .unified-work-grid:not(.as-list) {
   display: grid;
-  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+.card,
+.work-card {
+  min-width: 0;
 }
 .fav-header {
   display: flex;
@@ -4778,133 +4794,132 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
 }
 
 /* ============================================================================
- * Adaptive Desktop Design System (M3 Expressive + Desktop Native Density)
- * Scoped to desktop viewports (>= 641px) and modern UI mode so mobile (<= 640px)
- * touch layouts and "回到旧版" legacy UI remain 100% untouched.
+ * Material 3 Web Desktop Design System (min-width: 641px)
+ * Scoped strictly to desktop viewports (>= 641px) so mobile (<= 640px) touch
+ * layouts remain 100% untouched.
  * ============================================================================ */
 @media (min-width: 641px) {
-  :root:not([data-ui-mode="legacy"]) {
-    /* Refined desktop control density */
+  :root {
     --control-height: 36px;
     --control-height-sm: 32px;
     --list-item-height: 44px;
   }
 
-  /* 1. Tonal Surface Panels: prefer Surface Container hierarchy over heavy borders + shadows */
-  :root:not([data-ui-mode="legacy"]) .panel {
-    background: var(--surface-container-low);
+  /* 1. M3 Web Surface Containers & Panels */
+  .panel {
+    background: var(--card-bg, var(--surface-container-low));
     border: 1px solid var(--hairline);
     border-radius: var(--shape-panel);
     box-shadow: none;
   }
-  :root:not([data-ui-mode="legacy"]) .panel .panel {
+  .panel .panel {
     background: var(--surface-container);
     border-color: transparent;
     border-radius: var(--shape-md);
   }
-  :root:not([data-ui-mode="legacy"]) .panel > h2 {
+  .panel > h2 {
     font-size: var(--type-title-md);
     font-weight: 600;
     letter-spacing: -0.005em;
     line-height: 1.35;
   }
 
-  /* 2. Buttons & Icon Buttons: crisp 34-36px desktop rhythm, restrained borders */
-  :root:not([data-ui-mode="legacy"]) button {
+  /* 2. M3 Web Buttons & Icon Buttons */
+  button {
     min-height: var(--control-height);
-    padding: 6px 15px;
+    padding: 6px 16px;
     font-size: var(--type-label-md);
     border-color: var(--hairline);
   }
-  :root:not([data-ui-mode="legacy"]) button.m3-text-btn {
+  button.m3-text-btn {
     min-height: var(--control-height-sm);
     padding: 5px 12px;
     border-color: transparent;
   }
-  :root:not([data-ui-mode="legacy"]) .icon-button {
+  .icon-button {
     width: var(--control-height);
     height: var(--control-height);
     min-width: var(--control-height);
     min-height: var(--control-height);
   }
 
-  /* 3. Form Controls, Outlined Text Fields & Selects: 10px radius, compact 42px desktop OTF */
-  :root:not([data-ui-mode="legacy"]) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-  :root:not([data-ui-mode="legacy"]) select,
-  :root:not([data-ui-mode="legacy"]) textarea {
+  /* 3. M3 Web Outlined Text Fields, Selects & Menus */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select,
+  textarea {
     border-radius: var(--shape-control);
     border-color: var(--outline-variant);
   }
-  :root:not([data-ui-mode="legacy"]) .m3-otf {
+  .m3-otf {
     --otf-height: 42px;
     min-height: 42px;
     border-radius: var(--shape-control);
   }
-  :root:not([data-ui-mode="legacy"]) .m3-otf > input,
-  :root:not([data-ui-mode="legacy"]) .m3-otf > textarea {
+  .m3-otf > input,
+  .m3-otf > textarea {
     padding: 10px 13px;
     border-radius: var(--shape-control);
   }
-  :root:not([data-ui-mode="legacy"]) .m3-otf-outline {
+  .m3-otf-outline {
     border-radius: var(--shape-control);
     border-color: var(--outline-variant);
   }
-  :root:not([data-ui-mode="legacy"]) .m3-select-trigger {
+  .m3-select-trigger {
     min-height: var(--control-height);
     border-radius: var(--shape-control);
     border-color: var(--outline-variant);
     background: var(--surface-container-lowest);
   }
-  :root:not([data-ui-mode="legacy"]) .m3-menu {
-    border-radius: var(--shape-md);
+  .m3-menu {
+    border-radius: 14px;
     border: 1px solid var(--hairline);
     background: var(--surface-container-high);
     box-shadow: var(--elev-2);
     padding: 4px;
   }
-  :root:not([data-ui-mode="legacy"]) .m3-list-item {
+  .m3-list-item {
     min-height: 36px;
     border-radius: var(--shape-sm);
     padding: 6px 12px;
     font-size: var(--type-body-sm);
   }
 
-  /* 4. Dialogs & Multi-Edition Picker: 22px radius, crisp tonal container */
-  :root:not([data-ui-mode="legacy"]) dialog.m3-dialog {
-    border-radius: var(--shape-dialog);
+  /* 4. M3 Web Dialogs & Multi-Edition Picker */
+  dialog.m3-dialog {
+    border-radius: 24px;
     background: var(--surface-container-high);
     border: 1px solid var(--hairline);
     box-shadow: var(--elev-3);
   }
-  :root:not([data-ui-mode="legacy"]) dialog.m3-dialog.fss-editions-dialog button.fss-editions-close {
+  dialog.m3-dialog.fss-editions-dialog button.fss-editions-close {
     width: var(--control-height);
     min-height: var(--control-height);
   }
-  :root:not([data-ui-mode="legacy"]) .fss-edition-gallery-row {
-    background: var(--surface-container-low);
+  .fss-edition-gallery-row {
+    background: var(--card-bg, var(--surface-container-low));
     border-color: var(--hairline);
     border-radius: var(--shape-md);
     transition: background-color 140ms ease, border-color 140ms ease;
   }
-  :root:not([data-ui-mode="legacy"]) .fss-edition-gallery-row:hover {
+  .fss-edition-gallery-row:hover {
     background: var(--surface-container);
     border-color: var(--outline);
   }
 
-  /* 5. Toast / Snackbar */
-  :root:not([data-ui-mode="legacy"]) #toast {
+  /* 5. M3 Web Snackbar / Toast */
+  #toast {
     border-radius: var(--shape-md);
     font-size: var(--type-body-sm);
     padding: 10px 16px;
     box-shadow: var(--elev-2);
   }
 
-  /* 6. Checkboxes, Radios & Filter Chips */
-  :root:not([data-ui-mode="legacy"]) .checkbox-label {
+  /* 6. M3 Web Checkboxes & Filter Chips */
+  .checkbox-label {
     gap: 8px;
     font-size: var(--type-body-sm);
   }
-  :root:not([data-ui-mode="legacy"]) button.m3-filter-chip {
+  button.m3-filter-chip {
     min-height: var(--control-height-sm);
     height: var(--control-height-sm);
     padding: 0 12px;
@@ -4912,254 +4927,282 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
     font-size: var(--type-label-sm);
   }
 
-  /* 7. Topbar, Navigation & Search Bar: crisp desktop density & tonal separation */
-  :root:not([data-ui-mode="legacy"]) .topbar {
-    min-height: 54px;
-    padding-top: 6px;
-    padding-bottom: 6px;
+  /* 7. M3 Web Top App Bar, Pill Navigation & Search Bar */
+  .topbar {
+    min-height: 60px;
+    padding-top: 8px;
+    padding-bottom: 8px;
   }
-  :root:not([data-ui-mode="legacy"]) .topbar::before {
-    border-bottom: 1px solid var(--hairline);
+  .topbar::before {
+    border-bottom: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
   }
-  :root:not([data-ui-mode="legacy"]) .topbar nav a {
-    min-height: 34px;
-    padding: 6px 13px;
+  .topbar nav a {
+    min-height: 36px;
+    padding: 6px 14px;
     font-size: var(--type-label-md);
     border-radius: var(--shape-full);
   }
-  :root:not([data-ui-mode="legacy"]) .search-query {
-    min-height: var(--control-height);
+  .search-query {
+    min-height: 40px;
     border-radius: var(--shape-full);
     background: var(--surface-container-high);
     border-color: transparent;
     transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
   }
-  :root:not([data-ui-mode="legacy"]) .search-query:hover {
+  .search-query:hover {
     background: var(--surface-container-highest);
   }
-  :root:not([data-ui-mode="legacy"]) .search-query:focus-within {
+  .search-query:focus-within {
     background: var(--surface-container-lowest);
     border-color: var(--primary);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent);
   }
-
-  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button {
+  .topbar .search > .icon-button {
     border: 0;
     background: transparent;
     color: var(--fg);
   }
-  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button:not(:disabled):hover {
+  .topbar .search > .icon-button:not(:disabled):hover {
     border: 0;
     background: var(--state-hover);
     color: var(--fg);
   }
-  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button:not(:disabled):active {
+  .topbar .search > .icon-button:not(:disabled):active {
     border: 0;
     background: var(--state-press);
   }
-  :root:not([data-ui-mode="legacy"]) .topbar .filter-toggle[data-active],
-  :root:not([data-ui-mode="legacy"]) .topbar .filter-toggle[aria-expanded="true"] {
+  .topbar .filter-toggle[data-active],
+  .topbar .filter-toggle[aria-expanded="true"] {
     border: 0;
     background: var(--secondary-container);
     color: var(--on-secondary-container);
   }
 
-  /* 8. Work Cards, Grids & Lists: concentric inner cover mask (16px outer / 6px inset / 10px inner) + M3 Elevated Card shadows */
-  :root:not([data-ui-mode="legacy"]) .grid,
-  :root:not([data-ui-mode="legacy"]) .work-grid,
-  :root:not([data-ui-mode="legacy"]) .unified-work-grid {
+  /* 8. M3 Web Elevated Work Cards (Concentric 18px Outer / 8px Padding / 10px Inner Media Mask + M3 Shadows) */
+  .grid,
+  .work-grid,
+  .unified-work-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+    gap: 16px;
+    width: 100%;
+    min-width: 0;
   }
-  :root:not([data-ui-mode="legacy"]) .card,
-  :root:not([data-ui-mode="legacy"]) .work-card {
-    background: var(--surface-container-low);
-    border: 1px solid var(--hairline);
-    border-radius: var(--shape-lg);
+  .card,
+  .work-card {
+    padding: 8px 8px 10px;
+    background: var(--card-bg, var(--surface-container-low));
+    border: 1px solid color-mix(in srgb, var(--outline-variant) 42%, transparent);
+    border-radius: 18px;
     box-shadow: var(--elev-1);
-  }
-  :root:not([data-ui-mode="legacy"]) .card .thumb,
-  :root:not([data-ui-mode="legacy"]) .work-card .work-card-thumb {
-    margin: 6px 6px 0;
-    border-radius: calc(var(--shape-lg) - 6px);
     overflow: hidden;
   }
-  :root:not([data-ui-mode="legacy"]) .card:hover,
-  :root:not([data-ui-mode="legacy"]) .work-card:hover {
-    background: var(--surface-container);
-    border-color: var(--outline-variant);
-    box-shadow: var(--elev-2);
-    transform: translateY(-1px);
+  .card .thumb,
+  .work-card .work-card-thumb {
+    position: relative;
+    margin: 0;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--surface-container-high);
+    isolation: isolate;
   }
-  :root:not([data-ui-mode="legacy"]) .grid.as-list,
-  :root:not([data-ui-mode="legacy"]) .work-grid.as-list,
-  :root:not([data-ui-mode="legacy"]) .unified-work-grid.as-list {
+  .card .thumb::after,
+  .work-card .work-card-thumb::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 9%, transparent);
+  }
+  .card .body,
+  .work-card .work-card-body {
+    padding: 10px 4px 2px;
+  }
+  .card:hover,
+  .work-card:hover {
+    background: var(--card-bg-hover, var(--surface-container));
+    border-color: color-mix(in srgb, var(--outline) 50%, transparent);
+    box-shadow: var(--elev-2);
+    transform: translateY(-2px);
+  }
+  .grid.as-list,
+  .work-grid.as-list,
+  .unified-work-grid.as-list {
     display: flex;
     flex-direction: column;
     gap: 0;
-    background: var(--surface-container-low);
+    background: var(--card-bg, var(--surface-container-low));
     border: 1px solid var(--hairline);
-    border-radius: var(--shape-panel);
-    padding: 6px;
+    border-radius: 18px;
+    padding: 8px;
   }
-  :root:not([data-ui-mode="legacy"]) .as-list .card,
-  :root:not([data-ui-mode="legacy"]) .as-list .work-card {
+  .as-list .card,
+  .as-list .work-card {
+    padding: 10px 12px;
     border: 0;
     background: transparent;
-    border-radius: var(--shape-control);
+    border-radius: 12px;
     box-shadow: none;
     transform: none;
   }
-  :root:not([data-ui-mode="legacy"]) .as-list .card .thumb,
-  :root:not([data-ui-mode="legacy"]) .as-list .work-card .work-card-thumb {
+  .as-list .card .thumb,
+  .as-list .work-card .work-card-thumb {
+    width: 68px;
+    height: 90px;
+    flex: 0 0 68px;
     margin: 0;
-    border-radius: var(--shape-control);
+    border-radius: 8px;
   }
-  :root:not([data-ui-mode="legacy"]) .as-list .card:hover,
-  :root:not([data-ui-mode="legacy"]) .as-list .work-card:hover {
+  .as-list .card .body,
+  .as-list .work-card .work-card-body {
+    padding: 0;
+  }
+  .as-list .card:hover,
+  .as-list .work-card:hover {
     background: var(--state-hover);
     box-shadow: none;
     transform: none;
   }
 
-  /* 9. Unified Favorites & Lists */
-  :root:not([data-ui-mode="legacy"]) .fav-source-bar {
-    padding: 8px 10px;
-    border-radius: var(--shape-md);
+  /* 9. Unified Favorites & Lists (M3 Web Tonal Tab Strip) */
+  .fav-source-bar {
+    padding: 6px 8px;
+    border-radius: 16px;
     border-color: var(--hairline);
     background: var(--surface-container-low);
   }
-  :root:not([data-ui-mode="legacy"]) .fav-source-chip {
-    min-height: 34px;
-    padding: 5px 13px;
+  .fav-source-chip {
+    min-height: 36px;
+    padding: 6px 14px;
     border-color: transparent;
     background: transparent;
+    border-radius: var(--shape-full);
   }
-  :root:not([data-ui-mode="legacy"]) .fav-source-chip:hover {
+  .fav-source-chip:hover {
     background: var(--state-hover);
     border-color: transparent;
   }
-  :root:not([data-ui-mode="legacy"]) .fav-source-chip.is-active {
+  .fav-source-chip.is-active {
     background: var(--secondary-container);
     color: var(--on-secondary-container);
   }
-  :root:not([data-ui-mode="legacy"]) .user-list .history-item {
+  .user-list .history-item {
     padding: 12px 14px;
     border-color: var(--hairline);
-    background: var(--surface-container);
+    background: var(--card-bg, var(--surface-container-low));
     border-radius: var(--shape-md);
   }
 
-  /* 10. Settings Page Desktop List-Detail Layout (Left Navigation Rail + Right Content Pane) */
-  :root:not([data-ui-mode="legacy"]) .admin-content {
-    max-width: 1180px;
+  /* 10. Settings Page M3 Web Navigation Drawer + List-Detail Layout */
+  .admin-content {
+    max-width: 1200px;
     display: grid;
-    grid-template-columns: 236px minmax(0, 1fr);
+    grid-template-columns: 248px minmax(0, 1fr);
     gap: 24px;
     align-items: start;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub {
+  .admin-hub {
     position: sticky;
-    top: calc(var(--topbar-offset, 62px) + 14px);
+    top: calc(var(--topbar-offset, 64px) + 14px);
     padding: 12px 10px;
-    border-radius: var(--shape-panel);
+    border-radius: 20px;
     background: var(--surface-container-low);
     border: 1px solid var(--hairline);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-title {
+  .admin-hub-title {
     margin: 0 0 8px;
-    padding: 4px 12px;
+    padding: 4px 14px;
     font-size: var(--type-label-sm);
     font-weight: 600;
     letter-spacing: 0.04em;
     color: var(--secondary-text);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-grid {
+  .admin-hub-grid {
     display: grid;
     grid-template-columns: 1fr;
-    gap: 3px;
+    gap: 4px;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card {
-    min-height: 42px;
-    padding: 8px 12px;
+  .admin-hub-card {
+    min-height: 44px;
+    padding: 8px 14px;
     border: 0;
-    border-radius: var(--shape-md);
+    border-radius: var(--shape-full);
     background: transparent;
     box-shadow: none;
     transition: background-color 140ms ease, color 140ms ease;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card:hover {
+  .admin-hub-card:hover {
     background: var(--state-hover);
     border-color: transparent;
     box-shadow: none;
     transform: none;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card:active {
+  .admin-hub-card:active {
     background: var(--state-press);
     transform: none;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active {
+  .admin-hub-card.is-active {
     background: var(--secondary-container);
     color: var(--on-secondary-container);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card-head {
-    gap: 10px;
+  .admin-hub-card-head {
+    gap: 12px;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-icon-wrap {
-    flex: 0 0 26px;
-    width: 26px;
-    height: 26px;
+  .admin-hub-icon-wrap {
+    flex: 0 0 24px;
+    width: 24px;
+    height: 24px;
     border-radius: var(--shape-sm);
     background: transparent;
     color: var(--secondary-text);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active .admin-hub-icon-wrap {
+  .admin-hub-card.is-active .admin-hub-icon-wrap {
     color: var(--on-secondary-container);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-icon {
+  .admin-hub-icon {
     width: 20px;
     height: 20px;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card-title {
+  .admin-hub-card-title {
     font-size: var(--type-body-md);
     font-weight: 500;
     color: inherit;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active .admin-hub-card-title {
+  .admin-hub-card.is-active .admin-hub-card-title {
     font-weight: 600;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-hub-arrow {
+  .admin-hub-arrow {
     display: none;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-detail-host {
+  .admin-detail-host {
     min-width: 0;
     max-width: 880px;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-back-btn {
+  .admin-back-btn {
     display: none;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-detail-bar {
+  .admin-detail-bar {
     padding-bottom: 12px;
     margin-bottom: 16px;
     border-bottom: 1px solid var(--hairline);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-category-heading {
+  .admin-category-heading {
     font-size: var(--type-title-lg);
     font-weight: 600;
     letter-spacing: -0.01em;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-detail-cat-icon {
+  .admin-detail-cat-icon {
     background-color: var(--accent-ink);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-item-icon {
+  .admin-item-icon {
     background-color: var(--secondary-text);
   }
-  :root:not([data-ui-mode="legacy"]) .admin-category-pane {
+  .admin-category-pane {
     display: grid;
     gap: 14px;
   }
-  :root:not([data-ui-mode="legacy"]) .admin-category-pane > .panel.admin-card {
+  .admin-category-pane > .panel.admin-card {
     margin: 0;
   }
 }

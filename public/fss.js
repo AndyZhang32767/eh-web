@@ -798,7 +798,13 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
   const filterBtn = document.getElementById('filterToggle');
   if (filterBtn) {
     filterBtn.setAttribute('aria-controls', filterDrawer.id);
-    filterBtn.setAttribute('aria-expanded', 'false');
+    if (typeof openFiltersOnList !== 'undefined' && openFiltersOnList) {
+      filterDrawer.hidden = false;
+      filterBtn.setAttribute('aria-expanded', 'true');
+      openFiltersOnList = false;
+    } else {
+      filterBtn.setAttribute('aria-expanded', 'false');
+    }
   }
 
   const updateBanner = h('div', { class: 'discovery-update-pill', hidden: true });
@@ -1452,9 +1458,6 @@ async function viewFederatedSearch(params = new URLSearchParams()) {
  * Search & Sorting Settings panel for Management UI (no technical FSS jargon).
  */
 function fssSettingsPanel() {
-  const modeSel = h('select', { id: 'fssModeSelect' },
-    h('option', { value: 'federated' }, '新版统一搜索（默认）'),
-    h('option', { value: 'legacy' }, '旧版单站搜索'));
   const unknownSel = h('select', { id: 'fssUnknownPolicy' },
     h('option', { value: 'exclude' }, '排除未知分类（严格）'),
     h('option', { value: 'separate' }, '移入待核验区'),
@@ -1498,7 +1501,6 @@ function fssSettingsPanel() {
   const status = h('p', { class: 'muted', role: 'status' });
 
   const form = h('form', { class: 'form' },
-    h('label', { for: 'fssModeSelect' }, '默认搜索模式', modeSel),
     h('label', { for: 'fssUnknownPolicy' }, '未知分类处理策略', unknownSel),
     h('fieldset', { class: 'user-sites-fieldset' },
       h('legend', {}, '全局默认排除分类（单次搜索可覆盖）'),
@@ -1515,7 +1517,6 @@ function fssSettingsPanel() {
     h('div', { class: 'row' }, saveBtn, clearExpBtn));
 
   void loadFssSettings(true).then((s) => {
-    modeSel.value = s.mode || 'federated';
     unknownSel.value = s.unknownCategoryPolicy || 'exclude';
     persCheck.checked = s.personalizationEnabled !== false;
     alphaInput.value = s.decayAlpha ?? 0.35;
@@ -1546,7 +1547,7 @@ function fssSettingsPanel() {
       const saved = await api('/search/settings', {
         method: 'POST',
         body: {
-          mode: modeSel.value,
+          mode: 'federated',
           unknownCategoryPolicy: unknownSel.value,
           defaultExcludedCategories,
           personalizationEnabled: persCheck.checked,
@@ -2263,6 +2264,9 @@ function galleryToUnifiedFavRanked(g, fallbackSite = 'eh') {
     category: g?.category || '',
     pages: g?.pages ?? null,
     rating: g?.rating ?? null,
+    ratingCount: g?.ratingCount ?? null,
+    likes: g?.likes ?? null,
+    favorites: g?.favorites ?? null,
     language: g?.language || null,
     uploader: g?.uploader || null,
     posted: g?.posted || null,
