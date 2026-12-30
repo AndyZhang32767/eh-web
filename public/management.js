@@ -1032,41 +1032,44 @@ function openProviderAccountDialog(provider, accountCtx) {
           ...ui.status.statusTargets.map((t) => statusLine(t.label, liveStatus && liveStatus[t.value]))));
       }
       rows.push(h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'} · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
-    } else if (summaryKey === 'jm') {
-      const jm = s.jm || {};
-      const keepInfo = jm.keepAlive || {};
-      const keepText = jm.autoKeepAlive
-        ? (keepInfo.lastMessage
-          ? `自动保活：已开启（${keepInfo.lastMessage}）`
-          : '自动保活：已开启（:10 测速选优并检活 / :40 检活 / 00:10 刷新线路）')
-        : '自动保活：未开启';
-      rows.push(h('p', {}, jm.loggedIn
-        ? `已登录：${jm.username || '18comic 用户'}${jm.uid ? ` · UID ${jm.uid}` : ''}`
-        : (ui.status?.loggedOutHint || '未登录 18comic 账号')));
-      rows.push(h('div', { class: 'status-row' }, statusLine(ui.status?.statusTargets?.[0]?.label || '18comic 站点', liveStatus)));
-      rows.push(h('p', { class: 'muted' }, `API 线路：${jm.apiDomain || 'www.cdnutc.club'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`));
-      rows.push(h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnText(jm.imgCdn || '', liveStatus)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`));
-      rows.push(h('p', { class: 'muted' }, keepText));
-      if (jm.autoKeepAlive && !jm.hasSavedPassword) {
-        rows.push(h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据'));
-      }
     } else {
       const info = s[summaryKey] || {};
+      const uidVal = info.userId ?? info.uid ?? null;
       if (!auth.supported) {
         rows.push(h('p', {}, ui.status?.loggedOutHint || '无需登录'));
       } else {
         rows.push(h('p', {}, info.loggedIn
-          ? `已登录：${info.username || `${m.name || provider.id} 用户`}${info.userId ? ` · ID ${info.userId}` : ''}`
+          ? `已登录：${info.username || `${m.name || provider.id} 用户`}${uidVal ? ` · ID ${uidVal}` : ''}`
           : (ui.status?.loggedOutHint || `未登录 ${m.name || provider.id} 账号`)));
       }
       if (ui.status?.statusTargets?.length) {
         rows.push(h('div', { class: 'status-row' },
           ...ui.status.statusTargets.map((t) => statusLine(t.label, t.value === 'self' ? liveStatus : (liveStatus && liveStatus[t.value])))));
       }
-      if (info.apiKey !== undefined) {
+      if (Array.isArray(info.statusLines) && info.statusLines.length) {
+        for (const line of info.statusLines) {
+          if (line) rows.push(h('p', { class: 'muted' }, String(line)));
+        }
+      } else if (info.apiDomain !== undefined) {
+        // Backward compatibility for older line-configurable plugins not yet returning `statusLines`.
+        const keepInfo = info.keepAlive || {};
+        const keepText = info.autoKeepAlive
+          ? (keepInfo.lastMessage ? `自动保活：已开启（${keepInfo.lastMessage}）` : '自动保活：已开启')
+          : '自动保活：未开启';
+        rows.push(h('p', { class: 'muted' }, `API 线路：${info.apiDomain || '默认'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`));
+        rows.push(h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnText(info.imgCdn || '', liveStatus)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`));
+        rows.push(h('p', { class: 'muted' }, keepText));
+        if (info.autoKeepAlive && !info.hasSavedPassword) {
+          rows.push(h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据'));
+        }
+      } else if (info.apiKey !== undefined) {
         rows.push(h('p', { class: 'muted' }, `API Key：${info.apiKey || '无'}`));
       }
-      if (liveStatus?.message) {
+      if (Array.isArray(liveStatus?.lines)) {
+        for (const line of liveStatus.lines) {
+          if (line) rows.push(h('p', { class: 'muted' }, String(line)));
+        }
+      } else if (liveStatus?.message) {
         rows.push(h('p', { class: 'muted' }, liveStatus.message));
       }
     }

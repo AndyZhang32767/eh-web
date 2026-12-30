@@ -20,6 +20,21 @@ document.addEventListener('invalid', setupValidation, true);
 document.addEventListener('input', setupValidation, true);
 
 function showSetup(step = 'welcome', settings = {}) {
+  const pluginAuthSteps = [];
+  const seenAuthGroups = new Set(['eh']);
+  for (const p of window.ProviderRegistry?.enabled?.() || []) {
+    if (p.builtin || !p.capabilities?.auth?.supported) continue;
+    const groupKey = p.capabilities.auth.accountGroup || p.id;
+    if (seenAuthGroups.has(groupKey)) continue;
+    seenAuthGroups.add(groupKey);
+    const ui = p.capabilities.auth.ui;
+    pluginAuthSteps.push([
+      p.id,
+      '平台账号',
+      p.metadata?.name || p.id.toUpperCase(),
+      ui?.subtitle || '登录后可同步收藏和浏览历史。',
+    ]);
+  }
   const steps = [
     ['welcome', '欢迎', '欢迎使用 EH Web', '选择界面语言，稍后也可以在管理中更改。'],
     ['password', '管理员密码', '设置管理员密码', '使用 6 位数字保护应用和已绑定的平台账号。'],
@@ -27,8 +42,7 @@ function showSetup(step = 'welcome', settings = {}) {
     ['ssl', 'SSL', 'SSL 设置', '使用 HTTPS 加密连接。没有证书可以稍后设置。'],
     ['users', '普通用户', '添加普通用户', '为每位用户设置独立密码。保存后可以继续添加。'],
     ['eh', '平台账号', 'E-Hentai / ExHentai', '使用 E-Hentai 账号登录，应用会自动检查 ExHentai 权限。'],
-    ...(window.ProviderRegistry?.has('nh') ? [['nh', '平台账号', 'nHentai', '使用账号设置中生成的 API Key 登录。']] : []),
-    ...(window.ProviderRegistry?.has('jm') ? [['jm', '平台账号', 'JMComic', '登录后可同步收藏和浏览历史。']] : []),
+    ...pluginAuthSteps,
     ['downloads', '下载设置', '下载设置'],
     ['appearance', '外观', '选择外观', '选择主题即可预览并保存。'],
     ['window', '窗口与托盘', '窗口与托盘'],
@@ -136,23 +150,30 @@ function showSetup(step = 'welcome', settings = {}) {
   } else if (step === 'window') {
     content.append(desktopWindowPanel(settings));
   } else {
-    const connected = step === 'eh' ? settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash : Boolean(settings[step]?.loggedIn);
+    const prov = window.ProviderRegistry?.get?.(step);
+    const auth = prov?.capabilities?.auth;
+    const summaryKey = auth?.ui?.status?.summaryKey || step;
+    const connected = step === 'eh' ? settings.cookies.ipb_member_id && settings.cookies.ipb_pass_hash : Boolean(settings[summaryKey]?.loggedIn);
     if (connected) {
       content.append(h('p', { role: 'status' }, '账号已连接'));
     } else {
       optional = true;
-      const nh = step === 'nh';
-      const username = !nh && field('用户名', { autocomplete: 'username' });
-      const secret = field(nh ? 'API Key' : '密码', { type: 'password', autocomplete: nh ? 'off' : 'current-password', 'data-api-key': nh });
+      const isApiKey = auth?.kind === 'api_key';
+      const primaryMethod = auth?.ui?.loginMethods?.[0];
+      const username = !isApiKey && field('用户名', { autocomplete: 'username' });
+      const secret = field(isApiKey ? 'API Key' : '密码', { type: 'password', autocomplete: isApiKey ? 'off' : 'current-password', 'data-api-key': isApiKey });
       if (step === 'eh' && desktopWebLogin) {
         content.append(action('Web 登录', () => window.ipc.postMessage('open-web-login:' + settings.proxy)));
         shell.addEventListener('eh:connected', () => run(advance));
       }
-      if (nh) content.append(h('a', { href: 'https://nhentai.net/user/settings#apikeys', target: '_blank', rel: 'noopener noreferrer' }, '生成 API Key'));
+      if (primaryMethod?.helpLink?.href) {
+        content.append(h('a', { href: primaryMethod.helpLink.href, target: '_blank', rel: 'noopener noreferrer' }, primaryMethod.helpLink.label || '获取凭证'));
+      }
       primary = '登录并继续';
+      const endpoint = primaryMethod?.endpoint || (step === 'eh' ? '/admin/login' : `/providers/${encodeURIComponent(step)}/admin/login`);
       proceed = async () => {
-        const result = await post(step === 'eh' ? '/admin/login' : '/admin/' + step + '/login',
-          nh ? { apiKey: secret.value.trim() } : { username: username.value.trim(), password: secret.value });
+        const result = await post(endpoint,
+          isApiKey ? { apiKey: secret.value.trim() } : { username: username.value.trim(), password: secret.value });
         secret.value = '';
         if (result.ex && !result.ex.ok) toast('ExHentai：' + (result.ex.reason || '无权限'));
         await advance();

@@ -512,68 +512,6 @@ const COUNTRIES = [
 ];
 const COUNTRY_LABELS = Object.fromEntries(COUNTRIES);
 const NH_COUNTRIES = COUNTRIES.slice(0, 3);
-const HT_TYPES = [
-  ['doujinshi', 'Doujinshi'], ['manga', 'Manga'], ['artistcg', 'Artist CG'],
-  ['gamecg', 'Game CG'], ['imageset', 'Image Set'], ['anime', 'Anime'],
-];
-const HT_LANGS = [
-  ['all', '全部语言'], ['chinese', '中文'], ['japanese', '日语'], ['english', '英语'], ['korean', '韩语'],
-];
-const HT_LANG_ALIAS_MAP = {
-  chinese: 'chinese', cn: 'chinese', zh: 'chinese', 中文: 'chinese', 汉语: 'chinese', 漢語: 'chinese', 华语: 'chinese', 華語: 'chinese',
-  japanese: 'japanese', jp: 'japanese', ja: 'japanese', 日语: 'japanese', 日語: 'japanese', 日文: 'japanese', 日本語: 'japanese',
-  english: 'english', us: 'english', en: 'english', 英语: 'english', 英語: 'english', 英文: 'english',
-  korean: 'korean', kr: 'korean', ko: 'korean', 韩语: 'korean', 韓語: 'korean', 韩文: 'korean',
-};
-const HT_SORTS = [
-  ['date', '最新上传 (Recent)'], ['date-published', '按发布时间'], ['popular-today', '今日热门'],
-  ['popular-week', '本周热门'], ['popular-month', '本月热门'], ['popular-year', '今年热门'],
-];
-
-function extractHtLanguageTokens(rawQuery) {
-  const text = String(rawQuery || '').trim();
-  if (!text) return { cleaned: '', lang: '', hasExplicitLangOp: false };
-  const tokenRe = /[+-~]*(?:weak:)?(?:[^\s":]+:"[^"]*"|"[^"]*"|\S+)/g;
-  const kept = [];
-  const langs = [];
-  let hasExplicitLangOp = false;
-  for (const match of text.matchAll(tokenRe)) {
-    const token = match[0];
-    const isOr = token.startsWith('~');
-    const isNeg = token.startsWith('-') || token.startsWith('~-');
-    const bare = token.replace(/^[+-~]+/, '').replace(/^weak:/i, '');
-    let mappedLang = '';
-    const colonIdx = bare.indexOf(':');
-    if (colonIdx > 0 && !bare.slice(0, colonIdx).includes('"')) {
-      const ns = bare.slice(0, colonIdx).toLowerCase();
-      if (['language', 'l', 'lang', '语言', '語言'].includes(ns)) {
-        const val = bare.slice(colonIdx + 1).replaceAll('"', '').replace(/\$$/, '').trim().toLowerCase();
-        mappedLang = HT_LANG_ALIAS_MAP[val] || (/^[a-z]{2,24}$/.test(val) && val !== 'all' ? val : '');
-        if (isOr || isNeg) hasExplicitLangOp = true;
-      }
-    } else if (!isOr && !isNeg) {
-      const val = bare.replaceAll('"', '').replace(/\$$/, '').trim().toLowerCase();
-      if (HT_LANG_ALIAS_MAP[val] && /[\u4e00-\u9fff]/.test(val)) {
-        mappedLang = HT_LANG_ALIAS_MAP[val];
-      }
-    }
-    if (mappedLang && !isOr && !isNeg) {
-      if (!langs.includes(mappedLang)) langs.push(mappedLang);
-      continue;
-    }
-    kept.push(token);
-  }
-  if (langs.length === 1 && !hasExplicitLangOp) {
-    return { cleaned: kept.join(' ').trim(), lang: langs[0], hasExplicitLangOp: false };
-  }
-  return { cleaned: text, lang: '', hasExplicitLangOp: hasExplicitLangOp || langs.length > 1 };
-}
-const NH_SORT_MODES = [
-  ['date', '最新上传'], ['popular', '按热门排序'],
-];
-const NH_POPULAR_RANGES = [
-  ['popular', '全部时间'], ['popular-today', '今日'], ['popular-week', '本周'], ['popular-month', '本月'],
-];
 const EXTRA_FILTERS = [
   ['torrents', '仅有种子的画廊'], ['expunged', '仅已撤下的画廊'],
   ['ignoreLanguage', '忽略默认语言筛选'], ['ignoreUploader', '忽略默认上传者筛选'], ['ignoreTags', '忽略默认标签筛选'],
@@ -585,50 +523,61 @@ function galleryText(value) {
   return /^(?:null\s*)+$/.test(text) ? '' : text;
 }
 
-const jmPageCache = new Map();
-const jmPageQueue = new Map();
-const jmPageRequests = new Map();
+const lazyPageCache = new Map();
+const lazyPageQueue = new Map();
+const lazyPageRequests = new Map();
 
-function rememberJmPages(gid, pages) {
-  if (!Number.isSafeInteger(pages) || pages <= 0) return;
-  jmPageCache.delete(gid);
-  jmPageCache.set(gid, { pages, expires: Date.now() + 600_000 });
-  if (jmPageCache.size > 512) jmPageCache.delete(jmPageCache.keys().next().value);
+function providerSupportsLazyPages(site) {
+  const caps = window.ProviderRegistry?.caps?.(site);
+  if (!caps) return false;
+  if (typeof caps.catalog?.lazyPageCount === 'boolean') return caps.catalog.lazyPageCount;
+  return Boolean(caps.reader?.chapters && caps.community?.likes);
 }
 
-function loadVisibleJmPages() {
-  for (const [node, job] of jmPageQueue) {
+function rememberLazyPages(site, gid, pages) {
+  if (!site || !Number.isSafeInteger(pages) || pages <= 0) return;
+  const key = `${site}:${gid}`;
+  lazyPageCache.delete(key);
+  lazyPageCache.set(key, { pages, expires: Date.now() + 600_000 });
+  if (lazyPageCache.size > 512) lazyPageCache.delete(lazyPageCache.keys().next().value);
+}
+
+function loadVisibleLazyPages() {
+  for (const [node, job] of lazyPageQueue) {
     if (!node.isConnected) {
-      jmPageQueue.delete(node);
+      lazyPageQueue.delete(node);
       continue;
     }
-    const { gid, observer, show } = job;
-    const cached = jmPageCache.get(gid);
-    let request = jmPageRequests.get(gid);
+    const { site, gid, observer, show } = job;
+    const key = `${site}:${gid}`;
+    const cached = lazyPageCache.get(key);
+    let request = lazyPageRequests.get(key);
     if (!request && !(cached?.expires > Date.now())) {
-      if (jmPageRequests.size >= 3) continue;
-      request = api('/preview/' + gid + '?site=jm&pagesOnly=1', { withSite: false })
-        .then(card => rememberJmPages(gid, card.pages))
+      if (lazyPageRequests.size >= 3) continue;
+      request = api(`/preview/${encodeURIComponent(gid)}?site=${encodeURIComponent(site)}&pagesOnly=1`, { withSite: false })
+        .then(card => rememberLazyPages(site, gid, card.pages))
         .catch(() => {}) // Keep the placeholder until the next render.
         .finally(() => {
-          jmPageRequests.delete(gid);
-          loadVisibleJmPages();
+          lazyPageRequests.delete(key);
+          loadVisibleLazyPages();
         });
-      jmPageRequests.set(gid, request);
+      lazyPageRequests.set(key, request);
     }
     observer.disconnect();
-    jmPageQueue.delete(node);
+    lazyPageQueue.delete(node);
     if (request) request.then(show);
     else show();
   }
 }
 
-function bindJmPages(node, id, pages, prefix = '') {
-  const gid = String(id);
-  if (!/^[1-9]\d{0,9}$/.test(gid)) return;
-  rememberJmPages(gid, pages);
+function bindLazyPageCount(node, site, id, pages, prefix = '') {
+  const sid = String(site || '').trim();
+  const gid = String(id || '').trim();
+  if (!sid || !/^[1-9]\d{0,9}$/.test(gid)) return;
+  rememberLazyPages(sid, gid, pages);
+  const key = `${sid}:${gid}`;
   const show = () => {
-    const cached = jmPageCache.get(gid);
+    const cached = lazyPageCache.get(key);
     if (!cached || cached.expires <= Date.now()) return false;
     node.textContent = prefix + cached.pages + ' 页';
     return true;
@@ -640,11 +589,11 @@ function bindJmPages(node, id, pages, prefix = '') {
     if (entries[entries.length - 1].isIntersecting) {
       // Skip cards that only pass through the viewport during a quick scroll.
       timer = setTimeout(() => {
-        jmPageQueue.set(node, { gid, observer, show });
-        loadVisibleJmPages();
+        lazyPageQueue.set(node, { site: sid, gid, observer, show });
+        loadVisibleLazyPages();
       }, 150);
     } else {
-      jmPageQueue.delete(node);
+      lazyPageQueue.delete(node);
     }
   });
   observer.observe(node);
@@ -669,21 +618,22 @@ function galleryCard(g, source = null) {
   const dlIcon = g.downloaded
     ? h('span', { class: 'meta-downloaded', title: '已下载', 'aria-label': '已下载' })
     : null;
-  const isJm = (source || currentSite()) === 'jm';
+  const cardSite = source || currentSite();
+  const lazyPages = providerSupportsLazyPages(cardSite);
   const platform = source && siteSourceMeta(source);
   const icon = platform && h('img', { class: 'meta-source', 'data-site': source,
     src: platform.icon, alt: platform.label, title: platform.label });
-  const metaLead = icon || (isJm && dlIcon)
-    ? h('span', { class: 'meta-lead' }, icon, badge, isJm ? dlIcon : null)
+  const metaLead = icon || (lazyPages && dlIcon)
+    ? h('span', { class: 'meta-lead' }, icon, badge, lazyPages ? dlIcon : null)
     : badge;
-  const metaSummary = isJm || dlIcon || summary
-    ? h('span', { class: 'meta-summary' }, !isJm ? dlIcon : null, summary || null)
+  const metaSummary = lazyPages || dlIcon || summary
+    ? h('span', { class: 'meta-summary' }, !lazyPages ? dlIcon : null, summary || null)
     : null;
-  if (isJm) {
-    if (Number.isSafeInteger(g.pages) && g.pages > 0) rememberJmPages(String(g.gid), g.pages);
+  if (lazyPages) {
+    if (Number.isSafeInteger(g.pages) && g.pages > 0) rememberLazyPages(cardSite, String(g.gid), g.pages);
     else {
       if (!summary) metaSummary.textContent = '—';
-      bindJmPages(metaSummary, g.gid, null, summary ? summary + '  ' : '');
+      bindLazyPageCount(metaSummary, cardSite, g.gid, null, summary ? summary + '  ' : '');
     }
   }
   const href = `#/g/${g.gid}/${g.token}` + (source ? '?source=' + source : '');
@@ -723,7 +673,7 @@ function fetchDetailPage(gid, token, p) {
       ? sharedGallery.detail(token, p)
       : api(`/gallery/${gid}/${token}?p=${p}`);
     const pr = request.then((info) => {
-      if (info.site === 'jm' && info.pages === 0) {
+      if (window.ProviderRegistry?.caps?.(info.site)?.reader?.chapters && info.pages === 0) {
         e.fetched.delete(p);
       }
       // Thumbs per detail page is only reliable from a non-last page; page 0 is used when possible
@@ -1041,9 +991,10 @@ async function viewGallery(gid, token, params, opts = {}) {
   else targetLayer.bar.replaceChildren(back);
   contentEl.replaceChildren(loading());
   let g, historyList;
+  const queryByGidOnly = Boolean(window.ProviderRegistry?.caps?.(site)?.reader?.chapters);
   try {
     [g, historyList] = await Promise.all([fetchDetailPage(gid, token, p),
-      sharedGallery ? [] : getHistory(site === 'jm' ? { site, gid } : { site, gid, token }).catch(() => [])]);
+      sharedGallery ? [] : getHistory(queryByGidOnly ? { site, gid } : { site, gid, token }).catch(() => [])]);
   } catch (e) {
     if (version === galleryVersion && galleryLayer === targetLayer) {
       contentEl.replaceChildren(errorBox(e, () => viewGallery(gid, token, params, opts)));
@@ -1499,12 +1450,15 @@ const pendingHistory = new Set();
 function legacyHistory() {
   try {
     const value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
-    return Array.isArray(value) ? value.filter((entry) => entry &&
-      ['eh', 'ex', 'nh', 'jm'].includes(entry.site) && typeof entry.gid === 'string' && /^\d{1,16}$/.test(entry.gid) &&
-      typeof entry.token === 'string' && (entry.site === 'nh' || entry.site === 'jm' ? /^\d{1,16}$/.test(entry.token) : /^[\da-f]{10}$/i.test(entry.token)) &&
-      typeof entry.title === 'string' && Number.isSafeInteger(entry.page) && Number.isSafeInteger(entry.total) &&
-      entry.page >= 1 && entry.page <= entry.total && entry.total <= 1_000_000 &&
-      Number.isSafeInteger(entry.time) && entry.time >= 0 && entry.time <= 8.64e15) : [];
+    return Array.isArray(value) ? value.filter((entry) => {
+      if (!entry || typeof entry.site !== 'string' || !/^[a-z0-9_-]{1,24}$/i.test(entry.site)) return false;
+      const isEhFamily = entry.site === 'eh' || entry.site === 'ex';
+      const validToken = typeof entry.token === 'string' && (isEhFamily ? /^[\da-f]{10}$/i.test(entry.token) : /^[a-z0-9_-]{1,64}$/i.test(entry.token));
+      return typeof entry.gid === 'string' && /^\d{1,16}$/.test(entry.gid) && validToken &&
+        typeof entry.title === 'string' && Number.isSafeInteger(entry.page) && Number.isSafeInteger(entry.total) &&
+        entry.page >= 1 && entry.page <= entry.total && entry.total <= 1_000_000 &&
+        Number.isSafeInteger(entry.time) && entry.time >= 0 && entry.time <= 8.64e15;
+    }) : [];
   } catch {
     return [];
   }
@@ -1654,6 +1608,9 @@ async function viewReader(gid, token, params, opts = {}) {
   setDrawer(false);
   const version = ++readerVersion;
   const site = currentSite();
+  const readerCaps = window.ProviderRegistry?.caps?.(site)?.reader;
+  const hasChapters = Boolean(readerCaps?.chapters);
+  const supportsResolutions = Boolean(readerCaps?.resolutions);
   const created = createViewLayer('reader', Boolean(opts.noEnterAnim));
   const { el: layerEl, scrollEl } = created;
   const isLocalRoute = Boolean(opts.isLocalRoute);
@@ -1662,7 +1619,7 @@ async function viewReader(gid, token, params, opts = {}) {
   const localChapterParam = isLocalRoute ? (params.get('chapter') || '') : '';
   const matchingGallery = Boolean(galleryLayer && (isLocalRoute
     ? galleryLayer.site === 'local' && galleryLayer.gid === gid
-    : galleryLayer.site === site && galleryLayer.gid === gid && (galleryLayer.token === token || site === 'jm')));
+    : galleryLayer.site === site && galleryLayer.gid === gid && (galleryLayer.token === token || hasChapters)));
   $layerHost.append(layerEl);
   readerLayer = {
     el: layerEl,
@@ -1714,9 +1671,9 @@ async function viewReader(gid, token, params, opts = {}) {
   if (version !== readerVersion || readerLayer?.el !== layerEl) return;
   const chapterToken = isLocalRoute
     ? (localChapterParam || info.chapters?.[0]?.id || info.token || '')
-    : (site === 'jm' ? info.activeChapter || token : token);
+    : (hasChapters ? info.activeChapter || token : token);
   const cacheTitle = !sharedGallery && !isLocalRoute ? String(info.title || '').trim() : '';
-  const cacheChapter = (!isLocalRoute && site === 'jm')
+  const cacheChapter = (!isLocalRoute && hasChapters)
     ? (() => {
       const list = Array.isArray(info.chapters) ? info.chapters : [];
       const matched = list.find((c) => String(c.id) === String(chapterToken)) || list[0];
@@ -1768,8 +1725,8 @@ async function viewReader(gid, token, params, opts = {}) {
     total = Math.max(1, downloadedPages.size);
   }
   if (!Number.isSafeInteger(total) || total < 1) {
-    const error = new Error(site === 'jm' ? 'JM 暂未返回该章节的图片' : '没有可阅读的页面');
-    scrollEl.replaceChildren(backBtn, errorBox(error, site === 'jm' ? () => viewReader(gid, token, params, opts) : undefined));
+    const error = new Error(hasChapters ? '暂未返回该章节的图片' : '没有可阅读的页面');
+    scrollEl.replaceChildren(backBtn, errorBox(error, hasChapters ? () => viewReader(gid, token, params, opts) : undefined));
     return;
   }
   const clampPage = (page) => Math.min(Math.max(1, Math.trunc(Number(page)) || 1), total);
@@ -1882,14 +1839,14 @@ async function viewReader(gid, token, params, opts = {}) {
       let needsJsDescramble = false;
       if (fromLocal) {
         const jobRef = fromLiveDownload ? activeDownloadJobId : localJobId;
-        const localQs = chapterToken && (isLocalRoute ? Boolean(info.chapters?.length) : site === 'jm')
+        const localQs = chapterToken && (isLocalRoute ? Boolean(info.chapters?.length) : hasChapters)
           ? '?' + new URLSearchParams({ chapter: chapterToken })
           : '';
         srcUrl = `/api/downloads/local/${encodeURIComponent(jobRef)}/${n}${localQs}`;
       } else if (sharedGallery) {
         const query = new URLSearchParams({
           p: Math.floor((n - 1) / Math.max(1, info.thumbs.length)),
-          chapter: site === 'jm' ? chapterToken : '',
+          chapter: hasChapters ? chapterToken : '',
           page: n,
         });
         data = await api(sharedGallery.prefix + '/page?' + query, { withSite: false });
@@ -1902,15 +1859,15 @@ async function viewReader(gid, token, params, opts = {}) {
           page: String(n),
         });
       } else {
-        const ptoken = site === 'jm' ? chapterToken : await ptokenFor(gid, token, n);
+        const ptoken = hasChapters ? chapterToken : await ptokenFor(gid, token, n);
         if (version !== readerVersion) return;
         const pageQuery = new URLSearchParams();
         if (nl && nl !== 'cloud') pageQuery.set('nl', nl);
-        if (site !== 'jm' && preferences.resolution) pageQuery.set('width', preferences.resolution);
+        if (supportsResolutions && preferences.resolution) pageQuery.set('width', preferences.resolution);
         data = await api(`/page/${gid}/${ptoken}/${n}?${pageQuery}`);
         if (version !== readerVersion) return;
         if (cacheEnabled && cacheTitle) {
-          const baseImg = site === 'jm' ? img(data.src, 0) : img(data.src, preferences.resolution);
+          const baseImg = supportsResolutions ? img(data.src, preferences.resolution) : img(data.src, 0);
           const cacheQs = new URLSearchParams({
             cache_title: cacheTitle,
             cache_page: String(n),

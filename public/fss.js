@@ -284,7 +284,7 @@ function openWorkEditionsDialog(ranked, onSplit) {
         },
       }, '⋮');
       const pageLabel = h('span', {}, Number.isFinite(g.pages) && g.pages > 0 ? `${g.pages} 页` : '页数 —');
-      if (g.providerId === 'jm') bindJmPages(pageLabel, g.nativeId, g.pages);
+      if (providerSupportsLazyPages(g.providerId)) bindLazyPageCount(pageLabel, g.providerId, g.nativeId, g.pages);
       return h('div', { class: 'fss-edition-gallery-row' },
         h('label', { class: 'fss-edition-choice' },
           cover,
@@ -353,7 +353,7 @@ function scheduleDetailPrefetch(providerId, gid, token) {
     gcache.set(key, entry);
     const pr = api(`/gallery/${encodeURIComponent(gid)}/${encodeURIComponent(tok)}?p=0&site=${encodeURIComponent(providerId)}`, { withSite: false })
       .then((info) => {
-        if (info?.site === 'jm' && info.pages === 0) {
+        if (window.ProviderRegistry?.caps?.(info?.site)?.reader?.chapters && info.pages === 0) {
           entry.fetched.delete(0);
         }
         if (info && !entry.perPage && (info.detailPageCount === 1 || info.detailPageCount > 1)) {
@@ -427,9 +427,10 @@ function buildUnifiedWorkCard(ranked, onSplit, opts = {}) {
   // 5. Rating or Favorites (switchable; falls back cleanly without ever fabricating values)
   const hasRating = typeof rep.rating === 'number' && Number.isFinite(rep.rating) && rep.rating > 0;
   const voterCount = typeof rep.ratingCount === 'number' && rep.ratingCount > 0 ? rep.ratingCount : null;
-  const isJm = ['jm', 'jmcomic'].includes(rep.providerId);
-  const metricLabel = isJm ? '点赞数' : '收藏数';
-  const rawFav = isJm ? rep.likes : rep.favorites ?? rep.likes;
+  const provCaps = window.ProviderRegistry?.caps?.(rep.providerId);
+  const usesLikes = Boolean(provCaps?.community?.likes);
+  const metricLabel = usesLikes ? '点赞数' : '收藏数';
+  const rawFav = usesLikes ? (rep.likes ?? rep.favorites) : (rep.favorites ?? rep.likes);
   const parsedFav = typeof rawFav === 'number'
     ? rawFav
     : (typeof rawFav === 'string' && rawFav.trim() !== '' ? Number(rawFav.replace(/,/g, '')) : NaN);
@@ -449,14 +450,14 @@ function buildUnifiedWorkCard(ranked, onSplit, opts = {}) {
     metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: metricLabel },
       `♥ ${fmtFavs(favCount)}`);
   } else {
-    metricNode = h('span', { class: 'work-metric work-rating is-empty muted' }, isJm ? '暂无点赞数据' : preferFavs ? '暂无收藏' : '暂无评分');
+    metricNode = h('span', { class: 'work-metric work-rating is-empty muted' }, usesLikes ? '暂无点赞数据' : preferFavs ? '暂无收藏' : '暂无评分');
   }
 
   // 6. Pages (actual pages of current edition; "—" if missing)
   const hasPages = typeof rep.pages === 'number' && Number.isFinite(rep.pages) && rep.pages > 0;
   const pagesNode = h('span', { class: 'work-pages muted', 'data-no-i18n': hasPages ? 'true' : undefined },
     hasPages ? `${rep.pages} 页` : '—');
-  if (isJm) bindJmPages(pagesNode, rep.gid, rep.pages);
+  if (providerSupportsLazyPages(rep.providerId)) bindLazyPageCount(pagesNode, rep.providerId, rep.gid, rep.pages);
 
   // 2. Title (full title of current edition)
   const fullTitle = rep.title || cl.canonicalTitle || '(无标题)';
