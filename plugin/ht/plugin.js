@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre4';
+const VERSION = '2.0.0pre5';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -191,9 +191,16 @@ function fetchNozomiRange(relPath, page) {
   if (resp.status === 416) return { ids: [], total: 0 };
   if (!resp.ok) throw httpError(resp.status || 502, `Hitomi 索引请求失败：HTTP ${resp.status}`);
   const ids = JSON.parse(eh.base64ToU32BE(resp.base64 || '') || '[]');
-  let total = Math.max(0, page - 1) * PAGE_SIZE + ids.length;
+  // Some mirrors ignore Range and return the entire index.
+  const offset = start / 4;
+  if (resp.status === 200) {
+    return { ids: ids.slice(offset, offset + PAGE_SIZE), total: ids.length };
+  }
+  let total = offset + ids.length + (ids.length === PAGE_SIZE ? 1 : 0);
   const cr = resp.headers?.['content-range'];
   if (cr && cr.includes('/')) {
+    const actual = /^bytes (\d+)-/i.exec(cr);
+    if (actual && Number(actual[1]) !== start) throw httpError(502, 'Hitomi 索引分页位置不匹配');
     const totalBytes = Number(cr.split('/').pop());
     if (Number.isFinite(totalBytes) && totalBytes >= 0) total = Math.floor(totalBytes / 4);
   }
@@ -225,7 +232,10 @@ function fetchNozomiBatch(paths) {
     for (let i = 0; i < missing.length; i++) {
       const p = missing[i];
       const r = resps[i];
-      const ids = r && r.ok ? JSON.parse(eh.base64ToU32BE(r.base64 || '') || '[]') : null;
+      if (!r?.ok && r?.status !== 404) {
+        throw httpError(r?.status || 502, 'Hitomi 索引加载失败，请稍后重试');
+      }
+      const ids = r.ok ? JSON.parse(eh.base64ToU32BE(r.base64 || '') || '[]') : [];
       nozomiCache.set(p, { ts: now, ids });
       out.set(p, ids);
     }
@@ -313,26 +323,6 @@ function buildCard(raw, router) {
 
 // ---------- Search query parser & set algebra ----------
 
-function intersectOrdered(base, filter) {
-  if (!base.length || !filter.length) return [];
-  const set = new Set(filter);
-  return base.filter((id) => set.has(id));
-}
-
-function subtractIds(base, excluded) {
-  if (!base.length || !excluded.length) return base;
-  const set = new Set(excluded);
-  return base.filter((id) => !set.has(id));
-}
-
-function unionDesc(lists) {
-  const set = new Set();
-  for (const list of lists) {
-    for (const id of list) set.add(id);
-  }
-  return [...set].sort((a, b) => b - a);
-}
-
 function parseSearchTerm(rawToken, chineseCandidates) {
   let tok = String(rawToken || '').trim();
   if (!tok || tok.toUpperCase() === 'OR') return null;
@@ -387,6 +377,11 @@ function parseSearchTerm(rawToken, chineseCandidates) {
 }
 
 function candidatePathsForTerm(term, lang, sortMode) {
+  if (term.kind === 'language') {
+    const code = normalizeLang(term.value);
+    if (!code) throw httpError(400, '语言筛选无效');
+    return [allNozomiPath('date', code)];
+  }
   if (term.kind === 'type') {
     const t = normalizeType(term.value);
     return t ? [areaNozomiPath(sortMode, 'type', t, lang)] : [];
@@ -399,7 +394,7 @@ function candidatePathsForTerm(term, lang, sortMode) {
     for (const c of term.value) {
       const idx = String(c).indexOf(':');
       if (idx > 0) {
-        const prefix = c.slice(0, idx).toLowerCase();
+        const prefix = c.slice(0, idx).toLowerCase().replace(/^parody$/, 'series');
         const name = c.slice(idx + 1);
         if (prefix === 'female' || prefix === 'male') {
           out.push(areaNozomiPath(sortMode, 'tag', `${prefix}:${name}`, lang));
@@ -517,27 +512,56 @@ function handleSearch(params) {
   const tokens = combinedText
     ? (combinedText.match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [])
     : [];
-  const positive = [];
+  // Each required group is an OR of paths. Intersect separate groups.
+  const groups = [];
   const negative = [];
-  const orTerms = [];
+  const optional = [];
+  let joinNext = false;
+  let canJoin = false;
   for (const tok of tokens) {
-    const parsed = parseSearchTerm(tok, params?.chineseCandidates || {});
-    if (!parsed) continue;
-    if (parsed.kind === 'language' && !parsed.isNeg) {
-      const nl = normalizeLang(parsed.value);
-      if (nl && nl !== 'all') effectiveLang = nl;
+    if (tok.toUpperCase() === 'OR') {
+      if (!canJoin || joinNext) throw httpError(400, 'OR 两侧需要标签');
+      joinNext = true;
       continue;
     }
-    if (parsed.isNeg) negative.push(parsed);
-    else if (parsed.isOr) orTerms.push(parsed);
-    else positive.push(parsed);
+    const term = parseSearchTerm(tok, params?.chineseCandidates || {});
+    if (!term) throw httpError(400, '标签无效');
+    if (term.isNeg || term.isOr) {
+      if (joinNext) throw httpError(400, 'OR 后需要普通标签');
+      (term.isNeg ? negative : optional).push(term);
+      canJoin = false;
+    } else {
+      if (joinNext) groups[groups.length - 1].push(term);
+      else groups.push([term]);
+      canJoin = true;
+    }
+    joinNext = false;
   }
-
+  if (joinNext) throw httpError(400, 'OR 后需要标签');
+  if (optional.length) groups.push(optional);
+  const required = [];
+  for (const group of groups) {
+    if (group.length === 1 && group[0].kind === 'language') {
+      const lang = normalizeLang(group[0].value);
+      if (!lang) throw httpError(400, '语言筛选无效');
+      if (lang !== 'all') {
+        if (effectiveLang !== 'all' && effectiveLang !== lang) {
+          return { galleries: [], next: null, prev: null, favCats: [], notice: '语言筛选条件冲突' };
+        }
+        effectiveLang = lang;
+      }
+    } else required.push(group);
+  }
+  const paths = terms => [...new Set(terms.flatMap(t => candidatePathsForTerm(t, effectiveLang, 'date')))];
+  const filters = required.map(paths);
+  if (activeTypes.length) filters.push(activeTypes.map(t => areaNozomiPath('date', 'type', t, effectiveLang)));
+  const excluded = paths(negative);
+  // A single date-ordered index already provides the exact display order.
+  const seed = sortMode === 'date' ? filters.findIndex(g => g.length === 1) : -1;
+  const basePath = seed < 0 ? allNozomiPath(sortMode, effectiveLang) : filters.splice(seed, 1)[0][0];
   const router = getGg(false);
-
-  // Fast path: no tag/type/page filters -> single Range request (~100 bytes)!
-  if (!positive.length && !negative.length && !orTerms.length && !activeTypes.length && minPages === null && maxPages === null) {
-    const rangeRes = fetchNozomiRange(allNozomiPath(sortMode, effectiveLang), page);
+  if (!filters.length && !excluded.length && minPages === null && maxPages === null) {
+    const rangeRes = fetchNozomiRange(basePath, page);
     if (!rangeRes || !rangeRes.ids.length) {
       return { galleries: [], next: null, prev: page > 1 ? String(page - 1) : null, favCats: [], notice: '没有找到匹配的画廊' };
     }
@@ -553,63 +577,54 @@ function handleSearch(params) {
     };
   }
 
-  // Multi-filter path: fetch all required `.nozomi` files concurrently in ONE batch!
-  const allPaths = [];
-  const basePath = allNozomiPath(sortMode, effectiveLang);
-  allPaths.push(basePath);
-  const typePaths = activeTypes.map((t) => areaNozomiPath('date', 'type', t, effectiveLang));
-  allPaths.push(...typePaths);
-
-  const posPathGroups = positive.map((term) => candidatePathsForTerm(term, effectiveLang, 'date'));
-  const orPathGroups = orTerms.map((term) => candidatePathsForTerm(term, effectiveLang, 'date'));
-  const negPathGroups = negative.map((term) => candidatePathsForTerm(term, effectiveLang, 'date'));
-  for (const g of [...posPathGroups, ...orPathGroups, ...negPathGroups]) allPaths.push(...g);
-
-  const nozomiMap = fetchNozomiBatch(allPaths);
-  let matched = nozomiMap.get(basePath) || [];
-
-  if (typePaths.length) {
-    const typeUnion = unionDesc(typePaths.map((p) => nozomiMap.get(p) || []));
-    matched = intersectOrdered(matched, typeUnion);
-  }
-  for (const group of posPathGroups) {
+  const indexes = fetchNozomiBatch([basePath, ...filters.flat(), ...excluded]);
+  let matched = indexes.get(basePath) || [];
+  // Only the seed determines ordering, including popular and published-date sorts.
+  const members = group => {
+    const ids = new Set();
+    for (const path of group) for (const id of indexes.get(path) || []) ids.add(id);
+    return ids;
+  };
+  for (const group of filters) {
     if (!matched.length) break;
-    const lists = group.map((p) => nozomiMap.get(p)).filter(Boolean);
-    const unioned = unionDesc(lists);
-    matched = intersectOrdered(matched, unioned);
+    const include = members(group);
+    matched = matched.filter(id => include.has(id));
   }
-  if (orPathGroups.length && matched.length) {
-    const lists = [];
-    for (const group of orPathGroups) {
-      for (const p of group) {
-        const l = nozomiMap.get(p);
-        if (l) lists.push(l);
-      }
+  if (excluded.length) {
+    const omit = members(excluded);
+    matched = matched.filter(id => !omit.has(id));
+  }
+
+  // Track the consumed source position, not the number of accepted cards.
+  // Reverse scans use an exclusive upper bound and restore display order.
+  const filtered = minPages !== null || maxPages !== null;
+  const cursor = /^offset:(\d+)$/.exec(String(raw.next || raw.prev || ''));
+  const reverse = !!(filtered && cursor && !raw.next && raw.prev);
+  let pos = filtered && cursor ? Math.min(Number(cursor[1]), matched.length) : (page - 1) * PAGE_SIZE;
+  const origin = pos;
+  const galleries = [];
+  for (let batch = 0; batch < (filtered ? 4 : 1) && galleries.length < PAGE_SIZE; batch++) {
+    const ids = reverse ? matched.slice(Math.max(0, pos - PAGE_SIZE), pos).reverse()
+      : matched.slice(pos, pos + PAGE_SIZE);
+    if (!ids.length) break;
+    const gmap = fetchGalleriesBatch(ids);
+    for (const id of ids) {
+      pos += reverse ? -1 : 1;
+      const gallery = gmap.get(String(id));
+      const card = gallery && buildCard(gallery, router);
+      if (!card || (minPages !== null && card.pages < minPages)
+          || (maxPages !== null && card.pages > maxPages)) continue;
+      galleries.push(card);
+      if (galleries.length === PAGE_SIZE) break;
     }
-    matched = intersectOrdered(matched, unionDesc(lists));
   }
-  for (const group of negPathGroups) {
-    if (!matched.length) break;
-    const lists = group.map((p) => nozomiMap.get(p)).filter(Boolean);
-    matched = subtractIds(matched, unionDesc(lists));
-  }
-
-  const start = (page - 1) * PAGE_SIZE;
-  const windowSize = (minPages === null && maxPages === null) ? PAGE_SIZE : PAGE_SIZE * 4;
-  const slice = matched.slice(start, start + windowSize);
-  const gmap = fetchGalleriesBatch(slice);
-  let galleries = slice.map((id) => gmap.get(String(id))).filter(Boolean).map((g) => buildCard(g, router)).filter(Boolean);
-  if (minPages !== null || maxPages !== null) {
-    galleries = galleries.filter((c) => {
-      const p = Number(c.pages) || 0;
-      return (minPages === null || p >= minPages) && (maxPages === null || p <= maxPages);
-    }).slice(0, PAGE_SIZE);
-  }
-  const hasNext = start + windowSize < matched.length;
+  if (reverse) galleries.reverse();
+  const start = reverse ? pos : origin;
+  const end = reverse ? origin : pos;
   return {
     galleries,
-    next: hasNext ? String(page + 1) : null,
-    prev: page > 1 ? String(page - 1) : null,
+    next: end < matched.length ? (filtered ? 'offset:' + end : String(page + 1)) : null,
+    prev: start > 0 ? (filtered ? 'offset:' + start : String(page - 1)) : null,
     favCats: [],
     notice: galleries.length ? null : '没有找到匹配的画廊',
   };

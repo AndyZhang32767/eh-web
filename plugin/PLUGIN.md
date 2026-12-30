@@ -394,7 +394,7 @@ function httpError(status, message) {
 | 插件 ID | 名称 | 当前版本 | 构成 | `tagSearch` 模式 | `categoryStandard` / `languageFilterMode` | `auth.ui.style` | 特色能力 |
 |---|---|---|---|---|---|---|---|
 | `nh` | Nhentai | `2.0.0pre4` | 纯 JS + SVG/PNG 图标 | `specified` (`nh`) | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、国家多选筛选、随机画廊、API Key 云端收藏 |
-| `ht` | Hitomi.la | `2.0.0pre4` | 纯 JS + PNG 图标 | `specified` (`ht`) | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | `.nozomi` Range 分页、多标签交集/OR/排除、`gg.js` 路由、本地收藏 |
+| `ht` | Hitomi.la | `2.0.0pre5` | 纯 JS + PNG 图标 | `specified` (`ht`) | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | `.nozomi` 单标签分页、多标签交集/OR、语言排除、按页数筛选续页、`gg.js` 路由、本地收藏 |
 | `jm` | 18comic (JM) | `2.0.0pre6` | 可读 JS + `jcon.dll` ABI v2 + JPG 图标 | `fuzzy` | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | UTD 多词条全排列并发搜索、点赞数回传、多章节阅读下载、节点 TCPing 优选、自动保活 |
 
 ---
