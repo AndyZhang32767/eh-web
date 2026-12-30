@@ -423,6 +423,27 @@ fn install_host_api(
         })
     };
 
+    let app_utd_loaded = app.clone();
+    let fn_utd_loaded = unsafe {
+        NativeFunction::from_closure(move |_this, _args, _ctx| {
+            Ok(JsValue::from(app_utd_loaded.utd.is_loaded()))
+        })
+    };
+
+    let app_utd_resolve = app.clone();
+    let fn_utd_resolve = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let target_site = arg_str(args, 0, ctx)?;
+            let terms_raw = arg_str(args, 1, ctx)?;
+            let terms: Vec<String> = serde_json::from_str(&terms_raw).unwrap_or_default();
+            let res = app_utd_resolve
+                .utd
+                .resolve_eh_terms_for_site(&target_site, &terms);
+            let out = serde_json::to_string(&res).unwrap_or_else(|_| "[]".into());
+            Ok(JsValue::from(JsString::from(out)))
+        })
+    };
+
     let eh_obj = ObjectInitializer::new(ctx)
         .function(fn_http, js_string!("http"), 1)
         .function(fn_http_batch, js_string!("httpBatch"), 2)
@@ -440,6 +461,8 @@ fn install_host_api(
         .function(fn_warn, js_string!("warn"), 1)
         .function(fn_native_invoke, js_string!("nativeInvoke"), 3)
         .function(fn_has_native, js_string!("hasNative"), 1)
+        .function(fn_utd_loaded, js_string!("utdLoaded"), 0)
+        .function(fn_utd_resolve, js_string!("utdResolve"), 2)
         .build();
 
     let _ = ctx.register_global_property(

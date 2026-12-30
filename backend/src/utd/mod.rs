@@ -74,23 +74,11 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
-pub fn normalize_namespace(ns: &str, source: &str) -> String {
+pub fn normalize_namespace(ns: &str, _source: &str) -> String {
     let n = norm(ns);
-    if matches!(source, "jm" | "auto") {
-        match n.as_str() {
-            "author" | "作者" => return "artist".into(),
-            "actors" | "角色" => return "character".into(),
-            "works" | "原作" => return "parody".into(),
-            "tags" | "标签" | "標籤" => return "tag".into(),
-            _ => {}
-        }
-    }
-    if source == "ht" && n == "series" {
-        return "parody".into();
-    }
     match n.as_str() {
         "language" | "l" | "lang" | "语言" | "語言" => "language".into(),
-        "artist" | "a" | "作者" => "artist".into(),
+        "artist" | "a" | "author" | "作者" => "artist".into(),
         "parody" | "p" | "series" | "原作" | "works" => "parody".into(),
         "character" | "c" | "char" | "角色" | "actors" => "character".into(),
         "group" | "g" | "circle" | "社团" | "社團" => "group".into(),
@@ -221,7 +209,10 @@ pub struct UtdMeta {
     pub release_tag: Option<String>,
     pub updated_at: u64,
     pub concepts: usize,
-    pub jm_terms: usize,
+    #[serde(default)]
+    pub native_terms: usize,
+    #[serde(default)]
+    pub native_counts: HashMap<String, usize>,
     pub sha256: String,
     pub source_url: Option<String>,
 }
@@ -281,7 +272,8 @@ impl UtdService {
                 "updatedAt": m.updated_at,
                 "count": m.concepts,
                 "concepts": m.concepts,
-                "jmTerms": m.jm_terms,
+                "nativeTerms": m.native_terms,
+                "nativeCounts": m.native_counts,
                 "sha256": m.sha256,
                 "revision": m.version,
             }),
@@ -293,7 +285,8 @@ impl UtdService {
                 "updatedAt": null,
                 "count": 0,
                 "concepts": 0,
-                "jmTerms": 0,
+                "nativeTerms": 0,
+                "nativeCounts": {},
                 "sha256": null,
                 "revision": null,
             }),
@@ -312,7 +305,7 @@ impl UtdService {
         }
         let conn = open_and_verify_sqlite(&path, false)?;
         let concepts = count_table(&conn, "concept").unwrap_or(0);
-        let jm_terms = count_jm_terms(&conn).unwrap_or(0);
+        let (native_terms, native_counts) = count_native_sites(&conn).unwrap_or_default();
         let mut meta = read(&self.meta_path(), Value::Null)
             .ok()
             .and_then(|v| serde_json::from_value::<UtdMeta>(v).ok())
@@ -321,12 +314,14 @@ impl UtdService {
                 release_tag: None,
                 updated_at: now(),
                 concepts,
-                jm_terms,
+                native_terms,
+                native_counts: native_counts.clone(),
                 sha256: String::new(),
                 source_url: None,
             });
         meta.concepts = concepts;
-        meta.jm_terms = jm_terms;
+        meta.native_terms = native_terms;
+        meta.native_counts = native_counts;
 
         let mut guard = self.state.lock().unwrap();
         guard.conn = Some(conn);
@@ -424,16 +419,17 @@ impl UtdService {
         }
 
         // Verify SQLite integrity & schema on the staging file BEFORE touching live DB.
-        let (concepts, jm_terms) = match open_and_verify_sqlite(&stage_path, true) {
+        let (concepts, native_terms, native_counts) = match open_and_verify_sqlite(&stage_path, true)
+        {
             Ok(conn) => {
                 let c = count_table(&conn, "concept").unwrap_or(0);
-                let j = count_jm_terms(&conn).unwrap_or(0);
+                let (nt, nc) = count_native_sites(&conn).unwrap_or_default();
                 drop(conn);
                 if c == 0 {
                     let _ = fs::remove_file(&stage_path);
                     return Err(error(502, "UTD 数据库概念表为空，已拒绝替换"));
                 }
-                (c, j)
+                (c, nt, nc)
             }
             Err(e) => {
                 let _ = fs::remove_file(&stage_path);
@@ -446,7 +442,8 @@ impl UtdService {
             release_tag: Some(release_tag),
             updated_at: now(),
             concepts,
-            jm_terms,
+            native_terms,
+            native_counts,
             sha256: actual_sha,
             source_url: Some(sqlite_url),
         };
@@ -920,19 +917,135 @@ impl UtdService {
         None
     }
 
-    /// Looks up the first matching EH namespace for an untyped NH tag name.
-    pub fn find_nh_tag_namespace(&self, name: &str) -> Option<String> {
+    /// Looks up the first matching canonical EH namespace for an untyped tag name.
+    pub fn find_untyped_tag_namespace(&self, name: &str) -> Option<String> {
         let guard = self.state.lock().unwrap();
         let conn = guard.conn.as_ref()?;
         let norm_name = norm(name);
         conn.query_row(
-            "SELECT c.ns FROM native n JOIN concept c ON c.id = n.id
-             WHERE n.site = 'nh' AND n.ns = 'tag' AND lower(n.name) = ?1
+            "SELECT ns FROM concept
+             WHERE lower(en) = ?1
+               AND ns IN ('female','male','mixed','other','cosplayer','location')
+             ORDER BY CASE ns WHEN 'female' THEN 0 WHEN 'male' THEN 1 WHEN 'mixed' THEN 2 WHEN 'other' THEN 3 WHEN 'cosplayer' THEN 4 ELSE 5 END
              LIMIT 1",
             params![&norm_name],
             |r| r.get::<_, String>(0),
         )
         .ok()
+    }
+
+    /// Generic plugin-facing lookup: resolves a batch of EH-format tokens against `utd.sqlite`'s
+    /// `native` table for the caller's declared site key (`shortName.to_lowercase()` / `id`).
+    /// Keeps all target-site syntax formatting, operator logic, and fallback rules inside each plugin.
+    pub fn resolve_eh_terms_for_site(&self, target_site: &str, terms: &[String]) -> Value {
+        let target = target_site.trim().to_ascii_lowercase();
+        let loaded = self.is_loaded();
+        let mut results = Vec::with_capacity(terms.len());
+        for raw in terms {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut rest = trimmed;
+            let mut operator = "and";
+            let mut weak = false;
+            loop {
+                if let Some(r) = rest.strip_prefix('~') {
+                    operator = "or";
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix('-') {
+                    operator = "exclude";
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix('+') {
+                    rest = r;
+                } else {
+                    break;
+                }
+            }
+            if let Some(r) = rest.strip_prefix("weak:") {
+                weak = true;
+                rest = r;
+            }
+            let exact = rest.ends_with('$');
+            let stripped = rest.replace('"', "");
+            let stripped = stripped.trim().trim_end_matches('$').trim();
+            let (ns_opt, value) = match stripped.split_once(':') {
+                Some((ns, val)) if !ns.trim().is_empty() && !val.trim().is_empty() => {
+                    (Some(normalize_namespace(ns, "eh")), val.trim().to_owned())
+                }
+                _ => (None, stripped.to_owned()),
+            };
+            let lookup_input = match &ns_opt {
+                Some(ns) => format!("{ns}:{value}"),
+                None => value.clone(),
+            };
+            let source_hint = if ns_opt.is_some() { "eh" } else { "auto" };
+            let res = if loaded && !target.is_empty() && !value.is_empty() {
+                self.resolve(source_hint, &target, &lookup_input)
+            } else {
+                UtdResolution {
+                    input: lookup_input.clone(),
+                    status: MatchKind::Unknown,
+                    match_mode: None,
+                    concepts: Vec::new(),
+                    jm_entries: Vec::new(),
+                }
+            };
+            let mut concept_ids = Vec::new();
+            let mut targets = Vec::new();
+            let mut seen_targets = HashSet::new();
+            let mut first_en: Option<String> = None;
+            let mut first_cn: Option<String> = None;
+            let mut first_tw: Option<String> = None;
+            for c in &res.concepts {
+                concept_ids.push(c.id.clone());
+                if first_en.is_none() && !c.en.is_empty() {
+                    first_en = Some(c.en.clone());
+                }
+                if first_cn.is_none() && c.cn.as_deref().is_some_and(|s| !s.is_empty()) {
+                    first_cn = c.cn.clone();
+                }
+                if first_tw.is_none() && c.tw.as_deref().is_some_and(|s| !s.is_empty()) {
+                    first_tw = c.tw.clone();
+                }
+                for t in &c.targets {
+                    let key = (t.namespace.to_lowercase(), t.name.to_lowercase());
+                    if seen_targets.insert(key) {
+                        targets.push(json!({
+                            "ns": t.namespace,
+                            "name": t.name,
+                            "evidence": t.kind.as_str(),
+                            "priority": t.kind.priority(),
+                        }));
+                    }
+                }
+            }
+            results.push(json!({
+                "raw": trimmed,
+                "operator": operator,
+                "weak": weak,
+                "ns": ns_opt,
+                "name": value,
+                "exact": exact,
+                "matched": !res.concepts.is_empty(),
+                "status": res.status,
+                "conceptIds": concept_ids,
+                "en": first_en,
+                "cn": first_cn,
+                "tw": first_tw,
+                "targets": targets,
+            }));
+        }
+        Value::Array(results)
+    }
+
+    /// Tokenizes a canonical EH query string and resolves each token against `native(site = target_site)`.
+    pub fn resolve_eh_query_for_site(&self, target_site: &str, eh_query: &str) -> Value {
+        let terms: Vec<String> = crate::token_regex()
+            .find_iter(eh_query)
+            .map(|m| m.as_str().to_owned())
+            .collect();
+        self.resolve_eh_terms_for_site(target_site, &terms)
     }
 }
 
@@ -1157,13 +1270,19 @@ fn count_table(conn: &Connection, table: &str) -> rusqlite::Result<usize> {
     Ok(count.max(0) as usize)
 }
 
-fn count_jm_terms(conn: &Connection) -> rusqlite::Result<usize> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM (SELECT DISTINCT ns, name FROM native WHERE site = 'jm')",
-        [],
-        |r| r.get(0),
+fn count_native_sites(conn: &Connection) -> rusqlite::Result<(usize, HashMap<String, usize>)> {
+    let mut stmt = conn.prepare(
+        "SELECT site, COUNT(*) FROM (SELECT DISTINCT site, ns, name FROM native) GROUP BY site",
     )?;
-    Ok(count.max(0) as usize)
+    let mut map = HashMap::new();
+    let mut total = 0usize;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows.flatten() {
+        let count = row.1.max(0) as usize;
+        total += count;
+        map.insert(row.0, count);
+    }
+    Ok((total, map))
 }
 
 async fn resolve_release_urls(
@@ -1281,11 +1400,6 @@ async fn stream_download_and_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::capabilities::{
-        FallbackPolicy, SearchCapabilities, TagOperatorSupport, TagSearchCapabilities,
-        TagSearchType,
-    };
-    use crate::search::planner::plan_query;
 
     fn build_native_only_utd(dir: &Path) -> UtdService {
         let db_path = dir.join("utd.sqlite");
@@ -1302,13 +1416,13 @@ mod tests {
              INSERT INTO concept VALUES ('parody:ryuuou no oshigoto', 'parody', 'ryuuou no oshigoto', '龙王的工作！', '龍王的工作！');
              INSERT INTO alias VALUES ('龙王的工作!', '龙王的工作!', 'parody:ryuuou no oshigoto', 'cn', '龙王的工作！');
              INSERT INTO native VALUES ('eh', 'parody', 'ryuuou no oshigoto', 'parody:ryuuou no oshigoto', 'source');
-             INSERT INTO native VALUES ('jm', 'parody', '龙王的工作', 'parody:ryuuou no oshigoto', 'translation');
-             INSERT INTO native VALUES ('jm', 'parody', '龍王的工作', 'parody:ryuuou no oshigoto', 'semantic');
+             INSERT INTO native VALUES ('site_a', 'parody', '龙王的工作', 'parody:ryuuou no oshigoto', 'translation');
+             INSERT INTO native VALUES ('site_a', 'parody', '龍王的工作', 'parody:ryuuou no oshigoto', 'semantic');
 
              INSERT INTO concept VALUES ('female:big breasts', 'female', 'big breasts', '巨乳', '巨乳');
              INSERT INTO alias VALUES ('巨乳', '巨乳', 'female:big breasts', 'cn', '巨乳');
              INSERT INTO native VALUES ('eh', 'female', 'big breasts', 'female:big breasts', 'source');
-             INSERT INTO native VALUES ('jm', 'tag', '巨乳', 'female:big breasts', 'translation');
+             INSERT INTO native VALUES ('site_a', 'tag', '巨乳', 'female:big breasts', 'translation');
 
              INSERT INTO concept VALUES ('female:elf', 'female', 'elf', '精灵🧝‍♀️！', '精靈🧝‍♀️！');
              INSERT INTO alias VALUES ('elf', 'elf', 'female:elf', 'en', 'elf');
@@ -1320,67 +1434,43 @@ mod tests {
     }
 
     #[test]
-    fn jm_native_table_supports_semantic_multi_targets_reverse_lookup_and_sanitized_fallback() {
+    fn generic_native_table_supports_plugin_bridge_resolution_and_reverse_lookup() {
         let dir = tempfile::tempdir().expect("tempdir");
         let utd = build_native_only_utd(dir.path());
         assert!(utd.is_loaded());
-        assert_eq!(utd.meta().unwrap().jm_terms, 3);
+        let meta = utd.meta().unwrap();
+        assert_eq!(meta.native_counts.get("site_a").copied(), Some(3));
+        assert_eq!(meta.native_counts.get("eh").copied(), Some(3));
+        assert_eq!(meta.native_terms, 6);
 
-        // 1. Forward lookup returns both translation & semantic JM native targets in priority order
-        let fwd = utd.resolve("auto", "jm", "龙王的工作！");
-        assert_eq!(fwd.status, MatchKind::Exact);
-        assert_eq!(fwd.concepts.len(), 1);
-        let names: Vec<(&str, EvidenceKind)> = fwd.concepts[0]
-            .targets
-            .iter()
-            .map(|t| (t.name.as_str(), t.kind))
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                ("龙王的工作", EvidenceKind::Translation),
-                ("龍王的工作", EvidenceKind::Semantic),
-            ]
+        // 1. Generic host lookup by plugin's declared shortName resolves EH query to native rows & translations
+        let resolved = utd.resolve_eh_query_for_site(
+            "site_a",
+            r#"parody:"ryuuou no oshigoto$" female:"big breasts$" female:elf$"#,
         );
+        let arr = resolved.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let parody_targets: Vec<&str> = arr[0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(parody_targets, vec!["龙王的工作", "龍王的工作"]);
+        assert_eq!(arr[1]["targets"][0]["name"], "巨乳");
+        // Unmapped concept still returns cn/tw translations so plugin applies its own fallback rule
+        assert!(arr[2]["targets"].as_array().unwrap().is_empty());
+        assert_eq!(arr[2]["cn"], "精灵🧝‍♀️！");
 
-        // 2. Reverse lookup of bare JM native spelling (no namespace, no jm_term table)
-        let rev = utd.resolve("jm", "eh", "龍王的工作");
+        // 2. Reverse lookup of bare native spelling back to EH concept
+        let rev = utd.resolve("site_a", "eh", "龍王的工作");
         assert_eq!(rev.status, MatchKind::Exact);
         assert_eq!(rev.concepts[0].id, "parody:ryuuou no oshigoto");
 
-        // 3. Planner for JM (`specified`, `source: "jm"`, bare terms, Cartesian branches + sanitized fallback)
-        let mut sc = SearchCapabilities::default();
-        sc.syntax_mode = "jm".into();
-        sc.tag_search = Some(TagSearchCapabilities {
-            search_type: TagSearchType::Specified,
-            source: Some("jm".into()),
-            rules: Vec::new(),
-            fallback_policy: FallbackPolicy::UseSanitizedTranslation,
-            operators: TagOperatorSupport {
-                and: true,
-                or: true,
-                exclude: true,
-                exact: false,
-                include_namespace: false,
-                quote_spaces: false,
-                and_prefix: Some("+".into()),
-                or_prefix: None,
-                exclude_prefix: "-".into(),
-                max_branches: 12,
-                max_terms_per_concept: 4,
-            },
-            language_preferences: HashMap::new(),
-            concurrency: None,
-        });
-
-        let plan = plan_query(&utd, "jm", &sc, "龙王的工作！ 巨乳", "auto").expect("plan jm");
-        assert_eq!(plan.mode, TagSearchType::Specified);
-        let queries: Vec<&str> = plan.branches.iter().map(|b| b.native_query.as_str()).collect();
-        assert_eq!(queries, vec!["+龙王的工作 +巨乳", "+龍王的工作 +巨乳"]);
-
-        // Unmapped tag falls back to sanitized translation formatted as `+<TRANSLATION>`
-        let fb = plan_query(&utd, "jm", &sc, "female:elf", "auto").expect("plan jm fallback");
-        assert_eq!(fb.branches.len(), 1);
-        assert_eq!(fb.branches[0].native_query, "+精灵");
+        // 3. Untyped tag namespace resolution uses generic concept table
+        assert_eq!(
+            utd.find_untyped_tag_namespace("big breasts").as_deref(),
+            Some("female")
+        );
     }
 }

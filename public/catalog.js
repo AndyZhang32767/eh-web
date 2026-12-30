@@ -89,19 +89,14 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       lastActiveCandidate = null;
     }
   }
-  const isJm = () => window.ProviderRegistry?.caps(extra.getSite?.() || '')?.search?.syntaxMode === 'jm';
   function query() {
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
-    const operator = mode === 'search'
-      ? (isJm() ? last.match(/^[+-]?/)[0] : last.match(/^[~-]?(?:weak:)?/)[0])
-      : '';
+    const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
     return { raw, last, operator, term: last.slice(operator.length).trim() };
   }
   function formatEntryQuery(entry) {
-    if (!isJm()) return entry.query;
-    const label = String(entry.translation || '').trim().replaceAll('"', '');
-    return /\s/.test(label) ? `"${label}"` : label;
+    return entry.query;
   }
   function replacement(entry) {
     if (!keyboardSearch) return entry.key;
@@ -392,9 +387,9 @@ function bindSearchTokens(input, display, getSite) {
   let tokens = [];
   let cursorIndex = 0;
   const placeholder = input.placeholder;
-  const isJm = () => window.ProviderRegistry?.caps(getSite?.() || '')?.search?.syntaxMode === 'jm';
 
   function joinParts(parts) {
+    const outParts = [];
     let out = '';
     for (const raw of parts) {
       if (!raw) continue;
@@ -410,13 +405,6 @@ function bindSearchTokens(input, display, getSite) {
     input.value,
     ...tokens.slice(cursorIndex).map((part) => part.raw),
   ]);
-
-  function jmTokenMeta(term) {
-    const stripped = term.replace(/^[+-]/, '').replaceAll('"', '').trim();
-    if (!stripped) return null;
-    const prefixOp = term.startsWith('+') ? '+' : term.startsWith('-') ? '-' : '';
-    return { label: `${prefixOp}${stripped}`, condClass: '' };
-  }
 
   function syncInputSizing() {
     const inline = cursorIndex < tokens.length;
@@ -591,25 +579,8 @@ function bindSearchTokens(input, display, getSite) {
     }
   }
 
-  function commitJm(raw = input.value) {
-    const labels = new Map();
-    const condClasses = new Map();
-    for (const found of raw.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
-      const term = found[0];
-      const meta = jmTokenMeta(term);
-      if (!meta) continue;
-      labels.set(term, meta.label);
-      condClasses.set(term, meta.condClass);
-    }
-    if (labels.size) commit(raw, labels, condClasses);
-  }
-
   async function refresh(raw = input.value) {
     cancel();
-    if (isJm()) {
-      commitJm(raw);
-      return;
-    }
     if (!raw.includes('$')) return;
     const controller = new AbortController();
     request = controller;
@@ -626,10 +597,6 @@ function bindSearchTokens(input, display, getSite) {
     if (event.isComposing) return;
     const raw = input.value;
     const complete = raw.slice(0, raw.length - lastSearchTerm(raw).length);
-    if (isJm()) {
-      if (complete.trim()) timer = setTimeout(() => commitJm(complete), 40);
-      return;
-    }
     if (complete.includes('$')) timer = setTimeout(() => refresh(complete), 90);
   });
   input.addEventListener('blur', () => {
@@ -783,13 +750,13 @@ function dictionaryPanel(onChange) {
     }
   };
   const display = (data) => {
-    const { count, revision, source, version, updatedAt, jmTerms, sha256, fallbackCount } = data || {};
+    const { count, revision, source, version, updatedAt, nativeTerms, sha256, fallbackCount } = data || {};
     if (source) syncSourceLink(source);
     if (source === 'utd') {
       if (count) {
         const verText = version ? `v${String(version).replace(/^v/i, '')}` : '';
-        const jmText = jmTerms ? ` · JM 词条 ${Number(jmTerms).toLocaleString('zh-CN')}` : '';
-        status.textContent = `UTD ${verText} · 已加载 ${Number(count).toLocaleString('zh-CN')} 个概念${jmText}`;
+        const nativeText = nativeTerms ? ` · 原生映射 ${Number(nativeTerms).toLocaleString('zh-CN')}` : '';
+        status.textContent = `UTD ${verText} · 已加载 ${Number(count).toLocaleString('zh-CN')} 个概念${nativeText}`;
         const details = [];
         if (updatedAt) details.push(`更新时间：${new Date(updatedAt).toLocaleString()}`);
         if (sha256) details.push(`SHA256：${String(sha256).slice(0, 12)}`);

@@ -918,10 +918,6 @@ function backIcon(href, label, onclick) {
 }
 
 function tagSearchQuery(ns, name) {
-  if (window.ProviderRegistry?.caps(currentSite())?.search?.syntaxMode === 'jm') {
-    const clean = String(name || '').trim().replaceAll('"', '');
-    return /\s/.test(clean) ? `+"${clean}"` : `+${clean}`;
-  }
   return name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
 }
 

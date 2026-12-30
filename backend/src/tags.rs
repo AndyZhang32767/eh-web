@@ -627,6 +627,9 @@ fn resolve_with_utd(utd: &crate::utd::UtdService, db: Option<&Dictionary>, s: &s
             let bare = rest.strip_prefix("weak:").unwrap_or(rest);
             let name = bare.replace('"', "");
             let trimmed = name.trim_end_matches('$');
+            if trimmed.eq_ignore_ascii_case("or") {
+                return term.to_owned();
+            }
             let res = utd.resolve("auto", "eh", trimmed);
             if res.concepts.len() == 1 {
                 let concept = &res.concepts[0];
@@ -833,7 +836,7 @@ pub(super) fn translate_provider_gallery(
                 tag["translation"] = json!(label);
                 if resolve_untyped_ns
                     && ns == "tag"
-                    && let Some(resolved_ns) = app.utd.find_nh_tag_namespace(&name)
+                    && let Some(resolved_ns) = app.utd.find_untyped_tag_namespace(&name)
                 {
                     tag["ns"] = json!(resolved_ns);
                 }
