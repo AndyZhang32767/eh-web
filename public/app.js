@@ -394,9 +394,15 @@ function updateSiteButtons(defaultSite) {
   }
   const favNav = document.querySelector('[data-nav="favorites"]');
   if (favNav) {
-    favNav.hidden = cap?.favorites?.supported === false;
-    favNav.textContent = meta?.nav?.favorites || '收藏';
-    favNav.setAttribute('href', '#/list?type=favorites');
+    if (isLegacy) {
+      favNav.hidden = cap?.favorites?.supported === false;
+      favNav.textContent = meta?.nav?.favorites || '收藏';
+      favNav.setAttribute('href', '#/list?type=favorites');
+    } else {
+      favNav.hidden = false;
+      favNav.textContent = '收藏';
+      favNav.setAttribute('href', '#/favorites');
+    }
   }
   requestAnimationFrame(() => syncNavIndicator(false));
 }
@@ -3156,6 +3162,7 @@ async function route(opts = {}) {
 
   if (!parts.length || parts[0] === 'for-you') return viewDiscoveryHome('for-you', params);
   if (parts[0] === 'search' || parts[0] === 'fss') return viewDiscoveryHome('search', params);
+  if (parts[0] === 'favorites') return viewUnifiedFavorites(params);
   if (parts[0] === 'random') return viewRandom();
   if (parts[0] === 'list') return viewList(params);
   if (parts[0] === 'paste') {
@@ -3509,7 +3516,7 @@ document.getElementById('siteSwitch')?.addEventListener('click', async (event) =
       }
       return;
     }
-    if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide'].includes(cur.path)) {
+    if (sameBaseMounted && ['/downloads', '/history', '/about', '/search-guide', '/favorites'].includes(cur.path)) {
       baseRoute.site = next;
       return;
     }

@@ -297,6 +297,22 @@ pub(super) fn favorites(app: &App, user: &str, site: &str) -> Result<Value> {
         .filter(|item| item["site"] == site).collect::<Vec<_>>()}))
 }
 
+pub(super) fn all_favorites(app: &App, user: &str, allowed_sites: &[String]) -> Result<Value> {
+    let items = read_record(app, user, "favorites", json!([]))?;
+    let galleries: Vec<&Value> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["site"]
+                .as_str()
+                .is_some_and(|s| allowed_sites.iter().any(|a| a == s))
+        })
+        .collect();
+    let total = galleries.len();
+    Ok(json!({ "galleries": galleries, "total": total }))
+}
+
 fn favorite_matches(app: &App, item: &Value, site: &str, gid: &str, token: &str) -> bool {
     item["site"] == site
         && item["gid"] == gid

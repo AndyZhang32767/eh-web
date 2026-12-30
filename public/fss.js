@@ -2243,3 +2243,262 @@ function personalPreferencesPanel() {
     h('h2', {}, '个人偏好与屏蔽'),
     prefForm);
 }
+
+/**
+ * Adapts a raw favorite gallery entry (from `/api/list?type=favorites` or `/api/favorites/unified`)
+ * into the RankedWork shape expected by `buildUnifiedWorkCard`.
+ */
+function galleryToUnifiedFavRanked(g, fallbackSite = 'eh') {
+  const pid = String(g?.providerId || g?.site || fallbackSite || 'eh');
+  const gid = String(g?.gid || g?.nativeId || '');
+  const token = String(g?.token || gid);
+  const title = String(g?.title || '');
+  const rep = {
+    providerId: pid,
+    gid,
+    token,
+    title,
+    titleJpn: g?.titleJpn || null,
+    thumb: g?.thumb || g?.cover || '',
+    category: g?.category || '',
+    pages: g?.pages ?? null,
+    rating: g?.rating ?? null,
+    language: g?.language || null,
+    uploader: g?.uploader || null,
+    posted: g?.posted || null,
+    favoriteName: g?.favoriteName || null,
+    tags: Array.isArray(g?.tags) ? g.tags : [],
+    extra: g?.extra && typeof g.extra === 'object' ? g.extra : {},
+  };
+  return {
+    cluster: {
+      workId: `${pid}:${gid}`,
+      canonicalTitle: title,
+      canonicalCategories: Array.isArray(g?.canonicalCategories) ? g.canonicalCategories : [],
+      sources: [pid],
+      languages: rep.language ? [rep.language] : [],
+      representative: rep,
+      editions: [{
+        editionId: `${pid}:${gid}`,
+        galleries: [{ providerId: pid, nativeId: gid, token, title }],
+      }],
+    },
+    score: { total: 0, pool: 'favorites' },
+  };
+}
+
+/**
+ * New-UI Unified Favorites view (`#/favorites`), independent of legacy `#/list?type=favorites`:
+ * - Admin (`appAdmin === true`): displays a source switcher bar to switch between each enabled
+ *   provider's favorites (with optional EH/EX favcat sub-filter and cursor pagination).
+ * - Ordinary user (`appAdmin === false`): displays a single unified favorites collection across
+ *   all allowed sites without per-site separation.
+ */
+async function viewUnifiedFavorites(params = new URLSearchParams()) {
+  const version = routeVersion;
+  stopRecBackgroundWatch();
+
+  const countBadge = h('span', { class: 'muted', 'data-no-i18n': 'true' }, '');
+  const refreshBtn = h('button', { type: 'button', class: 'm3-text-btn' }, '刷新');
+  const head = h('div', { class: 'fav-header' },
+    h('div', { class: 'fav-header-left' },
+      h('h1', {}, appAdmin ? '收藏夹' : '统一收藏夹'),
+      countBadge),
+    h('div', { class: 'row' }, refreshBtn));
+
+  const sourceBar = h('div', { class: 'fav-source-bar', role: 'tablist', 'aria-label': '收藏夹来源', hidden: !appAdmin });
+  const favCatBar = h('div', { class: 'fav-cat-bar', hidden: true });
+  const contentHost = h('div', { class: 'fav-content-host' }, loading());
+  const pagerHost = h('div', { class: 'fav-pagination', hidden: true });
+
+  const page = h('section', { class: 'unified-fav-page' },
+    head,
+    sourceBar,
+    favCatBar,
+    contentHost,
+    pagerHost);
+  $main.replaceChildren(page);
+
+  const renderGrid = (galleries, fallbackSite, emptyText) => {
+    const list = Array.isArray(galleries) ? galleries : [];
+    countBadge.textContent = list.length ? `${list.length} 部` : '';
+    if (!list.length) {
+      contentHost.replaceChildren(h('div', { class: 'panel fav-empty' },
+        h('p', { class: 'muted' }, emptyText)));
+      return;
+    }
+    const grid = h('div', {
+      id: 'galleryResults',
+      class: `work-grid${state.galleryLayout === 'list' ? ' as-list' : ''}`,
+    });
+    const frag = document.createDocumentFragment();
+    list.forEach((g, idx) => {
+      const ranked = galleryToUnifiedFavRanked(g, fallbackSite);
+      frag.append(buildUnifiedWorkCard(ranked, null, { eager: idx < 8 }));
+    });
+    grid.append(frag);
+    contentHost.replaceChildren(grid);
+  };
+
+  if (!appAdmin) {
+    const loadUnifiedUserFavorites = async () => {
+      contentHost.replaceChildren(loading());
+      refreshBtn.disabled = true;
+      try {
+        const res = await api('/favorites/unified', { withSite: false });
+        if (version !== routeVersion) return;
+        renderGrid(res.galleries, 'eh', '暂无收藏作品。在任意作品详情页点击收藏后，会统一汇总显示在这里。');
+      } catch (e) {
+        if (version !== routeVersion) return;
+        contentHost.replaceChildren(errorBox(e, () => void loadUnifiedUserFavorites()));
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    };
+    refreshBtn.addEventListener('click', () => void loadUnifiedUserFavorites());
+    await loadUnifiedUserFavorites();
+    return;
+  }
+
+  // Admin: source switcher bar across all enabled providers that support favorites
+  const favProviders = (window.ProviderRegistry?.enabled() || []).filter(
+    (p) => allowedSites.includes(p.id) && p.capabilities?.favorites?.supported !== false,
+  );
+  if (!favProviders.length) {
+    sourceBar.hidden = true;
+    contentHost.replaceChildren(h('div', { class: 'panel fav-empty' },
+      h('p', { class: 'muted' }, '当前没有启用支持收藏夹的来源站点。')));
+    return;
+  }
+
+  const savedSource = localStorage.getItem('favSource') || '';
+  const requestedSite = params.get('site') || '';
+  let activeSite = favProviders.some((p) => p.id === requestedSite)
+    ? requestedSite
+    : (favProviders.some((p) => p.id === savedSource) ? savedSource : favProviders[0].id);
+  let activeFavCat = params.get('favcat') || 'all';
+  let activeCursor = { next: params.get('next') || '', prev: params.get('prev') || '' };
+  let loadSeq = 0;
+
+  const sourceButtons = new Map();
+  const syncSourceButtons = () => {
+    for (const [id, btn] of sourceButtons.entries()) {
+      const on = id === activeSite;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-selected', String(on));
+    }
+  };
+
+  for (const p of favProviders) {
+    const iconUrl = p.metadata?.icon || '';
+    const btn = h('button', {
+      type: 'button',
+      role: 'tab',
+      class: 'fav-source-chip',
+      'data-fav-source': p.id,
+      onclick() {
+        if (activeSite === p.id) return;
+        activeSite = p.id;
+        activeFavCat = 'all';
+        activeCursor = { next: '', prev: '' };
+        localStorage.setItem('favSource', activeSite);
+        syncSourceButtons();
+        const qs = new URLSearchParams({ site: activeSite });
+        try { history.replaceState(null, '', `#/favorites?${qs}`); } catch { /* ignore */ }
+        void loadAdminSourceFavorites();
+      },
+    },
+    iconUrl ? h('img', { class: 'fav-source-icon', src: iconUrl, alt: '', loading: 'lazy' }) : null,
+    h('span', { 'data-no-i18n': 'true' }, p.metadata?.name || p.id.toUpperCase()));
+    sourceButtons.set(p.id, btn);
+    sourceBar.append(btn);
+  }
+  syncSourceButtons();
+
+  const loadAdminSourceFavorites = async () => {
+    const seq = ++loadSeq;
+    contentHost.replaceChildren(loading());
+    favCatBar.hidden = true;
+    pagerHost.hidden = true;
+    refreshBtn.disabled = true;
+
+    const qs = new URLSearchParams({ type: 'favorites', site: activeSite });
+    if (activeFavCat && activeFavCat !== 'all') qs.set('favcat', activeFavCat);
+    if (activeCursor.next) qs.set('next', activeCursor.next);
+    else if (activeCursor.prev) qs.set('prev', activeCursor.prev);
+
+    const providerMeta = favProviders.find((p) => p.id === activeSite)?.metadata;
+    const providerName = providerMeta?.name || activeSite.toUpperCase();
+    try {
+      const data = await api('/list?' + qs, { withSite: false });
+      if (version !== routeVersion || seq !== loadSeq) return;
+
+      // Render optional provider favorite categories (e.g. EH / EX favcats)
+      const favCats = Array.isArray(data.favCats) ? data.favCats : [];
+      if (favCats.length) {
+        const makeCatChip = (val, label) => h('button', {
+          type: 'button',
+          class: `m3-filter-chip${activeFavCat === val ? ' is-selected' : ''}`,
+          onclick() {
+            if (activeFavCat === val) return;
+            activeFavCat = val;
+            activeCursor = { next: '', prev: '' };
+            void loadAdminSourceFavorites();
+          },
+        }, label);
+        favCatBar.replaceChildren(
+          makeCatChip('all', '全部收藏'),
+          ...favCats.map((c) => makeCatChip(
+            String(c.id ?? c.index ?? ''),
+            `${c.name || `收藏夹 ${c.id ?? c.index}`}${typeof c.count === 'number' ? ` (${c.count})` : ''}`,
+          )),
+        );
+        favCatBar.hidden = false;
+      }
+
+      renderGrid(data.galleries, activeSite, `${providerName} 收藏夹暂无内容。`);
+
+      // Pagination controls
+      const hasPrev = Boolean(data.prev);
+      const hasNext = Boolean(data.next);
+      if (hasPrev || hasNext) {
+        pagerHost.replaceChildren(
+          h('button', {
+            type: 'button',
+            disabled: !hasPrev,
+            onclick() {
+              activeCursor = { next: '', prev: String(data.prev || '') };
+              void loadAdminSourceFavorites();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            },
+          }, '上一页'),
+          h('button', {
+            type: 'button',
+            class: 'primary',
+            disabled: !hasNext,
+            onclick() {
+              activeCursor = { next: String(data.next || ''), prev: '' };
+              void loadAdminSourceFavorites();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            },
+          }, '下一页'),
+        );
+        pagerHost.hidden = false;
+      }
+    } catch (e) {
+      if (version !== routeVersion || seq !== loadSeq) return;
+      countBadge.textContent = '';
+      const errPanel = h('div', { class: 'panel fav-empty' },
+        h('p', { class: 'error' }, `${providerName} 收藏夹加载失败：${e.message}`),
+        h('div', { class: 'row' },
+          h('button', { type: 'button', class: 'primary', onclick: () => void loadAdminSourceFavorites() }, '重试'),
+          h('a', { class: 'm3-text-btn', href: '#/admin?section=account' }, '前往配置账号')));
+      contentHost.replaceChildren(errPanel);
+    } finally {
+      if (seq === loadSeq) refreshBtn.disabled = false;
+    }
+  };
+
+  refreshBtn.addEventListener('click', () => void loadAdminSourceFavorites());
+  await loadAdminSourceFavorites();
+}

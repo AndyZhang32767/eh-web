@@ -4672,6 +4672,91 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Unified Favorites (New UI — independent of legacy #/list?type=favorites) */
+.unified-fav-page {
+  display: grid;
+  gap: 14px;
+}
+.fav-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fav-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.fav-header-left h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.25;
+}
+.fav-source-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--shape-lg);
+  background: var(--surface-container-low, var(--panel2));
+  border: 1px solid var(--outline-variant);
+}
+.fav-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--shape-full);
+  border: 1px solid var(--outline-variant);
+  background: var(--surface, var(--panel));
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+.fav-source-chip:hover {
+  border-color: var(--primary);
+}
+.fav-source-chip.is-active {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  border-color: transparent;
+  font-weight: 600;
+}
+.fav-source-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.fav-cat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fav-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 0 12px;
+}
+.fav-empty {
+  padding: 32px 20px;
+  text-align: center;
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+}
 .profile-viz-inspector {
   padding: 12px 14px;
   border-radius: 12px;

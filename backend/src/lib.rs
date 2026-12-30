@@ -2203,6 +2203,13 @@ async fn handle(
             }
             result
         }
+        (&Method::GET, ["favorites", "unified"]) => {
+            if let Some(id) = user {
+                users::all_favorites(app, id, &allowed_sites)?
+            } else {
+                json!({ "admin": true, "galleries": [], "total": 0 })
+            }
+        }
         (&Method::GET, ["list"]) => {
             let mut data = if let Some(id) = user.filter(|_| q(&query, "type") == "favorites") {
                 users::favorites(app, id, site)?
