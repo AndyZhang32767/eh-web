@@ -2,15 +2,11 @@
 
 const appearance = (() => {
   const themes = Object.freeze([
-    ['eh-classic', 'E-Hentai Classic', '经典浅色'],
-    ['ex-classic', 'ExHentai Classic', '经典深色'],
-    ['nh-classic', 'nhentai Classic', 'NH 经典'],
-    ['jm-classic', '18comic Classic', 'JM 经典'],
     ['modern-light', 'Modern Light', '现代浅色'],
     ['modern-dark', 'Modern Dark', '现代深色'],
     ['oled-black', 'OLED Black', '纯黑'],
   ]);
-  const options = ['system', 'site', ...themes.map(([id]) => id)];
+  const options = ['system', ...themes.map(([id]) => id)];
   const root = document.documentElement;
   const systemDark = matchMedia('(prefers-color-scheme: dark)');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -35,45 +31,19 @@ const appearance = (() => {
     : fallback;
   let saved = preference;
 
-  const providerThemes = new Map([
-    ['eh', 'eh-classic'],
-    ['ex', 'ex-classic'],
-    ['nh', 'nh-classic'],
-    ['jm', 'jm-classic'],
-    ['ht', 'modern-dark'],
-  ]);
-
-  function syncProviders(list) {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      const id = item?.id;
-      const defaultTheme = item?.metadata?.theme?.defaultTheme;
-      if (id && defaultTheme) providerThemes.set(id, defaultTheme);
-    }
-    apply();
+  function syncProviders() {
+    // Host no longer applies plugin-specific themes; keep no-op for caller compatibility.
   }
 
-  function normalizeSite(site) {
-    if (site && (providerThemes.has(site) || window.ProviderRegistry?.has(site))) return site;
-    return 'eh';
-  }
-
-  function resolve(mode, site) {
+  function resolve(mode) {
     if (mode === 'system') return systemDark.matches ? 'modern-dark' : 'modern-light';
-    if (mode === 'site') {
-      return window.ProviderRegistry?.themeFor(site) || providerThemes.get(site) || 'modern-dark';
-    }
-    return mode;
+    return themes.some(([id]) => id === mode) ? mode : fallback;
   }
 
   const themeMetaColors = Object.freeze({
     'modern-light': '#f8fafd',
     'modern-dark': '#131314',
     'oled-black': '#000000',
-    'eh-classic': '#e3e0d1',
-    'ex-classic': '#2d2f36',
-    'nh-classic': '#0d0d10',
-    'jm-classic': '#323232',
   });
 
   function syncThemeColorMeta(themeId) {
@@ -83,15 +53,13 @@ const appearance = (() => {
     if (meta) meta.setAttribute('content', color);
   }
 
-  function apply(site = root.dataset.site) {
-    const current = normalizeSite(site);
-    root.dataset.site = current;
-    const resolved = resolve(preference, current);
+  function apply() {
+    const resolved = resolve(preference);
     root.dataset.theme = resolved;
     syncThemeColorMeta(resolved);
-    // Only the main desktop WebView publishes the rendered colors to its tray WebView.
+    // Only the main desktop WebView publishes the rendered theme to its tray WebView.
     if (window.ehDesktopWebLogin) {
-      remember('ehDesktopAppearance', JSON.stringify({ theme: resolved, site: current }));
+      remember('ehDesktopAppearance', JSON.stringify({ theme: resolved }));
     }
   }
 
@@ -102,13 +70,12 @@ const appearance = (() => {
   }
 
   function confirm(mode) {
-    saved = mode;
+    saved = options.includes(mode) ? mode : fallback;
   }
 
-  function updateSite(current, serverDefault) {
-    const defaultSite = normalizeSite(serverDefault);
-    remember('ehThemeDefaultSite', defaultSite);
-    apply(current);
+  function updateSite(_current, serverDefault) {
+    if (serverDefault) remember('ehThemeDefaultSite', String(serverDefault));
+    apply();
   }
 
   /* Dual-layer snapshot overlay circular reveal (renders old & new UI simultaneously;

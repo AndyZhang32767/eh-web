@@ -619,22 +619,21 @@
     let hidePopoverTimer = null;
     let hideCachePopoverTimer = null;
 
-    function resolveTheme(theme, site) {
+    function resolveTheme(theme) {
       if (theme === 'system') {
         return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'modern-dark' : 'modern-light';
       }
-      if (theme === 'site') {
-        return ({ eh: 'eh-classic', ex: 'ex-classic', nh: 'nh-classic', jm: 'jm-classic', ht: 'modern-dark' })[site] || 'eh-classic';
+      if (theme === 'modern-light' || theme === 'modern-dark' || theme === 'oled-black') {
+        return theme;
       }
-      return theme || 'modern-dark';
+      return 'modern-dark';
     }
 
     function syncDesktopAppearance() {
       try {
         const current = JSON.parse(localStorage.getItem('ehDesktopAppearance'));
-        if (!current?.theme || !current.site) return false;
-        document.documentElement.dataset.site = current.site;
-        document.documentElement.dataset.theme = current.theme;
+        if (!current?.theme) return false;
+        document.documentElement.dataset.theme = resolveTheme(current.theme);
         return true;
       } catch {
         return false;
@@ -687,8 +686,7 @@
       const site = snapshot.site || 'eh';
       document.documentElement.lang = lang;
       if (!syncDesktopAppearance()) {
-        document.documentElement.dataset.site = site;
-        document.documentElement.dataset.theme = resolveTheme(snapshot.theme, site);
+        document.documentElement.dataset.theme = resolveTheme(snapshot.theme);
       }
 
       $versionText.textContent = snapshot.version ? `v${snapshot.version}` : '';

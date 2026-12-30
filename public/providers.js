@@ -317,9 +317,9 @@ window.ProviderRegistry = (() => {
     if (searchCap.syntaxMode === 'jm') {
       hintEl = h('div', { class: 'jm-search-legend' },
         h('span', {}, '多条件语法：'),
-        h('span', { class: 'jm-cond-badge jm-cond-and' }, '+词条 = 并且（包含搜尋）'),
-        h('span', { class: 'jm-cond-badge jm-cond-not' }, '-词条 = 排除搜尋'),
-        h('span', { class: 'jm-cond-badge jm-cond-or' }, '无符号 = 我都要搜尋（包含）'));
+        h('span', { class: 'jm-cond-badge' }, '+词条 = 并且（包含搜尋）'),
+        h('span', { class: 'jm-cond-badge' }, '-词条 = 排除搜尋'),
+        h('span', { class: 'jm-cond-badge' }, '无符号 = 我都要搜尋（包含）'));
     } else if (searchCap.hint) {
       hintEl = h('p', { class: 'muted', style: { margin: '8px 0 0', fontSize: '12px' } }, searchCap.hint);
     }

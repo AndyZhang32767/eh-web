@@ -130,8 +130,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     for (const tok of tokens) {
       const info = labelMap.get(tok);
       if (info?.label) {
-        const cond = info.kind ? ` jm-cond-${info.kind}` : '';
-        container.append(h('span', { class: `history-tag-chip${cond}`, title: tok }, info.label));
+        container.append(h('span', { class: 'history-tag-chip', title: tok }, info.label));
       } else {
         container.append(h('span', { class: 'history-text' }, tok));
       }
@@ -147,9 +146,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     inFlightHistory = true;
     const controller = new AbortController();
     request = controller;
-    const site = extra.getSite?.() || 'eh';
-    const meta = window.ProviderRegistry?.meta(site);
-    const siteLabel = meta?.searchBucket === 'eh' ? 'EH / EX' : (meta?.name || site.toUpperCase());
     void (async () => {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
@@ -167,7 +163,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
         if (!Array.isArray(entries) || !entries.length) {
           options = [];
           list.replaceChildren(
-            h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+            h('li', { class: 'suggestions-head', role: 'presentation' }, '最近搜索'),
             h('li', { class: 'suggestions-empty', role: 'presentation' }, '暂无搜索记录'),
           );
           list.hidden = false;
@@ -216,7 +212,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
           rows.push(h('li', { class: 'suggestion-history-row', role: 'presentation' }, mainBtn, removeBtn));
         }
         list.replaceChildren(
-          h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+          h('li', { class: 'suggestions-head', role: 'presentation' }, '最近搜索'),
           ...rows,
         );
         list.hidden = false;
@@ -416,11 +412,10 @@ function bindSearchTokens(input, display, getSite) {
   ]);
 
   function jmTokenMeta(term) {
-    const condClass = term.startsWith('+') ? 'jm-cond-and' : term.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or';
     const stripped = term.replace(/^[+-]/, '').replaceAll('"', '').trim();
     if (!stripped) return null;
     const prefixOp = term.startsWith('+') ? '+' : term.startsWith('-') ? '-' : '';
-    return { label: `${prefixOp}${stripped}`, condClass };
+    return { label: `${prefixOp}${stripped}`, condClass: '' };
   }
 
   function syncInputSizing() {
@@ -713,10 +708,7 @@ function bindSearchTokens(input, display, getSite) {
       const raw = input.value;
       const queryPart = entry.completedQuery || entry.query;
       const term = operator + queryPart;
-      const condClass = isJm()
-        ? (operator.startsWith('+') ? 'jm-cond-and' : operator.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or')
-        : '';
-      commit(raw, new Map([[term, operator + entry.translation]]), condClass ? new Map([[term, condClass]]) : null);
+      commit(raw, new Map([[term, operator + entry.translation]]), null);
     },
   };
 }

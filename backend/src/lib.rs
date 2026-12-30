@@ -375,15 +375,7 @@ async fn settings(app: &App, theme: &str) -> Value {
 fn valid_theme(theme: &str) -> bool {
     matches!(
         theme,
-        "system"
-            | "site"
-            | "eh-classic"
-            | "ex-classic"
-            | "nh-classic"
-            | "jm-classic"
-            | "modern-light"
-            | "modern-dark"
-            | "oled-black"
+        "system" | "modern-light" | "modern-dark" | "oled-black"
     )
 }
 
@@ -2849,17 +2841,17 @@ mod tests {
         let cfg = json!({"theme":"modern-light"});
         let mut headers = HeaderMap::new();
         for cookie in [
-            "ehweb_desktop_theme=site",
+            "ehweb_desktop_theme=system",
             "ehweb_theme=one.oled-black",
-            "__Host-ehweb_theme=one.jm-classic",
+            "__Host-ehweb_theme=one.modern-dark",
             "ehweb_theme=three.invalid",
         ] {
             headers.append(header::COOKIE, cookie.parse().unwrap());
         }
         let read = |desktop, tls, id| session_theme(&headers, &theme_key(desktop, tls, id), &cfg);
-        assert_eq!(read(true, false, ""), "site");
+        assert_eq!(read(true, false, ""), "system");
         assert_eq!(read(false, false, "one"), "oled-black");
-        assert_eq!(read(false, true, "one"), "jm-classic");
+        assert_eq!(read(false, true, "one"), "modern-dark");
         assert_eq!(read(false, false, "two"), "modern-light");
         assert_eq!(read(false, false, "three"), "modern-light");
     }

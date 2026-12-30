@@ -15,7 +15,6 @@ function appearanceSettingsPanel() {
   const status = h('p', { class: 'appearance-status muted', role: 'status' });
   const alternate = [
     ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
-    ['site', '跟随站点', 'EH / EX / NH / JM 经典', ['eh-classic', 'ex-classic', 'nh-classic', 'jm-classic']],
   ];
   const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
   const choices = {};
@@ -976,14 +975,11 @@ function openProviderAccountDialog(provider, accountCtx) {
   const widthClass = ['sm', 'md', 'lg'].includes(style.dialogWidth) ? `auth-dialog-${style.dialogWidth}` : 'auth-dialog-md';
   const badgeStyleClass = ['tonal', 'outlined', 'filled'].includes(style.badgeStyle) ? `auth-badge-${style.badgeStyle}` : 'auth-badge-tonal';
   const dialogClasses = ['panel', 'm3-dialog', 'provider-auth-dialog', widthClass];
-  if (style.customClass) dialogClasses.push(style.customClass);
 
   const dialog = h('dialog', {
     class: dialogClasses.join(' '),
     'aria-label': ui.title || `${m.name || provider.id} 账号设置`,
   });
-  const accent = style.accentColor || m.theme?.accentColor;
-  if (accent) dialog.style.setProperty('--auth-accent', accent);
 
   const close = () => {
     if (!dialog.open) return;
