@@ -1,6 +1,7 @@
 'use strict';
 
 const api = 'http://127.0.0.1:3107/api';
+const utdSource = 'jm';
 const hosts = ['s3.picacomic.com', 'storage1.picacomic.com', 'storage-b.picacomic.com', 'img.picacomic.com'];
 const icon = 'api/plugins/pica/assets/icon.svg';
 const bookPattern = /^[0-9a-f]{24}$/;
@@ -29,7 +30,7 @@ function manifest() {
   return {
     id: 'pica', tagTranslationMode: 'none', tokenBoundToGid: true,
     metadata: {
-      id: 'pica', name: '哔咔漫画', shortName: 'PICA', version: '0.2.0', icon, favicon: icon,
+      id: 'pica', name: '哔咔漫画', shortName: 'PICA', version: '2.0.0pre1', icon, favicon: icon,
       homepage: 'http://127.0.0.1:3107', searchBucket: 'pica', searchPlaceholder: '输入漫画关键词',
       theme: { defaultTheme: 'modern-dark', accentColor: '#aa365b', surfaceTint: null, classicTheme: null },
       nav: { home: '最新', popular: '热门', watched: '订阅', favorites: '收藏', watchedHref: '#/list?type=watched' }
@@ -39,7 +40,12 @@ function manifest() {
         categoryStandard: 'norm', categories: [], singleCategory: false, subToolbars: false },
       search: { keyword: true, tags: false, multiTag: false, excludeTags: false, orTags: false,
         tagSuggest: false, tagMapping: false, syntaxMode: 'eh', languageFilterMode: 'unsupported',
-        minRating: false, pageRange: false, totalCount: false, nativeRanking: true, cursorPagination: true },
+        minRating: false, pageRange: false, totalCount: false, nativeRanking: true, cursorPagination: true,
+        tagSearch: {
+          type: 'specified', source: utdSource, fallbackPolicy: 'use_sanitized_translation',
+          operators: { and: false, or: false, exclude: false, exact: false,
+            includeNamespace: false, quoteSpaces: false, maxBranches: 1, maxTermsPerConcept: 1 }
+        } },
       auth,
       network: { supportsProxy: false, supportsNodes: false, defaultTimeoutSecs: 25, maxRetries: 0 },
       reader: { chapters: true, resolutions: false, reloadToken: false, descrambledImages: false },
@@ -139,6 +145,22 @@ function batch(data, number) {
   return data;
 }
 
+function resolveTagTerms(params, tokens) {
+  if (params.utdSite === utdSource && Array.isArray(params.utdTerms) && params.utdTerms.length) {
+    return params.utdTerms;
+  }
+  // The default host lookup uses the display short name. Request JM explicitly.
+  if (typeof eh.utdResolve === 'function' && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
+    try {
+      const terms = JSON.parse(eh.utdResolve(utdSource, JSON.stringify(tokens)));
+      if (Array.isArray(terms)) return terms;
+    } catch (_) { /* Keep keyword search available without the dictionary. */ }
+  }
+  if (!Array.isArray(params.utdTerms)) return [];
+  return params.utdSite === utdSource ? params.utdTerms
+    : params.utdTerms.map(term => ({ raw: term?.raw, cn: term?.cn, tw: term?.tw }));
+}
+
 function searchKeyword(params, raw) {
   const typed = String(raw.search || '').trim();
   const fallback = [raw.tag, typed].filter(Boolean).join(' ');
@@ -148,13 +170,11 @@ function searchKeyword(params, raw) {
   if (typed && !raw.tag && !hasEhSyntax.test(typed)) return typed;
   if (!hasEhSyntax.test(query)) return query;
 
-  const mappings = new Map();
-  if (params.utdSite === 'pica' && Array.isArray(params.utdTerms)) {
-    for (const term of params.utdTerms) {
-      if (typeof term?.raw === 'string') mappings.set(term.raw, term);
-    }
-  }
   const tokens = query.match(/(?:[^\s"]+|"[^"]*")+/gu) || [];
+  const mappings = new Map();
+  for (const term of resolveTagTerms(params, tokens)) {
+    if (typeof term?.raw === 'string') mappings.set(term.raw, term);
+  }
   const words = tokens.map(token => {
     if (/^[~-]/u.test(token) || /^OR$/i.test(token)) {
       fail(400, '哔咔只支持关键词搜索，请移除排除或 OR 条件');
@@ -163,7 +183,8 @@ function searchKeyword(params, raw) {
     const match = mappings.get(token);
     // A bare keyword can be a title fragment. Only translate EH tag expressions.
     if (!/^(?:\+)?[\w.-]+:|\$$/u.test(token)) return word;
-    const nativeName = match?.targets?.length === 1 ? match.targets[0]?.name : '';
+    const names = new Set((match?.targets || []).map(target => target?.name).filter(Boolean));
+    const nativeName = names.size === 1 ? names.values().next().value : '';
     return nativeName || match?.cn || match?.tw || word;
   }).filter(Boolean);
   if (query && !words.length) fail(400, '请输入有效关键词');
