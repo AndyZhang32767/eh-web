@@ -2329,7 +2329,7 @@ async function viewUnifiedFavorites(params = new URLSearchParams()) {
     }
     const grid = h('div', {
       id: 'galleryResults',
-      class: `work-grid${state.galleryLayout === 'list' ? ' as-list' : ''}`,
+      class: `grid unified-work-grid${state.galleryLayout === 'list' ? ' as-list' : ''}`,
     });
     const frag = document.createDocumentFragment();
     list.forEach((g, idx) => {

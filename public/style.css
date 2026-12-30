@@ -4943,9 +4943,32 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent);
   }
 
-  /* 8. Work Cards, Grids & Lists: balanced desktop density, no redundant border+shadow stacking */
+  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button {
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+  }
+  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button:not(:disabled):hover {
+    border: 0;
+    background: var(--state-hover);
+    color: var(--fg);
+  }
+  :root:not([data-ui-mode="legacy"]) .topbar .search > .icon-button:not(:disabled):active {
+    border: 0;
+    background: var(--state-press);
+  }
+  :root:not([data-ui-mode="legacy"]) .topbar .filter-toggle[data-active],
+  :root:not([data-ui-mode="legacy"]) .topbar .filter-toggle[aria-expanded="true"] {
+    border: 0;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+  }
+
+  /* 8. Work Cards, Grids & Lists: concentric inner cover mask (16px outer / 6px inset / 10px inner) + M3 Elevated Card shadows */
   :root:not([data-ui-mode="legacy"]) .grid,
-  :root:not([data-ui-mode="legacy"]) .work-grid {
+  :root:not([data-ui-mode="legacy"]) .work-grid,
+  :root:not([data-ui-mode="legacy"]) .unified-work-grid {
+    display: grid;
     grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
     gap: 14px;
   }
@@ -4953,18 +4976,25 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
   :root:not([data-ui-mode="legacy"]) .work-card {
     background: var(--surface-container-low);
     border: 1px solid var(--hairline);
-    border-radius: var(--shape-card);
-    box-shadow: none;
+    border-radius: var(--shape-lg);
+    box-shadow: var(--elev-1);
+  }
+  :root:not([data-ui-mode="legacy"]) .card .thumb,
+  :root:not([data-ui-mode="legacy"]) .work-card .work-card-thumb {
+    margin: 6px 6px 0;
+    border-radius: calc(var(--shape-lg) - 6px);
+    overflow: hidden;
   }
   :root:not([data-ui-mode="legacy"]) .card:hover,
   :root:not([data-ui-mode="legacy"]) .work-card:hover {
     background: var(--surface-container);
-    border-color: var(--outline);
-    box-shadow: var(--elev-1);
+    border-color: var(--outline-variant);
+    box-shadow: var(--elev-2);
     transform: translateY(-1px);
   }
   :root:not([data-ui-mode="legacy"]) .grid.as-list,
-  :root:not([data-ui-mode="legacy"]) .work-grid.as-list {
+  :root:not([data-ui-mode="legacy"]) .work-grid.as-list,
+  :root:not([data-ui-mode="legacy"]) .unified-work-grid.as-list {
     display: flex;
     flex-direction: column;
     gap: 0;
@@ -4980,6 +5010,11 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
     border-radius: var(--shape-control);
     box-shadow: none;
     transform: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .as-list .card .thumb,
+  :root:not([data-ui-mode="legacy"]) .as-list .work-card .work-card-thumb {
+    margin: 0;
+    border-radius: var(--shape-control);
   }
   :root:not([data-ui-mode="legacy"]) .as-list .card:hover,
   :root:not([data-ui-mode="legacy"]) .as-list .work-card:hover {
