@@ -4911,6 +4911,110 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
     border-radius: var(--shape-sm);
     font-size: var(--type-label-sm);
   }
+
+  /* 7. Topbar, Navigation & Search Bar: crisp desktop density & tonal separation */
+  :root:not([data-ui-mode="legacy"]) .topbar {
+    min-height: 54px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  :root:not([data-ui-mode="legacy"]) .topbar::before {
+    border-bottom: 1px solid var(--hairline);
+  }
+  :root:not([data-ui-mode="legacy"]) .topbar nav a {
+    min-height: 34px;
+    padding: 6px 13px;
+    font-size: var(--type-label-md);
+    border-radius: var(--shape-full);
+  }
+  :root:not([data-ui-mode="legacy"]) .search-query {
+    min-height: var(--control-height);
+    border-radius: var(--shape-full);
+    background: var(--surface-container-high);
+    border-color: transparent;
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+  :root:not([data-ui-mode="legacy"]) .search-query:hover {
+    background: var(--surface-container-highest);
+  }
+  :root:not([data-ui-mode="legacy"]) .search-query:focus-within {
+    background: var(--surface-container-lowest);
+    border-color: var(--primary);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent);
+  }
+
+  /* 8. Work Cards, Grids & Lists: balanced desktop density, no redundant border+shadow stacking */
+  :root:not([data-ui-mode="legacy"]) .grid,
+  :root:not([data-ui-mode="legacy"]) .work-grid {
+    grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
+    gap: 14px;
+  }
+  :root:not([data-ui-mode="legacy"]) .card,
+  :root:not([data-ui-mode="legacy"]) .work-card {
+    background: var(--surface-container-low);
+    border: 1px solid var(--hairline);
+    border-radius: var(--shape-card);
+    box-shadow: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .card:hover,
+  :root:not([data-ui-mode="legacy"]) .work-card:hover {
+    background: var(--surface-container);
+    border-color: var(--outline);
+    box-shadow: var(--elev-1);
+    transform: translateY(-1px);
+  }
+  :root:not([data-ui-mode="legacy"]) .grid.as-list,
+  :root:not([data-ui-mode="legacy"]) .work-grid.as-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    background: var(--surface-container-low);
+    border: 1px solid var(--hairline);
+    border-radius: var(--shape-panel);
+    padding: 6px;
+  }
+  :root:not([data-ui-mode="legacy"]) .as-list .card,
+  :root:not([data-ui-mode="legacy"]) .as-list .work-card {
+    border: 0;
+    background: transparent;
+    border-radius: var(--shape-control);
+    box-shadow: none;
+    transform: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .as-list .card:hover,
+  :root:not([data-ui-mode="legacy"]) .as-list .work-card:hover {
+    background: var(--state-hover);
+    box-shadow: none;
+    transform: none;
+  }
+
+  /* 9. Unified Favorites & Lists */
+  :root:not([data-ui-mode="legacy"]) .fav-source-bar {
+    padding: 8px 10px;
+    border-radius: var(--shape-md);
+    border-color: var(--hairline);
+    background: var(--surface-container-low);
+  }
+  :root:not([data-ui-mode="legacy"]) .fav-source-chip {
+    min-height: 34px;
+    padding: 5px 13px;
+    border-color: transparent;
+    background: transparent;
+  }
+  :root:not([data-ui-mode="legacy"]) .fav-source-chip:hover {
+    background: var(--state-hover);
+    border-color: transparent;
+  }
+  :root:not([data-ui-mode="legacy"]) .fav-source-chip.is-active {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+  }
+  :root:not([data-ui-mode="legacy"]) .user-list .history-item {
+    padding: 12px 14px;
+    border-color: var(--hairline);
+    background: var(--surface-container);
+    border-radius: var(--shape-md);
+  }
 }
 .profile-viz-inspector {
   padding: 12px 14px;
