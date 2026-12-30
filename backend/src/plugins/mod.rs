@@ -313,7 +313,14 @@ impl PluginManager {
         let entry_bytes = fetch_bytes_bounded(app, &entry_url, MAX_PLUGIN_SCRIPT_BYTES).await?;
         let actual_sha = sha256_bytes(&entry_bytes);
         if actual_sha != expected_sha {
-            return Err(error(502, "下载的插件脚本 SHA-256 校验不匹配，已中止安装"));
+            return Err(error(
+                502,
+                format!(
+                    "下载的插件脚本 SHA-256 校验不匹配，已中止安装（期望 {}，实际 {}）",
+                    &expected_sha[..12],
+                    &actual_sha[..12.min(actual_sha.len())]
+                ),
+            ));
         }
         let stage_entry = safe_join(stage_path, rel_entry)?;
         if let Some(parent) = stage_entry.parent() {
@@ -491,9 +498,13 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 async fn fetch_bytes_bounded(app: &App, url: &str, limit: usize) -> Result<Vec<u8>> {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let fresh_url = format!("{url}{sep}_ts={}", now());
     let reply = app
         .client()?
-        .get(url)
+        .get(&fresh_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .timeout(std::time::Duration::from_secs(60))
         .send()
         .await?;
