@@ -5015,6 +5015,118 @@ button.m3-filter-chip.ucm-orig-chip[data-ucm-state="exclude"] {
     background: var(--surface-container);
     border-radius: var(--shape-md);
   }
+
+  /* 10. Settings Page Desktop List-Detail Layout (Left Navigation Rail + Right Content Pane) */
+  :root:not([data-ui-mode="legacy"]) .admin-content {
+    max-width: 1180px;
+    display: grid;
+    grid-template-columns: 236px minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub {
+    position: sticky;
+    top: calc(var(--topbar-offset, 62px) + 14px);
+    padding: 12px 10px;
+    border-radius: var(--shape-panel);
+    background: var(--surface-container-low);
+    border: 1px solid var(--hairline);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-title {
+    margin: 0 0 8px;
+    padding: 4px 12px;
+    font-size: var(--type-label-sm);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--secondary-text);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 3px;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card {
+    min-height: 42px;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: var(--shape-md);
+    background: transparent;
+    box-shadow: none;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card:hover {
+    background: var(--state-hover);
+    border-color: transparent;
+    box-shadow: none;
+    transform: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card:active {
+    background: var(--state-press);
+    transform: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card-head {
+    gap: 10px;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-icon-wrap {
+    flex: 0 0 26px;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--shape-sm);
+    background: transparent;
+    color: var(--secondary-text);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active .admin-hub-icon-wrap {
+    color: var(--on-secondary-container);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-icon {
+    width: 20px;
+    height: 20px;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card-title {
+    font-size: var(--type-body-md);
+    font-weight: 500;
+    color: inherit;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-card.is-active .admin-hub-card-title {
+    font-weight: 600;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-hub-arrow {
+    display: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-detail-host {
+    min-width: 0;
+    max-width: 880px;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-back-btn {
+    display: none;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-detail-bar {
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-category-heading {
+    font-size: var(--type-title-lg);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-detail-cat-icon {
+    background-color: var(--accent-ink);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-item-icon {
+    background-color: var(--secondary-text);
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-category-pane {
+    display: grid;
+    gap: 14px;
+  }
+  :root:not([data-ui-mode="legacy"]) .admin-category-pane > .panel.admin-card {
+    margin: 0;
+  }
 }
 .profile-viz-inspector {
   padding: 12px 14px;

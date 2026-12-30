@@ -2820,20 +2820,39 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     recommendations: { category: 'recommendations' },
     about: { category: 'about', panelId: 'aboutSettings' },
   };
+  const isDesktopSettings = () => !mobileLayout.matches;
   const initialCategory = deepLinkMap[section]?.category
     || (categories.some((c) => c.id === section) ? section : null);
+  const desktopDefaultCategory = initialCategory || (isDesktopSettings() ? categories[0].id : null);
 
-  const hubView = h('section', { class: 'admin-hub', hidden: Boolean(initialCategory) },
-    h('h1', { class: 'admin-hub-title' }, '设置'));
-  const hubGrid = h('div', { class: 'admin-hub-grid' });
+  const hubView = h('section', {
+    class: 'admin-hub',
+    'aria-label': '设置分类',
+    hidden: Boolean(initialCategory && !isDesktopSettings()),
+  }, h('h1', { class: 'admin-hub-title' }, '设置'));
+  const hubGrid = h('div', { class: 'admin-hub-grid', role: 'navigation', 'aria-label': '设置分类列表' });
   hubView.append(hubGrid);
 
-  const detailContainer = h('div', { class: 'admin-detail-host', hidden: !initialCategory });
+  const detailContainer = h('div', { class: 'admin-detail-host', hidden: !desktopDefaultCategory });
   const catById = new Map(categories.map((c) => [c.id, c]));
+  const hubButtons = new Map();
   const panes = new Map();
   const collapsibles = new Map();
+  let activeCategoryId = desktopDefaultCategory;
+
+  const syncHubSelection = (id) => {
+    for (const [key, btn] of hubButtons.entries()) {
+      const on = key === id;
+      btn.classList.toggle('is-active', on);
+      if (on) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    }
+  };
 
   const showHub = ({ animate = true } = {}) => {
+    if (isDesktopSettings()) return;
+    activeCategoryId = null;
+    syncHubSelection(null);
     detailContainer.hidden = true;
     panes.forEach((pane) => { pane.hidden = true; });
     hubView.hidden = false;
@@ -2889,13 +2908,24 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     return pane;
   };
 
-  const openCategory = (id, { animate = true } = {}) => {
+  const openCategory = (id, { animate = true, syncUrl = true } = {}) => {
     const pane = ensureCategoryPane(id);
     if (!pane) return;
-    hubView.hidden = true;
+    activeCategoryId = id;
+    syncHubSelection(id);
+    hubView.hidden = !isDesktopSettings();
     detailContainer.hidden = false;
     panes.forEach((el, key) => { el.hidden = key !== id; });
     collapsibles.get(id)?.expandAll();
+    if (syncUrl) {
+      const targetHash = `#/admin?section=${encodeURIComponent(id)}`;
+      if (normalizeHash(location.hash) !== normalizeHash(targetHash)) {
+        try {
+          history.pushState(null, '', targetHash);
+          if (baseRoute) baseRoute.hash = normalizeHash(targetHash);
+        } catch { /* ignore */ }
+      }
+    }
     if (animate) window.fadeThroughTabPanel?.(pane);
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
@@ -2904,7 +2934,8 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
     const hubCard = h('button', {
       type: 'button',
       class: 'admin-hub-card',
-      onclick: () => openCategory(cat.id),
+      'data-admin-cat': cat.id,
+      onclick: () => openCategory(cat.id, { animate: true, syncUrl: true }),
     },
     h('div', { class: 'admin-hub-card-head' },
       h('span', { class: 'admin-hub-icon-wrap', 'aria-hidden': 'true' },
@@ -2914,19 +2945,35 @@ async function viewAdmin(version = routeVersion, section = parseHash().params.ge
         })),
       h('span', { class: 'admin-hub-card-title' }, cat.label),
       h('span', { class: 'admin-hub-arrow', 'aria-hidden': 'true' })));
+    hubButtons.set(cat.id, hubCard);
     hubGrid.append(hubCard);
   }
 
   const adminContent = h('div', { class: 'admin-content' }, hubView, detailContainer);
   $main.replaceChildren(adminContent);
 
-  if (initialCategory) {
-    openCategory(initialCategory, { animate: false });
+  const onViewportChange = () => {
+    if (!document.body.contains(adminContent)) {
+      mobileLayout.removeEventListener('change', onViewportChange);
+      return;
+    }
+    if (isDesktopSettings()) {
+      hubView.hidden = false;
+      openCategory(activeCategoryId || categories[0].id, { animate: false, syncUrl: false });
+    } else {
+      hubView.hidden = Boolean(activeCategoryId);
+      detailContainer.hidden = !activeCategoryId;
+    }
+  };
+  mobileLayout.addEventListener('change', onViewportChange);
+
+  if (desktopDefaultCategory) {
+    openCategory(desktopDefaultCategory, { animate: false, syncUrl: false });
     if (typeof opts.preserveScroll === 'number') {
       window.scrollTo({ top: opts.preserveScroll, behavior: 'instant' });
     } else if (deepLinkMap[section]?.panelId) {
       const targetId = deepLinkMap[section].panelId;
-      collapsibles.get(initialCategory)?.expandById(targetId);
+      collapsibles.get(desktopDefaultCategory)?.expandById(targetId);
       document.getElementById(targetId)?.scrollIntoView();
     }
   }
