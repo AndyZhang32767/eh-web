@@ -3341,7 +3341,9 @@ navArea.addEventListener('click', (event) => {
   if (isSameActiveBase) {
     const destHash = normalizeHash(link.getAttribute('href') || '');
     const keepCurrentHome = navKey === 'home' && baseRoute.hash === destHash;
-    const keepCurrentTab = navKey !== 'home' && !(navKey === 'watched' && site === 'nh');
+    const keepCurrentTab = navKey !== 'home'
+      && navKey !== 'legacy'
+      && !(navKey === 'watched' && site === 'nh');
     if (keepCurrentHome || keepCurrentTab) {
       event.preventDefault();
       if (mobileLayout.matches) setDrawer(false, false);

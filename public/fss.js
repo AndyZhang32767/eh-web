@@ -2153,6 +2153,7 @@ function personalPreferencesPanel() {
     lockLangSelect.value = ['chinese', 'english', 'japanese'].includes(loadedProfile.lockedLanguage)
       ? loadedProfile.lockedLanguage
       : 'chinese';
+    lockLangSelect.dispatchEvent(new Event('change'));
     syncLockLangUi();
     idealMinInput.value = loadedProfile.idealPageMin ?? 16;
     idealMaxInput.value = loadedProfile.idealPageMax ?? 80;
@@ -2179,7 +2180,7 @@ function personalPreferencesPanel() {
       h('div', { class: 'filters' }, ...recCatChips),
       h('div', { class: 'row' }, recSelectAllBtn, recResetCatBtn)),
     h('div', { class: 'filter-section' },
-      h('label', { class: 'checkbox-label' }, lockLangCheck, '锁定语言（勾选后仅推荐所选语言内容，不推荐其他语言）'),
+      h('label', { class: 'checkbox-label' }, lockLangCheck, '锁定语言（仅影响自动推荐算法，勾选后只推荐所选语言内容）'),
       lockLangSelectWrap),
     h('label', {}, '偏好标签（逗号分隔）', prefTagsInput),
     h('label', {}, '屏蔽标签（硬性规则，绝不进入推荐与探索）', blockTagsInput),
