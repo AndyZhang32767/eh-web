@@ -6,7 +6,7 @@
  * Readable JavaScript plugin that delegates only proprietary protocol constants,
  * header signing, payload/domain decryption, media path formatting, and image
  * scramble segmentation to the standalone closed-source `bin/windows-x64/jcon.dll`
- * via the host's `eh.jcon(op, args)` bridge.
+ * via the host's standard `eh.nativeInvoke('jcon', op, args)` native library bridge.
  */
 
 const VERSION = '2.0.0pre7';
@@ -48,7 +48,7 @@ const keepAliveState = {
 };
 
 function jcon(op, args) {
-  return JSON.parse(eh.jcon(op, args ? JSON.stringify(args) : '{}'));
+  return JSON.parse(eh.nativeInvoke('jcon', op, args ? JSON.stringify(args) : '{}'));
 }
 
 function httpError(status, message) {

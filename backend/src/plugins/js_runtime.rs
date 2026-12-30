@@ -3,10 +3,10 @@
 //! Each installed code plugin (`plugin.js`) runs inside its own dedicated worker
 //! thread with a persistent Boa `Context` (so in-memory caches like Hitomi's
 //! `gg.js` table or JM's keep-alive status persist cleanly without re-parsing).
-//! All network, config, storage, and optional `jcon.dll` operations go through
-//! the audited `eh` host bridge.
+//! All network, config, storage, and optional native library operations go
+//! through the audited `eh` host bridge.
 
-use crate::plugins::jcon::JconLibrary;
+use crate::plugins::native_bridge::NativeLibraryMap;
 use crate::{App, Result, error, read, save};
 use base64::Engine as _;
 use boa_engine::object::ObjectInitializer;
@@ -47,7 +47,7 @@ impl JsPluginRuntime {
         id: String,
         plugin_dir: PathBuf,
         source_code: String,
-        jcon: Option<Arc<JconLibrary>>,
+        native_libs: Arc<NativeLibraryMap>,
     ) -> Result<Self> {
         let rt_handle = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::channel::<JsRequest>();
@@ -63,7 +63,7 @@ impl JsPluginRuntime {
             let rt_c = rt_handle.clone();
             let pdir_c = plugin_dir.clone();
             let src_c = source_code.clone();
-            let jcon_c = jcon.clone();
+            let native_c = native_libs.clone();
             let rx_c = shared_rx.clone();
 
             let thread_name = format!("eh-plugin-{id}-{idx}");
@@ -71,7 +71,7 @@ impl JsPluginRuntime {
                 .name(thread_name)
                 .spawn(move || {
                     let mut ctx = Context::default();
-                    install_host_api(&mut ctx, app_c, rt_c, pdir_c, jcon_c);
+                    install_host_api(&mut ctx, app_c, rt_c, pdir_c, native_c);
 
                     if let Err(e) = ctx.eval(Source::from_bytes(src_c.as_bytes())) {
                         let _ = init_tx.send(Err(error(500, format!("加载插件 JS 失败：{e}"))));
@@ -215,7 +215,7 @@ fn install_host_api(
     app: App,
     rt: tokio::runtime::Handle,
     _plugin_dir: PathBuf,
-    jcon: Option<Arc<JconLibrary>>,
+    native_libs: Arc<NativeLibraryMap>,
 ) {
     let app_http = app.clone();
     let rt_http = rt.clone();
@@ -393,27 +393,33 @@ fn install_host_api(
         })
     };
 
-    let jcon_cap = jcon.clone();
-    let fn_jcon = unsafe {
+    let native_invoke_libs = native_libs.clone();
+    let fn_native_invoke = unsafe {
         NativeFunction::from_closure(move |_this, args, ctx| {
-            let Some(lib) = &jcon_cap else {
-                return Err(JsError::from_opaque(JsValue::from(js_string!(
-                    "此插件未声明 jcon.dll 原生库权限"
-                ))));
-            };
-            let op = arg_str(args, 0, ctx)?;
-            let arg_val: Value = if args.len() > 1 && !args[1].is_undefined() && !args[1].is_null()
-            {
-                let s = arg_str(args, 1, ctx)?;
-                serde_json::from_str(&s).unwrap_or(json!({}))
+            let lib_name = arg_str(args, 0, ctx)?;
+            let op = arg_str(args, 1, ctx)?;
+            let req_json = if args.len() > 2 && !args[2].is_undefined() && !args[2].is_null() {
+                arg_str(args, 2, ctx)?
             } else {
-                json!({})
+                "{}".to_owned()
             };
-            let res = lib
-                .call(&op, &arg_val)
+            let Some(lib) = native_invoke_libs.get(&lib_name) else {
+                return Err(JsError::from_opaque(JsValue::from(JsString::from(format!(
+                    "此插件未加载原生库 {lib_name}"
+                )))));
+            };
+            let out = lib
+                .invoke(&op, &req_json)
                 .map_err(|e| JsError::from_opaque(JsValue::from(JsString::from(e.1))))?;
-            let out = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
             Ok(JsValue::from(JsString::from(out)))
+        })
+    };
+
+    let native_has_libs = native_libs.clone();
+    let fn_has_native = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let lib_name = arg_str(args, 0, ctx)?;
+            Ok(JsValue::from(native_has_libs.contains_key(&lib_name)))
         })
     };
 
@@ -432,12 +438,8 @@ fn install_host_api(
         .function(fn_sha256, js_string!("sha256"), 1)
         .function(fn_url_encode, js_string!("urlEncode"), 1)
         .function(fn_warn, js_string!("warn"), 1)
-        .function(fn_jcon, js_string!("jcon"), 2)
-        .property(
-            js_string!("hasJcon"),
-            JsValue::from(jcon.is_some()),
-            Attribute::READONLY,
-        )
+        .function(fn_native_invoke, js_string!("nativeInvoke"), 3)
+        .function(fn_has_native, js_string!("hasNative"), 1)
         .build();
 
     let _ = ctx.register_global_property(

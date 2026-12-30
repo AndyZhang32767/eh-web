@@ -9,12 +9,12 @@
 //!   entry (such as JM's `jcon.dll`) load a standalone native library.
 
 pub mod dynamic_provider;
-pub mod jcon;
 pub mod js_runtime;
+pub mod native_bridge;
 
 use crate::plugins::dynamic_provider::DynamicPluginProvider;
-use crate::plugins::jcon::JconLibrary;
 use crate::plugins::js_runtime::JsPluginRuntime;
+use crate::plugins::native_bridge::{NativeLibrary, NativeLibraryMap};
 use crate::{App, Result, error, matches, now, read, save, string};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -134,11 +134,11 @@ impl PluginManager {
         let source_code = fs::read_to_string(&entry_path)
             .map_err(|e| error(500, format!("读取插件脚本 {rel_entry} 失败：{e}")))?;
 
-        let mut jcon: Option<Arc<JconLibrary>> = None;
+        let mut native_libs: NativeLibraryMap = HashMap::new();
         for lib in manifest["nativeLibs"].as_array().into_iter().flatten() {
-            let name = string(&lib["name"]);
-            let rel_path = string(&lib["path"]);
-            if name != "jcon" || rel_path.is_empty() {
+            let name = string(&lib["name"]).trim();
+            let rel_path = string(&lib["path"]).trim();
+            if name.is_empty() || rel_path.is_empty() {
                 continue;
             }
             let lib_path = safe_join(plugin_dir, rel_path)?;
@@ -152,7 +152,10 @@ impl PluginManager {
                     return Err(error(500, format!("插件 {id} 原生库 {name} SHA-256 校验失败")));
                 }
             }
-            jcon = Some(Arc::new(JconLibrary::load(&lib_path)?));
+            native_libs.insert(
+                name.to_owned(),
+                Arc::new(NativeLibrary::load(name, &lib_path)?),
+            );
         }
 
         let runtime = Arc::new(JsPluginRuntime::load(
@@ -160,7 +163,7 @@ impl PluginManager {
             id.clone(),
             plugin_dir.to_path_buf(),
             source_code,
-            jcon,
+            Arc::new(native_libs),
         )?);
         let provider = DynamicPluginProvider::from_runtime(plugin_dir.to_path_buf(), runtime)?;
         app.providers.register(provider);
