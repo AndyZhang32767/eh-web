@@ -66,13 +66,32 @@ const appearance = (() => {
     return mode;
   }
 
+  const themeMetaColors = Object.freeze({
+    'modern-light': '#f8fafd',
+    'modern-dark': '#131314',
+    'oled-black': '#000000',
+    'eh-classic': '#e3e0d1',
+    'ex-classic': '#2d2f36',
+    'nh-classic': '#0d0d10',
+    'jm-classic': '#323232',
+  });
+
+  function syncThemeColorMeta(themeId) {
+    const color = themeMetaColors[themeId];
+    if (!color) return;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', color);
+  }
+
   function apply(site = root.dataset.site) {
     const current = normalizeSite(site);
     root.dataset.site = current;
-    root.dataset.theme = resolve(preference, current);
+    const resolved = resolve(preference, current);
+    root.dataset.theme = resolved;
+    syncThemeColorMeta(resolved);
     // Only the main desktop WebView publishes the rendered colors to its tray WebView.
     if (window.ehDesktopWebLogin) {
-      remember('ehDesktopAppearance', JSON.stringify({ theme: root.dataset.theme, site: current }));
+      remember('ehDesktopAppearance', JSON.stringify({ theme: resolved, site: current }));
     }
   }
 
