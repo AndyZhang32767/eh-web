@@ -6,7 +6,7 @@
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
-    "description":  "18comic / JMComic 代码插件（JS 源码 + 独立线程安全 jcon.dll ABI v2，tagSearch: fuzzy，内置账号与线路设置 UI Schema），支持 UTD 多词条并发搜索、分流节点测速、多章节阅读下载与账号同步。",
+    "description":  "支持浏览和搜索 18comic (禁漫天堂)，提供线路测速、多章节阅读下载与账号收藏同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
     "sha256":  "3299e84b8835ed67d31240e6ed8042615339285f855f379b6ef63ad80dafe301",

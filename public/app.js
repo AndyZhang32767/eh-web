@@ -1123,14 +1123,21 @@ async function viewGallery(gid, token, params, opts = {}) {
     return path;
   };
   let chaptersBar = null;
-  const chapterReadBtns = new Map();
+  const chapterLinks = new Map();
   if (listChapters) {
     const chapterRows = chapters.map((ch) => {
-      const chBtn = h('button', { type: 'button', class: 'primary', onclick: () => go(readPath(ch.id, chapterPages.get(ch.id) || 1)) }, '阅读');
-      chapterReadBtns.set(ch.id, chBtn);
-      return h('details', { name: 'jm-chapters', class: 'jm-chapter' },
-        h('summary', {}, ch.name),
-        h('div', { class: 'jm-chapter-actions' }, chBtn));
+      const savedChPage = chapterPages.get(ch.id) || 0;
+      const metaEl = h('span', { class: 'jm-chapter-meta muted' }, savedChPage > 1 ? `继续 ${savedChPage} 页` : '');
+      const link = h('a', {
+        class: 'jm-chapter',
+        href: '#' + readPath(ch.id, savedChPage || 1),
+      },
+      h('span', { class: 'jm-chapter-title' }, ch.name),
+      h('span', { class: 'jm-chapter-trailing' },
+        metaEl,
+        h('span', { class: 'jm-chapter-arrow', 'aria-hidden': 'true' }, '›')));
+      chapterLinks.set(ch.id, { link, metaEl });
+      return link;
     });
     chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
   }
@@ -1145,9 +1152,18 @@ async function viewGallery(gid, token, params, opts = {}) {
   renderReadBtn(currentProgress);
   const readLink = h('a', { href: '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1) }, readBtn);
   targetLayer.updateProgress = (chapter, page) => {
-    chapterPages.set(chapter, page);
-    if (chapter !== activeToken || listChapters) return;
-    currentProgress = Math.min(Math.max(1, Math.trunc(Number(page)) || 1), g.pages || 1);
+    const nextPage = Math.max(1, Math.trunc(Number(page)) || 1);
+    chapterPages.set(chapter, nextPage);
+    if (listChapters) {
+      const item = chapterLinks.get(chapter);
+      if (item) {
+        item.link.setAttribute('href', '#' + readPath(chapter, nextPage));
+        item.metaEl.textContent = nextPage > 1 ? `继续 ${nextPage} 页` : '';
+      }
+      return;
+    }
+    if (chapter !== activeToken) return;
+    currentProgress = Math.min(nextPage, g.pages || 1);
     renderReadBtn(currentProgress);
     readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress));
   };
@@ -1166,17 +1182,21 @@ async function viewGallery(gid, token, params, opts = {}) {
 
   let pollTimer = 0;
   const syncReadLinks = () => {
-    if (!listChapters) {
-      renderReadBtn(currentProgress);
-      readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1));
-      thumbs?.querySelectorAll('a[href^="#/read/"]').forEach((a) => {
-        const rawHref = a.getAttribute('href') || '';
-        const baseHref = rawHref.replace(/&(?:local|dl)=[^&]*/g, '');
-        if (localJobId) a.setAttribute('href', `${baseHref}&local=${encodeURIComponent(localJobId)}`);
-        else if (downloadingJobId) a.setAttribute('href', `${baseHref}&dl=${encodeURIComponent(downloadingJobId)}`);
-        else a.setAttribute('href', baseHref);
-      });
+    if (listChapters) {
+      for (const [chId, item] of chapterLinks.entries()) {
+        item.link.setAttribute('href', '#' + readPath(chId, chapterPages.get(chId) || 1));
+      }
+      return;
     }
+    renderReadBtn(currentProgress);
+    readLink.setAttribute('href', '#' + readPath(activeToken, currentProgress >= 1 ? currentProgress : 1));
+    thumbs?.querySelectorAll('a[href^="#/read/"]').forEach((a) => {
+      const rawHref = a.getAttribute('href') || '';
+      const baseHref = rawHref.replace(/&(?:local|dl)=[^&]*/g, '');
+      if (localJobId) a.setAttribute('href', `${baseHref}&local=${encodeURIComponent(localJobId)}`);
+      else if (downloadingJobId) a.setAttribute('href', `${baseHref}&dl=${encodeURIComponent(downloadingJobId)}`);
+      else a.setAttribute('href', baseHref);
+    });
   };
   const applyLocalReady = (jobId, chaptersMap) => {
     clearTimeout(pollTimer);
@@ -1346,17 +1366,17 @@ async function viewLocalGallery(jobId, opts = {}) {
     void origClick;
   }
 
-  const chapterReadBtns = new Map();
   let chaptersBar = null;
   if (listChapters) {
     chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' },
-      chapters.map((ch) => {
-        const chBtn = h('button', { type: 'button', class: 'primary', onclick: () => go(localReadHref(1, ch.id).slice(1)) }, '阅读');
-        chapterReadBtns.set(ch.id, chBtn);
-        return h('details', { name: 'jm-chapters', class: 'jm-chapter' },
-          h('summary', {}, `${ch.name} (${ch.pages} 页)`),
-          h('div', { class: 'jm-chapter-actions' }, chBtn));
-      }));
+      chapters.map((ch) => h('a', {
+        class: 'jm-chapter',
+        href: localReadHref(1, ch.id),
+      },
+      h('span', { class: 'jm-chapter-title' }, ch.name),
+      h('span', { class: 'jm-chapter-trailing' },
+        h('span', { class: 'jm-chapter-meta muted' }, `${ch.pages} 页`),
+        h('span', { class: 'jm-chapter-arrow', 'aria-hidden': 'true' }, '›')))));
   }
 
   let thumbs;

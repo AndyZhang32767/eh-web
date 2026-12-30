@@ -925,18 +925,70 @@ button.jm-subtoolbar-tab.active {
 }
 
 .jm-chapter {
-  border: 1px solid var(--outline-variant);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  padding: 11px 16px;
+  border: 1px solid var(--hairline, var(--outline-variant));
   border-radius: var(--shape-md);
-  background: var(--panel);
-}
-
-.jm-chapter summary {
+  background: var(--card-bg, var(--panel));
+  color: var(--fg);
+  text-decoration: none;
   cursor: pointer;
-  padding: 10px 12px;
+  transition:
+    background-color var(--dur-short-4) var(--motion-standard),
+    border-color var(--dur-short-4) var(--motion-standard),
+    box-shadow var(--dur-short-4) var(--motion-standard),
+    transform var(--dur-short-3) var(--motion-standard);
 }
 
-.jm-chapter-actions {
-  padding: 0 12px 10px;
+.jm-chapter:hover,
+.jm-chapter:focus-visible {
+  background: var(--card-bg-hover, var(--surface-container));
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--outline-variant));
+  box-shadow: var(--elev-1);
+}
+
+.jm-chapter:active {
+  background: var(--state-press);
+  transform: scale(0.995);
+}
+
+.jm-chapter-title {
+  min-width: 0;
+  flex: 1;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.jm-chapter-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.jm-chapter-meta {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.jm-chapter-arrow {
+  font-size: 18px;
+  line-height: 1;
+  color: var(--secondary-text);
+  transition: transform var(--dur-short-4) var(--motion-standard), color var(--dur-short-4) var(--motion-standard);
+}
+
+.jm-chapter:hover .jm-chapter-arrow,
+.jm-chapter:focus-visible .jm-chapter-arrow {
+  color: var(--primary);
+  transform: translateX(2px);
 }
 
 .nav-controls {

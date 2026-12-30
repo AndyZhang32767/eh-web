@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-30T09:28:44Z",
+    "updatedAt":  "2026-12-30T14:14:20Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -10,12 +10,12 @@
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "Nhentai (nhentai.net) 官方 API v2 代码插件（纯 JS，无 DLL，tagSearch: specified/nh，内置账号设置 UI Schema），支持搜索、国家筛选、随机画廊、评论与 API Key 收藏同步。",
+                        "description":  "支持浏览和搜索 Nhentai 画廊，提供按语言筛选、随机本子、查看评论与账号收藏同步。",
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
-                        "size":  27812,
+                        "sha256":  "03492c9c808ad683aca34fb37001b58e54c8b901c2b4a533cde1aff9139a371a",
+                        "size":  28577,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -32,7 +32,7 @@
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "18comic / JMComic 代码插件（JS 源码 + 独立线程安全 jcon.dll ABI v2，tagSearch: fuzzy，内置账号与线路设置 UI Schema），支持 UTD 多词条并发搜索、分流节点测速、多章节阅读下载与账号同步。",
+                        "description":  "支持浏览和搜索 18comic (禁漫天堂)，提供线路测速、多章节阅读下载与账号收藏同步。",
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
@@ -59,12 +59,12 @@
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
-                        "description":  "Hitomi.la 代码插件（纯 JS，无 DLL，tagSearch: specified/ht，内置站点状态 UI Schema），支持单标签 Range 分页、多标签交集与 OR、语言排除、按页数筛选续页、gg.js 动态图片路由与本地收藏。",
+                        "description":  "支持浏览和搜索 Hitomi.la 作品，提供多标签组合筛选、语言筛选与本地收藏。",
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
                         "entry":  "ht/plugin.js",
-                        "sha256":  "5993e0c70c93e48ff194791751e8a4035903ad85d668719dd969ff5de36afd1e",
-                        "size":  35307,
+                        "sha256":  "9b87fcf88ca7bf906bba55e58c3822d08f9fd53e044c4e479ea66c0e6c76cba4",
+                        "size":  36231,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
                                    ],
