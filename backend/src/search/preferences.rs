@@ -41,6 +41,12 @@ pub struct UserPreferenceProfile {
     pub preferred_languages: Vec<String>,
     #[serde(default = "default_acceptable_languages")]
     pub acceptable_languages: Vec<String>,
+    /// Hard language lock for recommendations: when true, ONLY works matching `locked_language`
+    /// (`"chinese" | "english" | "japanese"`) are recommended.
+    #[serde(default)]
+    pub language_lock_enabled: bool,
+    #[serde(default = "default_locked_language")]
+    pub locked_language: String,
     #[serde(default = "default_ideal_page_min")]
     pub ideal_page_min: u32,
     #[serde(default = "default_ideal_page_max")]
@@ -70,6 +76,9 @@ fn default_preferred_languages() -> Vec<String> {
 fn default_acceptable_languages() -> Vec<String> {
     vec!["japanese".into(), "english".into()]
 }
+fn default_locked_language() -> String {
+    "chinese".into()
+}
 fn default_ideal_page_min() -> u32 {
     16
 }
@@ -94,6 +103,8 @@ impl Default for UserPreferenceProfile {
             disliked_authors: Vec::new(),
             preferred_languages: default_preferred_languages(),
             acceptable_languages: default_acceptable_languages(),
+            language_lock_enabled: false,
+            locked_language: default_locked_language(),
             ideal_page_min: default_ideal_page_min(),
             ideal_page_max: default_ideal_page_max(),
             translation_preference: default_any(),
@@ -115,6 +126,11 @@ impl UserPreferenceProfile {
             || !self.tag_combos.is_empty()
     }
 
+    pub fn active_locked_language(&self) -> Option<&str> {
+        self.language_lock_enabled
+            .then_some(self.locked_language.as_str())
+    }
+
     pub fn normalize(&mut self) {
         let clean_vec = |v: &mut Vec<String>| {
             let mut seen = HashSet::new();
@@ -130,6 +146,12 @@ impl UserPreferenceProfile {
         clean_vec(&mut self.disliked_authors);
         clean_vec(&mut self.preferred_languages);
         clean_vec(&mut self.acceptable_languages);
+        self.locked_language = match self.locked_language.trim().to_ascii_lowercase().as_str() {
+            "chinese" | "zh" | "zh-cn" | "zh-tw" | "cn" => "chinese".into(),
+            "english" | "en" | "us" | "gb" => "english".into(),
+            "japanese" | "ja" | "jp" => "japanese".into(),
+            _ => default_locked_language(),
+        };
         clean_vec(&mut self.included_categories);
         clean_vec(&mut self.excluded_categories);
         for combo in &mut self.tag_combos {
@@ -791,6 +813,89 @@ pub fn evaluate_author_preference(
         known: true,
         blocked: false,
     }
+}
+
+/// Normalizes a raw language label/tag value to canonical lowercase code.
+pub fn normalize_language_code(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let clean = low.strip_prefix("language:").unwrap_or(&low).trim();
+    if clean.is_empty()
+        || matches!(
+            clean,
+            "translated" | "rewrite" | "speechless" | "text cleaned"
+        )
+    {
+        return None;
+    }
+    match clean {
+        "chinese" | "zh" | "zh-cn" | "zh-tw" | "zh-hans" | "zh-hant" | "cn" | "中文" | "汉化"
+        | "漢化" | "汉语" | "漢語" | "中国翻译" | "中國翻譯" => Some("chinese".into()),
+        "english" | "en" | "en-us" | "en-gb" | "us" | "gb" | "英语" | "英語" | "英文" => {
+            Some("english".into())
+        }
+        "japanese" | "ja" | "jp" | "日语" | "日語" | "日文" => Some("japanese".into()),
+        other => Some(other.to_owned()),
+    }
+}
+
+/// Strictly checks whether a clustered work matches the user's locked recommendation language
+/// (`"chinese" | "english" | "japanese"`).
+pub fn cluster_matches_locked_language(cluster: &UgiWorkCluster, locked: &str) -> bool {
+    let mut langs: Vec<String> = Vec::new();
+    let mut push_lang = |raw: &str| {
+        if let Some(norm) = normalize_language_code(raw)
+            && !langs.contains(&norm)
+        {
+            langs.push(norm);
+        }
+    };
+
+    for l in &cluster.languages {
+        push_lang(l);
+    }
+    if let Some(ref rl) = cluster.representative.language {
+        push_lang(rl);
+    }
+    for ed in &cluster.editions {
+        if let Some(ref el) = ed.language {
+            push_lang(el);
+        }
+    }
+    let mut has_translated_tag = false;
+    for tag in extract_summary_tags(&cluster.representative) {
+        let low = tag.trim().to_ascii_lowercase();
+        if let Some(val) = low.strip_prefix("language:") {
+            if val.trim() == "translated" {
+                has_translated_tag = true;
+            } else {
+                push_lang(val);
+            }
+        }
+    }
+    let parsed = crate::gallery_index::title_parser::parse_title(&cluster.representative.title);
+    if let Some(ref pl) = parsed.language {
+        push_lang(pl);
+    }
+
+    if langs.iter().any(|l| l == locked) {
+        return true;
+    }
+    // Provider-specific implicit language defaults when explicit language metadata is absent:
+    // - JM (18comic) is a Chinese comic platform; works with no conflicting language tag are Chinese.
+    // - EH/EX omit `language:japanese` on native untranslated Japanese works.
+    if langs.is_empty() {
+        let pid = cluster.representative.provider_id.as_str();
+        if locked == "chinese" && matches!(pid, "jm" | "jmcomic") {
+            return true;
+        }
+        if locked == "japanese" && matches!(pid, "eh" | "ex") && !has_translated_tag {
+            return true;
+        }
+    }
+    false
 }
 
 /// Evaluates language match and reading-cost preference (Section 30.5).

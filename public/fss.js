@@ -2075,6 +2075,16 @@ function personalPreferencesPanel() {
   const blockTagsInput = h('input', { type: 'text', placeholder: '如：male:guro, scat' });
   const likedAuthorsInput = h('input', { type: 'text', placeholder: '喜欢的作者名（逗号分隔）' });
   const dislikedAuthorsInput = h('input', { type: 'text', placeholder: '屏蔽的作者名（逗号分隔）' });
+  const lockLangCheck = h('input', { type: 'checkbox' });
+  const lockLangSelect = h('select', { 'aria-label': '锁定推荐语言' },
+    h('option', { value: 'chinese' }, '汉语'),
+    h('option', { value: 'english' }, '英语'),
+    h('option', { value: 'japanese' }, '日语'));
+  const lockLangSelectWrap = h('label', { hidden: true }, '选择锁定语言', lockLangSelect);
+  const syncLockLangUi = () => {
+    lockLangSelectWrap.hidden = !lockLangCheck.checked;
+  };
+  lockLangCheck.addEventListener('change', syncLockLangUi);
   const idealMinInput = h('input', { type: 'number', min: 1, max: 2000, step: 1 });
   const idealMaxInput = h('input', { type: 'number', min: 1, max: 5000, step: 1 });
   const savePrefBtn = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存个人偏好');
@@ -2139,6 +2149,11 @@ function personalPreferencesPanel() {
     blockTagsInput.value = (loadedProfile.blockedTags || []).join(', ');
     likedAuthorsInput.value = (loadedProfile.likedAuthors || []).join(', ');
     dislikedAuthorsInput.value = (loadedProfile.dislikedAuthors || []).join(', ');
+    lockLangCheck.checked = Boolean(loadedProfile.languageLockEnabled);
+    lockLangSelect.value = ['chinese', 'english', 'japanese'].includes(loadedProfile.lockedLanguage)
+      ? loadedProfile.lockedLanguage
+      : 'chinese';
+    syncLockLangUi();
     idealMinInput.value = loadedProfile.idealPageMin ?? 16;
     idealMaxInput.value = loadedProfile.idealPageMax ?? 80;
     const inc = Array.isArray(loadedProfile.includedCategories) ? loadedProfile.includedCategories : [];
@@ -2163,6 +2178,9 @@ function personalPreferencesPanel() {
       h('span', { class: 'filter-heading' }, '推荐搜索分类（单击切换开 / 关，仅在开启的分类中搜索推荐）'),
       h('div', { class: 'filters' }, ...recCatChips),
       h('div', { class: 'row' }, recSelectAllBtn, recResetCatBtn)),
+    h('div', { class: 'filter-section' },
+      h('label', { class: 'checkbox-label' }, lockLangCheck, '锁定语言（勾选后仅推荐所选语言内容，不推荐其他语言）'),
+      lockLangSelectWrap),
     h('label', {}, '偏好标签（逗号分隔）', prefTagsInput),
     h('label', {}, '屏蔽标签（硬性规则，绝不进入推荐与探索）', blockTagsInput),
     h('label', {}, '喜欢的作者（逗号分隔）', likedAuthorsInput),
@@ -2192,6 +2210,8 @@ function personalPreferencesPanel() {
       blockedTags: splitCsv(blockTagsInput.value),
       likedAuthors: splitCsv(likedAuthorsInput.value),
       dislikedAuthors: splitCsv(dislikedAuthorsInput.value),
+      languageLockEnabled: lockLangCheck.checked,
+      lockedLanguage: lockLangSelect.value || 'chinese',
       idealPageMin: Number(idealMinInput.value) || 16,
       idealPageMax: Number(idealMaxInput.value) || 80,
       onboardingCompleted: true,

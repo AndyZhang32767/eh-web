@@ -1306,7 +1306,16 @@ async fn handle(
                     "profileStatus": if can_dynamic_profile { Some(prof_summary) } else { None },
                 })
             } else {
+                let profile = app.preferences.get_profile(user_scope);
                 if let Some(snap) = &mut snapshot {
+                    if let Some(locked) = profile.active_locked_language() {
+                        snap.items.retain(|it| {
+                            search::preferences::cluster_matches_locked_language(
+                                &it.cluster,
+                                locked,
+                            )
+                        });
+                    }
                     let adm = search::admission::settings(&cfg["search"]["admission"]);
                     let color_on = adm["color"].as_bool().unwrap_or(true);
                     let needs_rescreen = snap.items.iter().any(|it| {
@@ -1323,7 +1332,6 @@ async fn handle(
                         search::admission::screen_queue(app, &mut snap.items).await;
                     }
                 }
-                let profile = app.preferences.get_profile(user_scope);
                 let signals = search::derive_user_signals(app, user);
                 let is_cold_start = !profile.has_explicit_preferences()
                     && !signals.has_history_or_favorites

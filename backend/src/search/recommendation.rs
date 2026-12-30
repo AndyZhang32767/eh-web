@@ -23,8 +23,8 @@ use crate::search::categories::{
     evaluate_category_filter_for_provider, plan_native_category_pushdown, resolve_gallery_category,
 };
 use crate::search::preferences::{
-    derive_user_signals, evaluate_author_preference, evaluate_language_and_reading_cost,
-    evaluate_tag_fit,
+    cluster_matches_locked_language, derive_user_signals, evaluate_author_preference,
+    evaluate_language_and_reading_cost, evaluate_tag_fit,
 };
 use crate::search::priority::TaskPriority;
 use crate::search::relevance::{
@@ -1146,10 +1146,51 @@ async fn run_recommendation_pipeline(
     let mut total_dups = 0u64;
     let mut requests_made = 0u64;
 
+    let locked_lang = profile.active_locked_language().map(str::to_owned);
     let mut futs = FuturesUnordered::new();
     for (fp, channel, pid, mut raw_map) in planned_branches {
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
+        }
+        // When locked to English or Japanese, skip JM (Chinese-only platform) recall branches.
+        if let Some(ref locked) = locked_lang {
+            if locked != "chinese" && matches!(pid.as_str(), "jm" | "jmcomic") {
+                continue;
+            }
+            if let Some(caps) = app.providers.capabilities(&pid) {
+                let lang_mode = caps.search.effective_language_filter_mode();
+                let inject_token = match (lang_mode, locked.as_str()) {
+                    (crate::providers::capabilities::LanguageFilterMode::Advanced, l) => {
+                        Some(format!("language:{l}"))
+                    }
+                    (crate::providers::capabilities::LanguageFilterMode::Tag, "chinese") => {
+                        Some("language:chinese".into())
+                    }
+                    (crate::providers::capabilities::LanguageFilterMode::Tag, "english") => {
+                        Some("language:english".into())
+                    }
+                    (crate::providers::capabilities::LanguageFilterMode::Tag, "japanese") => {
+                        Some("-language:translated".into())
+                    }
+                    _ => None,
+                };
+                if let Some(tok) = inject_token {
+                    if raw_map.get("type").map(String::as_str) == Some("home") {
+                        raw_map.remove("type");
+                    }
+                    if raw_map.get("type").map(String::as_str) != Some("popular") {
+                        let cur = raw_map.get("search").cloned().unwrap_or_default();
+                        if !cur.to_ascii_lowercase().contains(&tok) {
+                            let merged = if cur.trim().is_empty() {
+                                tok
+                            } else {
+                                format!("{cur} {tok}")
+                            };
+                            raw_map.insert("search".into(), merged);
+                        }
+                    }
+                }
+            }
         }
         // Push down user's recommendation category filter natively (e.g. EH/EX `cats` bitmask)
         if raw_map.get("type").map(String::as_str) != Some("popular")
@@ -1306,10 +1347,15 @@ async fn run_recommendation_pipeline(
             .cloned()
             .unwrap_or_else(|| "high_quality_long_tail".into());
 
-        // Strict block rules enforcement BEFORE visual scoring — NEVER bypassed!
+        // Strict block & language-lock rules enforcement BEFORE visual scoring — NEVER bypassed!
         let tag_eval = evaluate_tag_fit(&app.utd, &profile, &signals, &cl, 0.72, &[]);
         let auth_eval = evaluate_author_preference(&app.utd, &profile, &signals, &cl);
         if tag_eval.blocked || auth_eval.blocked {
+            continue;
+        }
+        if let Some(ref locked) = locked_lang
+            && !cluster_matches_locked_language(&cl, locked)
+        {
             continue;
         }
 
@@ -1456,6 +1502,15 @@ async fn run_recommendation_pipeline(
         .iter()
         .filter(|w| !existing_work_ids.contains(&w.cluster.work_id))
         .count();
+
+    // If language lock is active, purge any previously queued/buffered works in other languages.
+    let mut existing_queue = existing_queue;
+    if let Some(ref locked) = locked_lang {
+        existing_queue.retain(|w| cluster_matches_locked_language(&w.cluster, locked));
+        q_state
+            .pending_hit_buffer
+            .retain(|w| cluster_matches_locked_language(&w.cluster, locked));
+    }
 
     // Section 8.1 & 8.2: Cumulative Hit Buffer + 20-Item Prepend Pop Queue (never overwrites!)
     // On an empty initial queue (cold start or small test corpus), publish partial results so
