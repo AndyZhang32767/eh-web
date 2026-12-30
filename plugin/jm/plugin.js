@@ -939,6 +939,9 @@ globalThis.plugin = {
           singleCategory: true,
           categoryLabel: '18comic 分类',
           subToolbars: true,
+          lazyPageCount: true,
+          defaultLanguage: 'chinese',
+          singleLanguageOnly: true,
           categoryMapping: {
             supportsNativeFilter: true,
             supportsMultipleCategories: false,
@@ -981,13 +984,16 @@ globalThis.plugin = {
           hint: '多条件语法：+词条 = 并且（包含搜尋），-词条 = 排除搜尋，无符号 = 我都要搜尋（包含）',
           searchGuide: false, panelTitle: '分类与排序',
           tagSearch: {
-            type: 'fuzzy',
-            fallbackPolicy: 'keep_original',
+            type: 'specified',
+            source: 'jm',
+            fallbackPolicy: 'use_sanitized_translation',
             operators: {
               and: true,
               or: true,
               exclude: true,
               exact: false,
+              includeNamespace: false,
+              quoteSpaces: false,
               andPrefix: '+',
               excludePrefix: '-',
               maxBranches: 12,
@@ -1016,17 +1022,17 @@ globalThis.plugin = {
             },
             status: {
               summaryKey: 'jm',
-              statusEndpoint: '/admin/jm/status',
+              statusEndpoint: '/providers/jm/admin/status',
               loggedOutHint: '未登录 18comic 账号（登录后可同步收藏夹与云端浏览历史）',
               statusTargets: [{ value: 'self', label: '18comic 站点' }],
             },
             actions: [
               {
-                id: 'check', label: '检测站点', method: 'GET', endpoint: '/admin/jm/status',
+                id: 'check', label: '检测站点', method: 'GET', endpoint: '/providers/jm/admin/status',
                 busyLabel: '检测中…', behavior: 'status',
               },
               {
-                id: 'logout', label: '退出 18comic', method: 'POST', endpoint: '/admin/jm/logout',
+                id: 'logout', label: '退出 18comic', method: 'POST', endpoint: '/providers/jm/admin/logout',
                 danger: true, requireLoggedIn: true,
                 confirmTitle: '退出 18comic',
                 confirmMessage: '确定退出 18comic 账号？已保存的登录会话将被清除。',
@@ -1039,7 +1045,7 @@ globalThis.plugin = {
               {
                 id: 'password',
                 label: '登录 18comic (JM)',
-                endpoint: '/admin/jm/login',
+                endpoint: '/providers/jm/admin/login',
                 method: 'POST',
                 submitLabel: '登录 18comic',
                 fields: [
@@ -1065,7 +1071,7 @@ globalThis.plugin = {
                 id: 'lines',
                 title: '线路与 CDN 设置',
                 description: '开启后会定期自动测速优选线路并保持账号在线。',
-                endpoint: '/admin/jm/settings',
+                endpoint: '/providers/jm/admin/settings',
                 method: 'POST',
                 submitLabel: '保存线路与 CDN',
                 fields: [
@@ -1106,7 +1112,7 @@ globalThis.plugin = {
                     id: 'refresh-lines',
                     label: '刷新官方线路',
                     method: 'GET',
-                    endpoint: '/admin/jm/lines?refresh=1',
+                    endpoint: '/providers/jm/admin/lines?refresh=1',
                     busyLabel: '刷新中…',
                     behavior: 'refresh_lines',
                   },
@@ -1114,7 +1120,7 @@ globalThis.plugin = {
                     id: 'tcping',
                     label: '立即测速优选',
                     method: 'POST',
-                    endpoint: '/admin/jm/tcping',
+                    endpoint: '/providers/jm/admin/tcping',
                     busyLabel: '测速中…',
                     behavior: 'tcping',
                   },
@@ -1262,17 +1268,34 @@ globalThis.plugin = {
       }
       case 'settings_summary': {
         const c = getConfig();
+        const curApi = apiDomain();
+        const curCdn = imgCdnSetting();
+        const autoKeep = Boolean(c?.jm?.autoKeepAlive);
+        const hasPwd = Boolean(c?.jm?.password);
+        const cdnLabel = !curCdn ? '自动（服务器推荐）' : curCdn === 'main' ? '主线路直连' : curCdn;
+        const keepLine = autoKeep
+          ? (keepAliveState?.lastMessage ? `自动保活：已开启（${keepAliveState.lastMessage}）` : '自动保活：已开启')
+          : '自动保活：未开启';
+        const statusLines = [
+          `API 线路：${curApi || '默认'}${keepAliveState?.bestApiMs ? ` (${keepAliveState.bestApiMs} ms)` : ''}`,
+          `图片 CDN：${cdnLabel}${keepAliveState?.bestCdnMs ? ` (${keepAliveState.bestCdnMs} ms)` : ''}`,
+          keepLine,
+        ];
+        if (autoKeep && !hasPwd) {
+          statusLines.push('提示：请重新输入账号密码登录一次，以保存自动重登凭据');
+        }
         return {
           loggedIn: Boolean(avsCookie()),
           username: c?.jm?.username || '',
           uid: c?.jm?.uid || '',
-          apiDomain: apiDomain(),
-          imgCdn: imgCdnSetting(),
-          autoKeepAlive: Boolean(c?.jm?.autoKeepAlive),
-          hasSavedPassword: Boolean(c?.jm?.password),
+          apiDomain: curApi,
+          imgCdn: curCdn,
+          autoKeepAlive: autoKeep,
+          hasSavedPassword: hasPwd,
           keepAlive: keepAliveState,
           apiLines: presetApiLines(),
           imgCdns: presetImgCdns(),
+          statusLines,
         };
       }
       case 'admin_action': {

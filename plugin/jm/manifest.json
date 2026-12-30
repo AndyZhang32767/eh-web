@@ -9,8 +9,8 @@
     "description":  "支持浏览和搜索 18comic (禁漫天堂)，提供线路测速、多章节阅读下载与账号收藏同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
-    "sha256":  "e59fb0a80531a02ce9cbdbabfac476db3e4ec450b17de94ccddc1339db20ab00",
-    "size":  185565,
+    "sha256":  "26560b4a3fb0d77643a5071834adc344d2f045381a91fe7154d59799d719da28",
+    "size":  186774,
     "assets":  [
                    "assets/jm-icon.jpg"
                ],

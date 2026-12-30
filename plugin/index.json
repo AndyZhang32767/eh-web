@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-30T14:31:00Z",
+    "updatedAt":  "2026-12-30T18:34:43Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -14,8 +14,8 @@
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "0fa09700359d1c27eb52a5a53022ee6223abf33f8dcfbdbcb1bc1089783adb8f",
-                        "size":  27785,
+                        "sha256":  "6185a63242f4aaf36765bc53edc99f1ffdc23659737c728e4507d851d10e5009",
+                        "size":  27913,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "e59fb0a80531a02ce9cbdbabfac476db3e4ec450b17de94ccddc1339db20ab00",
-                        "size":  185565,
+                        "sha256":  "26560b4a3fb0d77643a5071834adc344d2f045381a91fe7154d59799d719da28",
+                        "size":  186774,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],

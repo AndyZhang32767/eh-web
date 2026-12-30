@@ -637,17 +637,17 @@ globalThis.plugin = {
             },
             status: {
               summaryKey: 'nh',
-              statusEndpoint: '/admin/nh/status',
+              statusEndpoint: '/providers/nh/admin/status',
               loggedOutHint: '未登录 Nhentai 账号（登录后可查看和管理 Nhentai 收藏，并提升搜索限频）',
               statusTargets: [{ value: 'self', label: 'Nhentai' }],
             },
             actions: [
               {
-                id: 'check', label: '检测站点', method: 'GET', endpoint: '/admin/nh/status',
+                id: 'check', label: '检测站点', method: 'GET', endpoint: '/providers/nh/admin/status',
                 busyLabel: '检测中…', behavior: 'status',
               },
               {
-                id: 'logout', label: '退出 Nhentai', method: 'POST', endpoint: '/admin/nh/logout',
+                id: 'logout', label: '退出 Nhentai', method: 'POST', endpoint: '/providers/nh/admin/logout',
                 danger: true, requireLoggedIn: true,
                 confirmTitle: '退出 Nhentai',
                 confirmMessage: '确定退出 Nhentai 账号？已保存的 API Key 会被清除。',
@@ -660,7 +660,7 @@ globalThis.plugin = {
               {
                 id: 'api_key',
                 label: 'API Key 登录',
-                endpoint: '/admin/nh/login',
+                endpoint: '/providers/nh/admin/login',
                 method: 'POST',
                 submitLabel: '登录 Nhentai',
                 description: '在账号设置里生成 API Key 并粘贴到下方：',
@@ -744,11 +744,13 @@ globalThis.plugin = {
       case 'settings_summary': {
         const cfg = getConfig();
         const key = String(cfg?.nh?.apiKey || '');
+        const masked = maskValue(key);
         return {
           loggedIn: Boolean(key),
           username: cfg?.nh?.username || '',
           userId: cfg?.nh?.userId ?? null,
-          apiKey: maskValue(key),
+          apiKey: masked,
+          statusLines: [`API Key：${masked || '无'}`],
         };
       }
       case 'admin_action': {
