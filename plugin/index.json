@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-30T14:14:20Z",
+    "updatedAt":  "2026-12-30T14:22:38Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -14,8 +14,8 @@
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "03492c9c808ad683aca34fb37001b58e54c8b901c2b4a533cde1aff9139a371a",
-                        "size":  28577,
+                        "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
+                        "size":  27812,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -63,8 +63,8 @@
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
                         "entry":  "ht/plugin.js",
-                        "sha256":  "9b87fcf88ca7bf906bba55e58c3822d08f9fd53e044c4e479ea66c0e6c76cba4",
-                        "size":  36231,
+                        "sha256":  "5993e0c70c93e48ff194791751e8a4035903ad85d668719dd969ff5de36afd1e",
+                        "size":  35307,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
                                    ],

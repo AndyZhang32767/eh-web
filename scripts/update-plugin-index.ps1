@@ -50,6 +50,12 @@ foreach ($d in $defs) {
         if ($LASTEXITCODE -ne 0) { throw "JS syntax check failed for $entryPath" }
     }
 
+    # Normalize plugin.js to LF so SHA-256 & byte size match Git / GitHub Raw blobs identically across OSes.
+    $rawText = [System.IO.File]::ReadAllText($entryPath, $utf8)
+    if ($rawText.Contains("`r`n")) {
+        [System.IO.File]::WriteAllText($entryPath, $rawText.Replace("`r`n", "`n"), $utf8)
+    }
+
     $entryHash = (Get-FileHash -LiteralPath $entryPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $entrySize = (Get-Item -LiteralPath $entryPath).Length
     $totalSize = $entrySize

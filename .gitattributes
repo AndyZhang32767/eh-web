@@ -1,1 +1,2 @@
-plugin/jm/plugin.js text eol=lf
+plugin/*/plugin.js text eol=lf
+plugin/**/*.json text eol=lf
