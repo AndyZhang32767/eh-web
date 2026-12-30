@@ -13,7 +13,7 @@ window.ProviderRegistry = (() => {
       searchWeight: 1.0,
       metadata: {
         id: 'eh', shortName: 'EH', name: 'E-Hentai', icon: 'app.ico', favicon: 'eh-favicon.ico',
-        version: '2.0.0-pre8', homepage: 'https://e-hentai.org',
+        version: '2.0.0-pre9', homepage: 'https://e-hentai.org',
         theme: { defaultTheme: 'eh-classic', accentColor: '#8c3b3b', classicTheme: 'eh-classic' },
         nav: { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', watchedHref: '#/list?type=watched' },
         searchBucket: 'eh', searchPlaceholder: '标题或中文标签',
@@ -69,7 +69,7 @@ window.ProviderRegistry = (() => {
       searchWeight: 1.0,
       metadata: {
         id: 'ex', shortName: 'EX', name: 'ExHentai', icon: 'app.ico', favicon: 'eh-favicon.ico',
-        version: '2.0.0-pre8', homepage: 'https://exhentai.org',
+        version: '2.0.0-pre9', homepage: 'https://exhentai.org',
         theme: { defaultTheme: 'ex-classic', accentColor: '#9090b8', classicTheme: 'ex-classic' },
         nav: { home: '首页', popular: '热门', watched: '订阅', favorites: '收藏', watchedHref: '#/list?type=watched' },
         searchBucket: 'eh', searchPlaceholder: '标题或中文标签',
