@@ -825,7 +825,7 @@ globalThis.plugin = {
           supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
           ui: {
             title: 'Hitomi.la 站点设置',
-            subtitle: 'Hitomi.la 无需远程账号登录，所有收藏与浏览历史均保存在本地服务端。',
+            subtitle: '无需登录，收藏和历史会直接保存在本地。',
             emptyNotice: 'Hitomi.la 通过静态 CDN 与压缩 .nozomi 索引提供匿名浏览与多标签交集搜索，无需配置账号凭证。',
             style: {
               layout: 'card',

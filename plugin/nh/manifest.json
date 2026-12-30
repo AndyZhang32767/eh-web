@@ -9,8 +9,8 @@
     "description":  "支持浏览和搜索 Nhentai 画廊，提供按语言筛选、随机本子、查看评论与账号收藏同步。",
     "icon":  "assets/nh.svg",
     "entry":  "plugin.js",
-    "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
-    "size":  27812,
+    "sha256":  "0fa09700359d1c27eb52a5a53022ee6223abf33f8dcfbdbcb1bc1089783adb8f",
+    "size":  27785,
     "assets":  [
                    "assets/nh.svg",
                    "assets/nh-favicon.png"

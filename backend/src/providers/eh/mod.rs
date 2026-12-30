@@ -68,7 +68,7 @@ impl EhFamilyProvider {
         let accent = if self.ex { "#9090b8" } else { "#8c3b3b" };
         AuthUiSchema {
             title: "E-Hentai / ExHentai 账号设置".into(),
-            subtitle: Some("E-Hentai 与 ExHentai 共用同一套论坛账号与 Cookie 凭证。".into()),
+            subtitle: Some("E-Hentai 和 ExHentai 共用同一个账号。".into()),
             empty_notice: None,
             style: AuthUiStyle {
                 layout: "tabs".into(),
@@ -134,8 +134,8 @@ impl EhFamilyProvider {
                     endpoint: "/admin/login".into(),
                     method: "POST".into(),
                     submit_label: "登录".into(),
-                    description: Some("通过 forums.e-hentai.org 登录。如遇验证码，请改用 Cookie 登录。".into()),
-                    desktop_description: Some("通过 forums.e-hentai.org 登录。如遇验证码，可使用 Web 登录。".into()),
+                    description: Some("使用论坛账号密码登录，遇到验证码时可改用 Cookie 登录。".into()),
+                    desktop_description: Some("使用论坛账号密码登录，遇到验证码时可改用网页登录。".into()),
                     help_link: None,
                     fields: vec![
                         AuthFieldSpec {
@@ -162,7 +162,7 @@ impl EhFamilyProvider {
                     endpoint: "/admin/cookies".into(),
                     method: "POST".into(),
                     submit_label: "保存 Cookie".into(),
-                    description: Some("在浏览器登录 e-hentai.org 后，从开发者工具 → Application → Cookies 中复制以下值。".into()),
+                    description: Some("在浏览器登录后复制对应 Cookie 填入即可。".into()),
                     desktop_description: None,
                     help_link: None,
                     fields: vec![

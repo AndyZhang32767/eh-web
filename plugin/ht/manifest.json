@@ -9,8 +9,8 @@
     "description":  "支持浏览和搜索 Hitomi.la 作品，提供多标签组合筛选、语言筛选与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
     "entry":  "plugin.js",
-    "sha256":  "5993e0c70c93e48ff194791751e8a4035903ad85d668719dd969ff5de36afd1e",
-    "size":  35307,
+    "sha256":  "e3bbcfa1a89ccf0935cb3e5bcd5d2c4098c97ab9eacb24fd17c9c947cb792fce",
+    "size":  35270,
     "assets":  [
                    "assets/hitomi-icon.png"
                ],

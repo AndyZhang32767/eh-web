@@ -1556,10 +1556,12 @@ async function viewHistory(version = routeVersion, filterSite = null) {
   }
   if (version !== routeVersion) return;
 
-  const siteLabel = (id) => {
-    const p = window.ProviderRegistry?.get?.(id);
-    if (p?.shortName || p?.name) return p.shortName || p.name;
-    return id === 'jm' ? 'JM' : id === 'nh' ? 'NH' : id === 'ht' ? 'HT' : id === 'ex' ? 'EX' : id === 'eh' ? 'EH' : String(id || '').toUpperCase();
+  const siteInfo = (id) => {
+    const sid = String(id || 'eh').toLowerCase();
+    const meta = window.ProviderRegistry?.meta?.(sid);
+    const fullName = meta?.name || sid.toUpperCase();
+    const icon = meta?.icon || meta?.favicon || 'app.ico';
+    return { id: sid, fullName, icon };
   };
 
   const filterBar = h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '6px', marginBottom: '12px' } },
@@ -1569,13 +1571,18 @@ async function viewHistory(version = routeVersion, filterSite = null) {
       'aria-pressed': String(activeFilter === 'all'),
       onclick: () => void viewHistory(version, 'all'),
     }, '全部站点'),
-    ...allowedSites.map((sid) => h('button', {
-      type: 'button',
-      class: 'm3-filter-chip',
-      'aria-pressed': String(activeFilter === sid),
-      'data-no-i18n': 'true',
-      onclick: () => void viewHistory(version, sid),
-    }, siteLabel(sid))));
+    ...allowedSites.map((sid) => {
+      const info = siteInfo(sid);
+      return h('button', {
+        type: 'button',
+        class: 'm3-filter-chip history-site-chip',
+        'aria-pressed': String(activeFilter === sid),
+        'aria-label': info.fullName,
+        title: info.fullName,
+        'data-no-i18n': 'true',
+        onclick: () => void viewHistory(version, sid),
+      }, h('img', { class: 'history-site-icon', src: info.icon, width: 16, height: 16, alt: info.fullName, loading: 'lazy' }));
+    }));
 
   const heading = h('div', { class: 'history-heading' },
     h('h1', {}, '历史'),
@@ -1609,10 +1616,19 @@ async function viewHistory(version = routeVersion, filterSite = null) {
         button.disabled = false;
       }
     };
+    const entrySite = siteInfo(entry.site);
     list.append(h('li', { class: 'history-item' },
       h('div', { class: 'history-info' },
         h('a', { href: `#/g/${gallery}`, onclick: openSiteEntry(`/g/${gallery}`) },
-          h('span', { class: 'user-site-badge', 'data-no-i18n': 'true', style: { marginRight: '6px' } }, siteLabel(entry.site)),
+          h('img', {
+            class: 'history-site-icon history-entry-icon',
+            src: entrySite.icon,
+            width: 16,
+            height: 16,
+            alt: entrySite.fullName,
+            title: entrySite.fullName,
+            loading: 'lazy',
+          }),
           entry.title),
         h('span', { class: 'muted' }, `第 ${entry.page} / ${entry.total} 页 · ${dateFormat.format(entry.time)}${entry.cloud ? ' · 云端' : ''}`)),
       h('div', { class: 'history-actions' },

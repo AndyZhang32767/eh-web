@@ -626,7 +626,7 @@ globalThis.plugin = {
           supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
           ui: {
             title: 'Nhentai 账号设置',
-            subtitle: '使用 nHentai 官方 API Key 登录，可同步收藏夹并提升搜索限频。',
+            subtitle: '填入 API Key 即可同步收藏夹并提高搜索额度。',
             style: {
               layout: 'stacked',
               dialogWidth: 'md',
@@ -663,7 +663,7 @@ globalThis.plugin = {
                 endpoint: '/admin/nh/login',
                 method: 'POST',
                 submitLabel: '登录 Nhentai',
-                description: '在 nHentai 账号设置生成 API Key 后粘贴到此处：',
+                description: '在账号设置里生成 API Key 并粘贴到下方：',
                 helpLink: {
                   label: '前往 Nhentai 账号设置生成 API Key',
                   href: 'https://nhentai.net/user/settings#apikeys',

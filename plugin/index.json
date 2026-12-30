@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-30T14:22:38Z",
+    "updatedAt":  "2026-12-30T14:31:00Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -14,8 +14,8 @@
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "c6dceb42e2c423906f95d2181dfbc1bdf4b6c1447d8864676fd9b943454df662",
-                        "size":  27812,
+                        "sha256":  "0fa09700359d1c27eb52a5a53022ee6223abf33f8dcfbdbcb1bc1089783adb8f",
+                        "size":  27785,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "3299e84b8835ed67d31240e6ed8042615339285f855f379b6ef63ad80dafe301",
-                        "size":  185684,
+                        "sha256":  "e59fb0a80531a02ce9cbdbabfac476db3e4ec450b17de94ccddc1339db20ab00",
+                        "size":  185565,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],
@@ -63,8 +63,8 @@
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
                         "entry":  "ht/plugin.js",
-                        "sha256":  "5993e0c70c93e48ff194791751e8a4035903ad85d668719dd969ff5de36afd1e",
-                        "size":  35307,
+                        "sha256":  "e3bbcfa1a89ccf0935cb3e5bcd5d2c4098c97ab9eacb24fd17c9c947cb792fce",
+                        "size":  35270,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
                                    ],

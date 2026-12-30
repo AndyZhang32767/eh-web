@@ -476,7 +476,7 @@ function sessionsPanel() {
     h('label', { class: 'checkbox-label' }, enabled, '限制登录会话有效期'),
     h('label', {}, '有效期（分钟）', minutes),
     h('label', {}, '重置会话时间（日，0 表示关闭保留会话）', retainedDays),
-    h('p', { class: 'muted' }, '有效会话到期后会从有效会话表移除，但仍在保留会话表中保留至重置会话时间，用户重新打开时可直接输入密码登录。'),
+    h('p', { class: 'muted' }, '过期会话会暂时保留一段时间，重新打开时输入密码即可继续登录。'),
     h('div', { class: 'row' }, save), message);
   enabled.addEventListener('change', () => { minutes.disabled = !enabled.checked; });
   api('/admin/session-timeout', { withSite: false }).then((settings) => {
@@ -913,7 +913,7 @@ function createPluginPanels(onPluginsChanged) {
 
   const installedPanel = h('section', { class: 'panel', id: 'installedPluginsSettings' },
     h('h2', {}, '已安装插件'),
-    h('p', { class: 'muted' }, '管理已下载到本地插件目录的站点插件，启动时自动加载，可随时启用、停用、更新或卸载。'),
+    h('p', { class: 'muted' }, '管理本地已安装的站点插件，可随时启停、更新或卸载。'),
     h('div', { class: 'plugin-local-bar' },
       h('div', { class: 'plugin-dir-group' },
         h('span', { class: 'plugin-dir-label' }, '插件安装目录'),
@@ -924,7 +924,7 @@ function createPluginPanels(onPluginsChanged) {
 
   const cloudPanel = h('section', { class: 'panel', id: 'cloudPluginsSettings' },
     h('h2', {}, '云端插件'),
-    h('p', { class: 'muted' }, '从 GitHub 官方仓库按需下载扩展站点插件（正式版对应 main:/plugin，Beta 对应 dev-v2:/plugin）。'),
+    h('p', { class: 'muted' }, '按需下载并安装更多站点插件。'),
     h('div', { class: 'plugin-mgmt-toolbar' },
       h('label', { class: 'plugin-channel-label' }, h('span', { class: 'plugin-dir-label' }, '插件源频道'), channelSelect),
       h('div', { class: 'plugin-local-actions' }, refreshBtn)),
@@ -1660,7 +1660,7 @@ function providerManagementPanel(onProvidersChanged, accountCtx) {
   void refreshProviders();
   return h('section', { class: 'panel', id: 'providersSettings' },
     h('h2', {}, '来源站点管理'),
-    h('p', { class: 'muted' }, '控制已注册来源站点的启用状态、查看能力声明与实时连接状态，拖拽卡片可调整主页右上角排序，并可独立配置各站点账号。'),
+    h('p', { class: 'muted' }, '管理各站点的开关、连接状态和账号配置，拖拽可调整顺序。'),
     list,
     status,
     h('div', { class: 'row' }, saveWeightsBtn, healthBtn));

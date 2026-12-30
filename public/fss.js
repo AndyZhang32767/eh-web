@@ -1589,7 +1589,7 @@ function fssSettingsPanel() {
 
   return h('section', { class: 'panel', id: 'fssSettings' },
     h('h2', {}, '搜索与排序设置'),
-    h('p', { class: 'muted' }, '配置默认搜索模式、全局默认排除分类、曝光衰减恢复周期与搜索并发数。'),
+    h('p', { class: 'muted' }, '调整搜索并发、默认屏蔽分类和推荐去重周期。'),
     form);
 }
 
@@ -1749,19 +1749,19 @@ function visualModelSettingsPanel(sharedRecSettingsPromise = null) {
 
   return h('section', { class: 'panel', id: 'visualModelSettings' },
     h('h2', {}, '视觉模型与向量'),
-    h('p', { class: 'muted' }, '全部用户共享同一份本地 DINOv2 Small 8-bit ONNX 模型（独立于普通缓存管理）；视觉偏好在每日固定时间批量计算而非实时加载，避免影响搜索与浏览速度。'),
+    h('p', { class: 'muted' }, '使用本地视觉模型分析画风偏好，按设定的时间定时整理，不影响日常浏览速度。'),
     h('div', { class: 'form' },
       h('label', { class: 'checkbox-label' }, enableCheck, '启用本地视觉推荐（关闭后推荐系统仍可正常运作）'),
       h('label', { class: 'checkbox-label' }, visualSchedCheck, '每日定时计算视觉偏好'),
       h('div', { class: 'filter-values' },
         h('label', {}, '每日计算时刻（本地时区，HH:MM，逗号分隔，最多 12 个）', visualTimeInput)),
-      h('p', { class: 'muted' }, '首次计算处理已有阅读历史，之后只处理新增、重读和上次未完成的作品。'),
+      h('p', { class: 'muted' }, '首次会整理已有历史，之后只处理新增或重读的作品。'),
       visualSchedInfo,
       h('div', { class: 'row' }, saveVisualSchedBtn, computeNowBtn),
       infoBox,
       status,
       h('div', { class: 'row' }, downloadBtn, unloadBtn, deleteBtn),
-      h('p', { class: 'muted' }, '可分别执行增量历史向量回填、刷新二维画像图，或基于已有学习样本原子重建用户画像。'),
+      h('p', { class: 'muted' }, '手动触发增量整理、刷新画像图或重新生成偏好画像。'),
       h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '8px' } },
         h('button', {
           id: 'modelHistoryImport', type: 'button', class: 'primary',
@@ -1921,7 +1921,7 @@ function userProfileCalibrationPanel() {
 
   return h('section', { class: 'panel', id: 'userProfileCalibration' },
     h('h2', {}, '动态画像与校准'),
-    h('p', { class: 'muted' }, '每位用户独立保存动态视觉与兴趣画像，与图片及向量缓存 POP 生命周期解耦。'),
+    h('p', { class: 'muted' }, '每个账号独立保存各自的兴趣画像，不受清理缓存影响。'),
     h('div', { class: 'form' },
       h('label', { class: 'checkbox-label' }, toggleCheck, '启用个性化学习（关闭后仅使用综合推荐，不删除历史记录）'),
       metricsBox,

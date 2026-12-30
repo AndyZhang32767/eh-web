@@ -1005,7 +1005,7 @@ globalThis.plugin = {
           supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
           ui: {
             title: '18comic (JM) 账号与线路设置',
-            subtitle: '登录后可同步收藏夹与云端浏览历史，并可自定义分流节点、图片 CDN 与自动保活。',
+            subtitle: '登录后可同步收藏和历史，也能在这里切换线路和图片节点。',
             style: {
               layout: 'stacked',
               dialogWidth: 'lg',
@@ -1064,7 +1064,7 @@ globalThis.plugin = {
               {
                 id: 'lines',
                 title: '线路与 CDN 设置',
-                description: '开启自动保活后：每小时 :10 分 TCPing 优选节点并检活，:40 分自动检查/重登账号，每天 00:10 刷新官方线路与 CDN 列表。',
+                description: '开启后会定期自动测速优选线路并保持账号在线。',
                 endpoint: '/admin/jm/settings',
                 method: 'POST',
                 submitLabel: '保存线路与 CDN',
