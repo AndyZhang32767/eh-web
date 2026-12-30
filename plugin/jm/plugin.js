@@ -801,6 +801,9 @@ function handleGallery(gid, token) {
   const aidNum = Number(chapterId) || 0;
   const sid = Number(chapter?.scramble_id) || setting.scrambleId;
   const imgs = chapterImages(chapter);
+  chapters.forEach((c) => {
+    if (c.id === chapterId) c.pages = imgs.length;
+  });
   const thumbs = imgs.map((name, idx) => {
     const pageNum = idx + 1;
     const rawUrl = `${imgHost}${jcon('mediaPath', { kind: MEDIA_PHOTO_FILE, id: aidNum, name })}`;
@@ -886,7 +889,6 @@ function handlePage(gid, token, pageStr) {
     referer: refererFor(),
     original: proxied,
     info: name,
-    jm: { aid: aidNum, img: name, sid },
   };
 }
 
@@ -1223,7 +1225,9 @@ globalThis.plugin = {
       case 'page':
         return handlePage(params.gid, params.token, params.page);
       case 'chapter_page_count': {
-        const ch = rawChapter(params.chapterId);
+        const cid = idStr(params.chapterId);
+        if (!cid) throw httpError(400, 'Invalid chapter id');
+        const ch = rawChapter(cid);
         return { pages: chapterImages(ch).length };
       }
       case 'comments': {

@@ -139,6 +139,10 @@ pub(super) fn settings(app: &App, local: bool, body: &Value) -> Result<Value> {
     app.queue.notify_one();
     Ok(result)
 }
+fn is_multi_chapter_job(job: &Value) -> bool {
+    job["multiChapter"] == true || job["jmAlbum"] == true
+}
+
 pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
     let cfg = app.config();
     if cfg["downloads"]["enabled"] != true {
@@ -152,17 +156,18 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
     if !app.providers.valid_gallery(site, gid, token) {
         return Err(error(400, "画廊编号无效"));
     }
-    let jm_album = app
-        .providers
-        .capabilities(site)
-        .is_some_and(|c| c.download.multi_chapter);
+    let download_caps = app.providers.capabilities(site).map(|c| c.download);
+    let multi_chapter = download_caps.as_ref().is_some_and(|d| d.multi_chapter);
+    let token_is_chapter_or_gid = download_caps
+        .as_ref()
+        .is_some_and(|d| d.token_is_chapter_or_gid);
     let overwrite = body["overwrite"] == true;
     let row = edit(app, |jobs| {
         if let Some(row) = jobs.iter_mut().find(|j| {
             j["site"] == site
                 && j["gid"] == gid
-                && if jm_album {
-                    j["jmAlbum"] == true
+                && if multi_chapter {
+                    is_multi_chapter_job(j)
                 } else {
                     j["token"] == token
                 }
@@ -187,8 +192,12 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
             .map(|t| t.chars().take(500).collect())
             .unwrap_or_else(|| format!("画廊 {gid}"));
         let match_name = sanitize_windows_name(&title);
-        let token = if jm_album { gid } else { token };
-        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"displayTitle":title,"matchName":match_name,"jmAlbum":jm_album,
+        let token = if multi_chapter && token_is_chapter_or_gid {
+            gid
+        } else {
+            token
+        };
+        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"displayTitle":title,"matchName":match_name,"multiChapter":multi_chapter,
             "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false,"sha256":null});
         let row = public(&job);
         jobs.push(job);
@@ -681,18 +690,21 @@ async fn run(app: &App, job: &Value) -> Result<()> {
         .capabilities(site)
         .is_some_and(|c| c.download.multi_chapter);
     let title = string(&gallery["title"]);
-    let jm_chapters = gallery["chapters"]
+    let chapters = gallery["chapters"]
         .as_array()
         .filter(|chapters| multi_chapter && chapters.len() > 1);
     let active_chapter = string(&gallery["activeChapter"]);
     let gallery_pages = gallery["pages"].as_u64().unwrap_or(0);
     let mut chapter_pages = Vec::new();
-    if let Some(chapters) = jm_chapters {
+    if let Some(chapters) = chapters {
         let mut counts = stream::iter(chapters.clone())
             .map(|chapter| async move {
                 let token = string(&chapter["id"]);
                 let name = string(&chapter["name"]);
-                let pages = if token == active_chapter && gallery_pages > 0 {
+                let inline_pages = chapter["pages"].as_u64().filter(|&p| p > 0);
+                let pages = if let Some(p) = inline_pages {
+                    Ok(p)
+                } else if token == active_chapter && gallery_pages > 0 {
                     Ok(gallery_pages)
                 } else {
                     app.providers.chapter_page_count(app, site, token).await
@@ -711,7 +723,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             chapter_pages.push(pages?);
         }
     }
-    let total = if jm_chapters.is_some() {
+    let total = if chapters.is_some() {
         chapter_pages.iter().sum()
     } else {
         gallery_pages
@@ -719,7 +731,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     if total == 0 {
         return Err(error(502, "画廊没有可下载的页面"));
     }
-    let directory = prepare(app, job, root, title, jm_chapters.is_some())?;
+    let directory = prepare(app, job, root, title, chapters.is_some())?;
     let folder = directory
         .file_name()
         .and_then(|v| v.to_str())
@@ -735,7 +747,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             "completed": 0
         }),
     )?;
-    if let Some(chapters) = jm_chapters {
+    if let Some(chapters) = chapters {
         let mut used = std::collections::HashSet::new();
         for (chapter, pages) in chapters.iter().zip(chapter_pages) {
             if !active(app, id) {
@@ -761,7 +773,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
                     }
                 }
             };
-            let legacy = job["jmAlbum"] != true && token == active_chapter;
+            let legacy = !is_multi_chapter_job(job) && token == active_chapter;
             download_pages(
                 app,
                 job,
@@ -1784,7 +1796,7 @@ fn scan_and_backfill_sha256(
                             "title": name,
                             "displayTitle": name,
                             "matchName": match_name,
-                            "jmAlbum": false,
+                            "multiChapter": false,
                             "folder": name,
                             "total": page_count,
                             "completed": page_count,
@@ -1929,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn jm_chapter_folders_distinguish_duplicate_titles_and_keep_unnamed_chapter_numbers() {
+    fn multi_chapter_folders_distinguish_duplicate_titles_and_keep_unnamed_chapter_numbers() {
         let album = Path::new(r"D:\Downloads\Album");
         let mut used = std::collections::HashSet::new();
         for (chapter, expected) in [
@@ -1942,6 +1954,9 @@ mod tests {
         ] {
             assert_eq!(chapter_folder_name(album, &chapter, &mut used), expected);
         }
+        assert!(is_multi_chapter_job(&json!({"multiChapter": true})));
+        assert!(is_multi_chapter_job(&json!({"jmAlbum": true})));
+        assert!(!is_multi_chapter_job(&json!({"multiChapter": false})));
     }
 
     #[test]
