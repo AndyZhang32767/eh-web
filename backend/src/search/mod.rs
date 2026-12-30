@@ -107,7 +107,6 @@ pub use streaming::{
 
 use crate::models::{SearchQuery, SearchResult};
 use crate::{App, Result};
-use serde_json::json;
 use std::time::Duration;
 
 pub(crate) fn sanitize_scope(scope: &str) -> String {
@@ -128,13 +127,13 @@ pub(crate) fn sanitize_scope(scope: &str) -> String {
     }
 }
 
-/// Executes a provider search through the unified UTD query planner and concurrent
-/// multi-branch scheduler whenever a search query is present.
+/// Executes a provider search using canonical EH query format.
 ///
-/// - Single-branch plans run directly on the target provider with the planned native query.
-/// - Multi-branch plans (e.g. `fuzzy` multi-synonym expansion, `specified` 1->N without native OR,
-///   or multi-branch pagination cursors `mb:...`) run through `app.scheduler` and fuse/deduplicate
-///   intra-provider results BEFORE returning a single `SearchResult` (so WRRF never inflates weight).
+/// The host normalizes user input into standard EH syntax once, and dispatches that
+/// EH-format query directly to each module (for dynamic plugins, `DynamicPluginProvider`
+/// also attaches UTD `native` rows looked up by the plugin's declared `shortName`).
+/// Each module converts the EH format into its own native query syntax and executes
+/// any multi-branch concurrency internally.
 pub async fn execute_planned_search(
     app: &App,
     provider_id: &str,
@@ -144,22 +143,14 @@ pub async fn execute_planned_search(
     execute_planned_search_with_deadline(app, provider_id, query, source_site, None).await
 }
 
-/// Same as `execute_planned_search`, with an optional soft deadline so multi-branch providers
-/// (like JM Cartesian fuzzy expansion) cancel straggling branches gracefully and STILL fuse
-/// and return all branches that already completed before the deadline!
+/// Same as `execute_planned_search`, keeping the deadline parameter for callers.
 pub async fn execute_planned_search_with_deadline(
     app: &App,
     provider_id: &str,
     query: &SearchQuery,
-    source_site: &str,
-    deadline: Option<Duration>,
+    _source_site: &str,
+    _deadline: Option<Duration>,
 ) -> Result<SearchResult> {
-    let explicit_mode = query.raw.get("mode").map(String::as_str);
-    let global_legacy = app.config()["search"]["mode"].as_str() == Some("legacy");
-    if explicit_mode == Some("legacy") || (explicit_mode.is_none() && global_legacy) {
-        return app.providers.search(app, provider_id, query).await;
-    }
-
     let kind = query.raw.get("type").map(String::as_str).unwrap_or("");
     let raw_search = query
         .raw
@@ -186,125 +177,14 @@ pub async fn execute_planned_search_with_deadline(
         return app.providers.search(app, provider_id, query).await;
     }
 
-    let Some(caps) = app.providers.capabilities(provider_id) else {
-        return app.providers.search(app, provider_id, query).await;
-    };
-
-    // Only plan with UTD when UTD is loaded OR the provider explicitly uses `detailed`/`fuzzy`.
-    let has_explicit_mode = caps.search.tag_search.is_some();
-    if !app.utd.is_loaded() && !has_explicit_mode {
-        return app.providers.search(app, provider_id, query).await;
+    let eh_query = crate::tags::resolve(app, effective_input)
+        .await
+        .trim()
+        .to_owned();
+    let mut adjusted = query.clone();
+    if !eh_query.is_empty() {
+        adjusted.raw.insert("search".into(), eh_query.clone());
+        adjusted.text = eh_query;
     }
-
-    let plan = plan_query(&app.utd, provider_id, &caps.search, effective_input, source_site)?;
-    let incoming_multi = query
-        .raw
-        .get("next")
-        .and_then(|s| MultiBranchCursor::decode(s));
-
-    if plan.branches.len() <= 1 && incoming_multi.is_none() {
-        let mut adjusted = query.clone();
-        // Auto-apply extracted advanced search parameters (e.g. NH `countries` / HT `lang`)
-        for (k, v) in &plan.advanced_params {
-            adjusted.raw.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-        if let Some(branch) = plan.branches.first() {
-            let rewritten = !branch.native_query.is_empty()
-                && (app.utd.is_loaded()
-                    || plan.mode != crate::providers::capabilities::TagSearchType::Specified);
-            let stripped_to_empty = branch.native_query.is_empty()
-                && (!plan.advanced_params.is_empty() || !plan.limitations.is_empty());
-            if rewritten || stripped_to_empty {
-                adjusted.raw.insert("search".into(), branch.native_query.clone());
-                adjusted.raw.insert("_utd_planned".into(), "1".into());
-                adjusted.text = branch.native_query.clone();
-            }
-        }
-        let mut res = app.providers.search(app, provider_id, &adjusted).await?;
-        if !plan.limitations.is_empty() {
-            res.extra
-                .insert("limitations".into(), json!(plan.limitations));
-        }
-        return Ok(res);
-    }
-
-    // Multi-branch concurrent execution via centralized `SearchScheduler`.
-    let (ts, _) = effective_tag_search(provider_id, &caps.search);
-    let user_max_conc = app.config()["search"]["maxConcurrency"]
-        .as_u64()
-        .unwrap_or(4)
-        .clamp(1, 8) as usize;
-    let mut cfg = SchedulerConfig::default();
-    cfg.max_concurrency = user_max_conc;
-    cfg.min_interval = Duration::from_millis(200);
-    if let Some(ref c) = ts.concurrency {
-        cfg.max_concurrency = c.max_concurrency.max(user_max_conc).clamp(1, 8);
-        cfg.min_interval = Duration::from_millis(c.min_interval_ms.min(250));
-        cfg.timeout = Duration::from_millis(c.timeout_ms.clamp(2000, 60_000));
-    }
-    // Respect stricter upstream rate limit declared on NetworkCapabilities.
-    if let Some(rps) = caps.network.rate_limit_per_sec
-        && rps > 0.0
-    {
-        let upstream_interval = Duration::from_secs_f32(1.0 / rps);
-        if upstream_interval > cfg.min_interval {
-            cfg.min_interval = upstream_interval;
-        }
-    }
-
-    // Soft deadline cancellation: fires slightly before outer timeout so completed branches are fused!
-    let cancel_rx = deadline.map(|d| {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let soft = d.saturating_sub(Duration::from_millis(700)).max(Duration::from_secs(2));
-        tokio::spawn(async move {
-            tokio::time::sleep(soft).await;
-            let _ = tx.send(true);
-        });
-        rx
-    });
-
-    let mut base_query = query.clone();
-    for (k, v) in &plan.advanced_params {
-        base_query.raw.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-    let app_clone = app.clone();
-    let pid_owned = provider_id.to_owned();
-    let fused = app
-        .scheduler
-        .execute_branches(
-            provider_id,
-            plan.branches,
-            incoming_multi.as_ref(),
-            cfg,
-            cancel_rx,
-            move |native_query, cursor| {
-                let app = app_clone.clone();
-                let pid = pid_owned.clone();
-                let mut q = base_query.clone();
-                q.raw.insert("search".into(), native_query.clone());
-                q.raw.insert("_utd_planned".into(), "1".into());
-                q.text = native_query;
-                q.raw.remove("prev");
-                if let Some(c) = cursor {
-                    q.raw.insert("next".into(), c);
-                } else {
-                    q.raw.remove("next");
-                }
-                async move {
-                    app.providers
-                        .search(&app, &pid, &q)
-                        .await
-                        .map_err(|e| BranchFetchError::from_http_error(&e))
-                }
-            },
-        )
-        .await?;
-
-    let mut result = fused.result;
-    if !plan.limitations.is_empty() {
-        result
-            .extra
-            .insert("limitations".into(), json!(plan.limitations));
-    }
-    Ok(result)
+    app.providers.search(app, provider_id, &adjusted).await
 }

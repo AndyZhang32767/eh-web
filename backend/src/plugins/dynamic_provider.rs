@@ -7,9 +7,8 @@ use crate::models::{
 };
 use crate::plugins::js_runtime::JsPluginRuntime;
 use crate::providers::traits::{BoxFuture, Provider, ProviderContext};
-use crate::{App, Query, Result, error, saved_language, string, tags, token_regex};
+use crate::{App, Query, Result, error, saved_language, string, tags};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -261,9 +260,16 @@ impl Provider for DynamicPluginProvider {
         query: &'a SearchQuery,
     ) -> BoxFuture<'a, Result<SearchResult>> {
         let mut raw = query.raw.clone();
-        let utd_planned = raw.remove("_utd_planned").as_deref() == Some("1");
+        raw.remove("_utd_planned");
         let id = self.id.clone();
-        let syntax_eh = self.capabilities.search.syntax_mode == "eh";
+        let utd_site_key = {
+            let sn = self.metadata.short_name.trim().to_ascii_lowercase();
+            if !sn.is_empty() {
+                sn
+            } else {
+                self.id.to_ascii_lowercase()
+            }
+        };
         Box::pin(async move {
             let raw_search = raw.get("search").map(String::as_str).unwrap_or_default();
             let raw_tag = raw.get("tag").map(String::as_str).unwrap_or_default();
@@ -274,42 +280,22 @@ impl Provider for DynamicPluginProvider {
             } else {
                 raw_tag.to_owned()
             };
-            let resolved_search = if !combined.trim().is_empty() {
-                if utd_planned {
-                    Some(combined.clone())
-                } else if syntax_eh {
-                    Some(tags::resolve(&ctx.app, &combined).await)
-                } else {
-                    None
-                }
+            let eh_query = if !combined.trim().is_empty() {
+                tags::resolve(&ctx.app, &combined).await.trim().to_owned()
             } else {
-                None
+                String::new()
             };
-            let mut chinese_candidates: HashMap<String, Vec<String>> = HashMap::new();
-            if syntax_eh
-                && let Some(ref resolved) = resolved_search
-            {
-                for tok in token_regex().find_iter(resolved) {
-                    let clean = tok
-                        .as_str()
-                        .trim_start_matches(['~', '-', '+'])
-                        .replace('"', "")
-                        .trim()
-                        .trim_end_matches('$')
-                        .trim()
-                        .to_owned();
-                    if !clean.is_empty() && !clean.contains(':') {
-                        let cands = tags::resolve_site_candidates(&ctx.app, &id, &clean).await;
-                        if !cands.is_empty() {
-                            chinese_candidates.insert(clean, cands);
-                        }
-                    }
-                }
-            }
+            let utd_terms = if ctx.app.utd.is_loaded() && !eh_query.is_empty() {
+                ctx.app.utd.resolve_eh_query_for_site(&utd_site_key, &eh_query)
+            } else {
+                json!([])
+            };
             let params = json!({
                 "raw": raw,
-                "resolvedSearch": resolved_search,
-                "chineseCandidates": chinese_candidates,
+                "ehQuery": eh_query,
+                "resolvedSearch": eh_query,
+                "utdSite": utd_site_key,
+                "utdTerms": utd_terms,
             });
             let value = self.call_async(&ctx.app, "search", params).await?;
             Ok(SearchResult::from_legacy_value(&id, value))

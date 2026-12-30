@@ -496,8 +496,6 @@ impl SearchCapabilities {
         }
         if self.language_param.is_some() {
             LanguageFilterMode::Advanced
-        } else if self.syntax_mode == "jm" {
-            LanguageFilterMode::Unsupported
         } else {
             LanguageFilterMode::Tag
         }

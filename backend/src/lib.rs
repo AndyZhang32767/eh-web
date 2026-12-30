@@ -207,7 +207,6 @@ pub struct StateData {
     search_sessions: Arc<search::SearchSessionStore>,
     stream_sessions: Arc<search::StreamingSearchStore>,
     provider_stats: Arc<search::ProviderStatsTracker>,
-    scheduler: Arc<search::SearchScheduler>,
     version_warning: Mutex<Option<String>>,
     recent_errors: Mutex<VecDeque<(u64, String)>>,
     recent_warnings: Mutex<VecDeque<(u64, String)>>,
@@ -2623,7 +2622,6 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
     let search_sessions = Arc::new(search::SearchSessionStore::new());
     let stream_sessions = Arc::new(search::StreamingSearchStore::new());
     let provider_stats = Arc::new(search::ProviderStatsTracker::new());
-    let scheduler = Arc::new(search::SearchScheduler::new());
     let app = Arc::new(StateData {
         dir: data_dir,
         config: Mutex::new(Arc::new(cfg)),
@@ -2657,7 +2655,6 @@ async fn serve_inner<F: std::future::Future<Output = ()> + Send + 'static>(
         search_sessions,
         stream_sessions,
         provider_stats,
-        scheduler,
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
         recent_warnings: Mutex::default(),
@@ -2774,7 +2771,6 @@ pub fn new_test_app_in_dir(dir: PathBuf) -> App {
         search_sessions: Arc::new(search::SearchSessionStore::new()),
         stream_sessions: Arc::new(search::StreamingSearchStore::new()),
         provider_stats: Arc::new(search::ProviderStatsTracker::new()),
-        scheduler: Arc::new(search::SearchScheduler::new()),
         version_warning: Mutex::new(None),
         recent_errors: Mutex::default(),
         recent_warnings: Mutex::default(),
@@ -2878,7 +2874,6 @@ mod tests {
             search_sessions: Arc::new(search::SearchSessionStore::new()),
             stream_sessions: Arc::new(search::StreamingSearchStore::new()),
             provider_stats: Arc::new(search::ProviderStatsTracker::new()),
-            scheduler: Arc::new(search::SearchScheduler::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

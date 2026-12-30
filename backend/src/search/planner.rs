@@ -97,33 +97,14 @@ pub fn effective_tag_search(
     if let Some(ref ts) = search_caps.tag_search {
         return (ts.clone(), false);
     }
-    // Backward compatibility for legacy plugins without `tagSearch`.
-    if search_caps.syntax_mode == "jm" {
-        let mut ts = TagSearchCapabilities::specified(provider_id);
-        ts.fallback_policy = FallbackPolicy::UseSanitizedTranslation;
-        ts.operators = TagOperatorSupport {
-            and: true,
-            or: true,
-            exclude: true,
-            exact: false,
-            include_namespace: false,
-            quote_spaces: false,
-            and_prefix: Some("+".into()),
-            or_prefix: None,
-            exclude_prefix: "-".into(),
-            max_branches: 12,
-            max_terms_per_concept: 4,
-        };
-        (ts, true)
-    } else {
-        let src = if provider_id == "ex" { "eh" } else { provider_id };
-        let mut ts = TagSearchCapabilities::specified(src);
-        ts.operators.or = search_caps.or_tags;
-        ts.operators.exclude = search_caps.exclude_tags;
-        ts.operators.or_prefix = search_caps.or_tags.then(|| "~".into());
-        ts.operators.exact = src == "eh";
-        (ts, true)
-    }
+    // Backward compatibility for plugins without explicit `tagSearch`.
+    let src = if provider_id == "ex" { "eh" } else { provider_id };
+    let mut ts = TagSearchCapabilities::specified(src);
+    ts.operators.or = search_caps.or_tags;
+    ts.operators.exclude = search_caps.exclude_tags;
+    ts.operators.or_prefix = search_caps.or_tags.then(|| "~".into());
+    ts.operators.exact = src == "eh";
+    (ts, true)
 }
 
 fn parse_query_tokens(raw_query: &str, source_site: &str) -> Vec<ParsedToken> {

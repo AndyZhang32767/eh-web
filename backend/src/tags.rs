@@ -875,56 +875,6 @@ pub(super) fn translate_provider_gallery(
     }
 }
 
-pub(super) async fn resolve_site_candidates(app: &App, site: &str, s: &str) -> Vec<String> {
-    if s.encode_utf16().count() > 200 {
-        return Vec::new();
-    }
-    if app.utd.is_loaded() {
-        let res = app.utd.resolve("auto", site, s);
-        let mut keys = Vec::new();
-        for c in res.concepts {
-            for t in c.targets {
-                let k = format!("{}:{}", t.namespace, t.name);
-                if !keys.contains(&k) {
-                    keys.push(k);
-                }
-                if keys.len() >= 6 {
-                    return keys;
-                }
-            }
-        }
-        if !keys.is_empty() {
-            return keys;
-        }
-    }
-    if !chinese(s) {
-        return Vec::new();
-    }
-    let Some(db) = available(app).await else {
-        return Vec::new();
-    };
-    let normalized = normalize(s);
-    let (ns, name) = split(&normalized);
-    if s.contains(':') && ns.is_none() {
-        return Vec::new();
-    }
-    let mut keys = Vec::new();
-    for e in &db.entries {
-        if ns.is_some_and(|want| e.namespace != want) {
-            continue;
-        }
-        if e.names.iter().any(|v| v == name) {
-            if !keys.contains(&e.key) {
-                keys.push(e.key.clone());
-            }
-            if keys.len() >= 6 {
-                break;
-            }
-        }
-    }
-    keys
-}
-
 fn find_untyped_tag_namespace(db: &Dictionary, name: &str) -> Option<&'static str> {
     ["female", "male", "mixed", "other", "cosplayer", "location"]
         .into_iter()
