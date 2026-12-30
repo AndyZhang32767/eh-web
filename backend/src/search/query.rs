@@ -38,66 +38,50 @@ impl NormalizedQuery {
         }
     }
 
-    /// Adapts this normalized query for a specific target provider via the central tag mapper.
+    /// Adapts this normalized query for a specific target provider via its declared capabilities.
     pub async fn adapt_for_provider(
         &self,
         app: &App,
         target_provider: &str,
         cursor: Option<String>,
     ) -> SearchQuery {
-        let source_lang_param = app
-            .providers
-            .capabilities(&self.source_site)
-            .and_then(|c| c.search.language_param);
-        let countries = if source_lang_param.as_deref() == Some("countries") {
-            self.languages.join(",")
-        } else {
-            String::new()
-        };
-        let mapped = tags::map_query(
-            app,
-            &self.source_site,
-            target_provider,
-            &self.raw_text,
-            &countries,
-        )
-        .await;
-        let query_text = mapped["query"].as_str().unwrap_or(&self.raw_text).trim().to_owned();
-        let mapped_countries = mapped["countries"].as_str().unwrap_or("").trim().to_owned();
-        let mapped_lang = mapped["lang"].as_str().unwrap_or("").trim().to_owned();
-
         let mut raw = HashMap::new();
         raw.insert("type".into(), self.kind.clone());
         // When UTD is loaded, pass raw user query directly so `execute_planned_search`
         // performs full capability-driven (`specified` / `detailed` / `fuzzy`) planning
-        // without double-translating. Keep legacy `map_query` for language/country extraction
-        // and offline fallback.
-        let effective_query = if app.utd.is_loaded() && !self.raw_text.is_empty() {
+        // without double-translating. When UTD is offline, resolve Chinese terms via local dict.
+        let effective_query = if self.raw_text.is_empty() || app.utd.is_loaded() {
             self.raw_text.clone()
         } else {
-            query_text
+            tags::resolve(app, &self.raw_text).await.trim().to_owned()
         };
         if !effective_query.is_empty() {
-            raw.insert("search".into(), effective_query.clone());
+            raw.insert("search".into(), effective_query);
         }
-        if !mapped_countries.is_empty() {
-            raw.insert("countries".into(), mapped_countries);
-        }
-        if !mapped_lang.is_empty() {
-            raw.insert("lang".into(), mapped_lang);
-        } else if !self.languages.is_empty()
+        if !self.languages.is_empty()
             && let Some(target_caps) = app.providers.capabilities(target_provider)
             && let Some(lang_param) = target_caps.search.language_param.as_deref()
-            && lang_param != "countries"
         {
-            let first = &self.languages[0];
-            let mapped_val = target_caps
-                .search
-                .language_param_map
-                .get(first)
-                .cloned()
-                .unwrap_or_else(|| first.clone());
-            raw.insert(lang_param.to_owned(), mapped_val);
+            let mapped_vals: Vec<String> = self
+                .languages
+                .iter()
+                .map(|lang| {
+                    target_caps
+                        .search
+                        .language_param_map
+                        .get(lang)
+                        .cloned()
+                        .unwrap_or_else(|| lang.clone())
+                })
+                .filter(|v| !v.is_empty())
+                .collect();
+            if !mapped_vals.is_empty() {
+                if lang_param == "countries" {
+                    raw.insert(lang_param.to_owned(), mapped_vals.join(","));
+                } else {
+                    raw.insert(lang_param.to_owned(), mapped_vals[0].clone());
+                }
+            }
         }
         if !self.sort.is_empty() {
             raw.insert("sort".into(), self.sort.clone());

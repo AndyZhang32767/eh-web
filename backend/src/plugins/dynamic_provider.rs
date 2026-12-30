@@ -246,7 +246,7 @@ impl Provider for DynamicPluginProvider {
         if query.get("cache_kind").map(String::as_str) == Some("cover") {
             return 0;
         }
-        if self.id == "jm" && !query.contains_key("jm_aid") {
+        if query.keys().all(|k| matches!(k.as_str(), "url" | "site" | "cache_kind")) {
             return 0;
         }
         self.call_sync(&ctx.app, "descramble_segments", json!({ "query": query }))
@@ -264,7 +264,6 @@ impl Provider for DynamicPluginProvider {
         let utd_planned = raw.remove("_utd_planned").as_deref() == Some("1");
         let id = self.id.clone();
         let syntax_eh = self.capabilities.search.syntax_mode == "eh";
-        let is_hitomi = self.tag_translation_mode == "hitomi";
         Box::pin(async move {
             let raw_search = raw.get("search").map(String::as_str).unwrap_or_default();
             let raw_tag = raw.get("tag").map(String::as_str).unwrap_or_default();
@@ -287,7 +286,7 @@ impl Provider for DynamicPluginProvider {
                 None
             };
             let mut chinese_candidates: HashMap<String, Vec<String>> = HashMap::new();
-            if is_hitomi
+            if syntax_eh
                 && let Some(ref resolved) = resolved_search
             {
                 for tok in token_regex().find_iter(resolved) {
@@ -300,7 +299,7 @@ impl Provider for DynamicPluginProvider {
                         .trim()
                         .to_owned();
                     if !clean.is_empty() && !clean.contains(':') {
-                        let cands = tags::resolve_hitomi_candidates(&ctx.app, &clean).await;
+                        let cands = tags::resolve_site_candidates(&ctx.app, &id, &clean).await;
                         if !cands.is_empty() {
                             chinese_candidates.insert(clean, cands);
                         }
@@ -361,11 +360,9 @@ impl Provider for DynamicPluginProvider {
                     json!({ "gid": gid_owned, "token": token_owned, "page": page }),
                 )
                 .await?;
-            match mode.as_str() {
-                "nh" => tags::translate_nh(&ctx.app, &mut data),
-                "hitomi" => tags::translate_hitomi(&ctx.app, &mut data),
-                "eh" => tags::translate_gallery(&ctx.app, &mut data),
-                _ => {}
+            if mode != "none" {
+                let resolve_untyped_ns = matches!(mode.as_str(), "nh" | "resolve_untyped");
+                tags::translate_provider_gallery(&ctx.app, &id, &mut data, resolve_untyped_ns);
             }
             Ok(Gallery::from_legacy_value(&id, &gid_owned, &token_owned, data))
         })

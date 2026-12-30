@@ -2274,16 +2274,6 @@ async fn handle(
         }
         (&Method::GET, ["tags", "suggest"]) => tags::suggest(app, q(&query, "q")),
         (&Method::GET, ["tags", "search-labels"]) => tags::search_labels(app, q(&query, "q")),
-        (&Method::GET, ["tags", "map"]) => {
-            tags::map_query(
-                app,
-                q(&query, "from"),
-                site,
-                q(&query, "q"),
-                q(&query, "countries"),
-            )
-            .await
-        }
         (&Method::GET, ["tags", "mine"]) => {
             app.providers
                 .my_tags(app, site, q(&query, "set"), None)

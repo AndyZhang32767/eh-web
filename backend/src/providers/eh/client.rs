@@ -398,8 +398,7 @@ pub(crate) async fn list(app: &App, site: &str, mut query: Query) -> Result<Valu
         return Err(error(400, "最低评分须为 2 到 5 星"));
     }
     if let Some(search) = query.get_mut("search") {
-        let mapped = tags::map_query(app, "", site, search, "").await;
-        *search = string(&mapped["query"]).to_owned();
+        *search = tags::resolve(app, search).await;
     }
     let parser::Listing { items, mut fields } =
         parser::list(&html(app, list_url(site, &query)?, site, Query::new()).await?);
