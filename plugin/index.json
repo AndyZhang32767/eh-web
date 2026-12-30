@@ -1,6 +1,6 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-29T18:09:59Z",
+    "updatedAt":  "2026-12-30T02:43:57Z",
     "plugins":  [
                     {
                         "id":  "nh",
@@ -28,7 +28,7 @@
                         "id":  "jm",
                         "shortName":  "JM",
                         "name":  "18comic (JM)",
-                        "version":  "2.0.0pre6",
+                        "version":  "2.0.0pre7",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "8a9c9d91c0e42b85a54230e291a907a6ca424164aa8ba6d844b2199b24d2cd90",
-                        "size":  185148,
+                        "sha256":  "3299e84b8835ed67d31240e6ed8042615339285f855f379b6ef63ad80dafe301",
+                        "size":  185684,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],

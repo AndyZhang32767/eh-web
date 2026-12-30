@@ -638,6 +638,71 @@ function galleryText(value) {
   return /^(?:null\s*)+$/.test(text) ? '' : text;
 }
 
+const jmPageCache = new Map();
+const jmPageQueue = new Map();
+const jmPageRequests = new Map();
+
+function rememberJmPages(gid, pages) {
+  if (!Number.isSafeInteger(pages) || pages <= 0) return;
+  jmPageCache.delete(gid);
+  jmPageCache.set(gid, { pages, expires: Date.now() + 600_000 });
+  if (jmPageCache.size > 512) jmPageCache.delete(jmPageCache.keys().next().value);
+}
+
+function loadVisibleJmPages() {
+  for (const [node, job] of jmPageQueue) {
+    if (!node.isConnected) {
+      jmPageQueue.delete(node);
+      continue;
+    }
+    const { gid, observer, show } = job;
+    const cached = jmPageCache.get(gid);
+    let request = jmPageRequests.get(gid);
+    if (!request && !(cached?.expires > Date.now())) {
+      if (jmPageRequests.size >= 3) continue;
+      request = api('/preview/' + gid + '?site=jm&pagesOnly=1', { withSite: false })
+        .then(card => rememberJmPages(gid, card.pages))
+        .catch(() => {}) // Keep the placeholder until the next render.
+        .finally(() => {
+          jmPageRequests.delete(gid);
+          loadVisibleJmPages();
+        });
+      jmPageRequests.set(gid, request);
+    }
+    observer.disconnect();
+    jmPageQueue.delete(node);
+    if (request) request.then(show);
+    else show();
+  }
+}
+
+function bindJmPages(node, id, pages, prefix = '') {
+  const gid = String(id);
+  if (!/^[1-9]\d{0,9}$/.test(gid)) return;
+  rememberJmPages(gid, pages);
+  const show = () => {
+    const cached = jmPageCache.get(gid);
+    if (!cached || cached.expires <= Date.now()) return false;
+    node.textContent = prefix + cached.pages + ' 页';
+    return true;
+  };
+  if (show() || typeof IntersectionObserver === 'undefined') return;
+  let timer;
+  const observer = new IntersectionObserver(entries => {
+    clearTimeout(timer);
+    if (entries[entries.length - 1].isIntersecting) {
+      // Skip cards that only pass through the viewport during a quick scroll.
+      timer = setTimeout(() => {
+        jmPageQueue.set(node, { gid, observer, show });
+        loadVisibleJmPages();
+      }, 150);
+    } else {
+      jmPageQueue.delete(node);
+    }
+  });
+  observer.observe(node);
+}
+
 function galleryCard(g, source = null) {
   const title = galleryText(g.title) || galleryText(g.titleJpn);
   const category = galleryText(g.category);
@@ -664,9 +729,16 @@ function galleryCard(g, source = null) {
   const metaLead = icon || (isJm && dlIcon)
     ? h('span', { class: 'meta-lead' }, icon, badge, isJm ? dlIcon : null)
     : badge;
-  const metaSummary = (!isJm && dlIcon) || summary
+  const metaSummary = isJm || dlIcon || summary
     ? h('span', { class: 'meta-summary' }, !isJm ? dlIcon : null, summary || null)
     : null;
+  if (isJm) {
+    if (Number.isSafeInteger(g.pages) && g.pages > 0) rememberJmPages(String(g.gid), g.pages);
+    else {
+      if (!summary) metaSummary.textContent = '—';
+      bindJmPages(metaSummary, g.gid, null, summary ? summary + '  ' : '');
+    }
+  }
   const href = `#/g/${g.gid}/${g.token}` + (source ? '?source=' + source : '');
   return h('a', { class: 'card', href },
     h('div', { class: 'thumb' }, g.thumb ? h('img', { src: img(g.thumb, 0, 'cover'), alt: '', loading: 'lazy' }) : null),

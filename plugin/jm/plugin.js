@@ -9,7 +9,7 @@
  * via the host's `eh.jcon(op, args)` bridge.
  */
 
-const VERSION = '2.0.0pre6';
+const VERSION = '2.0.0pre7';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -352,6 +352,12 @@ function webLikes(gid) {
   } catch { return null; }
 }
 
+function albumPages(album) {
+  const value = album?.total_photos;
+  const pages = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  return Number.isSafeInteger(pages) && pages > 0 ? pages : null;
+}
+
 function buildCard(item, imgHost) {
   const gid = idStr(item?.id) || idStr(item?.aid);
   const title = String(item?.name || item?.title || '').trim();
@@ -369,7 +375,7 @@ function buildCard(item, imgHost) {
     title,
     titleJpn: null,
     thumb,
-    pages: countU64(item.total_views) !== null ? null : null,
+    pages: albumPages(item) ?? albumPages(cachedAlbum(gid)),
     category,
     uploader: author || null,
     rating: null,
@@ -383,12 +389,18 @@ function hasNextPage(page, itemCount, total) {
   return itemCount >= 80;
 }
 
+function cachedAlbum(key) {
+  const cached = albumCache.get(key);
+  return cached && Date.now() - cached.ts < CACHE_TTL_MS ? cached.data : null;
+}
+
 function rawAlbum(gid) {
   const key = String(gid);
-  const cached = albumCache.get(key);
-  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.data;
+  const cached = cachedAlbum(key);
+  if (cached) return cached;
   const data = getApi(EP_ALBUM, [['id', key]], false);
-  if (albumCache.size >= CACHE_SIZE) albumCache.clear();
+  albumCache.delete(key);
+  if (albumCache.size >= CACHE_SIZE) albumCache.delete(albumCache.keys().next().value);
   albumCache.set(key, { ts: Date.now(), data });
   return data;
 }
@@ -720,8 +732,8 @@ function handleSearch(params) {
 
   if (search) {
     const jmNum = search.match(/^jm([1-9]\d{0,9})$/i);
-    const normSearch = jmNum ? jmNum[1] : search;
-    const data = getApi(EP_SEARCH, [['search_query', normSearch], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
+    const data = jmNum ? { redirect_aid: jmNum[1] }
+      : getApi(EP_SEARCH, [['search_query', search], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
     const redir = idStr(data?.redirect_aid);
     if (redir) {
       const album = rawAlbum(redir);
@@ -1171,6 +1183,9 @@ globalThis.plugin = {
       case 'preview': {
         const gid = String(params.gid || '');
         if (!validGallery(gid, gid)) throw httpError(400, 'Invalid gallery id');
+        if (params.query?.pagesOnly === '1' && params.query?.photo !== '1') {
+          return { gid, token: gid, pages: albumPages(rawAlbum(gid)) };
+        }
         const setting = ensureSetting();
         const imgHost = effectiveImgHost(setting.imgHost);
         let albumId = gid;

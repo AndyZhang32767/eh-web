@@ -283,6 +283,8 @@ function openWorkEditionsDialog(ranked, onSplit) {
           more.setAttribute('aria-expanded', String(!details.hidden));
         },
       }, '⋮');
+      const pageLabel = h('span', {}, Number.isFinite(g.pages) && g.pages > 0 ? `${g.pages} 页` : '页数 —');
+      if (g.providerId === 'jm') bindJmPages(pageLabel, g.nativeId, g.pages);
       return h('div', { class: 'fss-edition-gallery-row' },
         h('label', { class: 'fss-edition-choice' },
           cover,
@@ -290,7 +292,7 @@ function openWorkEditionsDialog(ranked, onSplit) {
             h('strong', { class: 'fss-edition-title', 'data-no-i18n': 'true', title }, title),
             h('span', { class: 'fss-edition-source', 'data-no-i18n': 'true' }, providerIcon, pInfo.fullName),
             h('span', { class: 'fss-edition-meta muted' },
-              h('span', {}, Number.isFinite(g.pages) && g.pages > 0 ? `${g.pages} 页` : '页数 —'),
+              pageLabel,
               h('span', { 'aria-hidden': 'true' }, '·'),
               h('span', {}, rating))),
           radio),
@@ -454,6 +456,7 @@ function buildUnifiedWorkCard(ranked, onSplit, opts = {}) {
   const hasPages = typeof rep.pages === 'number' && Number.isFinite(rep.pages) && rep.pages > 0;
   const pagesNode = h('span', { class: 'work-pages muted', 'data-no-i18n': hasPages ? 'true' : undefined },
     hasPages ? `${rep.pages} 页` : '—');
+  if (isJm) bindJmPages(pagesNode, rep.gid, rep.pages);
 
   // 2. Title (full title of current edition)
   const fullTitle = rep.title || cl.canonicalTitle || '(无标题)';
