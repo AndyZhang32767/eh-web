@@ -810,7 +810,11 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
     };
     let cache_page: u64 = q(query, "cache_page").parse().unwrap_or(0);
     let use_cache = !cache_title.is_empty() && cache_page > 0;
-    let source_url = q(query, "u").trim().to_owned();
+    let source_url = {
+        let u = q(query, "u").trim();
+        if !u.is_empty() { u } else { q(query, "url").trim() }
+    }
+    .to_owned();
     let use_cover_cache = !use_cache && q(query, "cache_kind") == "cover" && !source_url.is_empty();
     if use_cache {
         let app_c = app.clone();
@@ -826,7 +830,7 @@ pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response>
         return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
 
-    let reply = image(app, q(query, "u"), None, 60).await?;
+    let reply = image(app, &source_url, None, 60).await?;
     let mime = reply
         .headers()
         .get(header::CONTENT_TYPE)

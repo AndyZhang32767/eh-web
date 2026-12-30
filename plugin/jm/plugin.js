@@ -131,8 +131,15 @@ function allowedImageHost(host) {
   if (matchesDom(apiDomain())) return true;
   const cdn = imgCdnSetting();
   if (cdn && cdn !== 'main' && matchesDom(cdn)) return true;
-  if (settingCache?.imgHost) {
-    const m = settingCache.imgHost.match(/^https?:\/\/([^/]+)/i);
+  let cachedImgHost = settingCache?.imgHost || '';
+  if (!cachedImgHost) {
+    try {
+      const saved = JSON.parse(eh.dataReadJson('jm_img_host.json', 'null') || 'null');
+      if (saved && typeof saved.imgHost === 'string') cachedImgHost = saved.imgHost;
+    } catch { /* ignore */ }
+  }
+  if (cachedImgHost) {
+    const m = cachedImgHost.match(/^https?:\/\/([^/]+)/i);
     if (m && matchesDom(m[1].toLowerCase())) return true;
   }
   const presets = jcon('imgCdnDomains') || [];
@@ -293,7 +300,13 @@ function ensureSetting() {
   const rawImg = String(data?.img_host || '').trim().replace(/\/+$/, '');
   const imgHost = rawImg ? (rawImg.includes('://') ? rawImg : `https://${rawImg}`) : `https://${host}`;
   const sid = Number(data?.scramble_id) || jcon('defaultScrambleId');
+  const prevImgHost = settingCache?.imgHost || '';
   settingCache = { apiDomain: host, imgHost, scrambleId: sid, fetchedAt: Date.now() };
+  if (imgHost && imgHost !== prevImgHost) {
+    try {
+      eh.dataWriteJson('jm_img_host.json', JSON.stringify({ imgHost, apiDomain: host, updatedAt: Date.now() }));
+    } catch { /* ignore */ }
+  }
   return settingCache;
 }
 
@@ -306,12 +319,12 @@ function albumCoverUrl(imgHost, gid, thumbRaw) {
 }
 
 function jmImgProxy(rawUrl, aid, imgName, sid) {
-  const qs = `url=${eh.urlEncode(rawUrl)}&site=jm&jm_aid=${aid}&jm_img=${eh.urlEncode(imgName)}&jm_sid=${sid}`;
-  return `api/img?${qs}`;
+  const qs = `u=${eh.urlEncode(rawUrl)}&site=jm&jm_aid=${aid}&jm_img=${eh.urlEncode(imgName)}&jm_sid=${sid}`;
+  return `/api/img?${qs}`;
 }
 
 function nativeImageProxy(rawUrl) {
-  return `api/img?url=${eh.urlEncode(rawUrl)}&site=jm`;
+  return `/api/img?u=${eh.urlEncode(rawUrl)}&site=jm`;
 }
 
 function albumLikes(value) {

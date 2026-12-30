@@ -494,7 +494,9 @@ impl ProviderManager {
             cache.allowed.clear();
             cache.specs.clear();
         }
-        if cache.allowed.len() < 512 {
+        // Only cache positive matches: dynamic plugins (e.g. JM) may discover a new CDN
+        // imgHost at runtime on another worker thread, so never permanently cache `None`.
+        if matched.is_some() && cache.allowed.len() < 512 {
             cache.allowed.insert(host_low, matched.clone());
         }
         matched

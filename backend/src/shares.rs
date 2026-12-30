@@ -147,7 +147,10 @@ fn image_url(secret: &str, id: &str, raw: &Value) -> Value {
     if raw.is_empty() {
         return Value::Null;
     }
-    let query = match raw.strip_prefix("/api/img?") {
+    let query = match raw
+        .strip_prefix("/api/img?")
+        .or_else(|| raw.strip_prefix("api/img?"))
+    {
         Some(query) => query.to_owned(),
         None => url::form_urlencoded::Serializer::new(String::new())
             .append_pair("u", raw)

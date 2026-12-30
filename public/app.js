@@ -191,8 +191,8 @@ function img(url, width = 0, cacheKind = '') {
   const raw = String(url || '');
   if (raw.startsWith('/api/share/')) return raw;
   const suffix = (width ? `&width=${width}` : '') + (cacheKind ? `&cache_kind=${encodeURIComponent(cacheKind)}` : '');
-  if (raw.startsWith('/api/img?')) {
-    let out = raw;
+  if (raw.startsWith('/api/img?') || raw.startsWith('api/img?')) {
+    let out = raw.startsWith('/') ? raw : '/' + raw;
     if (width && !out.includes('&width=')) out += `&width=${width}`;
     if (cacheKind && !out.includes('&cache_kind=')) out += `&cache_kind=${encodeURIComponent(cacheKind)}`;
     return out;
