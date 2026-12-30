@@ -33,6 +33,16 @@ $defs = @(
         icon = 'assets/hitomi-icon.png'
         assets = @('assets/hitomi-icon.png')
         nativeLibs = @()
+    },
+    @{
+        id = 'pica'
+        shortName = 'PICA'
+        name = '哔咔漫画'
+        version = '2.0.0pre1'
+        description = '本机 Pica Comic Now 适配器，支持账号登录、搜索和分章阅读。'
+        icon = 'assets/icon.svg'
+        assets = @('assets/icon.svg')
+        nativeLibs = @()
     }
 )
 
