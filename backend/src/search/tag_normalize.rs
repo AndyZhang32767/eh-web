@@ -7,9 +7,9 @@
 //! 1. Flat string array (`["schoolgirl", "full color"]`)
 //! 2. `namespace:name` string array (`["female:schoolgirl", "other:full color"]`)
 //! 3. Namespace-keyed object (`{"female": ["schoolgirl", {"name": "elf"}]}`)
-//! 4. Grouped object array — actual EH / EX / NH / HT / JM `gallery.tags` format:
+//! 4. Grouped object array — standard `gallery.tags` format:
 //!    `[{"namespace": "female", "translation": "女性", "tags": [{"name": "schoolgirl", "ns": "female"}]}]`
-//! 5. Flat tag object array (`[{"name": "schoolgirl", "ns": "female"}, {"tag": "elf", "female": 1}]`)
+//! 5. Flat tag object array (`[{"name": "schoolgirl", "ns": "female"}, {"tag": "elf", "ns": "female"}]`)
 
 use crate::tags::Dictionary;
 use crate::utd::{EvidenceKind, MatchKind, UtdService};
@@ -84,7 +84,7 @@ fn format_clean_tag(ns_opt: Option<&str>, name_raw: &str) -> Option<String> {
     }
 }
 
-/// Extracts a single tag object (`{ name / tag / raw, ns / namespace / female / male }`)
+/// Extracts a single tag object (`{ name / tag / raw, ns / namespace }`)
 /// using an optional enclosing group namespace.
 fn extract_tag_object(obj: &serde_json::Map<String, Value>, group_ns: Option<&str>) -> Option<String> {
     let name = obj
@@ -95,28 +95,13 @@ fn extract_tag_object(obj: &serde_json::Map<String, Value>, group_ns: Option<&st
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
 
-    let mut ns = obj
+    let ns = obj
         .get("ns")
         .or_else(|| obj.get("namespace"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(group_ns);
-
-    // Hitomi raw tag objects encode gender via `female: 1` / `male: 1`
-    if ns.is_none() || ns == Some("tag") {
-        let is_female = obj
-            .get("female")
-            .is_some_and(|v| v.as_i64() == Some(1) || v.as_str() == Some("1") || v.as_bool() == Some(true));
-        let is_male = obj
-            .get("male")
-            .is_some_and(|v| v.as_i64() == Some(1) || v.as_str() == Some("1") || v.as_bool() == Some(true));
-        if is_female {
-            ns = Some("female");
-        } else if is_male {
-            ns = Some("male");
-        }
-    }
 
     format_clean_tag(ns, name)
 }
@@ -355,7 +340,7 @@ pub fn resolve_tag_to_eh(
         let mut res = utd.resolve(&src_provider, "eh", &clean);
         // If provider-scoped lookup missed and tag already carries a namespace (e.g. EH canonical key
         // stored in `tag_weights`), fall back to `"auto"` -> `"eh"`.
-        if matches!(res.status, MatchKind::Unknown | MatchKind::JmOnly) && src_provider != "auto" {
+        if matches!(res.status, MatchKind::Unknown) && src_provider != "auto" {
             let auto_res = utd.resolve("auto", "eh", &clean);
             if !matches!(auto_res.status, MatchKind::Unknown) {
                 res = auto_res;

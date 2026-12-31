@@ -307,18 +307,13 @@ impl RankableWork {
             .extra
             .get("ratingCount")
             .and_then(|v| v.as_u64());
-        let raw_popularity = cluster
-            .representative
-            .extra
-            .get("favorites")
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                cluster
-                    .representative
-                    .extra
-                    .get("views")
-                    .and_then(|v| v.as_f64())
-            });
+        let rep = &cluster.representative;
+        let raw_popularity = if rep.extra.contains_key("popularityPolicy") {
+            super::admission::popularity(rep)
+        } else {
+            rep.favorites.map(|n| n as f64)
+                .or_else(|| rep.extra.get("views").and_then(|v| v.as_f64()))
+        };
         let published_at_ms = cluster
             .representative
             .extra

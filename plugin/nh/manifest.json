@@ -2,15 +2,15 @@
     "id":  "nh",
     "shortName":  "NH",
     "name":  "Nhentai",
-    "version":  "2.0.0pre4",
+    "version":  "2.0.0pre5",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "支持浏览和搜索 Nhentai 画廊，提供按语言筛选、随机本子、查看评论与账号收藏同步。",
     "icon":  "assets/nh.svg",
     "entry":  "plugin.js",
-    "sha256":  "85a75502da5b725dc264d188567fbf28ab9a0c9e98cf718bb1886a229db52cf0",
-    "size":  33933,
+    "sha256":  "afb739c0ecd3485dd19490f8ef86b9c36716f76b4d970571889d7de01982c1e6",
+    "size":  35865,
     "assets":  [
                    "assets/nh.svg",
                    "assets/nh-favicon.png"

@@ -146,7 +146,6 @@ pub enum MatchKind {
     Exact,
     Variant,
     Ambiguous,
-    JmOnly,
     Unsupported,
     Unknown,
 }
@@ -158,17 +157,6 @@ pub struct NativeTarget {
     pub name: String,
     pub kind: EvidenceKind,
     pub lossy: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmEntry {
-    pub namespace: String,
-    pub name: String,
-    pub translations: Vec<String>,
-    pub sources: Vec<String>,
-    pub ids: Vec<String>,
-    pub kinds: Vec<EvidenceKind>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,7 +178,6 @@ pub struct UtdResolution {
     pub status: MatchKind,
     pub match_mode: Option<String>,
     pub concepts: Vec<UtdConcept>,
-    pub jm_entries: Vec<JmEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,7 +523,6 @@ impl UtdService {
                 status: MatchKind::Unknown,
                 match_mode: None,
                 concepts: Vec::new(),
-                jm_entries: Vec::new(),
             };
         }
 
@@ -555,7 +541,6 @@ impl UtdService {
                 status: MatchKind::Unknown,
                 match_mode: None,
                 concepts: Vec::new(),
-                jm_entries: Vec::new(),
             };
         };
 
@@ -571,7 +556,6 @@ impl UtdService {
                     let c_ns = uid.split(':').next().unwrap_or("");
                     if ns == "tag" {
                         FLAT_NS.contains(&c_ns)
-                            && !(src == "ht" && matches!(c_ns, "male" | "female"))
                     } else {
                         c_ns == ns
                     }
@@ -673,7 +657,6 @@ impl UtdService {
             status,
             match_mode: (!matches.is_empty()).then(|| mode.to_owned()),
             concepts,
-            jm_entries: Vec::new(),
         };
         if guard.resolve_cache.len() >= 4096 {
             guard.resolve_cache.clear();
@@ -718,26 +701,7 @@ impl UtdService {
             }
         };
 
-        // 1. Bound JM native entries first (reviewed / translation before projected)
-        let mut jm_ranked: Vec<(&JmEntry, EvidenceKind)> = res
-            .jm_entries
-            .iter()
-            .map(|e| {
-                let best = e
-                    .kinds
-                    .iter()
-                    .copied()
-                    .min_by_key(|k| k.priority())
-                    .unwrap_or(EvidenceKind::Projected);
-                (e, best)
-            })
-            .collect();
-        jm_ranked.sort_by_key(|(_, k)| k.priority());
-        for (entry, kind) in jm_ranked {
-            push_term(&mut out, &entry.name, "native", kind, &entry.namespace);
-        }
-
-        // 2. Also inspect concept targets (if already resolved against a native site like `jm`)
+        // Native concept targets precede language fallbacks.
         for c in &res.concepts {
             let mut targets = c.targets.clone();
             targets.sort_by_key(|t| t.kind.priority());
@@ -750,8 +714,7 @@ impl UtdService {
 
         // 3. Namespace-aware multilingual terms from resolved concepts
         for c in &res.concepts {
-            let mut matched_for_concept = c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate)
-                || res.jm_entries.iter().any(|e| e.ids.contains(&c.id));
+            let mut matched_for_concept = c.targets.iter().any(|t| t.kind != EvidenceKind::Candidate);
             let langs = preferred_languages_for_namespace(&c.namespace, lang_prefs);
             for lang in langs {
                 match lang.as_str() {
@@ -988,7 +951,6 @@ impl UtdService {
                     status: MatchKind::Unknown,
                     match_mode: None,
                     concepts: Vec::new(),
-                    jm_entries: Vec::new(),
                 }
             };
             let mut concept_ids = Vec::new();

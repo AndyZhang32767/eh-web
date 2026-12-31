@@ -49,13 +49,13 @@ mod tests {
     fn round_trips_federated_cursors() {
         let mut cursor = FederatedCursor::new();
         cursor.set("eh", Some("next-123".into()));
-        cursor.set("ht", Some("2".into()));
-        cursor.set("nh", None);
+        cursor.set("first", Some("2".into()));
+        cursor.set("second", None);
         assert!(cursor.has_more());
         let encoded = cursor.encode();
         let decoded = FederatedCursor::decode(&encoded).unwrap();
         assert_eq!(decoded, cursor);
         assert_eq!(decoded.get("eh"), Some("next-123"));
-        assert_eq!(decoded.get("nh"), None);
+        assert_eq!(decoded.get("second"), None);
     }
 }

@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre5';
+const VERSION = '2.0.0pre6';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -486,7 +486,68 @@ function listFavorites(rawQuery, page) {
 
 // ---------- Public handlers ----------
 
+// Pupil preserves global popular-all order when intersecting tags. Always
+// score global positions, independently of filters and local page offsets.
+let heatCache;
+function globalHeat() {
+  const now = Date.now();
+  if (heatCache && now - heatCache.ts < NOZOMI_TTL_MS) return heatCache;
+  const limit = 10000;
+  function read(paths) {
+    const requests = paths.map(path => ({
+      method: 'GET', url: LTN_BASE + '/n/' + path, binary: true, timeoutMs: 3500,
+      headers: { Referer: REFERER, 'Accept-Encoding': 'identity', Range: 'bytes=0-' + (limit * 4 - 1) },
+    }));
+    const responses = JSON.parse(eh.httpBatch(JSON.stringify(requests)) || '[]');
+    return paths.map((_, i) => {
+      const r = responses[i];
+      if (!r?.ok || !r.base64) return null;
+      const range = r.headers?.['content-range'];
+      if (range && !/^bytes 0-/i.test(range)) return null;
+      const ids = JSON.parse(eh.base64ToU32BE(r.base64));
+      return ids.length ? ids.slice(0, limit) : null;
+    });
+  }
+  let lists = read(['today', 'week', 'month', 'year'].map(p => allNozomiPath('popular-' + p, 'all')));
+  let weights = [1, 3, 4, 2];
+  if (!lists.some(Boolean)) {
+    lists = read(['popular-all.nozomi']);
+    weights = [1];
+  }
+  const scores = new Map();
+  let total = 0;
+  lists.forEach((ids, i) => {
+    if (!ids) return;
+    total += weights[i];
+    ids.forEach((id, index) => {
+      const points = weights[i] * 2000 / (1 + index / 500);
+      scores.set(id, (scores.get(id) || 0) + points);
+    });
+  });
+  if (!total) return null;
+  heatCache = { ts: now, scores, total, complete: lists.every(Boolean) };
+  return heatCache;
+}
+
 function handleSearch(params) {
+  const result = searchCatalog(params);
+  if (params?.raw?.includePopularity === '1' && result.galleries.length) {
+    try {
+      const heat = globalHeat();
+      if (heat) for (const card of result.galleries) {
+        const points = heat.scores.get(Number(card.gid));
+        if (points !== undefined || heat.complete) {
+          card.estimatedLikes = Math.round((points || 0) / heat.total);
+        }
+      }
+    } catch {
+      // Preserve exact searches and leave the metric unknown on index failure.
+    }
+  }
+  return result;
+}
+
+function searchCatalog(params) {
   const raw = params?.raw || {};
   const kind = String(raw.type || '');
   if (kind === 'watched') throw httpError(400, 'Hitomi.la 不支持订阅');
@@ -681,8 +742,8 @@ function handleGallery(gid, token) {
   for (const r of raw.tags || []) {
     const name = String(r?.tag || '').trim();
     const u = String(r?.url || '').toLowerCase();
-    const isFemale = r?.female === 1 || r?.female === '1' || u.startsWith('/tag/female:') || u.startsWith('/tag/female%3a');
-    const isMale = r?.male === 1 || r?.male === '1' || u.startsWith('/tag/male:') || u.startsWith('/tag/male%3a');
+    const isFemale = r?.female === true || r?.female === 1 || r?.female === '1' || u.startsWith('/tag/female:') || u.startsWith('/tag/female%3a');
+    const isMale = r?.male === true || r?.male === 1 || r?.male === '1' || u.startsWith('/tag/male:') || u.startsWith('/tag/male%3a');
     pushTag(isFemale ? 'female' : isMale ? 'male' : 'tag', name);
   }
   const tags = groups.filter(([, l]) => l.length > 0).map(([namespace, list]) => ({ namespace, tags: list }));
@@ -761,7 +822,7 @@ globalThis.plugin = {
   manifest() {
     return {
       id: 'ht',
-      tagTranslationMode: 'hitomi',
+      tagTranslationMode: 'standard',
       tokenBoundToGid: true,
       metadata: {
         id: 'ht',
@@ -885,7 +946,7 @@ globalThis.plugin = {
         reader: { chapters: false, resolutions: false, reloadToken: false, descrambledImages: false },
         favorites: { supported: true, cloudSync: false, categories: false, localOnly: true },
         subscription: { supported: false, authors: false, tags: false, adminOnly: false },
-        community: { comments: false, commentsEndpoint: false, rating: false, likes: false },
+        community: { popularity: { field: 'estimatedLikes', label: 'Estimated likes', labels: { 'zh-CN': '等效赞数', 'zh-TW': '等效讚數' }, minimum: 200, relaxed: [100, 0], estimated: true }, comments: false, commentsEndpoint: false, rating: false, likes: false },
         download: { supported: true, multiChapter: false, tokenIsChapterOrGid: true },
         linkParser: { supported: true, hosts: ['hitomi.la'] },
       },

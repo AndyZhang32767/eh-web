@@ -904,9 +904,6 @@ pub fn cluster_matches_locked_language_with_caps(
             }
         } else {
             let pid = cluster.representative.provider_id.as_str();
-            if locked == "chinese" && matches!(pid, "jm" | "jmcomic") {
-                return true;
-            }
             if locked == "japanese" && matches!(pid, "eh" | "ex") && !has_translated_tag {
                 return true;
             }

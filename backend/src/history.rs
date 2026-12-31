@@ -571,9 +571,9 @@ mod tests {
                 "schemaVersion": 2,
                 "limit": 0,
                 "eh": [{"query":"alpha","time":10},{"query":"dup","time":5}],
-                "nh": [{"query":"DUP","time":30},{"query":"beta","time":20}],
-                "jm": [{"query":"+gamma","time":40}],
-                "ht": [{"query":"delta","time":25}]
+                "first": [{"query":"DUP","time":30},{"query":"beta","time":20}],
+                "second": [{"query":"+gamma","time":40}],
+                "third": [{"query":"delta","time":25}]
             })
             .to_string(),
         )
@@ -584,9 +584,9 @@ mod tests {
         assert_eq!(clamped_min["entries"].as_array().unwrap().len(), 1);
         assert_eq!(clamped_min["entries"][0]["query"], "+gamma");
         assert!(clamped_min.get("eh").is_none());
-        assert!(clamped_min.get("nh").is_none());
-        assert!(clamped_min.get("jm").is_none());
-        assert!(clamped_min.get("ht").is_none());
+        assert!(clamped_min.get("first").is_none());
+        assert!(clamped_min.get("second").is_none());
+        assert!(clamped_min.get("third").is_none());
 
         // Verify persisted file retained all merged unique entries prior to truncation and created v2 backup.
         assert!(dir.path().join("search_history.json.v2.bak").is_file());

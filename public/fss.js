@@ -439,7 +439,12 @@ function buildUnifiedWorkCard(ranked, onSplit, opts = {}) {
   const preferFavs = discoveryState.metricDisplay === 'favorites';
 
   let metricNode;
-  if (preferFavs && favCount !== null) {
+  const policy = provCaps?.community?.popularity;
+  const count = policy && rep[policy.field];
+  if (Number.isFinite(count) && (preferFavs || !hasRating)) {
+    metricNode = h('span', { class: 'work-metric work-favorites', title: policy.labels?.[window.i18n?.current] || policy.label },
+      '♥ ' + (policy.estimated ? '≈' : '') + fmtFavs(count));
+  } else if (preferFavs && favCount !== null) {
     metricNode = h('span', { class: 'work-metric work-favorites', 'data-no-i18n': 'true', title: hasRating ? `评分 ★ ${rep.rating.toFixed(2)}` : metricLabel },
       `♥ ${fmtFavs(favCount)}`);
   } else if (hasRating) {
@@ -1103,7 +1108,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       : discoveryState.searchStatus === 'cancelled'
         ? '已取消'
         : '搜索完成';
-    const tier = ['', ' · 已放宽至 JM 100 赞、EH/EX 3 星', ' · 已放宽至 JM 0 赞、EH/EX 0 星'][m?.admissionTier] || '';
+    const tier = ['', ' · 已放宽至第二档', ' · 已放宽至第三档'][m?.admissionTier] || '';
     const timing = m?.firstScreenMs != null ? ` · 首屏 ${m.firstScreenMs}ms` : '';
     statusLine.replaceChildren(
       h('span', { class: 'muted' }, `已确认 ${c} 部${p ? ` · 待核验 ${p} 部` : ''} · ${stateLabel}${tier}${timing}`));
@@ -1469,11 +1474,11 @@ function fssSettingsPanel() {
   const concInput = h('input', { type: 'number', min: 1, max: 8, step: 1 });
   const lang = window.i18n?.current;
   const labels = lang === 'en'
-    ? ['EH stars', 'EX stars', 'NH favorites', 'JM likes', 'Quality weight (%)', 'Exploration (%)', 'Minimum color covers (%)', 'RGB difference', 'Color pixels (%)', 'Check cover color']
+    ? ['EH stars', 'EX stars', 'Quality weight (%)', 'Exploration (%)', 'Minimum color covers (%)', 'RGB difference', 'Color pixels (%)', 'Check cover color']
     : lang === 'zh-TW'
-      ? ['EH 最低星級', 'EX 最低星級', 'NH 最低收藏數', 'JM 最低按讚數', '品質權重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '偵測彩色封面']
-      : ['EH 最低星级', 'EX 最低星级', 'NH 最低收藏数', 'JM 最低点赞数', '质量权重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '检测彩色封面'];
-  const fields = { eh: 4, ex: 4, nh: 200, jm: 200, quality: 25, rate: 1, minimum: 90, chroma: 15, ratio: 10 };
+      ? ['EH 最低星級', 'EX 最低星級', '品質權重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '偵測彩色封面']
+      : ['EH 最低星级', 'EX 最低星级', '质量权重 (%)', '探索比例 (%)', '最低彩色封面比例 (%)', 'RGB 色差', '彩色像素比例 (%)', '检测彩色封面'];
+  const fields = { eh: 4, ex: 4, quality: 25, rate: 1, minimum: 90, chroma: 15, ratio: 10 };
   const controls = {};
   const color = h('input', { type: 'checkbox' });
   let weights = {};
@@ -1485,9 +1490,19 @@ function fssSettingsPanel() {
       : ['候选', '未达标', '缺少质量数据', '彩色', '灰度', '未知', '缓存命中 %', '彩色输出 %', '探索 %', '累计筛选 ms', '最近首屏 ms'];
   const policyFields = Object.keys(fields).map((key, i) => {
     controls[key] = h('input', { type: 'number', required: true, min: key === 'rate' ? 1 : 0,
-      max: [5, 5, 1e12, 1e12, 100, 5, 100, 255, 100][i], step: [2, 3, 7].includes(i) ? 1 : 0.1 });
+      max: [5, 5, 100, 5, 100, 255, 100][i], step: key === 'chroma' ? 1 : 0.1 });
     return h('label', {}, labels[i], controls[key]);
   });
+  const thresholds = new Map();
+  let savedThresholds = {};
+  for (const provider of window.ProviderRegistry?.all() || []) {
+    const spec = provider.capabilities?.community?.popularity;
+    if (!spec) continue;
+    const input = h('input', { type: 'number', required: true, min: 0, max: 1e12, step: 1, value: spec.minimum });
+    thresholds.set(provider.id, input);
+    const name = provider.metadata?.shortName || provider.id;
+    policyFields.push(h('label', {}, name + ' · ' + (spec.labels?.[lang] || spec.label), input));
+  }
   const coverMatchInput = h('input', { type: 'number', min: 50, max: 99, step: 1 });
   const exclBoxes = new Map();
   const exclGroup = h('div', { class: 'user-sites-grid' },
@@ -1513,7 +1528,7 @@ function fssSettingsPanel() {
       h('label', {}, '最大并发数 (1–8)', concInput),
       h('label', {}, '封面图像匹配阈值（%，默认 75）', coverMatchInput)),
     h('div', { class: 'filter-values' }, ...policyFields),
-    h('label', { class: 'checkbox-label' }, color, labels[9]), statsBox,
+    h('label', { class: 'checkbox-label' }, color, labels[7]), statsBox,
     status,
     h('div', { class: 'row' }, saveBtn, clearExpBtn));
 
@@ -1527,6 +1542,10 @@ function fssSettingsPanel() {
       .map((key, i) => statsLabels[i] + ' ' + (s.admissionStats?.[key]?.toFixed(key.endsWith('Pct') ? 1 : 0) ?? '—')).join(' · ');
     weights = s.rankingWeights || {};
     color.checked = s.admission?.color !== false;
+    savedThresholds = s.admission?.providers || {};
+    for (const [id, input] of thresholds) {
+      if (savedThresholds[id] != null) input.value = savedThresholds[id];
+    }
     for (const [key, fallback] of Object.entries(fields)) {
       const value = key === 'quality' ? weights.bayesianQuality : s.admission?.[key];
       controls[key].value = value == null ? fallback : Math.round(value * (['quality', 'rate', 'minimum', 'ratio'].includes(key) ? 100 : 1) * 10) / 10;
@@ -1556,8 +1575,10 @@ function fssSettingsPanel() {
           decayTauDays: Number(tauInput.value),
           maxConcurrency: Number(concInput.value),
           admission: {
-            ...Object.fromEntries(Object.entries(controls).map(([key, input]) =>
+            ...Object.fromEntries(Object.entries(controls).filter(([key]) => key !== 'quality').map(([key, input]) =>
               [key, Number(input.value) / (['rate', 'minimum', 'ratio'].includes(key) ? 100 : 1)])),
+            providers: { ...savedThresholds, ...Object.fromEntries(
+              [...thresholds].map(([id, input]) => [id, Number(input.value)])) },
             color: color.checked,
           },
           rankingWeights: { ...weights, bayesianQuality: Number(controls.quality.value) / 100 },

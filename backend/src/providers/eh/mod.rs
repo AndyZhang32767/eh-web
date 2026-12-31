@@ -376,6 +376,7 @@ impl Provider for EhFamilyProvider {
                 admin_only: true,
             },
             community: CommunityCapabilities {
+                popularity: None,
                 comments: true,
                 comments_endpoint: false,
                 rating: true,

@@ -464,7 +464,7 @@ pub async fn run_fss_search(
                     if let Some(v) = sort_c {
                         raw.insert("sort".into(), v);
                     }
-                    let sq = SearchQuery::from_raw(raw);
+                    let sq = SearchQuery::for_discovery(raw);
                     tokio::time::timeout(
                         effective_timeout + Duration::from_secs(2),
                         crate::search::execute_planned_search_with_deadline(
@@ -536,7 +536,7 @@ pub async fn run_fss_search(
             let app_c = app.clone();
             let categories_c = req.categories.clone();
             let pending_tail = if !exact_query {
-                super::filtering::split_like_batch(&mut galleries, &mut next_cur)
+                super::filtering::split_metric_batch(&mut galleries, &mut next_cur)
             } else {
                 None
             };
@@ -592,7 +592,7 @@ pub async fn run_fss_search(
                     let tag_ev =
                         evaluate_candidate_tags(&app_c.utd, g, resolved_tags, strict_native);
                     if tag_ev.needs_enrichment
-                        || (!exact_query && super::filtering::needs_likes(g))
+                        || (!exact_query && super::filtering::needs_metric(g))
                         || (cat_res.is_unknown()
                             && !categories_c.is_empty()
                             && cat_dec != CategoryDecision::Pass)
@@ -606,7 +606,7 @@ pub async fn run_fss_search(
                     let (enrich_max, enrich_ms) = if strict_native {
                         (4, 2500)
                     } else {
-                        (super::filtering::LIKE_BATCH, 5500)
+                        (super::filtering::METRIC_BATCH, 5500)
                     };
                     enriched = enrich_candidates_budgeted(
                         &app_c,

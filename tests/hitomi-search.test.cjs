@@ -94,3 +94,35 @@ test('a missing alternative does not discard the other OR matches', () => {
   const {search} = fixture({'index-all.nozomi':[3,2,1],'artist/a-all.nozomi':[2]});
   assert.deepEqual(search({search:'artist:a OR artist:missing'}).ids,[2]);
 });
+
+test('global heat is opt-in, independent of tag order and cached across pages', () => {
+  const {search, requests} = fixture({
+    'artist/a-all.nozomi':[4,1,2,3],
+    'popular/today-all.nozomi':[1],
+    'popular/week-all.nozomi':[2],
+    'popular/month-all.nozomi':[2],
+    'popular/year-all.nozomi':[3],
+  });
+  const raw = {search:'artist:a'};
+  assert.equal(search(raw).galleries[0].estimatedLikes, undefined);
+  assert.equal(requests.length,1);
+  raw.includePopularity = '1';
+  const result = search(raw);
+  assert.deepEqual(result.ids,[4,1,2,3]);
+  assert.deepEqual(Array.from(result.galleries, g=>g.estimatedLikes),[0,200,1400,400]);
+  assert.ok(result.galleries.every(g=>g.likes === undefined && g.favorites === undefined));
+  search(raw);
+  assert.equal(requests.filter(([path,range])=>path.startsWith('popular/') && range==='bytes=0-39999').length,4);
+});
+test('Pupil fallback ranks globally without resetting at a page boundary', () => {
+  const {search} = fixture({'index-all.nozomi':ids,'popular-all.nozomi':ids});
+  const raw = {includePopularity:'1'};
+  assert.equal(search(raw).galleries[0].estimatedLikes,2000);
+  assert.equal(search({...raw,next:'2'}).galleries[0].estimatedLikes,1905);
+});
+test('unavailable indexes do not invent zeroes', () => {
+  for (const extra of [{},{'popular/week-all.nozomi':[2]}]) {
+    const {search} = fixture({'index-all.nozomi':[1],...extra});
+    assert.equal(search({includePopularity:'1'}).galleries[0].estimatedLikes,undefined);
+  }
+});

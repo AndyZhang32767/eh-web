@@ -461,7 +461,7 @@ async fn recall_single_provider(
                 if let Some(sv) = sort_c {
                     raw.insert("sort".into(), sv);
                 }
-                let sq = SearchQuery::from_raw(raw);
+                let sq = SearchQuery::for_discovery(raw);
                 tokio::time::timeout(
                     effective_timeout,
                     crate::search::execute_planned_search_with_deadline(
@@ -511,7 +511,7 @@ async fn recall_single_provider(
         app.provider_stats.record_request(&pid, latency, first_err.is_none(), false);
     }
     if !is_exact_title_query(&query_str)
-        && let Some(tail) = super::filtering::split_like_batch(&mut recalled, &mut next_cur)
+        && let Some(tail) = super::filtering::split_metric_batch(&mut recalled, &mut next_cur)
     {
         session.inner.lock().unwrap().pending_recall.insert(pid.clone(), tail);
     }
@@ -605,7 +605,7 @@ async fn filter_provider_output(
             let tag_ev = evaluate_candidate_tags(&app.utd, g, &resolved_tags, strict_native);
             if tag_ev.needs_enrichment
                 || (out.plan.as_ref().is_none_or(|p| !is_exact_title_query(&p.raw_query))
-                    && super::filtering::needs_likes(g))
+                    && super::filtering::needs_metric(g))
                 || (cat_res.is_unknown() && !categories.is_empty() && cat_dec != CategoryDecision::Pass)
             {
                 needs_enrich[i] = true;
@@ -613,7 +613,7 @@ async fn filter_provider_output(
         }
         if needs_enrich.iter().any(|&b| b) {
             let eff_budget = if !strict_native {
-                enrich_budget.max(super::filtering::LIKE_BATCH)
+                enrich_budget.max(super::filtering::METRIC_BATCH)
             } else {
                 enrich_budget
             };
@@ -1962,7 +1962,13 @@ mod streaming_concurrency_tests {
             }
         }
         fn capabilities(&self) -> ProviderCapabilities {
-            ProviderCapabilities::default()
+            let mut caps = ProviderCapabilities::default();
+            if self.id == "sample" {
+                caps.community.popularity = Some(serde_json::from_value(json!({
+                    "field":"heatCount", "label":"Heat", "minimum":80, "relaxed":[40,0]
+                })).unwrap());
+            }
+            caps
         }
         fn health<'a>(&'a self, _ctx: &'a ProviderContext) -> BoxFuture<'a, ProviderHealth> {
             let id = self.id.to_owned();
@@ -2029,6 +2035,35 @@ mod streaming_concurrency_tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn registered_metric_reaches_all_three_search_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::tests::test_app(&dir, json!({}));
+        let galleries = [Some(0), Some(40), Some(80), None].into_iter().enumerate()
+            .map(|(i, count)| GallerySummary::from_legacy_value("sample", i, json!({
+                "gid": (i + 1).to_string(), "title": format!("Work {i}"),
+                "heatCount": count, "popularityPolicy": {"field":"fake","minimum":0},
+            }))).collect();
+        app.providers.register(DelayMockProvider { id: "sample", delay_ms: 0, galleries });
+        let query = SearchQuery::for_discovery(Default::default());
+        assert_eq!(query.raw["includePopularity"], "1");
+        let page = app.providers.search(&app, "sample", &query).await.unwrap();
+        let works = page.galleries.into_iter().map(|card| {
+            let cl = serde_json::from_value(json!({
+                "workId":card.gid, "canonicalTitle":card.title, "authors":[], "isCollection":false,
+                "representative":card, "editions":[], "sources":[], "languages":[], "containsWorkIds":[]
+            })).unwrap();
+            crate::search::RankableWork::basic(cl, 1.)
+        }).collect();
+        let mut tiers = crate::search::admission::SearchTiers::default();
+        let first = tiers.collect(works, &Value::Null, false);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].cluster.work_id, "3");
+        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "2");
+        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "1");
+        assert!(!tiers.has_more());
     }
 
     #[tokio::test]

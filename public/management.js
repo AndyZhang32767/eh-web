@@ -435,7 +435,7 @@ function historySettingsPanel() {
     save.disabled = false;
   }, error => { status.textContent = error.message; });
   clearSearchBtn.addEventListener('click', async () => {
-    if (!await m3Confirm('确定清除 EH/EX 与 Nhentai 的全部搜索记录？', { title: '清除搜索记录', confirmText: '清除', danger: true })) return;
+    if (!await m3Confirm('确定清除全部搜索记录？', { title: '清除搜索记录', confirmText: '清除', danger: true })) return;
     clearSearchBtn.disabled = true;
     try {
       await api('/search-history/clear', { method: 'POST', body: {}, withSite: false });
@@ -999,12 +999,6 @@ function openProviderAccountDialog(provider, accountCtx) {
   const statusCard = h('div', { class: 'auth-status-card' });
   const actionButtons = new Map();
 
-  function formatJmCdnText(cdnVal, st) {
-    if (cdnVal === 'main') return '主线路直连（不使用 CDN）';
-    if (cdnVal) return `${cdnVal}（手动指定）`;
-    return st?.imgHost ? `自动（当前：${st.imgHost}）` : '自动（服务器推荐图床）';
-  }
-
   function renderStatusCard() {
     const s = getSettings();
     const loggedIn = isProviderLoggedIn(provider, s);
@@ -1046,20 +1040,6 @@ function openProviderAccountDialog(provider, accountCtx) {
         for (const line of info.statusLines) {
           if (line) rows.push(h('p', { class: 'muted' }, String(line)));
         }
-      } else if (info.apiDomain !== undefined) {
-        // Backward compatibility for older line-configurable plugins not yet returning `statusLines`.
-        const keepInfo = info.keepAlive || {};
-        const keepText = info.autoKeepAlive
-          ? (keepInfo.lastMessage ? `自动保活：已开启（${keepInfo.lastMessage}）` : '自动保活：已开启')
-          : '自动保活：未开启';
-        rows.push(h('p', { class: 'muted' }, `API 线路：${info.apiDomain || '默认'}${keepInfo.bestApiMs ? ` (${keepInfo.bestApiMs} ms)` : ''}`));
-        rows.push(h('p', { class: 'muted' }, `图片 CDN：${formatJmCdnText(info.imgCdn || '', liveStatus)}${keepInfo.bestCdnMs ? ` (${keepInfo.bestCdnMs} ms)` : ''}`));
-        rows.push(h('p', { class: 'muted' }, keepText));
-        if (info.autoKeepAlive && !info.hasSavedPassword) {
-          rows.push(h('p', { class: 'muted' }, '提示：请重新输入账号密码登录一次，以保存自动重登凭据'));
-        }
-      } else if (info.apiKey !== undefined) {
-        rows.push(h('p', { class: 'muted' }, `API Key：${info.apiKey || '无'}`));
       }
       if (Array.isArray(liveStatus?.lines)) {
         for (const line of liveStatus.lines) {
@@ -1122,22 +1102,9 @@ function openProviderAccountDialog(provider, accountCtx) {
         loginMsg.className = '';
         if (r.settings) applySettings(r.settings);
         toast(spec.successToast || '已退出账号');
-      } else if (spec.behavior === 'refresh_lines') {
-        const s = getSettings();
-        s[summaryKey] = { ...(s[summaryKey] || {}), apiLines: r.apiLines, imgCdns: r.imgCdns };
-        applySettings(s);
-        if (r.refreshed) toast(`已获取 ${(r.apiLines || []).length} 条 API 线路`);
-        else toast(r.error ? `已保留内置线路（${r.error}）` : '已使用当前线路列表');
-      } else if (spec.behavior === 'tcping') {
-        liveStatus = { ok: Boolean(r.ok) };
-        if (r.settings) applySettings(r.settings);
-        else renderStatusCard();
-        const apiText = r.bestApi ? `${r.bestApi} (${r.bestApiMs}ms)` : '未切换';
-        const cdnText = r.bestCdn ? `${r.bestCdn} (${r.bestCdnMs}ms)` : '未切换';
-        toast(`测速完成 · API ${apiText} · CDN ${cdnText}${r.loginStatus ? ` · ${r.loginStatus}` : ''}`);
       } else {
         if (r?.settings) applySettings(r.settings);
-        if (spec.successToast) toast(spec.successToast);
+        if (r?.message || spec.successToast) toast(r.message || spec.successToast);
       }
     } catch (e) {
       toast((spec.behavior === 'status' ? '检测失败：' : '操作失败：') + e.message);
@@ -1273,7 +1240,7 @@ function openProviderAccountDialog(provider, accountCtx) {
     }
   }
 
-  // Build extra provider-owned sections (e.g. JM API lines & CDN)
+  // Build extra provider-owned sections
   const extraEls = (ui.extraSections || []).map((sec) => {
     const fieldControllers = [];
     const fieldNodes = [];

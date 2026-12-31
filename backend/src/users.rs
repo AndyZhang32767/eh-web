@@ -1,7 +1,5 @@
 use super::*;
 
-pub(super) const ALL_SITES: [&str; 5] = ["eh", "ex", "nh", "jm", "ht"];
-
 fn normalize_sites_with(
     valid_sites: &[String],
     value: Option<&Value>,
@@ -22,21 +20,13 @@ fn normalize_sites_with(
         let Some(site) = item.as_str() else {
             return Err(error(400, "可见分组包含无效站点"));
         };
-        if !valid_sites.iter().any(|s| s == site) && !ALL_SITES.contains(&site) {
+        if !valid_sites.iter().any(|s| s == site) {
             return Err(error(400, "可见分组包含无效站点"));
         }
     }
     for site in valid_sites {
         if arr.iter().any(|v| v.as_str() == Some(site.as_str())) {
             selected.push(site.clone());
-        }
-    }
-    for item in arr {
-        if let Some(site) = item.as_str()
-            && ALL_SITES.contains(&site)
-            && !selected.iter().any(|s| s == site)
-        {
-            selected.push(site.to_owned());
         }
     }
     if selected.is_empty() {
@@ -47,7 +37,14 @@ fn normalize_sites_with(
 
 pub(super) fn allowed_sites(cfg: &Value, id: &str, valid_sites: &[String]) -> Vec<String> {
     let raw = cfg["users"][id].get("sites");
-    normalize_sites_with(valid_sites, raw, true).unwrap_or_else(|_| valid_sites.to_vec())
+    // A temporarily uninstalled provider must not widen an existing site grant.
+    match raw {
+        None => valid_sites.to_vec(),
+        Some(value) => valid_sites.iter()
+            .filter(|site| value.as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(site.as_str()))))
+            .cloned()
+            .collect(),
+    }
 }
 
 pub(super) fn can_use_dynamic_library(cfg: &Value, id: &str) -> bool {
@@ -375,4 +372,21 @@ pub(super) async fn favorite(
         }
         Ok(json!({"favorited":want}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_grants_follow_registration_without_expanding_access() {
+        let cfg = json!({"users":{"reader":{"sites":["custom"]}}});
+        let mut ids = vec!["eh".to_string()];
+        assert!(allowed_sites(&cfg, "reader", &ids).is_empty());
+        let mgr = crate::providers::build_default_registry();
+        assert!(mgr.allowed_enabled_sites(&cfg, &[]).is_empty());
+        ids.push("custom".into());
+        assert_eq!(allowed_sites(&cfg, "reader", &ids), ["custom"]);
+        assert!(normalize_sites_with(&ids, Some(&json!(["unknown"])), false).is_err());
+    }
 }

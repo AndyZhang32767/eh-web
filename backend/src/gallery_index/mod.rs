@@ -1576,7 +1576,7 @@ impl UgiService {
             series_id: Option<String>,
             anchor: MatchCandidateInfo,
             anchor_summary: GallerySummary,
-            counts: HashMap<String,u64>,
+            counts: HashMap<String, serde_json::Value>,
             anchor_cover_fp: Option<BasicCoverFingerprint>,
             editions: HashMap<String, UgiEditionView>,
             sources: Vec<String>,
@@ -1758,13 +1758,11 @@ impl UgiService {
                     .any(|g| g.provider_id == gref.provider_id && g.native_id == gref.native_id)
                 {
                     // Preserve native statistics lost when projecting summaries to gallery references.
-                    let count = match gallery.provider_id.as_str() {
-                        "nh" => gallery.favorites,
-                        "jm" => gallery.extra.get("likes").and_then(serde_json::Value::as_u64),
-                        _ => None,
-                    };
-                    if let Some(n) = count {
-                        cl.counts.entry(gallery.provider_id.clone()).and_modify(|v| *v=(*v).max(n)).or_insert(n);
+                    if let Some(n) = crate::search::admission::popularity(gallery) {
+                        let entry = cl.counts.entry(gallery.provider_id.clone()).or_default();
+                        if entry["value"].as_f64().is_none_or(|old| n > old) {
+                            *entry = serde_json::json!({"value": n, "policy": gallery.extra.get("popularityPolicy")});
+                        }
                     }
                     ed.galleries.push(gref.clone());
                     cl.confirmed_multi = true;

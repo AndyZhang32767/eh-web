@@ -173,7 +173,7 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
     assert_eq!(providers[1]["metadata"]["theme"]["defaultTheme"], "ex-classic");
     assert_eq!(providers[2]["capabilities"]["favorites"]["localOnly"], true);
 
-    // Every provider exposes declarative `capabilities.auth.ui` + `style`, and plugins report `2.0.0pre2`
+    // Every provider exposes declarative `capabilities.auth.ui` + `style`, and plugins report their packaged version
     for p in providers {
         let id = p["id"].as_str().unwrap();
         let ui = &p["capabilities"]["auth"]["ui"];
@@ -181,10 +181,12 @@ async fn dynamic_plugins_load_at_startup_serve_assets_and_hot_unload_rescan() {
         assert!(ui["title"].as_str().is_some_and(|s| !s.is_empty()), "empty auth.ui.title on {id}");
         assert!(ui["style"]["layout"].as_str().is_some(), "missing auth.ui.style.layout on {id}");
         assert!(ui["style"]["dialogWidth"].as_str().is_some(), "missing auth.ui.style.dialogWidth on {id}");
-        match id {
-            "jm" => assert_eq!(p["metadata"]["version"], "2.0.0pre5"),
-            "ht" | "nh" => assert_eq!(p["metadata"]["version"], "2.0.0pre4"),
-            _ => {}
+        if !matches!(id, "eh" | "ex") {
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin").join(id).join("manifest.json")
+            ).unwrap()).unwrap();
+            assert_eq!(p["metadata"]["version"], manifest["version"]);
+            assert!(p["capabilities"]["community"]["popularity"]["field"].is_string());
         }
         // Verify declared `languageFilterMode` and `categoryStandard` across all 5 providers
         match id {

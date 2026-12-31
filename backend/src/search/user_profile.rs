@@ -242,7 +242,7 @@ pub fn standardize_tags_with_utd(
 
         if utd.is_loaded() {
             let mut res = utd.resolve(&src, "eh", &norm_raw);
-            if matches!(res.status, MatchKind::Unknown | MatchKind::JmOnly) && src != "auto" {
+            if matches!(res.status, MatchKind::Unknown) && src != "auto" {
                 let auto_res = utd.resolve("auto", "eh", &norm_raw);
                 if !matches!(auto_res.status, MatchKind::Unknown) {
                     res = auto_res;

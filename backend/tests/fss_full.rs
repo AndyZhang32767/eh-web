@@ -336,6 +336,7 @@ fn strict_tag_admission_and_ucm_category_mapping_enforce_all_rules() {
     // Required: `parody:blue archive` AND `female:kemonomimi` AND `-artist:tamano kedama`
     let req_tags = vec![
         ResolvedTag {
+            fallback_translation: false,
             raw: "parody:blue archive".into(),
             operator: QueryOperator::And,
             weak: false,
@@ -348,6 +349,7 @@ fn strict_tag_admission_and_ucm_category_mapping_enforce_all_rules() {
             mapping_missing: false,
         },
         ResolvedTag {
+            fallback_translation: false,
             raw: "female:kemonomimi".into(),
             operator: QueryOperator::And,
             weak: false,
@@ -360,6 +362,7 @@ fn strict_tag_admission_and_ucm_category_mapping_enforce_all_rules() {
             mapping_missing: false,
         },
         ResolvedTag {
+            fallback_translation: false,
             raw: "-artist:tamano kedama".into(),
             operator: QueryOperator::Exclude,
             weak: false,
@@ -564,6 +567,7 @@ fn ranking_engine_optimizer_and_exposure_decay_behave_as_specified() {
 
     // Selectivity ordering: artist > parody > female > language
     let t_art = ResolvedTag {
+        fallback_translation: false,
         raw: "artist:a".into(),
         operator: QueryOperator::And,
         weak: false,
@@ -576,6 +580,7 @@ fn ranking_engine_optimizer_and_exposure_decay_behave_as_specified() {
         mapping_missing: false,
     };
     let t_lang = ResolvedTag {
+        fallback_translation: false,
         raw: "language:chinese".into(),
         operator: QueryOperator::And,
         weak: false,
@@ -634,8 +639,8 @@ async fn history_migration_768mb_cache_ugi_protection_and_fss_http_session_resto
     assert_eq!(m2["entries"].as_array().unwrap().len(), 2);
 
     let sm = migrate_search_history_file(&sh_path).unwrap();
-    assert_eq!(sm["schemaVersion"], 2);
-    assert_eq!(sm["eh"][0]["query"], "legacy raw expression");
+    assert_eq!(sm["schemaVersion"], 3);
+    assert_eq!(sm["entries"][0]["query"], "legacy raw expression");
 
     // Verify UGI soft-cap eviction preserves protected works while clearing temporary ones
     let ugi_dir = tempfile::tempdir().unwrap();
@@ -927,6 +932,7 @@ fn fss_benchmark_measures_precision_recall_ndcg_duplication_and_debiasing() {
     let t0 = Instant::now();
     let req_tags = vec![
         ResolvedTag {
+            fallback_translation: false,
             raw: "parody:blue archive".into(),
             operator: QueryOperator::And,
             weak: false,
@@ -939,6 +945,7 @@ fn fss_benchmark_measures_precision_recall_ndcg_duplication_and_debiasing() {
             mapping_missing: false,
         },
         ResolvedTag {
+            fallback_translation: false,
             raw: "female:kemonomimi".into(),
             operator: QueryOperator::And,
             weak: false,

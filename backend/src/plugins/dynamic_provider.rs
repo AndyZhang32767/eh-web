@@ -347,7 +347,7 @@ impl Provider for DynamicPluginProvider {
                 )
                 .await?;
             if mode != "none" {
-                let resolve_untyped_ns = matches!(mode.as_str(), "nh" | "resolve_untyped");
+                let resolve_untyped_ns = mode == "resolve_untyped";
                 tags::translate_provider_gallery(&ctx.app, &id, &mut data, resolve_untyped_ns);
             }
             Ok(Gallery::from_legacy_value(&id, &gid_owned, &token_owned, data))

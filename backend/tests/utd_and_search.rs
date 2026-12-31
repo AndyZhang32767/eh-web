@@ -1,6 +1,6 @@
 use axum::{Router, routing::get};
 use eh_web::models::{GallerySummary, SearchCursor, SearchResult};
-use eh_web::plugins::jcon::JconLibrary;
+use eh_web::plugins::native_bridge::NativeLibrary;
 use eh_web::providers::capabilities::{
     FallbackPolicy, SearchCapabilities, TagConversionRule, TagOperatorSupport,
     TagSearchCapabilities, TagSearchType,
@@ -483,6 +483,8 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
             or: true,
             exclude: true,
             exact: false,
+            include_namespace: true,
+            quote_spaces: true,
             and_prefix: None,
             or_prefix: Some("~".into()),
             exclude_prefix: "-".into(),
@@ -921,6 +923,34 @@ async fn scheduler_enforces_1s_stagger_concurrency_cap_dedup_cancel_429_403_and_
 // Test 11: Real jcon.dll ABI v2 multi-threaded thread-safety & context isolation
 // ============================================================================
 #[test]
+fn loads_standard_ehp_native_plugin_dll_end_to_end() {
+    let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("plugin")
+        .join("jm")
+        .join("bin")
+        .join("windows-x64")
+        .join("jcon.dll");
+    if !dll.is_file() {
+        return;
+    }
+    let lib = NativeLibrary::load("jcon", &dll).expect("load jcon.dll via standard ABI");
+    assert_eq!(lib.name(), "jcon");
+    assert_eq!(lib.abi_version(), 1);
+    assert_eq!(lib.invoke("abiVersion", "{}").unwrap(), "2");
+    let ep = lib.invoke("endpoint", r#"{"kind":3}"#).unwrap();
+    assert_eq!(ep, r#""/week/filter""#);
+    let scr = lib
+        .invoke(
+            "scrambleNum",
+            r#"{"photoId":250000,"filename":"00001.webp","scrambleId":220980}"#,
+        )
+        .unwrap();
+    assert_eq!(scr, "10");
+    assert!(lib.invoke("unknownOp", "{}").is_err());
+}
+
+#[test]
 fn jcon_dll_v2_is_thread_safe_and_isolates_concurrent_request_contexts() {
     let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -930,18 +960,21 @@ fn jcon_dll_v2_is_thread_safe_and_isolates_concurrent_request_contexts() {
         .join("bin")
         .join("windows-x64")
         .join("jcon.dll");
-    let lib = Arc::new(JconLibrary::load(&dll_path).expect("load jcon.dll"));
-    assert_eq!(lib.abi_version(), 2);
+    let lib = Arc::new(NativeLibrary::load("jcon", &dll_path).expect("load jcon.dll"));
+    assert_eq!(lib.invoke("abiVersion", "{}").unwrap(), "2");
 
     let mut handles = Vec::new();
     for tid in 0..16u64 {
         let lib = lib.clone();
         handles.push(std::thread::spawn(move || {
+            let call = |op: &str, args: &serde_json::Value| {
+                let raw = lib.invoke(op, &args.to_string()).unwrap();
+                serde_json::from_str::<serde_json::Value>(&raw)
+            };
             for iter in 0..100u64 {
                 let ts = 1_705_486_000 + tid * 1000 + iter;
                 let ver = format!("2.{}.{}", tid, iter % 10);
-                let headers = lib
-                    .call(
+                let headers = call(
                         "buildHeadersVer",
                         &json!({ "ts": ts, "version": ver, "useContentSecret": iter % 2 == 0 }),
                     )
@@ -952,16 +985,14 @@ fn jcon_dll_v2_is_thread_safe_and_isolates_concurrent_request_contexts() {
 
                 let photo_id = 300_000 + tid * 100 + iter;
                 let filename = format!("{:05}.webp", iter + 1);
-                let path = lib
-                    .call("mediaPath", &json!({ "kind": 2, "id": photo_id, "name": filename }))
+                let path = call("mediaPath", &json!({ "kind": 2, "id": photo_id, "name": filename }))
                     .unwrap();
                 assert_eq!(
                     path.as_str().unwrap(),
                     format!("/media/photos/{photo_id}/{filename}")
                 );
 
-                let segs = lib
-                    .call(
+                let segs = call(
                         "scrambleNum",
                         &json!({ "photoId": photo_id, "filename": filename, "scrambleId": 220980 }),
                     )
@@ -2020,10 +2051,7 @@ async fn utd_check_and_update_follow_redirects_and_support_v030_and_legacy_schem
 
     let jm_res = legacy_utd.resolve("auto", "jm", "全彩");
     assert_eq!(jm_res.concepts[0].id, "other:full color");
-    assert!(
-        jm_res.concepts[0].targets.iter().any(|t| t.name == "全彩")
-            || jm_res.jm_entries.iter().any(|e| e.name == "全彩")
-    );
+    assert!(jm_res.concepts[0].targets.iter().any(|t| t.name == "全彩"));
 
     server.abort();
 }

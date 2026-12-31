@@ -9,7 +9,7 @@
  * via the host's standard `eh.nativeInvoke('jcon', op, args)` native library bridge.
  */
 
-const VERSION = '2.0.0pre7';
+const VERSION = '2.0.0pre8';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -49,6 +49,37 @@ const keepAliveState = {
 
 function jcon(op, args) {
   return JSON.parse(eh.nativeInvoke('jcon', op, args ? JSON.stringify(args) : '{}'));
+}
+
+function translateError(message, lang) {
+  const messages = lang === 'en' ? {
+      '请输入 18comic 账号和密码': 'Enter your 18comic username and password.',
+      '18comic 登录未返回有效会话（AVS），请检查账号密码、代理或切换 API 线路': '18comic did not return a valid session (AVS). Check your credentials and proxy or switch API servers.',
+      '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试': '18comic requires Cloudflare verification. Change proxies or switch API servers in Admin.',
+      '18comic 登录状态已过期，请在管理页重新登录': 'Your 18comic session expired. Sign in again in Admin.',
+  } : {
+      '请输入 18comic 账号和密码': '請輸入 18comic 帳號和密碼',
+      '18comic 登录未返回有效会话（AVS），请检查账号密码、代理或切换 API 线路': '18comic 登入未傳回有效工作階段（AVS），請檢查帳號密碼、代理或切換 API 線路',
+      '18comic 当前 API 线路返回了 Cloudflare 验证，请更换代理或在管理页切换 API 线路后重试': '18comic 要求 Cloudflare 驗證，請更換代理或在管理頁面切換 API 線路後重試',
+      '18comic 登录状态已过期，请在管理页重新登录': '18comic 登入狀態已過期，請在管理頁面重新登入',
+  };
+  const patterns = lang === 'en' ? [
+      [/^18comic API 线路（(.+)）返回了非 JSON 响应，请更换代理或切换 API 线路$/, 'The 18comic API server ($1) did not return JSON. Change proxies or switch API servers.'],
+      [/^18comic API 线路（(.+)）响应缺少状态码$/, 'The 18comic API server ($1) returned no status code.'],
+      [/^18comic 接口返回错误码 (.+)$/, '18comic API error $1'],
+      [/^18comic API 线路 HTTP (.+)$/, '18comic API HTTP $1'],
+      [/^18comic 域名无效：(.+)$/, 'Invalid 18comic domain: $1'],
+  ] : [
+      [/^18comic API 线路（(.+)）返回了非 JSON 响应，请更换代理或切换 API 线路$/, '18comic API 線路（$1）未傳回 JSON，請更換代理或切換 API 線路'],
+      [/^18comic API 线路（(.+)）响应缺少状态码$/, '18comic API 線路（$1）回應缺少狀態碼'],
+      [/^18comic 接口返回错误码 (.+)$/, '18comic API 傳回錯誤碼 $1'],
+      [/^18comic API 线路 HTTP (.+)$/, '18comic API 線路 HTTP $1'],
+      [/^18comic 域名无效：(.+)$/, '18comic 網域無效：$1'],
+  ];
+  for (const [pattern, replacement] of patterns) {
+    if (pattern.test(message)) return message.replace(pattern, replacement);
+  }
+  return Object.prototype.hasOwnProperty.call(messages, message) ? messages[message] : message;
 }
 
 function httpError(status, message) {
@@ -1237,14 +1268,14 @@ globalThis.plugin = {
           categoryStandard: 'norm',
           categories: [
             { id: '0', label: '全部', cssClass: 'c-misc' },
-            { id: 'doujin', label: '同人', cssClass: 'c-jm-doujin' },
-            { id: 'single', label: '单本', cssClass: 'c-jm-single' },
-            { id: 'short', label: '短篇', cssClass: 'c-jm-short' },
+            { id: 'doujin', label: '同人', cssClass: 'c-palette-orange' },
+            { id: 'single', label: '单本', cssClass: 'c-palette-teal' },
+            { id: 'short', label: '短篇', cssClass: 'c-palette-sky' },
             { id: 'another', label: '其他', cssClass: 'c-misc' },
-            { id: 'hanman', label: '韩漫', cssClass: 'c-jm-hanman' },
-            { id: 'meiman', label: '美漫', cssClass: 'c-jm-meiman' },
+            { id: 'hanman', label: '韩漫', cssClass: 'c-palette-rose' },
+            { id: 'meiman', label: '美漫', cssClass: 'c-palette-brown' },
             { id: 'doujin_cosplay', label: 'Cosplay', cssClass: 'c-cosplay' },
-            { id: '3D', label: '3D', cssClass: 'c-jm-3d' },
+            { id: '3D', label: '3D', cssClass: 'c-palette-indigo' },
           ],
           categoryParam: 'cats',
           singleCategory: true,
@@ -1422,10 +1453,10 @@ globalThis.plugin = {
                   {
                     id: 'refresh-lines',
                     label: '刷新官方线路',
-                    method: 'GET',
+                    method: 'POST',
                     endpoint: '/providers/jm/admin/lines?refresh=1',
                     busyLabel: '刷新中…',
-                    behavior: 'refresh_lines',
+                    behavior: 'custom',
                   },
                   {
                     id: 'tcping',
@@ -1433,7 +1464,7 @@ globalThis.plugin = {
                     method: 'POST',
                     endpoint: '/providers/jm/admin/tcping',
                     busyLabel: '测速中…',
-                    behavior: 'tcping',
+                    behavior: 'custom',
                   },
                 ],
               },
@@ -1444,7 +1475,7 @@ globalThis.plugin = {
         reader: { chapters: true, resolutions: false, reloadToken: false, descrambledImages: true },
         favorites: { supported: true, cloudSync: true, categories: false, localOnly: false },
         subscription: { supported: false, authors: false, tags: false, adminOnly: false },
-        community: { comments: true, commentsEndpoint: true, rating: false, likes: true },
+        community: { popularity: { field: 'likes', label: 'Likes', labels: { 'zh-CN': '点赞数', 'zh-TW': '按讚數' }, minimum: 200, relaxed: [100, 0], preview: true }, comments: true, commentsEndpoint: true, rating: false, likes: true },
         download: { supported: true, multiChapter: true, tokenIsChapterOrGid: true },
         linkParser: { supported: true, hosts: ['18comic.vip', '18comic.org'] },
       },
@@ -1461,6 +1492,18 @@ globalThis.plugin = {
   },
 
   invoke(req) {
+    try {
+      return this.dispatch(req);
+    } catch (err) {
+      const lang = req?.ctx?.language;
+      if (err?.message && (lang === 'en' || lang === 'zh-TW')) {
+        err.message = translateError(err.message, lang);
+      }
+      throw err;
+    }
+  },
+
+  dispatch(req) {
     const method = req?.method || '';
     const params = req?.params || {};
     switch (method) {
@@ -1614,7 +1657,12 @@ globalThis.plugin = {
       case 'admin_action': {
         const action = String(params.action || '');
         if (action === 'status') return this.invoke({ method: 'health', params: {} });
-        if (action === 'lines') return handleLines(params.query?.refresh === '1');
+        if (action === 'lines') {
+          const result = handleLines(params.query?.refresh === '1');
+          result.message = result.refreshed ? '已获取 ' + result.apiLines.length + ' 条 API 线路'
+            : result.error ? '已保留内置线路（' + result.error + '）' : '已使用当前线路列表';
+          return result;
+        }
         if (action === 'login') return handleLogin(params.body?.username, params.body?.password);
         if (action === 'logout') return handleLogout();
         if (action === 'settings') {
@@ -1650,6 +1698,9 @@ globalThis.plugin = {
             bestCdn: bestCdn ? bestCdn.host : null,
             bestCdnMs: bestCdn ? bestCdn.ms : null,
             loginStatus,
+            message: '测速完成 · API ' + (bestApi ? bestApi.host + ' (' + bestApi.ms + 'ms)' : '未切换')
+              + ' · CDN ' + (bestCdn ? bestCdn.host + ' (' + bestCdn.ms + 'ms)' : '未切换')
+              + (loginStatus ? ' · ' + loginStatus : ''),
           };
         }
         throw httpError(404, 'Not found');

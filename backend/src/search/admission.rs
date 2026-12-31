@@ -6,12 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 pub fn settings(v: &Value) -> Value {
-    let mut result = json!({"eh":4.0,"ex":4.0,"nh":200,"jm":200,"color":true,"minimum":0.9,"chroma":15,"ratio":0.1,"rate":0.01});
+    let mut result = json!({"eh":4.0,"ex":4.0,"providers":{},"color":true,"minimum":0.9,"chroma":15,"ratio":0.1,"rate":0.01});
     for (key, max) in [
         ("eh", 5.),
         ("ex", 5.),
-        ("nh", 1e12),
-        ("jm", 1e12),
         ("minimum", 1.),
         ("chroma", 255.),
         ("ratio", 1.),
@@ -21,69 +19,66 @@ pub fn settings(v: &Value) -> Value {
             result[key] = json!(n.clamp(if key == "rate" { 0.01 } else { 0. }, max));
         }
     }
+    // Preserve legacy flat per-provider limits when loading an older config.
+    for (source, legacy) in [(v, true), (&v["providers"], false)] {
+        if let Some(fields) = source.as_object() {
+            for (id, value) in fields {
+                if let Some(n) = value.as_f64()
+                    && (!legacy || (result.get(id).is_none() && id != "quality"))
+                {
+                    result["providers"][id] = json!(n.clamp(0., 1e12));
+                }
+            }
+        }
+    }
     result["color"] = json!(v["color"].as_bool().unwrap_or(true));
     result
 }
 
 pub fn popularity(g: &GallerySummary) -> Option<f64> {
-    let keys = match g.provider_id.as_str() {
-        "nh" | "nhentai" => return g.favorites.map(|n| n as f64),
-        "jm" | "jmcomic" => ["likes", "likeCount", "likesCount"],
-        _ => return None,
+    let field = g.extra.get("popularityPolicy")?.get("field")?.as_str()?;
+    let n = match field {
+        "favorites" => g.favorites?,
+        _ => g.extra.get(field)?.as_u64()?,
     };
-    keys.iter()
-        .find_map(|k| g.extra.get(*k)?.as_f64())
-        .filter(|n| *n >= 0.)
+    Some(n as f64)
 }
 
-fn metric(site: &str, rating: Option<f64>, count: Option<f64>, p: &Value) -> Option<(f64, f64)> {
-    let (value, key) = match site {
-        "eh" | "e-hentai" => (rating?, "eh"),
-        "ex" | "exhentai" => (rating?, "ex"),
-        "nh" | "nhentai" => (count?, "nh"),
-        "jm" | "jmcomic" => (count?, "jm"),
-        _ => return None,
-    };
-    if !value.is_finite() || value < 0. || (matches!(key, "eh" | "ex") && value > 5.) {
-        return None;
+fn metric(site: &str, rating: Option<f64>, count: Option<f64>, policy: &Value, p: &Value, level: usize) -> Option<(f64, f64)> {
+    if matches!(site, "eh" | "ex" | "e-hentai" | "exhentai") {
+        let key = if matches!(site, "eh" | "e-hentai") { "eh" } else { "ex" };
+        let value = rating.filter(|v| (0.0..=5.0).contains(v))?;
+        let minimum = p[key].as_f64().unwrap_or(4.).min([5., 3., 0.][level]);
+        return Some((value - minimum, value));
     }
-    let min = p[key]
-        .as_f64()
-        .unwrap_or(if rating.is_some() && matches!(key, "eh" | "ex") {
-            4.
-        } else {
-            200.
-        });
-    let stars = if matches!(key, "nh" | "jm") {
-        (4. + (value.max(1.) / min.max(1.)).log10()).min(5.)
-    } else {
-        value
-    };
+    let value = count.filter(|v| v.is_finite() && *v >= 0.)?;
+    let default = policy["minimum"].as_f64()?;
+    let mut min = p["providers"][site].as_f64()
+        .or_else(|| p[site].as_f64()).unwrap_or(default);
+    for i in 0..level {
+        if let Some(limit) = policy["relaxed"][i].as_f64() {
+            min = min.min(limit);
+        }
+    }
+    let stars = (4. + (value.max(1.) / min.max(1.)).log10()).min(5.);
     Some((value - min, stars))
 }
 
 pub fn score(cl: &UgiWorkCluster, cfg: &Value) -> Option<f64> {
-    score_with_policy(cl, &cfg["search"]["admission"])
+    score_with_policy(cl, &cfg["search"]["admission"], 0)
 }
 
-fn score_with_policy(cl: &UgiWorkCluster, p: &Value) -> Option<f64> {
+fn score_with_policy(cl: &UgiWorkCluster, p: &Value, level: usize) -> Option<f64> {
     let g = &cl.representative;
-    if let Some((margin, stars)) = metric(&g.provider_id, g.rating, popularity(g), p) {
+    let policy = g.extra.get("popularityPolicy").unwrap_or(&Value::Null);
+    if let Some((margin, stars)) = metric(&g.provider_id, g.rating, popularity(g), policy, p, level) {
         return (margin >= 0.).then_some(stars);
     }
-    cl.editions
-        .iter()
-        .flat_map(|ed| &ed.galleries)
+    cl.editions.iter().flat_map(|ed| &ed.galleries)
         .filter_map(|e| {
-            metric(
-                &e.provider_id,
-                e.rating,
-                g.extra
-                    .get("editionPopularity")
-                    .and_then(|v| v.get(&e.provider_id))
-                    .and_then(Value::as_f64),
-                p,
-            )
+            let data = g.extra.get("editionPopularity").and_then(|v| v.get(&e.provider_id))
+                .unwrap_or(&Value::Null);
+            metric(&e.provider_id, e.rating, data["value"].as_f64(), &data["policy"], p, level)
         })
         .filter(|(margin, _)| *margin >= 0.)
         .map(|(_, stars)| stars)
@@ -109,7 +104,7 @@ impl SearchTiers {
         if exact {
             return works;
         }
-        let mut policy = settings(&cfg["search"]["admission"]);
+        let policy = &cfg["search"]["admission"];
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
         for work in works {
@@ -119,13 +114,10 @@ impl SearchTiers {
                 waiting.push(work);
             }
         }
-        for (level, likes, stars) in [(1, 100., 3.), (2, 0., 0.)] {
-            for (key, limit) in [("jm", likes), ("eh", stars), ("ex", stars)] {
-                policy[key] = json!(policy[key].as_f64().unwrap_or(limit).min(limit));
-            }
+        for level in 1..=2 {
             let mut rest = Vec::new();
             for mut work in waiting {
-                if let Some(score) = score_with_policy(&work.cluster, &policy) {
+                if let Some(score) = score_with_policy(&work.cluster, policy, level) {
                     work.raw_rating = Some(score);
                     self.queues[level].push_back(work);
                 } else {
@@ -185,17 +177,9 @@ pub fn eligible(cl: &UgiWorkCluster, cfg: &Value) -> bool {
         return true;
     }
     let g = &cl.representative;
-    let known =
-        metric(
-            &g.provider_id,
-            g.rating,
-            popularity(g),
-            &cfg["search"]["admission"],
-        )
-        .is_some()
-            || cl.editions.iter().flat_map(|ed| &ed.galleries).any(|e| {
-                metric(&e.provider_id, e.rating, None, &cfg["search"]["admission"]).is_some()
-            });
+    let known = popularity(g).is_some() || g.rating.is_some()
+        || g.extra.contains_key("editionPopularity")
+        || cl.editions.iter().flat_map(|ed| &ed.galleries).any(|e| e.rating.is_some());
     (if known { &BELOW } else { &MISSING }).fetch_add(1, Relaxed);
     false
 }
@@ -447,7 +431,10 @@ mod tests {
     #[test]
     fn tiers_wait_for_all_providers_and_buffers() {
         fn work(site: &str, id: &str, value: Value) -> RankableWork {
-            let card = GallerySummary::from_legacy_value(site, 0, value);
+            let mut card = GallerySummary::from_legacy_value(site, 0, value);
+            if site == "sample" {
+                card.extra.insert("popularityPolicy".into(), json!({"field":"likes","minimum":200,"relaxed":[100,0]}));
+            }
             let cl = serde_json::from_value(json!({
                 "workId":id, "canonicalTitle":id, "authors":[], "isCollection":false,
                 "representative":card, "editions":[], "sources":[], "languages":[], "containsWorkIds":[]
@@ -457,14 +444,14 @@ mod tests {
         let mut tiers = SearchTiers::default();
         let cfg = Value::Null;
         let first = tiers.collect(vec![
-            work("jm", "high", json!({"likes":200})),
-            work("jm", "mid", json!({"likes":100})),
-            work("jm", "low", json!({"likes":0})),
-            work("jm", "unknown", json!({"likes":null})),
+            work("sample", "high", json!({"likes":200})),
+            work("sample", "mid", json!({"likes":100})),
+            work("sample", "low", json!({"likes":0})),
+            work("sample", "unknown", json!({"likes":null})),
         ], &cfg, false);
         assert_eq!(first.len(), 1);
         let mut cursor = crate::search::FederatedCursor::new();
-        cursor.set("jm", None);
+        cursor.set("sample", None);
         cursor.set("eh", Some("next".into()));
         assert!(tiers.take(cursor.has_more(), false, 10).is_empty());
         let last = tiers.collect(vec![
@@ -494,7 +481,7 @@ mod tests {
     fn merged_quality_uses_one_source() {
         let mut cl:UgiWorkCluster=serde_json::from_value(json!({
             "workId":"w","canonicalTitle":"title","authors":[],"isCollection":false,
-            "representative":GallerySummary::from_legacy_value("hitomi",0,json!({"gid":"9","title":"title"})),
+            "representative":GallerySummary::from_legacy_value("unknown",0,json!({"gid":"9","title":"title"})),
             "editions":[{"editionId":"ed","galleries":[
                 {"providerId":"eh","nativeId":"1","token":"","title":"a","canonicalCategories":[],"rating":3.2,"confidence":1.0},
                 {"providerId":"ex","nativeId":"2","token":"","title":"b","canonicalCategories":[],"rating":4.2,"confidence":1.0}
@@ -503,7 +490,8 @@ mod tests {
         assert_eq!(score(&cl, &Value::Null), Some(4.2));
         cl.editions[0].galleries[1].rating = None;
         assert_eq!(score(&cl, &Value::Null), None);
-        cl.representative.provider_id = "jm".into();
+        cl.representative.provider_id = "sample".into();
+        cl.representative.extra.insert("popularityPolicy".into(), json!({"field":"likes","minimum":200}));
         cl.representative.extra.insert("likes".into(), json!(199));
         cl.editions[0].galleries[0].rating = Some(5.);
         assert_eq!(score(&cl, &Value::Null), None);
@@ -539,31 +527,22 @@ mod tests {
     }
     #[test]
     fn native_fields() {
-        let parse = |site: &str, obj| GallerySummary::from_legacy_value(site, 0, obj);
-        assert_eq!(
-            popularity(&parse("nh", json!({"favorites":201,"views":99999}))),
-            Some(201.)
-        );
-        assert_eq!(
-            popularity(&parse("jm", json!({"favorites":9999,"views":99999}))),
-            None
-        );
-        assert_eq!(
-            popularity(&parse("jm", json!({"likes":3,"views":99999}))),
-            Some(3.)
-        );
-        assert_eq!(popularity(&parse("nh", json!({"views":99999}))), None);
+        let mut card = GallerySummary::from_legacy_value("other", 0, json!({"favorites":201,"likes":3}));
+        assert_eq!(popularity(&card), None);
+        for (field, n) in [("favorites", 201.), ("likes", 3.)] {
+            card.extra.insert("popularityPolicy".into(), json!({"field":field}));
+            assert_eq!(popularity(&card), Some(n));
+        }
     }
     #[test]
     fn provider_limits() {
-        let p = settings(&Value::Null);
-        assert!(metric("eh", Some(3.99), Some(99999.), &p).unwrap().0 < 0.);
-        assert!(metric("ex", Some(4.), None, &p).unwrap().0 >= 0.);
-        for site in ["nh", "jm"] {
-            assert!(metric(site, None, Some(199.), &p).unwrap().0 < 0.);
-            assert!(metric(site, None, Some(200.), &p).unwrap().0 >= 0.);
-            assert!(metric(site, None, None, &p).is_none());
-        }
+        let p = settings(&json!({"custom":250}));
+        let policy = json!({"minimum":200});
+        assert!(metric("eh", Some(3.99), None, &Value::Null, &p, 0).unwrap().0 < 0.);
+        assert!(metric("ex", Some(4.), None, &Value::Null, &p, 0).unwrap().0 >= 0.);
+        assert!(metric("custom", None, Some(249.), &policy, &p, 2).unwrap().0 < 0.);
+        assert!(metric("custom", None, Some(250.), &policy, &p, 0).unwrap().0 >= 0.);
+        assert!(metric("custom", None, None, &policy, &p, 2).is_none());
     }
     #[test]
     fn concurrent_output() {

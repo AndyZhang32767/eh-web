@@ -846,9 +846,12 @@ async fn handle(
         if allowed_sites.iter().any(|s| s == configured) {
             configured.to_owned()
         } else {
-            allowed_sites[0].clone()
+            allowed_sites.first().cloned().unwrap_or_default()
         }
     };
+    if allowed_sites.is_empty() && user.is_some() && !matches!(segments.as_slice(), ["session", ..]) {
+        return Err(error(403, "没有已启用且获授权的站点"));
+    }
     let explicit_site = app.providers.resolve_id(q(&query, "site"));
     let site_owned = explicit_site.unwrap_or_else(|| default_site.clone());
     let site = site_owned.as_str();
@@ -1098,7 +1101,9 @@ async fn handle(
         }
         (&Method::POST, ["providers", "parse-link"]) => {
             let input = string(&body["text"]).trim();
-            if let Some(parsed) = app.providers.parse_link(input) {
+            if let Some(parsed) = app.providers.parse_link(input)
+                && allowed_sites.contains(&parsed.provider_id)
+            {
                 json!({
                     "matched": true,
                     "link": parsed,
@@ -2353,6 +2358,16 @@ pub struct DesktopControl {
 }
 
 impl DesktopControl {
+    pub fn provider_link_host(&self, host: &str) -> bool {
+        let cfg = self.app.config();
+        self.app.providers.all().iter().any(|provider| {
+            let links = provider.capabilities().link_parser;
+            links.supported
+                && links.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+                && self.app.providers.is_enabled(&cfg, &provider.metadata().id)
+        })
+    }
+
     pub fn minimize_to_tray(&self) -> bool {
         let cfg = self.app.config();
         saved_close_action(&cfg) == "tray"

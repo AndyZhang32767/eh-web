@@ -7,7 +7,7 @@
  * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
  */
 
-const VERSION = '2.0.0pre4';
+const VERSION = '2.0.0pre5';
 const API_BASE = 'https://nhentai.net/api/v2';
 const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
 const REFERER = 'https://nhentai.net/';
@@ -55,6 +55,23 @@ const EH_NAMESPACES = {
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 const galleryCache = new Map();
+
+function translateError(message, lang) {
+  const messages = lang === 'en' ? {
+      '请输入有效的 Nhentai API Key': 'Enter a valid nHentai API key.',
+      '未能读取 Nhentai 用户名': 'Could not read the nHentai username.',
+      'Nhentai 账号凭证无效或已过期，请在管理页重新登录': 'The nHentai credentials are invalid or expired. Sign in again in Admin.',
+      'nhentai 返回了 Cloudflare 验证页面，请更换代理节点后重试': 'nHentai requires Cloudflare verification. Try a different proxy.',
+      'nhentai 请求过于频繁，请稍后再试（未登录时每分钟最多搜索 10 次）': 'Too many nHentai requests. Try again later. Signed-out users can search 10 times per minute.',
+  } : {
+      '请输入有效的 Nhentai API Key': '請輸入有效的 nHentai API 金鑰',
+      '未能读取 Nhentai 用户名': '無法讀取 nHentai 使用者名稱',
+      'Nhentai 账号凭证无效或已过期，请在管理页重新登录': 'nHentai 帳號憑證無效或已過期，請在管理頁面重新登入',
+      'nhentai 返回了 Cloudflare 验证页面，请更换代理节点后重试': 'nHentai 要求 Cloudflare 驗證，請切換代理節點後重試',
+      'nhentai 请求过于频繁，请稍后再试（未登录时每分钟最多搜索 10 次）': 'nHentai 請求過於頻繁，請稍後再試（未登入時每分鐘最多搜尋 10 次）',
+  };
+  return Object.prototype.hasOwnProperty.call(messages, message) ? messages[message] : message;
+}
 
 function httpError(status, message) {
   const err = new Error(message);
@@ -706,7 +723,7 @@ globalThis.plugin = {
   manifest() {
     return {
       id: 'nh',
-      tagTranslationMode: 'nh',
+      tagTranslationMode: 'resolve_untyped',
       tokenBoundToGid: false,
       metadata: {
         id: 'nh',
@@ -863,7 +880,7 @@ globalThis.plugin = {
         reader: { chapters: false, resolutions: false, reloadToken: false, descrambledImages: false },
         favorites: { supported: true, cloudSync: true, categories: false, localOnly: false },
         subscription: { supported: false, authors: false, tags: false, adminOnly: false },
-        community: { comments: true, commentsEndpoint: true, rating: false, likes: false },
+        community: { popularity: { field: 'favorites', label: 'Favorites', labels: { 'zh-CN': '收藏数', 'zh-TW': '收藏數' }, minimum: 200 }, comments: true, commentsEndpoint: true, rating: false, likes: false },
         download: { supported: true, multiChapter: false, tokenIsChapterOrGid: false },
         linkParser: { supported: true, hosts: ['nhentai.net'] },
       },
@@ -877,6 +894,18 @@ globalThis.plugin = {
   },
 
   invoke(req) {
+    try {
+      return this.dispatch(req);
+    } catch (err) {
+      const lang = req?.ctx?.language;
+      if (err?.message && (lang === 'en' || lang === 'zh-TW')) {
+        err.message = translateError(err.message, lang);
+      }
+      throw err;
+    }
+  },
+
+  dispatch(req) {
     const method = req?.method || '';
     const params = req?.params || {};
     switch (method) {

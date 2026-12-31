@@ -1274,7 +1274,7 @@ async fn run_recommendation_pipeline(
         let app_c = app.clone();
         futs.push(async move {
             let q_t0 = Instant::now();
-            let sq = SearchQuery::from_raw(raw_map);
+            let sq = SearchQuery::for_discovery(raw_map);
             let res = tokio::time::timeout(
                 Duration::from_secs(12),
                 crate::search::execute_planned_search(&app_c, &pid, &sq, "auto"),
@@ -1360,16 +1360,16 @@ async fn run_recommendation_pipeline(
         }
     }
 
-    // JM list responses only carry the viewer's liked flag. Fetch a bounded sample
+    // Fetch a bounded sample of missing provider metrics
     // across the recall channels before clustering and applying the quality gate.
     let missing: Vec<_> = raw_candidates.iter().enumerate()
-        .filter_map(|(i, (_, g, _))| super::filtering::needs_likes(g).then_some(i))
+        .filter_map(|(i, (_, g, _))| super::filtering::needs_metric(g).then_some(i))
         .collect();
     if !missing.is_empty() {
         if priority >= TaskPriority::BackgroundRecommendation {
             app.priority.wait_if_preempted(priority, None).await;
         }
-        let n = missing.len().min(super::filtering::LIKE_BATCH);
+        let n = missing.len().min(super::filtering::METRIC_BATCH);
         let indices: Vec<_> = (0..n).map(|i| missing[i * missing.len() / n]).collect();
         let mut cards: Vec<_> = indices.iter().map(|&i| raw_candidates[i].1.clone()).collect();
         super::filtering::enrich_candidates_budgeted(

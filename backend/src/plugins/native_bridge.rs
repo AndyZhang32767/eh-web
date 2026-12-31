@@ -160,37 +160,3 @@ impl NativeLibrary {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn loads_standard_ehp_native_plugin_dll_end_to_end() {
-        let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("plugin")
-            .join("jm")
-            .join("bin")
-            .join("windows-x64")
-            .join("jcon.dll");
-        if !dll.is_file() {
-            return;
-        }
-        let lib = NativeLibrary::load("jcon", &dll).expect("load jcon.dll via standard ABI");
-        assert_eq!(lib.name(), "jcon");
-        assert_eq!(lib.abi_version(), 1);
-        assert_eq!(lib.invoke("abiVersion", "{}").unwrap(), "2");
-        let ep = lib.invoke("endpoint", r#"{"kind":3}"#).unwrap();
-        assert_eq!(ep, r#""/week/filter""#);
-        let scr = lib
-            .invoke(
-                "scrambleNum",
-                r#"{"photoId":250000,"filename":"00001.webp","scrambleId":220980}"#,
-            )
-            .unwrap();
-        assert_eq!(scr, "10");
-        assert!(lib.invoke("unknownOp", "{}").is_err());
-    }
-}

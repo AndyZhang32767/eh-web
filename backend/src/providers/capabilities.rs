@@ -611,7 +611,7 @@ pub struct AuthActionSpec {
     pub busy_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub success_toast: Option<String>,
-    /// `"status"` | `"logout"` | `"refresh_lines"` | `"tcping"` | `"refresh_ex"` | `"web_login"` | `"custom"`.
+    /// `"status"` | `"logout"` | `"refresh_ex"` | `"web_login"` | `"custom"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<String>,
 }
@@ -752,7 +752,26 @@ pub struct SubscriptionCapabilities {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PopularityPolicy {
+    /// Numeric summary/preview field supplied by the provider.
+    pub field: String,
+    pub minimum: u64,
+    #[serde(default)]
+    pub relaxed: Option<[u64; 2]>,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
+    pub estimated: bool,
+    pub label: String,
+    #[serde(default)]
+    pub labels: std::collections::HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommunityCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popularity: Option<PopularityPolicy>,
     pub comments: bool,
     /// True if comments are fetched lazily via `/api/comments/:gid/:token` (NH/JM).
     pub comments_endpoint: bool,

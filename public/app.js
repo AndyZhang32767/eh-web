@@ -26,8 +26,6 @@ let searchDirty = false;
 let suppressNextEnterAnim = false;
 let siteSwitchSeq = 0;
 let siteStatus = null;
-let nhSiteStatus = null;
-let jmSiteStatus = null;
 
 function clearListObserver() {
   listCleanup?.();
@@ -387,8 +385,6 @@ async function showGate() {
   allowedSites = ['eh', 'ex'];
   lastSavedSearch = { key: '', ts: 0 };
   siteStatus = null;
-  nhSiteStatus = null;
-  jmSiteStatus = null;
   if (desktopWebLogin) window.ipc.postMessage('cancel-web-login');
   const version = ++routeVersion;
   setDrawer(false);
@@ -701,10 +697,10 @@ async function ptokenFor(gid, token, page) {
 function sprite(s, box = { w: 100, h: 142 }) {
   if (!s || !s.url) return h('div', { class: 'sprite-wrap' });
   if (s.nativeSrc) {
-    const wrap = h('div', { class: 'sprite-wrap jm-thumb', 'aria-hidden': 'true' });
+    const wrap = h('div', { class: 'sprite-wrap reader-thumb', 'aria-hidden': 'true' });
     const image = h('img', { alt: '', loading: 'lazy', decoding: 'async' });
     image.onload = () => {
-      const rendered = renderJmImage(image, s.segments);
+      const rendered = renderSegmentedImage(image, s.segments);
       if (rendered !== image) {
         rendered.style.width = Math.min(box.w, box.h * image.naturalWidth / image.naturalHeight) + 'px';
         image.replaceWith(rendered);
@@ -881,7 +877,7 @@ function shareGalleryButton(site, gid, token, title) {
   } }, '分享');
 }
 
-function renderJmImage(image, segments) {
+function renderSegmentedImage(image, segments) {
   const height = image.naturalHeight;
   if (!Number.isInteger(segments) || segments <= 1 || segments > height) return image;
   const remainder = height % segments;
@@ -890,7 +886,7 @@ function renderJmImage(image, segments) {
     const stripHeight = step + (i === 0 ? remainder : 0);
     const sourceY = height - step * (i + 1) - remainder;
     const destY = i === 0 ? 0 : step * i + remainder;
-    return h('span', { class: 'jm-image-strip', 'aria-hidden': 'true', style: {
+    return h('span', { class: 'reader-image-strip', 'aria-hidden': 'true', style: {
       top: `${100 * destY / height}%`,
       height: `${100 * stripHeight / height}%`,
       backgroundSize: `100% ${100 * height / stripHeight}%`,
@@ -898,12 +894,12 @@ function renderJmImage(image, segments) {
     } });
   });
   const rendered = h('div', {
-    class: 'jm-image',
+    class: 'reader-image',
     role: 'img',
     'aria-label': image.alt,
     style: { aspectRatio: `${image.naturalWidth} / ${height}` },
   }, strips);
-  rendered.style.setProperty('--jm-image-src', `url("${image.src}")`);
+  rendered.style.setProperty('--reader-image-src', `url("${image.src}")`);
   return rendered;
 }
 
@@ -1072,19 +1068,19 @@ async function viewGallery(gid, token, params, opts = {}) {
   if (listChapters) {
     const chapterRows = chapters.map((ch) => {
       const savedChPage = chapterPages.get(ch.id) || 0;
-      const metaEl = h('span', { class: 'jm-chapter-meta muted' }, savedChPage > 1 ? `继续 ${savedChPage} 页` : '');
+      const metaEl = h('span', { class: 'reader-chapter-meta muted' }, savedChPage > 1 ? `继续 ${savedChPage} 页` : '');
       const link = h('a', {
-        class: 'jm-chapter',
+        class: 'reader-chapter',
         href: '#' + readPath(ch.id, savedChPage || 1),
       },
-      h('span', { class: 'jm-chapter-title' }, ch.name),
-      h('span', { class: 'jm-chapter-trailing' },
+      h('span', { class: 'reader-chapter-title' }, ch.name),
+      h('span', { class: 'reader-chapter-trailing' },
         metaEl,
-        h('span', { class: 'jm-chapter-arrow', 'aria-hidden': 'true' }, '›')));
+        h('span', { class: 'reader-chapter-arrow', 'aria-hidden': 'true' }, '›')));
       chapterLinks.set(ch.id, { link, metaEl });
       return link;
     });
-    chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' }, chapterRows);
+    chaptersBar = h('section', { class: 'reader-chapters', 'aria-label': '章节列表' }, chapterRows);
   }
 
   let thumbs;
@@ -1313,15 +1309,15 @@ async function viewLocalGallery(jobId, opts = {}) {
 
   let chaptersBar = null;
   if (listChapters) {
-    chaptersBar = h('section', { class: 'jm-chapters', 'aria-label': '章节列表' },
+    chaptersBar = h('section', { class: 'reader-chapters', 'aria-label': '章节列表' },
       chapters.map((ch) => h('a', {
-        class: 'jm-chapter',
+        class: 'reader-chapter',
         href: localReadHref(1, ch.id),
       },
-      h('span', { class: 'jm-chapter-title' }, ch.name),
-      h('span', { class: 'jm-chapter-trailing' },
-        h('span', { class: 'jm-chapter-meta muted' }, `${ch.pages} 页`),
-        h('span', { class: 'jm-chapter-arrow', 'aria-hidden': 'true' }, '›')))));
+      h('span', { class: 'reader-chapter-title' }, ch.name),
+      h('span', { class: 'reader-chapter-trailing' },
+        h('span', { class: 'reader-chapter-meta muted' }, `${ch.pages} 页`),
+        h('span', { class: 'reader-chapter-arrow', 'aria-hidden': 'true' }, '›')))));
   }
 
   let thumbs;
@@ -1877,7 +1873,7 @@ async function viewReader(gid, token, params, opts = {}) {
       await new Promise((resolve, reject) => {
         const im = h('img', { alt: `第 ${n} 页`, decoding: 'async' });
         im.onload = () => {
-          const rendered = needsJsDescramble ? renderJmImage(im, data.segments) : im;
+          const rendered = needsJsDescramble ? renderSegmentedImage(im, data.segments) : im;
           el.replaceChildren(rendered, h('span', { class: 'num' }, n));
           el.classList.add('loaded');
           status.set(n, 'done');

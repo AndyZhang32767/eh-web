@@ -254,17 +254,9 @@ impl ProviderManager {
     }
 
     pub fn allowed_enabled_sites(&self, cfg: &Value, user_allowed: &[String]) -> Vec<String> {
-        let enabled = self.enabled_ids(cfg);
-        let filtered: Vec<String> = enabled
-            .iter()
-            .filter(|id| user_allowed.iter().any(|a| a == *id))
-            .cloned()
-            .collect();
-        if filtered.is_empty() {
-            enabled
-        } else {
-            filtered
-        }
+        self.enabled_ids(cfg).into_iter()
+            .filter(|id| user_allowed.contains(id))
+            .collect()
     }
 
     pub fn require_enabled(&self, cfg: &Value, id: &str) -> Result<Arc<dyn Provider>> {
@@ -296,19 +288,11 @@ impl ProviderManager {
     pub fn search_bucket(&self, id: &str) -> String {
         self.get(id)
             .map(|p| p.metadata().search_bucket)
-            .unwrap_or_else(|| match id {
-                "nh" => "nh".into(),
-                "jm" => "jm".into(),
-                "ht" => "ht".into(),
-                _ => "eh".into(),
-            })
+            .unwrap_or_else(|| id.to_owned())
     }
 
     pub fn search_buckets(&self) -> Vec<String> {
-        let mut buckets: Vec<String> = ["eh", "nh", "jm", "ht"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
+        let mut buckets = Vec::new();
         for p in self.all() {
             let b = p.metadata().search_bucket;
             if !buckets.contains(&b) {
@@ -321,7 +305,7 @@ impl ProviderManager {
     pub fn token_bound_to_gid(&self, id: &str) -> bool {
         self.get(id)
             .map(|p| p.token_bound_to_gid())
-            .unwrap_or_else(|| matches!(id, "jm" | "ht"))
+            .unwrap_or(false)
     }
 
     pub fn valid_gallery(&self, id: &str, gid: &str, token: &str) -> bool {
@@ -458,7 +442,10 @@ impl ProviderManager {
             return None;
         }
         for p in self.all() {
-            if let Some(parsed) = p.parse_link(trimmed) {
+            if p.capabilities().link_parser.supported
+                && let Some(parsed) = p.parse_link(trimmed)
+                && parsed.provider_id == p.metadata().id
+            {
                 return Some(parsed);
             }
         }
@@ -604,7 +591,19 @@ impl ProviderManager {
         let cfg = app.config();
         let p = self.require_enabled(&cfg, site)?;
         let ctx = ProviderContext::new(app.clone());
-        p.search(&ctx, query).await
+        let mut result = p.search(&ctx, query).await?;
+        // Bind the registered capability, never a policy supplied by a result card.
+        let policy = p.capabilities().community.popularity.map(|spec| json!({
+            "field": spec.field, "minimum": spec.minimum,
+            "relaxed": spec.relaxed, "preview": spec.preview,
+        }));
+        for card in &mut result.galleries {
+            card.extra.remove("popularityPolicy");
+            if let Some(ref policy) = policy {
+                card.extra.insert("popularityPolicy".into(), policy.clone());
+            }
+        }
+        Ok(result)
     }
 
     pub async fn preview(

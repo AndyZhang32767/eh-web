@@ -1217,10 +1217,10 @@ fn provider_grouped_tag_json_shapes_for_eh_nh_ht_jm() {
     assert!(parsed_jm.contains(&"tag:全彩".to_owned()));
     assert!(parsed_jm.contains(&"artist:测试作者".to_owned()));
 
-    // Actual HT grouped & raw tag objects (plugin/ht/plugin.js)
+    // Normalized grouped and flat tag objects (plugin/ht/plugin.js)
     let ht_tags = json!([
-        { "tag": "elf", "female": 1 },
-        { "tag": "glasses", "male": "1" },
+        { "tag": "elf", "namespace": "female" },
+        { "tag": "glasses", "ns": "male" },
         { "namespace": "language", "tags": [{ "name": "chinese" }] }
     ]);
     let parsed_ht = parse_provider_tags_value(&ht_tags);

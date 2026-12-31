@@ -449,11 +449,38 @@ void ehp_native_free(uint8_t* ptr, size_t len);
 
 | 插件 ID | 简称（UTD `site`） | 名称 | 当前版本 | 构成 | `categoryStandard` / `languageFilterMode` | `auth.ui.style` | 特色能力 |
 |---|---|---|---|---|---|---|---|
-| `nh` | `NH` (`nh`) | Nhentai | `2.0.0pre4` | 纯 JS + SVG/PNG 图标 | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、EH→NH 原生转换与 OR/多目标并发搜索、按语言筛选、随机本子、API Key 云端收藏 |
-| `ht` | `HT` (`ht`) | Hitomi.la | `2.0.0pre5` | 纯 JS + PNG 图标 | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | EH→HT UTD 原生路径映射、`.nozomi` 交集/OR/排除与语言筛选、按页数续页、`gg.js` 路由、本地收藏 |
-| `jm` | `JM` (`jm`) | 18comic (JM) | `2.0.0pre7` | 可读 JS + `jcon.dll`（`ehp_native` ABI v1）+ JPG 图标 | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | EH→JM 1→多排列组合并发搜索、未覆盖标签清洗后 `+<TRANSLATION>` 回退、多章节直达阅读与下载、线路 TCPing 优选、自动保活 |
+| `nh` | `NH` (`nh`) | Nhentai | `2.0.0pre5` | 纯 JS + SVG/PNG 图标 | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、EH→NH 原生转换与 OR/多目标并发搜索、按语言筛选、随机本子、API Key 云端收藏 |
+| `ht` | `HT` (`ht`) | Hitomi.la | `2.0.0pre6` | 纯 JS + PNG 图标 | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | EH→HT UTD 原生路径映射、`.nozomi` 交集/OR/排除与语言筛选、按页数续页、`gg.js` 路由、本地收藏 |
+| `jm` | `JM` (`jm`) | 18comic (JM) | `2.0.0pre8` | 可读 JS + `jcon.dll`（`ehp_native` ABI v1）+ JPG 图标 | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | EH→JM 1→多排列组合并发搜索、未覆盖标签清洗后 `+<TRANSLATION>` 回退、多章节直达阅读与下载、线路 TCPing 优选、自动保活 |
 
 ---
+
+### FSS 通用热度接口
+
+插件在 `capabilities.community.popularity` 声明一个可选的计数指标。以下示例适用于任何插件。
+
+```js
+popularity: {
+  field: 'heatCount',
+  label: 'Estimated likes',
+  labels: { 'zh-CN': '等效赞数', 'zh-TW': '等效讚數' },
+  minimum: 200,
+  relaxed: [100, 0],
+  preview: false,
+  estimated: true,
+}
+```
+
+- FSS 搜索和推荐请求会设置 `raw.includePopularity === '1'`。插件在每条搜索卡片的 `field` 指定字段返回非负整数。缺失或 null 表示未知，0 表示有依据的零值。估算指标使用独立字段和 `estimated: true`。
+- `minimum` 是推荐和普通搜索首档的默认准入值。管理员可通过 `search.admission.providers[providerId]` 单独覆盖。可选的 `relaxed` 指定搜索后两档门槛，只有上游和当前缓冲耗尽才依次放宽，且不会高于上一档。省略时维持原门槛。精确搜索保留原有绕过准入行为。
+- `preview: true` 表示缺失时可在预算内通过 `preview` 或 `gallery` 补齐同名字段。插件负责取数、缓存、估算和标签归一化，宿主按统一规则进行准入、站内百分位和跨站综合评分。
+- Hitomi 插件按 Pupil 全站排名求交的思路，取日、周、月、年榜各前一万名，权重依次为 10%、30%、40%、20%。名次 r 从 1 开始，单榜分为 `2000 / (1 + (r - 1) / 500)`，按可用权重归一并四舍五入。榜单均不可用时尝试旧版 `popular-all.nozomi`。榜单不完整且未命中时保留未知。结果缓存五分钟，数值未经真实点赞样本校准。
+
+### 其他插件接口约定
+
+- 剪贴板调用 `parse_link`，插件声明 `linkParser.supported` 并在 `hosts` 列出允许桌面打开的 HTTPS 主机。章节链接返回 `isChapter`。
+- 标签在插件内转为 `{name, ns}` 或分组形式。无命名空间的标签可使用 `tagTranslationMode: 'resolve_untyped'`。UTD 通用映射从概念的 `targets` 读取。
+- 管理页通过 `statusLines` 显示插件状态。自定义操作使用 `behavior: 'custom'`，POST 返回 `message` 供界面提示，宿主附加最新设置。
 
 ## 8. 开发、调试与发布流程
 

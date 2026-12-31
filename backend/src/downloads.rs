@@ -140,7 +140,7 @@ pub(super) fn settings(app: &App, local: bool, body: &Value) -> Result<Value> {
     Ok(result)
 }
 fn is_multi_chapter_job(job: &Value) -> bool {
-    job["multiChapter"] == true || job["jmAlbum"] == true
+    job["multiChapter"] == true
 }
 
 pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
@@ -1955,7 +1955,6 @@ mod tests {
             assert_eq!(chapter_folder_name(album, &chapter, &mut used), expected);
         }
         assert!(is_multi_chapter_job(&json!({"multiChapter": true})));
-        assert!(is_multi_chapter_job(&json!({"jmAlbum": true})));
         assert!(!is_multi_chapter_job(&json!({"multiChapter": false})));
     }
 

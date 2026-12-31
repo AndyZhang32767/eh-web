@@ -476,45 +476,52 @@ pub fn evaluate_candidate_tags(
     }
 }
 
-pub(super) fn needs_likes(g: &GallerySummary) -> bool {
-    matches!(g.provider_id.as_str(), "jm" | "jmcomic") && super::admission::popularity(g).is_none()
+pub(super) fn needs_metric(g: &GallerySummary) -> bool {
+    g.extra.get("popularityPolicy").is_some_and(|p| p["preview"] == true)
+        && super::admission::popularity(g).is_none()
 }
 
-fn merge_likes(g: &mut GallerySummary, value: Option<&serde_json::Value>) {
-    if needs_likes(g) && let Some(n) = value.and_then(serde_json::Value::as_u64) {
-        g.extra.insert("likes".into(), n.into());
+fn merge_metric(g: &mut GallerySummary, value: Option<&serde_json::Value>) {
+    if needs_metric(g) && let Some(n) = value.and_then(serde_json::Value::as_u64) {
+        if let Some(field) = g.extra.get("popularityPolicy").and_then(|p| p["field"].as_str()) {
+            if field == "favorites" {
+                g.favorites = Some(n);
+            } else {
+                g.extra.insert(field.to_owned(), n.into());
+            }
+        }
     }
 }
 
-pub(super) const LIKE_BATCH: usize = 12;
+pub(super) const METRIC_BATCH: usize = 12;
 pub(super) type PendingPage = (Vec<GallerySummary>, Option<String>);
 
 // Keep the real upstream cursor with the tail, including on the last native page.
-pub(super) fn split_like_batch(
+pub(super) fn split_metric_batch(
     cards: &mut Vec<GallerySummary>,
     next: &mut Option<String>,
 ) -> Option<PendingPage> {
-    if cards.len() <= LIKE_BATCH || !cards.iter().any(needs_likes) {
+    if cards.len() <= METRIC_BATCH || !cards.iter().any(needs_metric) {
         return None;
     }
-    Some((cards.split_off(LIKE_BATCH), next.replace("pending".into())))
+    Some((cards.split_off(METRIC_BATCH), next.replace("pending".into())))
 }
 
 #[cfg(test)]
-mod likes_tests {
+mod metric_tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn keep_jm_tail_and_preserve_real_cursor() {
+    fn keep_provider_tail_and_preserve_real_cursor() {
         for cursor in [None, Some("mb:next".to_owned())] {
             let mut next = cursor.clone();
             let mut page: Vec<_> = (0..25).map(|i| GallerySummary::from_legacy_value(
-                "jm", i, json!({"gid": i.to_string(), "likes": null, "favorites": 999}),
+                "sample", i, json!({"popularityPolicy":{"preview":true,"field":"likes"},"gid": i.to_string(), "likes": null, "favorites": 999}),
             )).collect();
             let mut ids = Vec::new();
             loop {
-                let tail = split_like_batch(&mut page, &mut next);
+                let tail = split_metric_batch(&mut page, &mut next);
                 ids.extend(page.iter().map(|g| g.native_rank));
                 let Some(pending) = tail else { break };
                 assert_eq!(next.as_deref(), Some("pending"));
@@ -522,9 +529,9 @@ mod likes_tests {
             }
             assert_eq!(next, cursor);
             assert_eq!(ids, (0..25).collect::<Vec<_>>());
-            assert!(needs_likes(&page[0]));
-            merge_likes(&mut page[0], Some(&json!(0)));
-            assert!(!needs_likes(&page[0]));
+            assert!(needs_metric(&page[0]));
+            merge_metric(&mut page[0], Some(&json!(0)));
+            assert!(!needs_metric(&page[0]));
             assert_eq!(page[0].extra["likes"], 0);
         }
     }
@@ -554,7 +561,7 @@ pub async fn enrich_candidates_budgeted(
     }
 
     let deadline = tokio::time::Instant::now() + time_budget;
-    let jobs: Vec<(usize, String, String, String)> = target_indices
+    let jobs: Vec<(usize, String, String, String, Option<String>)> = target_indices
         .into_iter()
         .map(|idx| {
             (
@@ -562,6 +569,9 @@ pub async fn enrich_candidates_budgeted(
                 candidates[idx].provider_id.clone(),
                 candidates[idx].gid.clone(),
                 candidates[idx].token.clone(),
+                candidates[idx].extra.get("popularityPolicy")
+                    .filter(|_| needs_metric(&candidates[idx]))
+                    .and_then(|p| p["field"].as_str()).map(str::to_owned),
             )
         })
         .collect();
@@ -569,7 +579,7 @@ pub async fn enrich_candidates_budgeted(
     let mut done = 0usize;
     let concurrency = jobs.len().clamp(1, 8);
     let mut stream = stream::iter(jobs)
-        .map(|(idx, pid, gid, tok)| {
+        .map(|(idx, pid, gid, tok, field)| {
             let app_c = app.clone();
             async move {
                 let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -578,7 +588,7 @@ pub async fn enrich_candidates_budgeted(
                 }
                 let per_call_timeout = remain.min(Duration::from_secs(4));
                 let empty_q = crate::Query::new();
-                // 1. Fast `preview` first (for JM this fetches album metadata + tags in 1 call!)
+                // 1. Fast `preview` first
                 if let Ok(Ok(card)) = tokio::time::timeout(
                     per_call_timeout,
                     app_c.providers.preview(&app_c, &pid, &gid, &empty_q),
@@ -588,8 +598,11 @@ pub async fn enrich_candidates_budgeted(
                     let has_tags = card.extra.get("tags").is_some_and(|v| {
                         !crate::search::tag_normalize::parse_provider_tags_value(v).is_empty()
                     });
-                    if has_tags || (matches!(pid.as_str(), "jm" | "jmcomic") && !needs_likes(&card))
-                    {
+                    let present = field.as_deref().is_some_and(|f| match f {
+                        "favorites" => card.favorites.is_some(),
+                        _ => card.extra.get(f).and_then(serde_json::Value::as_u64).is_some(),
+                    });
+                    if present || (has_tags && field.is_none()) {
                         return Some((idx, Some(card), None));
                     }
                 }
@@ -617,7 +630,13 @@ pub async fn enrich_candidates_budgeted(
         done += 1;
         let g = &mut candidates[idx];
         if let Some(card) = card_opt {
-            merge_likes(g, card.extra.get("likes"));
+            let field = g.extra.get("popularityPolicy").and_then(|p| p["field"].as_str());
+            let value = match field {
+                Some("favorites") => card.favorites.map(serde_json::Value::from),
+                Some(key) => card.extra.get(key).cloned(),
+                None => None,
+            };
+            merge_metric(g, value.as_ref());
             if g.category.is_none() && card.category.is_some() {
                 g.category = card.category;
             }
@@ -635,7 +654,8 @@ pub async fn enrich_candidates_budgeted(
             }
         } else if let Some(detail) = detail_opt {
             let d = &detail.data;
-            merge_likes(g, d.get("likes"));
+            let value = g.extra.get("popularityPolicy").and_then(|p| p["field"].as_str()).and_then(|f| d.get(f));
+            merge_metric(g, value);
             if g.category.is_none()
                 && let Some(cat) = d["category"].as_str().filter(|s| !s.trim().is_empty())
             {

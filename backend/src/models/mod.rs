@@ -255,6 +255,11 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
+    pub(crate) fn for_discovery(mut raw: HashMap<String, String>) -> Self {
+        raw.insert("includePopularity".into(), "1".into());
+        Self::from_raw(raw)
+    }
+
     pub fn from_raw(raw: HashMap<String, String>) -> Self {
         let get = |k: &str| raw.get(k).cloned().unwrap_or_default();
         let split_csv = |s: &str| -> Vec<String> {
@@ -485,10 +490,7 @@ impl GallerySummary {
         };
         let pages = obj.remove("pages").and_then(parse_u64);
         let rating = obj.remove("rating").and_then(|v| v.as_f64());
-        let favorites = obj
-            .remove("favorites")
-            .and_then(parse_u64)
-            .or_else(|| obj.get("likes").cloned().and_then(parse_u64));
+        let favorites = obj.remove("favorites").and_then(parse_u64);
         let posted = take_str(&mut obj, "posted");
         Self {
             provider_id: provider_id.to_owned(),

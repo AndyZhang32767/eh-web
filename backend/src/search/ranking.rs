@@ -152,19 +152,19 @@ mod tests {
             summary("eh", "101", "[Circle A] Shared Adventure Story", 0),
             summary("eh", "102", "Only On EH Gallery", 1),
         ];
-        let ht = vec![
-            summary("ht", "201", "(C105) Shared Adventure Story [Chinese]", 0),
-            summary("ht", "202", "Only On Hitomi Gallery", 1),
+        let sample = vec![
+            summary("sample", "201", "(C105) Shared Adventure Story [Chinese]", 0),
+            summary("sample", "202", "Only On Sample Gallery", 1),
         ];
         let ranked = fuse_weighted_rrf(
-            &[("eh".into(), 1.0, eh), ("ht".into(), 2.0, ht)],
+            &[("eh".into(), 1.0, eh), ("sample".into(), 2.0, sample)],
             WrrfConfig::default(),
         );
         // Shared item appears in both providers -> highest combined WRRF score and 2 sources.
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].gallery.gid, "101");
-        assert_eq!(ranked[0].sources, vec!["eh", "ht"]);
-        // Hitomi's weight (2.0) outranks EH's (1.0) at equal rank 1.
+        assert_eq!(ranked[0].sources, vec!["eh", "sample"]);
+        // Sample's weight (2.0) outranks EH's (1.0) at equal rank 1.
         assert_eq!(ranked[1].gallery.gid, "202");
         assert_eq!(ranked[2].gallery.gid, "102");
     }

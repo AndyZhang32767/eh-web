@@ -723,7 +723,6 @@ fn allowed_image(u: &Url) -> bool {
             "exhentai.org",
             "hath.network",
             "ehtracker.org",
-            "nhentai.net",
         ]
         .iter()
         .any(|root| domain(host, root)),
