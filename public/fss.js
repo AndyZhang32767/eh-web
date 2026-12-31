@@ -788,7 +788,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
       }
     },
     onApply: () => {
-      const q = (typeof searchTokens !== 'undefined' ? searchTokens.value() : '').trim() || discoveryState.lastQuery || '';
+      const q = (typeof searchTokens !== 'undefined' ? searchTokens.value() : '') || discoveryState.lastQuery || '';
       discoveryState.lastCategoryStates = new Map(catStates);
       discoveryState.lastUnknownPolicy = unknownPolicy;
       discoveryState.lastSortMode = sortMode;
@@ -1345,7 +1345,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
     }
     const include = offCats.length > 0 ? onCats : [];
     const exclude = offCats;
-    const qClean = String(queryStr || '').trim();
+    const qClean = queryStr?.trim() ? queryStr : '';
     const providers = [...selectedProviders];
     discoveryState.lastQuery = qClean;
     discoveryState.lastSortMode = sortMode;
@@ -1431,7 +1431,7 @@ async function viewDiscoveryHome(initialTab = 'for-you', params = new URLSearchP
 
   // Restore previous search session cleanly without re-running queries!
   const forceRun = params.get('run') === '1';
-  if (!forceRun && discoveryState.activeSessionId && (urlQuery === null || urlQuery.trim() === discoveryState.lastQuery) && discoveryState.confirmed.length) {
+  if (!forceRun && discoveryState.activeSessionId && (urlQuery === null || urlQuery === discoveryState.lastQuery) && discoveryState.confirmed.length) {
     resultsGrid.replaceChildren(...discoveryState.confirmed.map((it) => buildUnifiedWorkCard(it, onSplit)));
     renderProviderBadges();
     renderPossibleSection();

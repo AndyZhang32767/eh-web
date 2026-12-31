@@ -914,11 +914,12 @@ function backIcon(href, label, onclick) {
 }
 
 function tagSearchQuery(ns, name) {
+  ns = ns || 'tag';
   return name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`;
 }
 
 function tagSearch(ns, name) {
-  const q = ns ? (name.includes(' ') ? `${ns}:"${name}$"` : `${ns}:${name}$`) : String(name || '').trim();
+  const q = tagSearchQuery(ns, name);
   return '#/search?' + new URLSearchParams({ q, run: '1' });
 }
 
@@ -926,13 +927,12 @@ let pendingSearchSave = Promise.resolve();
 let lastSavedSearch = { key: '', ts: 0 };
 
 function saveSearchHistory(query) {
-  const trimmed = String(query || '').trim();
-  if (!trimmed) return;
-  const key = trimmed.toLowerCase();
+  if (!query?.trim()) return;
+  const key = query.toLowerCase();
   const now = Date.now();
   if (lastSavedSearch.key === key && now - lastSavedSearch.ts < 1500) return;
   lastSavedSearch = { key, ts: now };
-  const req = api('/search-history', { method: 'POST', body: { query: trimmed }, withSite: false }).catch(() => {});
+  const req = api('/search-history', { method: 'POST', body: { query }, withSite: false }).catch(() => {});
   pendingSearchSave = pendingSearchSave.then(() => req, () => req);
 }
 
@@ -2718,7 +2718,12 @@ async function route(opts = {}) {
   }
   if (parts[0] === 'list') {
     if (params.get('type') === 'favorites') return go('/favorites');
-    const q = (params.get('search') || params.get('tag') || '').trim();
+    const search = params.get('search') || '';
+    const tag = (params.get('tag') || '').trim();
+    const colon = tag.indexOf(':');
+    const token = tag && tagSearchQuery(colon < 0 ? 'tag' : tag.slice(0, colon),
+      tag.slice(colon + 1).replace(/["$]/g, ''));
+    const q = [token, search === tag ? '' : search].filter(Boolean).join(' ');
     return q ? go('/search?' + new URLSearchParams({ q, run: '1' })) : go('/for-you');
   }
   if (parts[0] === 'random') return go('/for-you');
@@ -2822,7 +2827,7 @@ async function route(opts = {}) {
 
 document.getElementById('searchForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  const q = searchTokens.value().trim();
+  const q = searchTokens.value();
   if (q) saveSearchHistory(q);
   closeSearchSuggestions();
   if (searchForm.contains(document.activeElement)) document.activeElement.blur();
@@ -2913,7 +2918,7 @@ filterToggle.addEventListener('click', () => {
     setSearchFiltersOpen(panel.hidden);
     return;
   }
-  const search = searchTokens.value().trim();
+  const search = searchTokens.value();
   const query = new URLSearchParams();
   if (search) query.set('q', search);
   openFiltersOnList = true;

@@ -689,6 +689,7 @@ input:disabled, select:disabled, textarea:disabled {
 }
 
 .search-token-text {
+  white-space: pre-wrap;
   flex: 0 0 auto;
   font-size: 14px;
   color: var(--fg);
@@ -2428,6 +2429,7 @@ dialog.m3-dialog.fss-editions-dialog[open] {
 }
 
 .history-text {
+  white-space: pre-wrap;
   font-size: 14px;
   color: var(--fg);
 }

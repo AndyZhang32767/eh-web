@@ -16,13 +16,10 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   let request;
   let requestedTerm;
   let options = [];
-  let optionEntries = [];
   let active = -1;
   let motionGen = 0;
   let isOpen = false;
   let dropdownMode = 'none';
-  let lastActiveCandidate = null;
-  let pendingDoubleSpace = null;
   let inFlightHistory = false;
   if (keyboardSearch) {
     input.setAttribute('role', 'combobox');
@@ -35,10 +32,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     list.inert = false;
     list.replaceChildren();
     options = [];
-    optionEntries = [];
     active = -1;
     dropdownMode = 'none';
-    lastActiveCandidate = null;
   }
   function close(immediate = false) {
     clearTimeout(timer);
@@ -58,10 +53,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     }
     list.inert = true;
     options = [];
-    optionEntries = [];
     active = -1;
     dropdownMode = 'none';
-    lastActiveCandidate = null;
     const animation = window.AppMotion.menu(list, false, false);
     const finish = () => {
       if (gen !== motionGen) return;
@@ -77,17 +70,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     option.setAttribute('aria-selected', 'true');
     input.setAttribute('aria-activedescendant', option.id);
     if (scroll) option.scrollIntoView({ block: 'nearest' });
-    if (keyboardSearch && dropdownMode === 'suggest' && optionEntries[active]) {
-      const { raw, last, operator } = query();
-      lastActiveCandidate = {
-        raw,
-        prefixBeforeTerm: raw.slice(0, -last.length),
-        operator,
-        entry: optionEntries[active],
-      };
-    } else {
-      lastActiveCandidate = null;
-    }
   }
   function query() {
     const raw = input.value;
@@ -110,8 +92,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     input.value = next;
     input.focus();
     input.setSelectionRange(next.length, next.length);
-    pendingDoubleSpace = null;
-    lastActiveCandidate = null;
     close();
     onSelect?.(operator, { ...entry, completedQuery: queryPart });
     return true;
@@ -121,15 +101,16 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     if (pasted) return h('span', { class: 'history-text' }, pasted.length + '个粘贴链接');
     const labelMap = new Map((labels || []).map((item) => [item.term, item]));
     const container = h('div', { class: 'suggestion-history-terms' });
-    const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    for (const tok of tokens) {
-      const info = labelMap.get(tok);
-      if (info?.label) {
-        container.append(h('span', { class: 'history-tag-chip', title: tok }, info.label));
-      } else {
-        container.append(h('span', { class: 'history-text' }, tok));
-      }
+    let end = 0;
+    for (const match of rawQuery.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
+      const info = labelMap.get(match[0]);
+      if (!info?.label) continue;
+      if (end < match.index) container.append(h('span', { class: 'history-text' }, rawQuery.slice(end, match.index)));
+      container.append(h('span', { class: 'history-tag-chip', title: match[0] }, info.label));
+      end = match.index + match[0].length;
+      if (/\s/.test(rawQuery.charAt(end))) end++;
     }
+    if (end < rawQuery.length) container.append(h('span', { class: 'history-text' }, rawQuery.slice(end)));
     return container;
   }
   function showHistory(force = false) {
@@ -151,8 +132,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
         ++motionGen;
         isOpen = true;
         dropdownMode = 'history';
-        lastActiveCandidate = null;
-        optionEntries = [];
         active = -1;
         list.inert = false;
         if (!Array.isArray(entries) || !entries.length) {
@@ -242,10 +221,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
         if (controller.signal.aborted || query().term !== term || !input.isConnected || document.activeElement !== input) return;
-        const matchedEntries = [];
         const nextOptions = results.flatMap((entry, index) => {
           if (input.maxLength >= 0 && replacement(entry).length > input.maxLength) return [];
-          matchedEntries.push(entry);
           return h('button', {
             type: 'button',
             ...(keyboardSearch ? { id: `${list.id}-${index}`, role: 'option', tabindex: '-1', 'aria-selected': 'false' } : {}),
@@ -264,7 +241,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
         isOpen = true;
         dropdownMode = 'suggest';
         options = nextOptions;
-        optionEntries = matchedEntries;
         active = -1;
         list.inert = false;
         list.replaceChildren(...options.map(option => h('li', keyboardSearch ? { role: 'presentation' } : {}, option)));
@@ -280,66 +256,14 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       }
     }, 45);
   }
-  input.addEventListener('input', (event) => {
-    if (keyboardSearch && !event.isComposing) {
-      const val = input.value;
-      if (pendingDoubleSpace) {
-        const recent = Date.now() - pendingDoubleSpace.ts < 800;
-        const isSecondSpace = val === pendingDoubleSpace.rawWithOneSpace + ' '
-          || val === pendingDoubleSpace.rawWithOneSpace + '\u3000'
-          || (recent && val === pendingDoubleSpace.rawBefore + '. ');
-        if (isSecondSpace && input.selectionStart === val.length && input.selectionEnd === val.length) {
-          const cand = pendingDoubleSpace;
-          pendingDoubleSpace = null;
-          applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
-          return;
-        }
-        if (val !== pendingDoubleSpace.rawWithOneSpace) {
-          pendingDoubleSpace = null;
-        }
-      } else if (lastActiveCandidate && (val === lastActiveCandidate.raw + ' ' || val === lastActiveCandidate.raw + '\u3000')
-        && input.selectionStart === val.length && input.selectionEnd === val.length) {
-        pendingDoubleSpace = {
-          rawBefore: lastActiveCandidate.raw,
-          rawWithOneSpace: val,
-          prefixBeforeTerm: lastActiveCandidate.prefixBeforeTerm,
-          operator: lastActiveCandidate.operator,
-          entry: lastActiveCandidate.entry,
-          ts: Date.now(),
-        };
-      }
-    }
-    refresh(event);
-  });
+  input.addEventListener('input', refresh);
   input.addEventListener('compositionend', refresh);
   input.addEventListener('focus', refresh);
   if (keyboardSearch) input.addEventListener('click', refresh);
   input.addEventListener('keydown', (event) => {
     if (event.isComposing) return;
-    if (keyboardSearch && event.key === ' ') {
-      const atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
-      if (pendingDoubleSpace && input.value === pendingDoubleSpace.rawWithOneSpace && atEnd) {
-        event.preventDefault();
-        const cand = pendingDoubleSpace;
-        pendingDoubleSpace = null;
-        applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
-        return;
-      }
-      if (!list.hidden && dropdownMode === 'suggest' && active >= 0 && optionEntries[active] && atEnd) {
-        const { raw, last, operator } = query();
-        pendingDoubleSpace = {
-          rawBefore: raw,
-          rawWithOneSpace: raw + ' ',
-          prefixBeforeTerm: raw.slice(0, -last.length),
-          operator,
-          entry: optionEntries[active],
-          ts: Date.now(),
-        };
-      }
-    }
     if (list.hidden) return;
     if (event.key === 'Escape') {
-      pendingDoubleSpace = null;
       close();
     }
     if (keyboardSearch) {
@@ -372,7 +296,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   const onBlur = (event) => {
     if (input.closest('.search-tokens')?.dataset.reordering === '1') return;
     if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) {
-      pendingDoubleSpace = null;
       close();
     }
   };
@@ -388,22 +311,17 @@ function bindSearchTokens(input, display, getSite) {
   let cursorIndex = 0;
   const placeholder = input.placeholder;
 
-  function joinParts(parts) {
-    const outParts = [];
-    let out = '';
-    for (const raw of parts) {
-      if (!raw) continue;
-      if (out && !/\s$/.test(out) && !/^\s/.test(raw)) out += ' ';
-      out += raw;
-    }
-    return out;
+  // Chips carry no whitespace. Serialize each separator once, independently
+  // of the caret position, and leave the editable text untouched.
+  function serialize(parts) {
+    const isTag = (p, i) => p.label || (parts[i - 1]?.label && parts[i + 1]?.label && /^OR$/i.test(p.raw));
+    const tags = parts.filter(isTag).map(p => p.raw);
+    const text = parts.filter((p, i) => !isTag(p, i) && p.raw).map(p => p.raw).join(' ');
+    return [...tags, text.trim() ? text : ''].filter(Boolean).join(' ');
   }
-
-  const committedText = () => joinParts(tokens.map((part) => part.raw));
-  const value = () => joinParts([
-    ...tokens.slice(0, cursorIndex).map((part) => part.raw),
-    input.value,
-    ...tokens.slice(cursorIndex).map((part) => part.raw),
+  const committedText = () => serialize(tokens);
+  const value = () => serialize([
+    ...tokens.slice(0, cursorIndex), { raw: input.value }, ...tokens.slice(cursorIndex),
   ]);
 
   function syncInputSizing() {
@@ -434,19 +352,15 @@ function bindSearchTokens(input, display, getSite) {
   }
 
   function stashInputAtCursor() {
-    const trimmed = input.value.trim();
-    if (!trimmed) {
-      input.value = '';
-      return false;
-    }
-    tokens.splice(cursorIndex, 0, { raw: `${trimmed} ` });
+    if (!input.value) return false;
+    tokens.splice(cursorIndex, 0, { raw: input.value });
     input.value = '';
     return true;
   }
 
   function absorbPlainToken(idx, caretAtEnd) {
     if (idx < 0 || idx >= tokens.length || tokens[idx].label) return false;
-    const text = tokens.splice(idx, 1)[0].raw.trim();
+    const text = tokens.splice(idx, 1)[0].raw;
     cursorIndex = idx;
     input.value = text;
     const pos = caretAtEnd ? text.length : 0;
@@ -480,7 +394,7 @@ function bindSearchTokens(input, display, getSite) {
           const targetIdx = stashed && idx >= cursorIndex ? idx + 1 : idx;
           absorbPlainToken(targetIdx, true);
         },
-      }, part.raw.trim());
+      }, part.raw);
     }
     const chip = h('span', {
       class: `search-token${part.condClass ? ` ${part.condClass}` : ''}`,
@@ -531,7 +445,7 @@ function bindSearchTokens(input, display, getSite) {
       display.replaceChildren(...nodes);
       display.classList.toggle('has-tokens', tokens.length > 0);
       input.placeholder = tokens.length ? '' : placeholder;
-      input.maxLength = Math.max(0, 500 - committedText().length);
+      input.maxLength = Math.max(0, 500 - committedText().length - (tokens.length ? 1 : 0));
       syncInputSizing();
       if (wasFocused) {
         input.focus({ preventScroll: true });
@@ -555,20 +469,18 @@ function bindSearchTokens(input, display, getSite) {
       const start = found.index;
       if (!label) continue;
       const termEnd = start + term.length;
-      const next = termEnd + (raw.slice(termEnd).match(/^\s*/)?.[0].length || 0);
       if (end < start) {
-        const plain = raw.slice(end, start).trim();
-        if (plain) additions.push({ raw: `${plain} ` });
+        const plain = raw.slice(end, start).replace(/\s$/, '');
+        if (plain) additions.push({ raw: plain });
       }
-      additions.push({ raw: raw.slice(start, next), label, condClass: condClasses?.get(term) || '' });
-      end = next;
+      additions.push({ raw: term, label, condClass: condClasses?.get(term) || '' });
+      end = termEnd + (/\s/.test(raw.charAt(termEnd)) ? 1 : 0);
     }
     if (!end) return;
     const focused = document.activeElement === input;
     const start = input.selectionStart ?? input.value.length;
     const finish = input.selectionEnd ?? input.value.length;
     if (focused && start < end) return;
-    if (!/\s$/.test(additions.at(-1).raw)) additions.at(-1).raw += ' ';
     tokens.splice(cursorIndex, 0, ...additions);
     cursorIndex += additions.length;
     input.value = input.value.slice(end);
@@ -633,7 +545,7 @@ function bindSearchTokens(input, display, getSite) {
       tokens.splice(cursorIndex - 1, 1);
       cursorIndex -= 1;
       if (cursorIndex > 0 && !tokens[cursorIndex - 1].label) {
-        const text = tokens.splice(cursorIndex - 1, 1)[0].raw.trim();
+        const text = tokens.splice(cursorIndex - 1, 1)[0].raw;
         cursorIndex -= 1;
         input.value = text + (input.value ? ` ${input.value}` : '');
         render(true, text.length);
@@ -682,7 +594,7 @@ function bindSearchTokens(input, display, getSite) {
 
 function viewSearchGuide() {
   const examples = [
-    ['汉语', '输入中文标签。唯一匹配会自动转换，同名标签可从联想中选定。'],
+    ['汉语', '直接输入按原文搜索。点击联想项或按 Tab 选择标签。'],
     ['language:chinese$', '限定语言并精确匹配。末尾的 $ 表示精确标签。'],
     ['parody:"touhou project$"', '含空格的标签用半角双引号括起来。'],
     ['language:chinese$ -language:english$', '空格组合条件，减号排除标签。'],
