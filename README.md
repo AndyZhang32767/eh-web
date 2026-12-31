@@ -4,7 +4,7 @@
 
 <h1 align="center">EH Web</h1>
 
-<p align="center">通过在电脑上运行，对周围网络提供E-Hentai接入服务</p>
+<p align="center">一个为周围网络设备提供E-Hentai接入服务的服务端应用</p>
 
 <p align="center">
   <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.en-US.md">English</a>
