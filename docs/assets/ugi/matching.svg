@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="800" viewBox="0 0 960 800" role="img" aria-labelledby="title desc">
+  <title id="title">单条上传记录的归属判定</title>
+  <desc id="desc">优先复用本批已有的作品簇，再尝试文本比较，最后尝试缓存封面指纹。任一分支命中即加入已有作品，否则创建新簇。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 8 4 0 8Z" fill="#567289"/></marker>
+  </defs>
+  <rect width="960" height="800" fill="#ffffff"/>
+  <g font-family="'Segoe UI','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#162e45">
+    <text x="32" y="43" text-anchor="start" font-size="27" font-weight="700" fill="#162e45">单条上传如何找到所属作品？</text>
+    <text x="928" y="41" text-anchor="end" font-size="17" font-weight="400" fill="#445e72">UgiService · aggregate_candidates</text>
+    <rect x="32" y="70" width="896" height="76" rx="10" fill="#eef5fc" stroke="#95b8da" stroke-width="1.5"/>
+    <text x="480.0" y="101.0" text-anchor="middle" font-size="20" font-weight="600" fill="#1d568d">逐条处理当前候选池的 Gallery</text>
+    <text x="480.0" y="128.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">解析标题，补充 UTD 概念，读取已有指纹和站点映射</text>
+    <path d="M287 146 V188" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M287 268 V324" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M287 404 V460" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M287 540 V596" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M542 228 H707" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="624" y="218" text-anchor="middle" font-size="17" font-weight="600" fill="#096c60">命中</text>
+    <path d="M542 364 H707" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="624" y="354" text-anchor="middle" font-size="17" font-weight="600" fill="#096c60">命中</text>
+    <path d="M542 500 H707" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="624" y="490" text-anchor="middle" font-size="17" font-weight="600" fill="#096c60">命中</text>
+    <text x="304" y="302" text-anchor="start" font-size="16" font-weight="400" fill="#445e72">未命中</text>
+    <text x="304" y="438" text-anchor="start" font-size="16" font-weight="400" fill="#445e72">未确认</text>
+    <text x="304" y="574" text-anchor="start" font-size="16" font-weight="400" fill="#445e72">未命中或缺指纹</text>
+    <rect x="32" y="188" width="510" height="80" rx="10" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="287.0" y="221.0" text-anchor="middle" font-size="20" font-weight="600" fill="#162e45">已知 workId 在本批中已有作品簇？</text>
+    <text x="287.0" y="248.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">按站点与原生 ID 查询内存缓存和 SQLite</text>
+    <rect x="32" y="324" width="510" height="80" rx="10" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="287.0" y="357.0" text-anchor="middle" font-size="20" font-weight="600" fill="#162e45">文本能确认同一作品？</text>
+    <text x="287.0" y="384.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">按标题、系列或作者找候选，逐一与锚点比较</text>
+    <rect x="32" y="460" width="510" height="80" rx="10" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="287.0" y="493.0" text-anchor="middle" font-size="20" font-weight="600" fill="#162e45">缓存封面指纹通过比较？</text>
+    <text x="287.0" y="520.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">通过拆分、卷章、合集和页差检查后再比较指纹</text>
+    <rect x="708" y="188" width="220" height="352" rx="10" fill="#e6f6f0" stroke="#73b4a6" stroke-width="1.5"/>
+    <text x="818" y="310" text-anchor="middle" font-size="22" font-weight="700" fill="#096c60">加入已有作品</text>
+    <text x="818" y="351" text-anchor="middle" font-size="17" font-weight="400" fill="#445e72">首个确认即停止</text>
+    <text x="818" y="379" text-anchor="middle" font-size="17" font-weight="400" fill="#445e72">不替换锚点</text>
+    <text x="818" y="407" text-anchor="middle" font-size="17" font-weight="400" fill="#445e72">不沿成员传递合并</text>
+    <rect x="32" y="596" width="510" height="78" rx="10" fill="#fff3e4" stroke="#dba677" stroke-width="1.5"/>
+    <text x="287.0" y="628.0" text-anchor="middle" font-size="20" font-weight="600" fill="#8a4818">新建本批作品簇</text>
+    <text x="287.0" y="655.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">沿用已知 ID 或生成新 ID，当前记录成为锚点</text>
+    <path d="M287 674 V710" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M818 540 V710" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="32" y="711" width="896" height="72" rx="10" fill="#eef5fc" stroke="#95b8da" stroke-width="1.5"/>
+    <text x="480.0" y="740.0" text-anchor="middle" font-size="20" font-weight="600" fill="#1d568d">按语言、翻译组和发行类型区分版本，保留各站点来源</text>
+    <text x="480.0" y="767.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">处理完全部候选后，按需写库，返回所有作品簇供排序</text>
+  </g>
+</svg>

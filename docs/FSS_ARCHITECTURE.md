@@ -1,6 +1,6 @@
 # EH Web Federated Search System (FSS) 架构与规格文档
 
-本文档完整记录 EH Web `dev-v2` 的 **Federated Search System (FSS)** 架构、三大核心子系统（UTD / UGI / Ranking Engine）、独立分类映射（UCM）、查询优化器（Query Optimizer）、旧版搜索回退机制、历史记录 v2 迁移以及 768 MB 全局缓存与 64 MB UGI 预算规范。
+本文档完整记录 EH Web `dev-v2` 的 **Federated Search System (FSS)** 架构、三大核心子系统（UTD / UGI / Ranking Engine）、独立分类映射（UCM）、查询优化器（Query Optimizer）、旧版搜索回退机制、历史记录 v2 迁移以及 768 MB 全局缓存与 UGI 动态配额。
 
 ---
 
@@ -24,10 +24,12 @@
 
 ## 2. UGI（Universal Gallery Index）数据模型与标题解析
 
+详见 [UGI 技术文档](UGI_FLOW.md)：[跨站聚合样例](UGI_FLOW.md#01-作品与版本) · [判重流程图](UGI_FLOW.md#02-判重流程) · [封面对照图](UGI_FLOW.md#03-封面识别) · [索引与人工纠错](UGI_FLOW.md#04-索引与纠错)。
+
 UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTAL`），与 `utd.sqlite` 完全隔离：
 
 - **四级实体层级**：
-  - `Series`：同系列作品集合（按规范系列名与原作 Concept ID 聚合）。
+  - `Series`：同系列作品集合（按 `series_key` 生成系列 ID，另存原作概念 ID）。
   - `Work`：独立单部作品；**明确不同章节号/卷号（如 `Vol. 1` vs `Vol. 8`、`III` vs `IV`）属于不同 `Work`**。
   - `Edition`：同一作品的不同语言、翻译组或发行版本（如 `[Chinese] [山樱汉化]` vs `[English]`）。
   - `Gallery`：平台原生上传记录，主键严格为 `(provider_id, native_id)`。
@@ -35,8 +37,8 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
   - 复用 `downloads.rs` 的 `normalize_title`、`match_key`、`legacy_space_match_key` 与 `strip_duplicate_suffix`。
   - 支持全角/半角、嵌套括号、截断尾括号、双语分隔（` _ ` / ` | ` / `   `）、展会活动、社团/作者、原作、罗马数字与中文卷号、章节范围 `(1-50)` 及总集篇识别，并结合 UTD 补齐作者/社团/原作 Concept ID。
 - **多阶段跨平台匹配权重与硬冲突守卫**（[backend/src/gallery_index/identity.rs](../backend/src/gallery_index/identity.rs)）：
-  - 默认证据权重：核心标题 **40%**、作者 **25%**、本地媒体指纹 **15%**、系列与章节 **10%**、页数 **5%**、社团与发行信息 **5%**。
-  - 硬冲突拦截：章节号不同 → 不同 Work；合集与单章 → `contains` 包含关系，绝不直接去重；作者明确不同 → 拒绝自动合并；仅标题相似而缺少佐证 → 保留 `pending_links` 待人工确认；所有匹配均直接与聚类锚点比对，避免传递链误合并。
+  - 默认证据权重：核心标题 **40%**、作者 **25%**、本地媒体指纹 **15%**、系列与章节 **10%**、页数 **5%**、社团或原作 **5%**。
+  - 自动配对时跳过手动拆分对、卷章冲突、合集与单章、双方页数均为正且相差 ≥ 12 页的配对。文本通道通常拒绝作者冲突，标题相似但缺少佐证时可记为 `pending_links`。文本未确认时仍可尝试封面通道，后者不复查作者。
   - 提供人工拆分 `POST /api/ugi/split`（写入永久 `gallery_splits` 防回合并）与人工确认 `POST /api/ugi/confirm`。
 
 ---
@@ -82,9 +84,9 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
 
 - **历史迁移**（[backend/src/history.rs](../backend/src/history.rs)）：`history.json` 与 `search_history.json` 引入 `schemaVersion: 2`，在截断前自动备份 `.v1.bak`，完整保留所有原有字段、未识别旧字段、未安装插件记录与原始搜索表达式，启动时非破坏性关联至受保护的 UGI Work ID。
 - **Legacy Search 回退**：通过 `GET/POST /api/search/settings` 或前端一键切换 `federated` / `legacy` 模式，无需重启，共享同一 Provider SDK，并保留会话缓存与滚动位置恢复。
-- **768 MB 全局缓存与 64 MB UGI 软上限**（[backend/src/cache.rs](../backend/src/cache.rs)）：
+- **768 MB 全局缓存与 UGI 动态配额**（[backend/src/cache.rs](../backend/src/cache.rs)）：
   - 新安装与未自定义配置默认全局缓存提升至 **768 MB**（已自定义 `cache.maxMb` 的旧配置升级时保持不变）。
-  - UGI 磁盘占用（含 `.sqlite` / `-wal` / `-shm`，软上限 **64 MB**，内存缓存上限 **4 MB**）与搜索会话缓存统一纳入全局预算，零重复统计。
+  - UGI 磁盘占用（含 `.sqlite` / `-wal` / `-shm`，动态软目标 **12%**，身份映射内存缓存上限 **4 MiB**）与搜索会话缓存统一纳入全局预算，零重复统计。
   - 清理缓存与软上限淘汰严格保护阅读历史、收藏、下载及人工确认的作品身份；管理页提供「清理全部可清理缓存」与「清理 UGI 临时数据」两个独立入口。
 
 ## 六、Preference Engine 与新版评分模型（`backend/src/search/preferences.rs`、`relevance.rs`）
@@ -112,15 +114,15 @@ UGI 独立保存于 `<EH_DATA_DIR>/ugi.sqlite`（WAL + `auto_vacuum = INCREMENTA
 
 ## 九、全局动态缓存管理（`backend/src/cache_manager.rs`、`backend/src/cache.rs`）
 
-- 在原有 Queue Pop Out 基础上增量升级为 `GlobalCacheManager`，取消各类缓存固定配额，所有可淘汰缓存共享 768 MB 全局动态预算（保留 UGI 64 MB 软上限与 `0 MB` 关闭图片缓存的兼容语义），支持插件动态注册新缓存类型。
+- 在原有 Queue Pop Out 基础上增量升级为 `GlobalCacheManager`，取消各类缓存固定配额，所有可淘汰缓存共享 768 MB 全局动态预算（保留 `0 MB` 关闭图片缓存的兼容语义），支持插件动态注册新缓存类型。
 - **Weighted SLRU**：逻辑分为试用队列（Probation）与高价值队列（Protected）；新对象进入 Probation，经真实重复访问晋升至 Protected，后台预读不抬高访问频率；综合最近访问、时间衰减频率、对象大小、网络/计算重建成本、类型权重、TTL 与活跃 Pin 保护计算淘汰顺序。
 - **高低水位与原子预留**：High Watermark 95%、Low Watermark 85%、Hard Limit 100%；写入前执行 `try_reserve` 原子空间预留，超限时触发批量 Pop Out 或优雅降级为非持久化流式读取。
 - **三层数据隔离**：永久业务数据（历史、收藏、下载、个人偏好与用户偏好向量、UGI 受保护关联、独立 `models/` 模型权重）严格免于淘汰；活跃任务通过 `PinGuard` 临时保护；视觉 Embedding 缓存按 `(content_id, model_version, preprocess_version)` 独立建键并享有高保留权重。
 
-## 十、UGI 封面图像识别与分品类独立 Pop Queue（`backend/src/gallery_index/cover_match.rs`、`cache_manager.rs`）
+## 十、UGI 封面图像识别与分品类独立 Pop Queue（[fingerprint.rs](../backend/src/gallery_index/fingerprint.rs)、[cache_manager.rs](../backend/src/cache_manager.rs)）
 
-- **纯 CPU 封面特征与固定锚点指纹**：在 UGI 中缓存 176 B 原始基础图像指纹（SHA256 32 B + 全局 pHash 8 B + 全局 dHash 8 B + 4×4 分块 pHash 128 B），不重复保存封面图片；候选召回后按需提取 ORB 局部特征并执行 RANSAC 几何一致性校验，默认匹配阈值 75%（有效纹理区域校验，排除纯色/白边误匹配，章节号冲突硬拦截）。
-- **固定锚点与 First Match Wins**：每个 Work 首次建立时锁定 Anchor Fingerprint（后续匹配不替换、不平均），按确定性 `scan_seq` 执行首次匹配优先，且将 `scan_seq` 与缓存淘汰序完全分离（命中刷新队列头部 MRU 但绝不改变归属扫描顺序）。
+- **封面特征**：UGI 基础指纹为 176 B（SHA-256 32 B、全局 pHash 8 B、全局 dHash 8 B、4×4 分块 pHash 128 B），默认匹配阈值 75%。搜索和推荐只比较已缓存的基础指纹；独立封面登记在取得原图后可按需追加 ORB 与 RANSAC 校验。
+- **固定锚点与 First Match Wins**：搜索聚合按本批建簇顺序比对锚点；独立封面登记按库内 `scan_seq`、`work_id` 排序。首次命中即停止，不替换或平均锚点指纹。缓存淘汰顺序不决定作品归属。
 - **解除 UGI 64 MB 固定上限，升级六类动态比例软配额**：图片 55% / 封面 20% / 路径 2% / UGI 索引与指纹 12% / 视觉 Embedding 8% / 搜索与推荐 3%，无物理空间预留，全局空间充裕时自由借用；高水位（95%）触发全局调度优先从超额占比最高的品类独立 SLRU 队列尾部 Pop Out 至低水位（85%）。
 
 ## 十一、本地视觉 Embedding 与动态用户画像系统（`backend/src/visual/mod.rs`、`backend/src/search/user_profile.rs`）

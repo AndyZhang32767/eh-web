@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="684" viewBox="0 0 960 684" role="img" aria-labelledby="title desc">
+  <title id="title">跨站聚合与手动拆分示例</title>
+  <desc id="desc">前三条记录合成第 III 卷的两个版本，另外三条独立。手动拆分英文版后，两个中文来源留在原作品，英文来源归入新作品。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 8 4 0 8Z" fill="#567289"/></marker>
+  </defs>
+  <rect width="960" height="684" fill="#ffffff"/>
+  <g font-family="'Segoe UI','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif" fill="#162e45">
+    <text x="32" y="42" text-anchor="start" font-size="27" font-weight="700" fill="#162e45">6 条上传，为什么只显示 4 部作品？</text>
+    <text x="928" y="40" text-anchor="end" font-size="17" font-weight="400" fill="#445e72">fss_full.rs  /  聚合样例</text>
+    <text x="32" y="87" text-anchor="start" font-size="18" font-weight="600" fill="#445e72">站点记录 · Gallery</text>
+    <text x="368" y="87" text-anchor="start" font-size="18" font-weight="600" fill="#445e72">版本 · Edition</text>
+    <text x="689" y="87" text-anchor="start" font-size="18" font-weight="600" fill="#445e72">作品 · Work</text>
+    <rect x="32" y="106" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="137" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">eh:1001   ·   28 页</text>
+    <rect x="32" y="168" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="199" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">eh:1002   ·   29 页</text>
+    <rect x="32" y="230" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="261" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">nh:555001   ·   28 页</text>
+    <rect x="32" y="322" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="353" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">eh:1004   ·   30 页</text>
+    <rect x="32" y="384" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="415" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">eh:1099   ·   120 页</text>
+    <rect x="32" y="446" width="228" height="48" rx="7" fill="#f5f8fb" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="146" y="477" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">ht:9001   ·   28 页</text>
+    <path d="M260 130 H310 V161 H367" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M260 192 H310 V161" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M260 254 H367" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <rect x="368" y="121" width="218" height="80" rx="10" fill="#eef5fc" stroke="#95b8da" stroke-width="1.5"/>
+    <text x="477.0" y="154.0" text-anchor="middle" font-size="20" font-weight="600" fill="#1d568d">中文 · Digital</text>
+    <text x="477.0" y="181.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">山樱汉化</text>
+    <rect x="368" y="230" width="218" height="48" rx="10" fill="#eef5fc" stroke="#95b8da" stroke-width="1.5"/>
+    <text x="477.0" y="261.0" text-anchor="middle" font-size="20" font-weight="600" fill="#1d568d">英文 · Digital</text>
+    <path d="M586 161 H638 V192 H688" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <path d="M586 254 H638 V192" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round"/>
+    <rect x="689" y="106" width="239" height="172" rx="10" fill="#e6f6f0" stroke="#73b4a6" stroke-width="1.5"/>
+    <text x="808" y="155" text-anchor="middle" font-size="22" font-weight="700" fill="#096c60">第 III 卷</text>
+    <text x="808" y="193" text-anchor="middle" font-size="18" font-weight="400" fill="#162e45">3 条上传 · 2 个版本</text>
+    <text x="808" y="232" text-anchor="middle" font-size="17" font-weight="600" fill="#096c60">写入临时索引</text>
+    <path d="M32 300 H928" fill="none" stroke="#bdcedd" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M260 346 H322" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M630 346 H688" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="477" y="352" text-anchor="middle" font-size="18" font-weight="400" fill="#445e72">卷号不同：IV ≠ III</text>
+    <rect x="689" y="322" width="239" height="48" rx="7" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="808" y="353" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">第 IV 卷</text>
+    <path d="M260 408 H322" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M630 408 H688" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="477" y="414" text-anchor="middle" font-size="18" font-weight="400" fill="#445e72">合集不与单卷合并</text>
+    <rect x="689" y="384" width="239" height="48" rx="7" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="808" y="415" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">第 1–4 卷合集</text>
+    <path d="M260 470 H322" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M630 470 H688" fill="none" stroke="#567289" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+    <text x="477" y="476" text-anchor="middle" font-size="18" font-weight="400" fill="#445e72">同名，但作者不同</text>
+    <rect x="689" y="446" width="239" height="48" rx="7" fill="white" stroke="#bdcedd" stroke-width="1.5"/>
+    <text x="808" y="477" text-anchor="middle" font-size="18" font-weight="600" fill="#162e45">另一作者的第 III 卷</text>
+    <text x="32" y="535" text-anchor="start" font-size="20" font-weight="600" fill="#162e45">手动拆出 nh:555001 后，原来的第 III 卷分为两个作品</text>
+    <rect x="32" y="558" width="432" height="82" rx="10" fill="#eef5fc" stroke="#95b8da" stroke-width="1.5"/>
+    <text x="248.0" y="592.0" text-anchor="middle" font-size="20" font-weight="600" fill="#1d568d">原作品 · 中文版</text>
+    <text x="248.0" y="619.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">eh:1001、eh:1002 保留原 workId</text>
+    <rect x="496" y="558" width="432" height="82" rx="10" fill="#fff3e4" stroke="#dba677" stroke-width="1.5"/>
+    <text x="712.0" y="592.0" text-anchor="middle" font-size="20" font-weight="600" fill="#8a4818">新作品 · 英文版</text>
+    <text x="712.0" y="619.0" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">nh:555001 获得受保护的独立 workId</text>
+    <text x="480" y="671" text-anchor="middle" font-size="16" font-weight="400" fill="#445e72">为便于阅读，图中按版本排列来源。实际输入的第二条是 nh:555001。</text>
+  </g>
+</svg>
