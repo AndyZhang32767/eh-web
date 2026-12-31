@@ -621,7 +621,7 @@ function aboutPanel({ standalone = false } = {}) {
     id: 'aboutSettings',
   },
   h(standalone ? 'h1' : 'h2', {}, '关于 EH Web'),
-  h('p', { class: 'muted' }, '版本 v2.0.0-pre9'),
+  h('p', { class: 'muted' }, '版本 v2.0'),
   h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
   h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
     href, target: '_blank', rel: 'noopener noreferrer',
