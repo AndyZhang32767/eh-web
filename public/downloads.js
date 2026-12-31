@@ -3,13 +3,9 @@
 const DOWNLOAD_STATUS = {
   queued: '待下载', downloading: '下载中', pausing: '正在暂停', paused: '已暂停', error: '下载失败', completed: '已完成',
 };
-const SITE_SOURCE = {
-  jm: { icon: 'jm-icon.jpg', label: '18comic' },
-  nh: { icon: 'nh-favicon.png', label: 'Nhentai' },
-  ht: { icon: 'hitomi-icon.png', label: 'Hitomi.la' },
-  ex: { icon: 'eh-favicon.ico', label: 'ExHentai' },
-  eh: { icon: 'eh-favicon.ico', label: 'E-Hentai' },
-};
+function siteSourceMeta(site) {
+  return window.ProviderRegistry?.siteSource(site) || null;
+}
 
 function downloadButton(gid, token, title, onStarted) {
   if (sharedGallery) return h('button', { disabled: true }, '下载');

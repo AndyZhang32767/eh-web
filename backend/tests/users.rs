@@ -8,14 +8,31 @@ struct Server {
     desktop: bool,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), eh_web::Error>>,
+    _plugin_dir: tempfile::TempDir,
 }
 
 impl Server {
     async fn start(data: &Path, desktop: bool) -> Self {
+        let plugin_dir = tempfile::tempdir().unwrap();
+        let repo_jm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("plugin")
+            .join("jm");
+        let dst = plugin_dir.path().join("jm");
+        std::fs::create_dir_all(dst.join("bin").join("windows-x64")).unwrap();
+        std::fs::copy(repo_jm.join("manifest.json"), dst.join("manifest.json")).unwrap();
+        std::fs::copy(repo_jm.join("plugin.js"), dst.join("plugin.js")).unwrap();
+        std::fs::copy(
+            repo_jm.join("bin").join("windows-x64").join("jcon.dll"),
+            dst.join("bin").join("windows-x64").join("jcon.dll"),
+        )
+        .unwrap();
         let (ready, address) = tokio::sync::oneshot::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(eh_web::serve(
+        let task = tokio::spawn(eh_web::serve_with_plugin_dir(
             data.to_owned(),
+            plugin_dir.path().to_owned(),
             "127.0.0.1",
             0,
             desktop,
@@ -34,6 +51,7 @@ impl Server {
             desktop,
             stop,
             task,
+            _plugin_dir: plugin_dir,
         }
     }
 
@@ -505,5 +523,211 @@ async fn setup_progress_survives_restart_and_completion() {
         server.get("/api/preferences", &admin).await["setupStep"],
         "done"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_users_v2_dynamic_library_profile_permissions_and_history_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), false).await;
+    let admin = session_cookie(
+        server
+            .post("/api/session/setup", "", json!({"password":"123456"}))
+            .await,
+    );
+
+    // Create Alice (both dynamicLibrary & dynamicProfile enabled) and Bob (both disabled)
+    let alice_created: Value = server
+        .post(
+            "/api/admin/users",
+            &admin,
+            json!({
+                "remark": "AliceV2",
+                "password": "alice_password",
+                "sites": ["eh", "ex"],
+                "dynamicLibrary": true,
+                "dynamicProfile": true
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_created: Value = server
+        .post(
+            "/api/admin/users",
+            &admin,
+            json!({
+                "remark": "BobV2",
+                "password": "bob_password",
+                "sites": ["eh"],
+                "dynamicLibrary": false,
+                "dynamicProfile": false
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_created["id"].as_str().unwrap().to_owned();
+    assert_eq!(alice_created["dynamicLibrary"], true);
+    assert_eq!(alice_created["dynamicProfile"], true);
+    assert_eq!(bob_created["dynamicLibrary"], false);
+    assert_eq!(bob_created["dynamicProfile"], false);
+
+    let alice = session_cookie(
+        server
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"AliceV2","password":"alice_password"}),
+            )
+            .await,
+    );
+    let bob = session_cookie(
+        server
+            .post(
+                "/api/session/login",
+                "",
+                json!({"username":"BobV2","password":"bob_password"}),
+            )
+            .await,
+    );
+
+    // 1. /api/preferences exposes exact per-user 2.0 permissions
+    let alice_prefs = server.get("/api/preferences", &alice).await;
+    assert_eq!(alice_prefs["permissions"]["dynamicLibrary"], true);
+    assert_eq!(alice_prefs["permissions"]["dynamicProfile"], true);
+    let bob_prefs = server.get("/api/preferences", &bob).await;
+    assert_eq!(bob_prefs["permissions"]["dynamicLibrary"], false);
+    assert_eq!(bob_prefs["permissions"]["dynamicProfile"], false);
+
+    // 2. Bob (dynamicLibrary=false, dynamicProfile=false) gets 403 on dynamic library & profile endpoints
+    for path in [
+        "/api/recommendations",
+        "/api/ugi/stats",
+        "/api/profile/status",
+        "/api/preferences/profile",
+    ] {
+        assert_eq!(
+            server.request(path, &bob, None).await.status(),
+            StatusCode::FORBIDDEN,
+            "Bob must be blocked from {path}"
+        );
+    }
+    assert_eq!(
+        server
+            .post(
+                "/api/reading/progress",
+                &bob,
+                json!({"workId":"eh:1","totalPages":30,"viewedPages":[1,2,3],"activeExit":true}),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Alice (dynamicLibrary=true, dynamicProfile=true) can use 2.0 endpoints & build her own isolated profile
+    assert_eq!(
+        server.request("/api/ugi/stats", &alice, None).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .post(
+                "/api/reading/progress",
+                &alice,
+                json!({
+                    "eventId": "alice_ev_1",
+                    "workId": "eh:777",
+                    "totalPages": 30,
+                    "viewedPages": (1..=22).collect::<Vec<u32>>(),
+                    "activeExit": true,
+                    "tags": ["female:kemonomimi"],
+                    "authors": ["alice_fav_artist"]
+                }),
+            )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let alice_prof = server.get("/api/profile/status", &alice).await;
+    let admin_prof = server.get("/api/profile/status", &admin).await;
+    assert_eq!(alice_prof["profile"]["validSampleCount"], 1);
+    assert_eq!(admin_prof["profile"]["validSampleCount"], 0, "Alice's profile must NEVER affect admin");
+
+    // 4. Reading history isolation & site permission enforcement
+    assert_eq!(
+        server
+            .post(
+                "/api/history",
+                &admin,
+                json!({"entries":[{"site":"eh","gid":"100","token":"0123456789","title":"[AdminArt] Admin Book","page":20,"total":24,"time":1000}]}),
+            )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .post(
+                "/api/history",
+                &alice,
+                json!({"entries":[{"site":"ex","gid":"200","token":"0123456789","title":"[AliceArt] Alice Book","thumb":"https://example.test/a.jpg","page":15,"total":24,"time":2000}]}),
+            )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    // Bob only has site ["eh"], so writing "ex" history must be rejected with 403!
+    assert_eq!(
+        server
+            .post(
+                "/api/history",
+                &bob,
+                json!({"entries":[{"site":"ex","gid":"300","token":"0123456789","title":"[BobArt] Forbidden Site","page":5,"total":20,"time":3000}]}),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let alice_hist = server.get("/api/history", &alice).await;
+    let admin_hist = server.get("/api/history", &admin).await;
+    let bob_hist = server.get("/api/history", &bob).await;
+    assert_eq!(alice_hist.as_array().unwrap().len(), 1);
+    assert_eq!(alice_hist[0]["gid"], "200");
+    assert_eq!(alice_hist[0]["thumb"], "https://example.test/a.jpg");
+    assert_eq!(admin_hist.as_array().unwrap().len(), 1);
+    assert_eq!(admin_hist[0]["gid"], "100");
+    assert_eq!(bob_hist, json!([]));
+
+    // 5. Admin dynamically grants dynamicLibrary=true (keeping dynamicProfile=false) to Bob
+    assert_eq!(
+        server
+            .post(
+                &format!("/api/admin/users/{bob_id}/permissions"),
+                &admin,
+                json!({"sites":["eh"],"dynamicLibrary":true,"dynamicProfile":false}),
+            )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.request("/api/ugi/stats", &bob, None).await.status(),
+        StatusCode::OK
+    );
+    let bob_rec = server.get("/api/recommendations", &bob).await;
+    assert_eq!(bob_rec["personalizationActive"], false);
+    assert_eq!(bob_rec["profileMode"], "GENERAL");
+    assert_eq!(
+        server.request("/api/profile/status", &bob, None).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
     server.stop().await;
 }

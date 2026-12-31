@@ -1,4 +1,5 @@
-use super::*;
+use crate::*;
+use super::parser;
 use reqwest::{RequestBuilder, Response as Upstream};
 use std::{collections::HashSet, time::Duration};
 
@@ -16,7 +17,7 @@ fn url(s: &str) -> Result<Url> {
 fn join(base: &Url, path: &str) -> Result<Url> {
     base.join(path).map_err(|e| error(502, e.to_string()))
 }
-pub(super) fn domain(host: &str, root: &str) -> bool {
+pub(crate) fn domain(host: &str, root: &str) -> bool {
     host == root || host.strip_suffix(root).is_some_and(|s| s.ends_with('.'))
 }
 fn cookie_host(u: &Url) -> bool {
@@ -141,7 +142,7 @@ async fn html(app: &App, u: Url, site: &str, jar: Query) -> Result<String> {
     check_html(&body, site)?;
     Ok(body)
 }
-pub(super) fn set_cookies(app: &App, body: &Value) -> Result<()> {
+pub(crate) fn set_cookies(app: &App, body: &Value) -> Result<()> {
     let mut value = cookies();
     for k in ["ipb_member_id", "ipb_pass_hash", "igneous", "sk"] {
         let v = string(&body[k]).trim();
@@ -161,7 +162,7 @@ pub(super) fn set_cookies(app: &App, body: &Value) -> Result<()> {
         Ok(())
     })
 }
-pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<String> {
+pub(crate) async fn login(app: &App, username: &str, password: &str) -> Result<String> {
     let reply = request(app, Method::POST, url(LOGIN)?, None)?
         .header(
             header::REFERER,
@@ -205,7 +206,7 @@ pub(super) async fn login(app: &App, username: &str, password: &str) -> Result<S
     app.patch(json!({"cookies":{"ipb_member_id":member,"ipb_pass_hash":pass,"igneous":"","sk":""},"username":username}))?;
     Ok(member.to_owned())
 }
-pub(super) async fn refresh(app: &App) -> Value {
+pub(crate) async fn refresh(app: &App) -> Value {
     let member = app.config()["cookies"]["ipb_member_id"].clone();
     if string(&member).is_empty() {
         return json!({"ok":false,"reason":"not logged in"});
@@ -246,7 +247,7 @@ pub(super) async fn refresh(app: &App) -> Value {
         Err(e) => json!({"ok":false,"reason":e.1}),
     }
 }
-pub(super) async fn status(app: &App) -> Value {
+pub(crate) async fn status(app: &App) -> Value {
     async fn probe(app: &App, site: &str) -> Result<Value> {
         let timeout = Duration::from_secs(45);
         let (reply, _) = follow(app, url(base(site))?, Query::new(), timeout).await?;
@@ -268,7 +269,7 @@ pub(super) async fn status(app: &App) -> Value {
     json!({"loggedIn":!member.is_empty() && !string(&cfg["cookies"]["ipb_pass_hash"]).is_empty(),"username":cfg["username"],
         "memberId":(!member.is_empty()).then_some(member),"eh":info(eh),"ex":info(ex),"hasIgneous":!string(&cfg["cookies"]["igneous"]).is_empty()})
 }
-pub(super) fn valid_gallery(gid: &str, token: &str) -> bool {
+pub(crate) fn valid_gallery(gid: &str, token: &str) -> bool {
     matches(r"^\d+$", gid) && matches(r"^[0-9a-f]{10}$", token)
 }
 fn list_url(site: &str, query: &Query) -> Result<Url> {
@@ -370,7 +371,7 @@ fn list_url(site: &str, query: &Query) -> Result<Url> {
     }
     Ok(u)
 }
-pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Value> {
+pub(crate) async fn list(app: &App, site: &str, mut query: Query) -> Result<Value> {
     let page = |key| -> Result<Option<u32>> {
         let value = q(&query, key);
         if value.is_empty() {
@@ -396,9 +397,13 @@ pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Valu
     if !rating.is_empty() && !matches(r"^[2-5]$", rating) {
         return Err(error(400, "最低评分须为 2 到 5 星"));
     }
-    if let Some(search) = query.get_mut("search") {
-        let mapped = tags::map_query(app, "", site, search, "").await;
-        *search = string(&mapped["query"]).to_owned();
+    // Keep standalone tag pages; mixed queries use one f_search, not a /tag path as well.
+    let search = q(&query, "search");
+    let tag = q(&query, "tag");
+    if !search.is_empty() || (!tag.is_empty() && q(&query, "type") != "tag") {
+        let parts = tags::resolve_parts(app, search, tag).await;
+        query.remove("tag");
+        query.insert("search".into(), parts.combined());
     }
     let parser::Listing { items, mut fields } =
         parser::list(&html(app, list_url(site, &query)?, site, Query::new()).await?);
@@ -448,7 +453,7 @@ pub(super) async fn list(app: &App, site: &str, mut query: Query) -> Result<Valu
     );
     Ok(fields)
 }
-pub(super) async fn gallery(
+pub(crate) async fn gallery(
     app: &App,
     site: &str,
     gid: &str,
@@ -468,7 +473,7 @@ pub(super) async fn gallery(
         .await?,
     )
 }
-pub(super) async fn rate(
+pub(crate) async fn rate(
     app: &App,
     site: &str,
     gid: &str,
@@ -512,7 +517,7 @@ pub(super) async fn rate(
     Ok(json!({"rating":data["rating_avg"],"ratingCount":data["rating_cnt"]}))
 }
 
-pub(super) async fn page(
+pub(crate) async fn page(
     app: &App,
     site: &str,
     gid: &str,
@@ -539,7 +544,7 @@ pub(super) async fn page(
     data["referer"] = json!(referer.as_str());
     Ok(data)
 }
-pub(super) async fn favorite(
+pub(crate) async fn favorite(
     app: &App,
     site: &str,
     gid: &str,
@@ -583,7 +588,7 @@ pub(super) async fn favorite(
     }
     Ok(json!({"ok":true}))
 }
-pub(super) async fn my_tags(
+pub(crate) async fn my_tags(
     app: &App,
     site: &str,
     set: &str,
@@ -723,7 +728,6 @@ fn allowed_image(u: &Url) -> bool {
             "exhentai.org",
             "hath.network",
             "ehtracker.org",
-            "nhentai.net",
         ]
         .iter()
         .any(|root| domain(host, root)),
@@ -749,11 +753,10 @@ fn allowed_image_for(app: &App, u: &Url) -> bool {
     }
     matches!(
         u.host(),
-        Some(url::Host::Domain(host))
-            if jm::allowed_image_host(app, host) || hitomi::allowed_image_host(host)
+        Some(url::Host::Domain(host)) if app.providers.is_allowed_image_host(app, host)
     )
 }
-pub(super) async fn image(
+pub(crate) async fn image(
     app: &App,
     source: &str,
     referer: Option<&str>,
@@ -765,42 +768,16 @@ pub(super) async fn image(
         if !allowed_image_for(app, &target) {
             return Err(error(400, "Image host not allowed"));
         }
-        let is_jm = target
-            .host_str()
-            .is_some_and(|host| jm::allowed_image_host(app, host));
-        let jm_ref;
-        let default = if is_jm {
-            jm_ref = jm::referer_for(app);
-            jm_ref.as_str()
-        } else if target
-            .host_str()
-            .is_some_and(hitomi::allowed_image_host)
-        {
-            hitomi::REFERER
-        } else if target
-            .host_str()
-            .is_some_and(|host| domain(host, "nhentai.net"))
-        {
-            nh::REFERER
-        } else if target
-            .host_str()
-            .is_some_and(|host| domain(host, "exhentai.org"))
-        {
-            "https://exhentai.org/"
-        } else {
-            "https://e-hentai.org/"
-        };
+        let spec = app.providers.image_fetch_spec(app, &target);
+        let default_ref = spec.referer.as_deref().unwrap_or("https://e-hentai.org/");
         let mut req = request(app, Method::GET, target.clone(), Some(&Query::new()))?
-            .header(header::REFERER, referer.unwrap_or(default))
+            .header(header::REFERER, referer.unwrap_or(default_ref))
             .timeout(Duration::from_secs(seconds));
-        if is_jm {
-            req = req
-                .header(header::USER_AGENT, jm::user_agent())
-                .header("X-Requested-With", "com.JMComic3.app")
-                .header(
-                    header::ACCEPT,
-                    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                );
+        if let Some(ua) = spec.user_agent {
+            req = req.header(header::USER_AGENT, ua);
+        }
+        for (k, v) in spec.extra_headers {
+            req = req.header(k.as_str(), v);
         }
         let reply = req.send().await?;
         if let Some(loc) = location(&reply) {
@@ -811,7 +788,7 @@ pub(super) async fn image(
     }
     Err(error(502, "Too many image redirects"))
 }
-pub(super) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>> {
     if reply.content_length().is_some_and(|n| n > limit as u64) {
         return Err(error(502, "文件超过允许的大小"));
     }
@@ -824,7 +801,7 @@ pub(super) async fn bounded(mut reply: Upstream, limit: usize) -> Result<Vec<u8>
     }
     Ok(bytes)
 }
-pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response> {
+pub(crate) async fn image_response(app: &App, query: &Query) -> Result<Response> {
     let headers = [
         (header::CACHE_CONTROL, "private, max-age=86400"),
         (header::CONTENT_SECURITY_POLICY, "sandbox"),
@@ -836,7 +813,11 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
     };
     let cache_page: u64 = q(query, "cache_page").parse().unwrap_or(0);
     let use_cache = !cache_title.is_empty() && cache_page > 0;
-    let source_url = q(query, "u").trim().to_owned();
+    let source_url = {
+        let u = q(query, "u").trim();
+        if !u.is_empty() { u } else { q(query, "url").trim() }
+    }
+    .to_owned();
     let use_cover_cache = !use_cache && q(query, "cache_kind") == "cover" && !source_url.is_empty();
     if use_cache {
         let app_c = app.clone();
@@ -848,16 +829,11 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
             return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
         }
     } else if use_cover_cache {
-        let app_c = app.clone();
-        let url_c = source_url.clone();
-        if let Ok(Some((bytes, cached_mime))) =
-            tokio::task::spawn_blocking(move || cache::read_cover(&app_c, &url_c)).await
-        {
-            return Ok((headers, [(header::CONTENT_TYPE, cached_mime)], bytes).into_response());
-        }
+        let (bytes, mime) = fetch_cover_bytes(app, &source_url).await?;
+        return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
 
-    let reply = image(app, q(query, "u"), None, 60).await?;
+    let reply = image(app, &source_url, None, 60).await?;
     let mime = reply
         .headers()
         .get(header::CONTENT_TYPE)
@@ -888,20 +864,13 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
         ));
     }
     let width = width(q(query, "width").parse().ok()).unwrap_or(0);
-    let jm_aid: u64 = q(query, "jm_aid").parse().unwrap_or(0);
-    let jm_img = q(query, "jm_img");
-    let jm_sid: u64 = q(query, "jm_sid").parse().unwrap_or(0);
-    let descramble = if jm_aid > 0 && !jm_img.is_empty() {
-        jm::scramble_num(jm_aid, jm_img, jm_sid)
-    } else {
-        0
-    };
+    let descramble = app.providers.descramble_segments(app, query);
     if descramble > 1 || width > 0 {
         let bytes = images::jpeg_with_descramble(app, reply, width, descramble).await?;
         if use_cache {
             let app_c = app.clone();
             let bytes_c = bytes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 cache::put_page(
                     &app_c,
                     &cache_title,
@@ -910,35 +879,25 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
                     "image/jpeg",
                     &bytes_c,
                 );
-            })
-            .await;
+            });
         }
         return Ok((headers, [(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response());
     }
-    if use_cache || use_cover_cache {
+    if use_cache {
         let bytes = bounded(reply, 64 * 1024 * 1024).await?;
         let app_c = app.clone();
         let bytes_c = bytes.clone();
         let mime_c = mime.clone();
-        if use_cache {
-            let _ = tokio::task::spawn_blocking(move || {
-                cache::put_page(
-                    &app_c,
-                    &cache_title,
-                    cache_chapter.as_deref(),
-                    cache_page,
-                    &mime_c,
-                    &bytes_c,
-                );
-            })
-            .await;
-        } else {
-            let url_c = source_url.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
-            })
-            .await;
-        }
+        tokio::task::spawn_blocking(move || {
+            cache::put_page(
+                &app_c,
+                &cache_title,
+                cache_chapter.as_deref(),
+                cache_page,
+                &mime_c,
+                &bytes_c,
+            );
+        });
         return Ok((headers, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
     let len = reply.content_length();
@@ -952,6 +911,95 @@ pub(super) async fn image_response(app: &App, query: &Query) -> Result<Response>
         res.headers_mut().insert(header::CONTENT_LENGTH, n.into());
     }
     Ok(res)
+}
+
+struct InFlightCover {
+    notify: tokio::sync::Notify,
+    result: Mutex<Option<std::result::Result<(Vec<u8>, String), (u16, String)>>>,
+}
+
+static INFLIGHT_COVERS: std::sync::LazyLock<Mutex<HashMap<String, Arc<InFlightCover>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Fetches a cover image's raw bytes (preferring local cover cache; coalescing duplicate
+/// concurrent requests via singleflight; writing back to disk asynchronously so callers never
+/// block on disk I/O).
+pub(crate) async fn fetch_cover_bytes(app: &App, url: &str) -> Result<(Vec<u8>, String)> {
+    let url_trimmed = url.trim();
+    if url_trimmed.is_empty() {
+        return Err(error(400, "封面地址为空"));
+    }
+    let app_c = app.clone();
+    let url_c = url_trimmed.to_owned();
+    if let Ok(Some((bytes, cached_mime))) =
+        tokio::task::spawn_blocking(move || cache::read_cover(&app_c, &url_c)).await
+    {
+        return Ok((bytes, cached_mime.to_owned()));
+    }
+
+    // Singleflight deduplication so concurrent browser + backend cover requests fetch only once!
+    let (entry, is_leader) = {
+        let mut map = INFLIGHT_COVERS.lock().unwrap();
+        if let Some(existing) = map.get(url_trimmed) {
+            (existing.clone(), false)
+        } else {
+            let created = Arc::new(InFlightCover {
+                notify: tokio::sync::Notify::new(),
+                result: Mutex::new(None),
+            });
+            map.insert(url_trimmed.to_owned(), created.clone());
+            (created, true)
+        }
+    };
+
+    if !is_leader {
+        loop {
+            let notified = entry.notify.notified();
+            if let Some(res) = entry.result.lock().unwrap().clone() {
+                return res.map_err(|(code, msg)| error(code, msg));
+            }
+            notified.await;
+        }
+    }
+
+    let fetched: Result<(Vec<u8>, String)> = async {
+        let reply = image(app, url_trimmed, None, 20).await?;
+        let mime = reply
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_owned();
+        let status = reply.status();
+        if !status.is_success() || !mime.starts_with("image/") {
+            return Err(error(
+                if status.is_success() { 502 } else { status.as_u16() },
+                format!("获取封面失败：HTTP {status}"),
+            ));
+        }
+        let bytes = bounded(reply, 16 * 1024 * 1024).await?;
+        Ok((bytes, mime))
+    }
+    .await;
+
+    let cached_res = match &fetched {
+        Ok(pair) => Ok(pair.clone()),
+        Err(e) => Err((e.0, e.1.clone())),
+    };
+    *entry.result.lock().unwrap() = Some(cached_res);
+    entry.notify.notify_waiters();
+    INFLIGHT_COVERS.lock().unwrap().remove(url_trimmed);
+
+    if let Ok((ref bytes, ref mime)) = fetched {
+        let app_c = app.clone();
+        let url_c = url_trimmed.to_owned();
+        let mime_c = mime.clone();
+        let bytes_c = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            cache::put_cover(&app_c, &url_c, &mime_c, &bytes_c);
+        });
+    }
+    fetched
 }
 
 #[cfg(test)]

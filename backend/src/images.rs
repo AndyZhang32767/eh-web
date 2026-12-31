@@ -114,7 +114,7 @@ pub(super) async fn jpeg_with_descramble(
         .acquire_owned()
         .await
         .expect("semaphore is open");
-    let bytes = eh::bounded(reply, MAX_IMAGE).await?;
+    let bytes = providers::eh::client::bounded(reply, MAX_IMAGE).await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut output = Vec::new();

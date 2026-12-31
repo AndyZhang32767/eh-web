@@ -2,15 +2,11 @@
 
 const appearance = (() => {
   const themes = Object.freeze([
-    ['eh-classic', 'E-Hentai Classic', '经典浅色'],
-    ['ex-classic', 'ExHentai Classic', '经典深色'],
-    ['nh-classic', 'nhentai Classic', 'NH 经典'],
-    ['jm-classic', '18comic Classic', 'JM 经典'],
     ['modern-light', 'Modern Light', '现代浅色'],
     ['modern-dark', 'Modern Dark', '现代深色'],
     ['oled-black', 'OLED Black', '纯黑'],
   ]);
-  const options = ['system', 'site', ...themes.map(([id]) => id)];
+  const options = ['system', ...themes.map(([id]) => id)];
   const root = document.documentElement;
   const systemDark = matchMedia('(prefers-color-scheme: dark)');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -35,29 +31,35 @@ const appearance = (() => {
     : fallback;
   let saved = preference;
 
-  function normalizeSite(site) {
-    return site === 'ex' || site === 'nh' || site === 'jm' || site === 'ht' ? site : 'eh';
+  function syncProviders() {
+    // Host no longer applies plugin-specific themes; keep no-op for caller compatibility.
   }
 
-  function resolve(mode, site) {
+  function resolve(mode) {
     if (mode === 'system') return systemDark.matches ? 'modern-dark' : 'modern-light';
-    if (mode === 'site') {
-      if (site === 'jm') return 'jm-classic';
-      if (site === 'nh') return 'nh-classic';
-      if (site === 'ex') return 'ex-classic';
-      if (site === 'ht') return 'modern-dark';
-      return 'eh-classic';
-    }
-    return mode;
+    return themes.some(([id]) => id === mode) ? mode : fallback;
   }
 
-  function apply(site = root.dataset.site) {
-    const current = normalizeSite(site);
-    root.dataset.site = current;
-    root.dataset.theme = resolve(preference, current);
-    // Only the main desktop WebView publishes the rendered colors to its tray WebView.
+  const themeMetaColors = Object.freeze({
+    'modern-light': '#f8fafd',
+    'modern-dark': '#131314',
+    'oled-black': '#000000',
+  });
+
+  function syncThemeColorMeta(themeId) {
+    const color = themeMetaColors[themeId];
+    if (!color) return;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', color);
+  }
+
+  function apply() {
+    const resolved = resolve(preference);
+    root.dataset.theme = resolved;
+    syncThemeColorMeta(resolved);
+    // Only the main desktop WebView publishes the rendered theme to its tray WebView.
     if (window.ehDesktopWebLogin) {
-      remember('ehDesktopAppearance', JSON.stringify({ theme: root.dataset.theme, site: current }));
+      remember('ehDesktopAppearance', JSON.stringify({ theme: resolved }));
     }
   }
 
@@ -68,13 +70,12 @@ const appearance = (() => {
   }
 
   function confirm(mode) {
-    saved = mode;
+    saved = options.includes(mode) ? mode : fallback;
   }
 
-  function updateSite(current, serverDefault) {
-    const defaultSite = normalizeSite(serverDefault);
-    remember('ehThemeDefaultSite', defaultSite);
-    apply(current);
+  function updateSite(_current, serverDefault) {
+    if (serverDefault) remember('ehThemeDefaultSite', String(serverDefault));
+    apply();
   }
 
   /* Dual-layer snapshot overlay circular reveal (renders old & new UI simultaneously;
@@ -292,7 +293,7 @@ const appearance = (() => {
   systemDark.addEventListener('change', () => apply());
 
   return {
-    themes, setPreference, confirm, updateSite, transitionTheme,
+    themes, setPreference, confirm, updateSite, syncProviders, transitionTheme,
     get preference() { return preference; },
     get saved() { return saved; },
   };

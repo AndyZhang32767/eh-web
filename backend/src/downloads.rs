@@ -139,6 +139,10 @@ pub(super) fn settings(app: &App, local: bool, body: &Value) -> Result<Value> {
     app.queue.notify_one();
     Ok(result)
 }
+fn is_multi_chapter_job(job: &Value) -> bool {
+    job["multiChapter"] == true
+}
+
 pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
     let cfg = app.config();
     if cfg["downloads"]["enabled"] != true {
@@ -149,23 +153,21 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
         return Err(error(409, "请先在电脑端的「管理 → 下载设置」选择下载位置"));
     }
     let (gid, token) = (string(&body["gid"]), string(&body["token"]));
-    let valid = match site {
-        "nh" => nh::valid_gallery(gid, token),
-        "jm" => jm::valid_gallery(gid, token),
-        "ht" => hitomi::valid_gallery(gid, token),
-        _ => matches(r"^[0-9]{1,16}$", gid) && matches(r"^[a-f0-9]{10}$", token),
-    };
-    if !valid {
+    if !app.providers.valid_gallery(site, gid, token) {
         return Err(error(400, "画廊编号无效"));
     }
-    let jm_album = site == "jm";
+    let download_caps = app.providers.capabilities(site).map(|c| c.download);
+    let multi_chapter = download_caps.as_ref().is_some_and(|d| d.multi_chapter);
+    let token_is_chapter_or_gid = download_caps
+        .as_ref()
+        .is_some_and(|d| d.token_is_chapter_or_gid);
     let overwrite = body["overwrite"] == true;
     let row = edit(app, |jobs| {
         if let Some(row) = jobs.iter_mut().find(|j| {
             j["site"] == site
                 && j["gid"] == gid
-                && if jm_album {
-                    j["jmAlbum"] == true
+                && if multi_chapter {
+                    is_multi_chapter_job(j)
                 } else {
                     j["token"] == token
                 }
@@ -190,8 +192,12 @@ pub(super) fn enqueue(app: &App, site: &str, body: &Value) -> Result<Value> {
             .map(|t| t.chars().take(500).collect())
             .unwrap_or_else(|| format!("画廊 {gid}"));
         let match_name = sanitize_windows_name(&title);
-        let token = if jm_album { gid } else { token };
-        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"displayTitle":title,"matchName":match_name,"jmAlbum":jm_album,
+        let token = if multi_chapter && token_is_chapter_or_gid {
+            gid
+        } else {
+            token
+        };
+        let job = json!({"id":Uuid::new_v4().to_string(),"site":site,"gid":gid,"token":token,"root":root,"title":title,"displayTitle":title,"matchName":match_name,"multiChapter":multi_chapter,
             "folder":"","total":0,"completed":0,"status":"queued","error":null,"reset":false,"sha256":null});
         let row = public(&job);
         jobs.push(job);
@@ -280,7 +286,7 @@ fn sanitize_windows_name(raw: &str) -> String {
     value
 }
 
-fn strip_duplicate_suffix(name: &str) -> &str {
+pub(crate) fn strip_duplicate_suffix(name: &str) -> &str {
     let Some(rest) = name.strip_suffix(')') else {
         return name;
     };
@@ -547,44 +553,35 @@ async fn fetch_page(
         }
         let mut phase = "画廊页面";
         let result = async {
-            let info = if site == "nh" {
-                nh::page(app, gid, token, &page.to_string()).await?
-            } else if site == "jm" {
-                jm::page(app, gid, token, &page.to_string()).await?
-            } else if site == "ht" {
-                hitomi::page(app, gid, token, &page.to_string()).await?
-            } else {
-                eh::page(app, site, gid, token, &page.to_string(), &skip, width).await?
-            };
+            let mut page_query = Query::new();
+            if !skip.is_empty() {
+                page_query.insert("nl".into(), skip.clone());
+            }
+            if width > 0 {
+                page_query.insert("width".into(), width.to_string());
+            }
+            let page_info = app
+                .providers
+                .page(app, site, gid, token, &page.to_string(), &page_query)
+                .await?;
             if !active(app, id) {
                 return Ok(None);
             }
-            let key = string(&info["nl"]);
+            let key = page_info.reload_token.as_deref().unwrap_or_default();
             skip = if !key.is_empty() && tried.insert(key.to_owned()) {
                 key.to_owned()
             } else {
                 String::new()
             };
             phase = "图片节点";
-            let src = if site == "jm" {
-                string(&info["rawUrl"])
-            } else {
-                string(&info["src"])
-            };
+            let src = page_info.download_url();
             if matches(r"(?i)(?:^|[/-])509\.(?:gif|png|jpe?g)(?:\?|$)", src) {
                 return Err(error(509, "站点图片配额不足"));
             }
-            let reply = eh::image(app, src, info["referer"].as_str(), 30).await?;
+            let reply = providers::eh::client::image(app, src, page_info.referer.as_deref(), 30).await?;
             let root = Path::new(string(&job["root"]));
             let folder = owned(root, folder, id)?.ok_or_else(|| error(409, "下载文件夹已移动"))?;
-            let descramble = if site == "jm" {
-                let aid = info["jm"]["aid"].as_u64().unwrap_or(0);
-                let img = string(&info["jm"]["img"]);
-                let sid = info["jm"]["sid"].as_u64().unwrap_or(0);
-                jm::scramble_num(aid, img, sid)
-            } else {
-                0
-            };
+            let descramble = page_info.descramble_segments;
             images::stage_with_descramble(app, reply, width, descramble, &folder)
                 .await
                 .map(Some)
@@ -680,34 +677,37 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     if canonical(root).ok().as_deref() != Some(root) || !root.is_dir() {
         return Err(error(409, "下载位置已变更，请恢复原目录"));
     }
-    let gallery = if site == "nh" {
-        nh::gallery(app, gid, token).await?
-    } else if site == "jm" {
-        jm::gallery(app, gid, token).await?
-    } else if site == "ht" {
-        hitomi::gallery(app, gid, token).await?
-    } else {
-        eh::gallery(app, site, gid, token, 0).await?
-    };
+    let gallery = app
+        .providers
+        .gallery(app, site, gid, token, 0)
+        .await?
+        .into_wire_value();
     if !active(app, id) {
         return Ok(());
     }
+    let multi_chapter = app
+        .providers
+        .capabilities(site)
+        .is_some_and(|c| c.download.multi_chapter);
     let title = string(&gallery["title"]);
-    let jm_chapters = gallery["chapters"]
+    let chapters = gallery["chapters"]
         .as_array()
-        .filter(|chapters| site == "jm" && chapters.len() > 1);
+        .filter(|chapters| multi_chapter && chapters.len() > 1);
     let active_chapter = string(&gallery["activeChapter"]);
     let gallery_pages = gallery["pages"].as_u64().unwrap_or(0);
     let mut chapter_pages = Vec::new();
-    if let Some(chapters) = jm_chapters {
+    if let Some(chapters) = chapters {
         let mut counts = stream::iter(chapters.clone())
             .map(|chapter| async move {
                 let token = string(&chapter["id"]);
                 let name = string(&chapter["name"]);
-                let pages = if token == active_chapter && gallery_pages > 0 {
+                let inline_pages = chapter["pages"].as_u64().filter(|&p| p > 0);
+                let pages = if let Some(p) = inline_pages {
+                    Ok(p)
+                } else if token == active_chapter && gallery_pages > 0 {
                     Ok(gallery_pages)
                 } else {
-                    jm::chapter_page_count(app, token).await
+                    app.providers.chapter_page_count(app, site, token).await
                 };
                 match pages {
                     Ok(pages) if pages > 0 => Ok(pages),
@@ -723,7 +723,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             chapter_pages.push(pages?);
         }
     }
-    let total = if jm_chapters.is_some() {
+    let total = if chapters.is_some() {
         chapter_pages.iter().sum()
     } else {
         gallery_pages
@@ -731,7 +731,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
     if total == 0 {
         return Err(error(502, "画廊没有可下载的页面"));
     }
-    let directory = prepare(app, job, root, title, jm_chapters.is_some())?;
+    let directory = prepare(app, job, root, title, chapters.is_some())?;
     let folder = directory
         .file_name()
         .and_then(|v| v.to_str())
@@ -747,7 +747,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             "completed": 0
         }),
     )?;
-    if let Some(chapters) = jm_chapters {
+    if let Some(chapters) = chapters {
         let mut used = std::collections::HashSet::new();
         for (chapter, pages) in chapters.iter().zip(chapter_pages) {
             if !active(app, id) {
@@ -773,7 +773,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
                     }
                 }
             };
-            let legacy = job["jmAlbum"] != true && token == active_chapter;
+            let legacy = !is_multi_chapter_job(job) && token == active_chapter;
             download_pages(
                 app,
                 job,
@@ -794,7 +794,7 @@ async fn run(app: &App, job: &Value) -> Result<()> {
             })?;
         }
     } else {
-        let single_cache_ch = if site == "jm" {
+        let single_cache_ch = if multi_chapter {
             let first = gallery["chapters"].as_array().and_then(|arr| arr.first());
             let name = first.map(|c| string(&c["name"]).trim()).unwrap_or("");
             if !name.is_empty() {
@@ -916,7 +916,11 @@ async fn download_pages(
             }
             while !tokens.contains_key(page) && index + 1 < details {
                 index += 1;
-                let result = eh::gallery(app, site, gid, token, index).await?;
+                let result = app
+                    .providers
+                    .gallery(app, site, gid, token, index)
+                    .await?
+                    .into_wire_value();
                 if !active(app, id) {
                     return Ok(());
                 }
@@ -979,14 +983,14 @@ async fn download_pages(
     }
     Ok(())
 }
-fn normalize_title(raw: &str) -> String {
+pub(crate) fn normalize_title(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
-fn match_key(raw: &str) -> String {
+pub(crate) fn match_key(raw: &str) -> String {
     let sanitized = sanitize_windows_name(raw);
     if sanitized.is_empty() {
         String::new()
@@ -995,7 +999,7 @@ fn match_key(raw: &str) -> String {
     }
 }
 
-fn legacy_space_match_key(raw: &str) -> String {
+pub(crate) fn legacy_space_match_key(raw: &str) -> String {
     if !has_valid_filename_char(raw) {
         return String::new();
     }
@@ -1279,7 +1283,7 @@ pub(super) async fn verify(
             let match_identity = |j: &Value| {
                 j["site"] == site
                     && j["gid"] == gid
-                    && (site == "jm" || token.is_empty() || j["token"] == token)
+                    && (app.providers.token_bound_to_gid(site) || token.is_empty() || j["token"] == token)
             };
             let match_title = |j: &Value| job_matches_title(j, title);
             jobs.iter()
@@ -1792,7 +1796,7 @@ fn scan_and_backfill_sha256(
                             "title": name,
                             "displayTitle": name,
                             "matchName": match_name,
-                            "jmAlbum": false,
+                            "multiChapter": false,
                             "folder": name,
                             "total": page_count,
                             "completed": page_count,
@@ -1937,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn jm_chapter_folders_distinguish_duplicate_titles_and_keep_unnamed_chapter_numbers() {
+    fn multi_chapter_folders_distinguish_duplicate_titles_and_keep_unnamed_chapter_numbers() {
         let album = Path::new(r"D:\Downloads\Album");
         let mut used = std::collections::HashSet::new();
         for (chapter, expected) in [
@@ -1950,6 +1954,8 @@ mod tests {
         ] {
             assert_eq!(chapter_folder_name(album, &chapter, &mut used), expected);
         }
+        assert!(is_multi_chapter_job(&json!({"multiChapter": true})));
+        assert!(!is_multi_chapter_job(&json!({"multiChapter": false})));
     }
 
     #[test]
@@ -2043,7 +2049,6 @@ mod tests {
                 "sha256": null
             })]),
             history: Mutex::new(json!([])),
-            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),
@@ -2054,6 +2059,31 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(image_cache),
+            cache_mgr: Arc::new(cache_manager::GlobalCacheManager::open(
+                dir.path().join("cache"),
+            )),
+            providers: Arc::new(providers::build_default_registry()),
+            plugins: Arc::new(plugins::PluginManager::new(dir.path().join("plugin"))),
+            utd: Arc::new(utd::UtdService::open_dir(dir.path().to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(dir.path().to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(dir.path().to_path_buf())),
+            preferences: Arc::new(search::PreferenceService::open_dir(dir.path().to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            history_import: Arc::new(search::HistoryImportManager::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(
+                dir.path().to_path_buf(),
+            )),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            stream_sessions: Arc::new(search::StreamingSearchStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),
@@ -2154,7 +2184,6 @@ mod tests {
             client: Mutex::default(),
             jobs: Mutex::new(loaded),
             history: Mutex::new(json!([])),
-            hitomi_favorites: Mutex::new(json!([])),
             search_history: Mutex::new(json!({})),
             user_records: Mutex::default(),
             queue: tokio::sync::Notify::new(),
@@ -2165,6 +2194,31 @@ mod tests {
             remote: tokio::sync::Mutex::new(Remote::default()),
             ssl: tokio::sync::Mutex::default(),
             cache: Mutex::new(cache::load(data_dir.path(), cache::DEFAULT_MAX_MB)),
+            cache_mgr: Arc::new(cache_manager::GlobalCacheManager::open(
+                data_dir.path().join("cache"),
+            )),
+            providers: Arc::new(providers::build_default_registry()),
+            plugins: Arc::new(plugins::PluginManager::new(data_dir.path().join("plugin"))),
+            utd: Arc::new(utd::UtdService::open_dir(data_dir.path().to_path_buf())),
+            ugi: Arc::new(gallery_index::UgiService::open_dir(data_dir.path().to_path_buf())),
+            exposure: Arc::new(search::ExposureService::open_dir(data_dir.path().to_path_buf())),
+            preferences: Arc::new(search::PreferenceService::open_dir(data_dir.path().to_path_buf())),
+            user_profiles: Arc::new(search::DynamicUserProfileService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            history_import: Arc::new(search::HistoryImportManager::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            visual: Arc::new(visual::VisualEmbedderService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            priority: Arc::new(search::TaskPriorityCoordinator::default()),
+            recommendations: Arc::new(search::RecommendationService::open_dir(
+                data_dir.path().to_path_buf(),
+            )),
+            search_sessions: Arc::new(search::SearchSessionStore::new()),
+            stream_sessions: Arc::new(search::StreamingSearchStore::new()),
+            provider_stats: Arc::new(search::ProviderStatsTracker::new()),
             version_warning: Mutex::new(None),
             recent_errors: Mutex::default(),
             recent_warnings: Mutex::default(),

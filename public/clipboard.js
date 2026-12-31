@@ -1,41 +1,30 @@
 'use strict';
 
-// Consume entire URLs so page numbers and query parameters never become JM IDs.
-function pastedLinks(text) {
+// Parse complete URLs as single candidates so path numbers never become IDs.
+async function pastedLinks(text) {
+  const parts = /(?:https?:\/\/|(?<![\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}\/)[^\s<>"'，。、；【】（）(),;]+|(?<![\w/])[a-z]*[1-9]\d{0,15}(?!\w)/gi;
   const links = [];
-  const parts = /(?:https?:\/\/|(?<![\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}\/)[^\s<>"'，。、；【】（）(),;]+|(?<![\w/])(?:jm([1-9]\d{0,9})|([1-9]\d{0,7}))(?!\w)/gi;
-  for (const [part, jm, number] of text.matchAll(parts)) {
-    if (jm || number) {
-      links.push('jm-' + (jm || number));
-      continue;
-    }
-    let url;
-    try { url = new URL(/^https?:/i.test(part) ? part : 'https://' + part); }
-    catch { continue; }
-    const host = url.hostname.replace(/^www\./, '');
-    const path = url.pathname;
-    if (host === 'e-hentai.org' || host === 'exhentai.org') {
-      const match = path.match(/^\/g\/([1-9]\d{0,15})\/([a-f0-9]{10})(?:\/|$)/i);
-      if (match) links.push([host === 'exhentai.org' ? 'ex' : 'eh', match[1], match[2].toLowerCase()].join('-'));
-    } else if (host === 'nhentai.net') {
-      const match = path.match(/^\/g\/([1-9]\d{0,9})(?:\/|$)/);
-      if (match) links.push('nh-' + match[1]);
-    } else if (host === 'hitomi.la') {
-      const match = path.match(/(?:^\/(?:galleries|reader)\/|-)([1-9]\d{0,9})\.html$/i);
-      if (match) links.push('ht-' + match[1]);
-    } else if (/(?:^|\.)(?:18comic|18jm|jm-?comic|jmtt|jm18|jm365|jm)[0-9]*\.[a-z]+$/.test(host)) {
-      const match = path.match(/^\/(album|photo)\/([1-9]\d{0,9})(?:\/|$)/);
-      if (match) links.push('jm-' + match[2] + (match[1] === 'photo' ? '-photo' : ''));
-    }
+  for (const [part] of text.matchAll(parts)) {
+    const result = await api('/providers/parse-link', {
+      method: 'POST', body: { text: part }, withSite: false,
+    });
+    if (result?.matched) links.push(result.pasteKey);
   }
   return links;
+}
+
+function parsePasteEntry(key) {
+  const site = window.ProviderRegistry.ids().filter(id => key.startsWith(id + '-'))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!site) return null;
+  const match = /^([a-z0-9_]{1,64})(?:-([a-z0-9_]{1,128}))?$/i.exec(key.slice(site.length + 1));
+  return match && [site, match[1], match[2]];
 }
 
 function pasteEntries(hash) {
   if (!hash.startsWith('#/paste/') || hash.length > 16384) return null;
   const entries = hash.slice(8).split(',');
-  const valid = /^(?:e[hx]-[1-9]\d{0,15}-[a-f0-9]{10}|(?:nh|ht)-[1-9]\d{0,9}|jm-[1-9]\d{0,9}(?:-photo)?)$/;
-  return entries.every(key => valid.test(key)) ? entries : null;
+  return entries.every(parsePasteEntry) ? entries : null;
 }
 
 function openPaste(hash) {
@@ -45,8 +34,11 @@ function openPaste(hash) {
   else location.hash = hash;
 }
 
-function recognizePaste(text) {
-  const links = pastedLinks(text);
+async function recognizePaste(text) {
+  if (text.length > 16384) return toast('链接过多，请分批粘贴');
+  let links;
+  try { links = await pastedLinks(text); }
+  catch (err) { return toast(err.message); }
   if (!links.length) return;
   const hash = '#/paste/' + links.join(',');
   if (!pasteEntries(hash)) return toast('链接过多，请分批粘贴');
@@ -91,7 +83,7 @@ function viewPaste(entries) {
   const slots = entries.map(() => h('div', { class: 'paste-placeholder' }, loading()));
   grid.append(...slots);
   async function load(index) {
-    const [site, gid, token] = entries[index].split('-');
+    const [site, gid, token] = parsePasteEntry(entries[index]);
     const slot = slots[index];
     try {
       const query = new URLSearchParams({ site });

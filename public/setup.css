@@ -15,15 +15,6 @@ main:has(.setup-shell) {
   box-shadow: var(--elev-2);
   font-size: 16px;
 }
-/* Bright site accents need extra contrast for filled buttons. */
-:root[data-site="nh"] .setup-shell,
-:root[data-site="eh"][data-theme="nh-classic"] .setup-shell {
-  --primary: color-mix(in srgb, var(--accent) 78%, black);
-}
-:root[data-site="jm"] .setup-shell,
-:root[data-site="eh"][data-theme="jm-classic"] .setup-shell {
-  --on-primary: #271200;
-}
 .setup-shell aside { background: var(--surface-container); padding: 24px 16px; }
 .setup-brand { display: flex; align-items: center; gap: 12px; padding-inline: 12px; font-size: 21px; font-weight: 600; }
 .setup-shell aside ol { list-style: none; margin: 20px 0 0; padding: 0; }

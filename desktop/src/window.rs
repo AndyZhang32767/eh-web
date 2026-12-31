@@ -23,6 +23,8 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 enum AppEvent {
     PickDownloadDirectory,
+    OpenPluginDirectory,
+    OpenGalleryLink(String),
     OpenWebLogin(String),
     CancelWebLogin,
     TrayShow,
@@ -72,6 +74,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let mut context = WebContext::new(Some(data.join("WebView2")));
     let ipc_proxy = event_proxy.clone();
+    let link_proxy = event_proxy.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(APP_URL)
         .with_background_color((31, 32, 38, 255))
@@ -86,6 +89,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             let event = match request.body().as_str() {
                 "pick-download-directory" => AppEvent::PickDownloadDirectory,
+                "open-plugin-directory" => AppEvent::OpenPluginDirectory,
                 "cancel-web-login" => AppEvent::CancelWebLogin,
                 "exit-app" => AppEvent::Exit,
                 message => {
@@ -95,8 +99,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             };
             let _ = ipc_proxy.send_event(event);
         })
-        .with_new_window_req_handler(|url, _| {
-            open_gallery_link(&url);
+        .with_new_window_req_handler(move |url, _| {
+            let _ = link_proxy.send_event(AppEvent::OpenGalleryLink(url.to_string()));
             NewWindowResponse::Deny
         })
         .build(&window)
@@ -250,6 +254,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             .evaluate_script(&format!("window.setDownloadDirectory?.({value})"));
                     }
                 }
+                AppEvent::OpenGalleryLink(url) => open_gallery_link(&control, &url),
+                AppEvent::OpenPluginDirectory => {
+                    let dir = eh_web::plugins::default_plugin_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let operation = wide("open");
+                    let target = wide(&dir.to_string_lossy());
+                    unsafe {
+                        ShellExecuteW(
+                            null_mut(),
+                            operation.as_ptr(),
+                            target.as_ptr(),
+                            null_mut(),
+                            null_mut(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                }
                 AppEvent::OpenWebLogin(proxy) => {
                     if let Some(popup) = &login {
                         popup.window.set_minimized(false);
@@ -376,17 +397,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     });
 }
 
-fn open_gallery_link(raw: &str) {
+fn open_gallery_link(control: &DesktopControl, raw: &str) {
     let Ok(url) = Url::parse(raw) else { return };
     let approved_https = url.scheme() == "https"
         && match url.host_str() {
-            Some("e-hentai.org" | "exhentai.org" | "nhentai.net" | "ehwiki.org") => true,
+            Some("e-hentai.org" | "exhentai.org" | "ehwiki.org") => true,
             Some("github.com") => matches!(
                 url.path(),
                 "/AndyZhang32767/eh-web"
                     | "/xiaojieonly/Ehviewer_CN_SXJ"
                     | "/EhTagTranslation/Database"
             ),
+            Some(host) if url.username().is_empty() && url.password().is_none() && url.port().is_none() =>
+                control.provider_link_host(host),
             _ => false,
         };
     let local_access = matches!(url.scheme(), "http" | "https")

@@ -15,7 +15,6 @@ function appearanceSettingsPanel() {
   const status = h('p', { class: 'appearance-status muted', role: 'status' });
   const alternate = [
     ['system', '跟随系统', '现代浅色 / 现代深色', ['modern-light', 'modern-dark']],
-    ['site', '跟随站点', 'EH / EX / NH / JM 经典', ['eh-classic', 'ex-classic', 'nh-classic', 'jm-classic']],
   ];
   const options = [...alternate, ...appearance.themes.map(([id, label, detail]) => [id, label, detail, [id]])];
   const choices = {};
@@ -194,12 +193,17 @@ function formatCacheBytes(bytes) {
 function cacheSettingsPanel() {
   const maxMb = h('input', { type: 'number', min: 0, max: 65536, step: 1, inputmode: 'numeric', required: true });
   const save = h('button', { type: 'submit', class: 'primary', disabled: true }, '保存缓存设置');
-  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清除缓存');
-  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 128 MB');
+  const clearBtn = h('button', { type: 'button', class: 'm3-danger-btn', disabled: true }, '清理全部可清理缓存');
+  const clearUgiBtn = h('button', { type: 'button', disabled: true }, '清理 UGI 临时数据');
+  const usageText = h('span', { class: 'cache-usage-value', 'data-no-i18n': 'true' }, '0 B / 768 MB');
   const segImage = h('div', { class: 'cache-meter-seg cache-seg-image' });
   const segCover = h('div', { class: 'cache-meter-seg cache-seg-cover' });
   const segPath = h('div', { class: 'cache-meter-seg cache-seg-path' });
-  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' }, segImage, segCover, segPath);
+  const segUgi = h('div', { class: 'cache-meter-seg cache-seg-ugi' });
+  const segVisual = h('div', { class: 'cache-meter-seg cache-seg-visual' });
+  const segSearch = h('div', { class: 'cache-meter-seg cache-seg-search' });
+  const meter = h('div', { class: 'cache-meter', 'aria-hidden': 'true' },
+    segImage, segCover, segPath, segUgi, segVisual, segSearch);
   const makeLegendRow = (cls, label) => {
     const val = h('span', { class: 'cache-legend-val', 'data-no-i18n': 'true' }, '0 B');
     const row = h('div', { class: 'cache-legend-item' },
@@ -211,18 +215,31 @@ function cacheSettingsPanel() {
   const legImage = makeLegendRow('cache-seg-image', '图片缓存');
   const legCover = makeLegendRow('cache-seg-cover', '封面缓存');
   const legPath = makeLegendRow('cache-seg-path', '路径缓存');
+  const legUgi = makeLegendRow('cache-seg-ugi', 'UGI 作品索引');
+  const legVisual = makeLegendRow('cache-seg-visual', '视觉 Embedding 缓存');
+  const legSearch = makeLegendRow('cache-seg-search', '搜索与推荐缓存');
   const legFree = makeLegendRow('cache-seg-free', '剩余空间');
   const legendGrid = h('div', { class: 'cache-legend-grid' },
-    legImage.row, legCover.row, legPath.row, legFree.row);
+    legImage.row, legCover.row, legPath.row, legUgi.row, legVisual.row, legSearch.row, legFree.row);
+  const quotaDetails = h('details', { class: 'cache-quota-details' },
+    h('summary', { class: 'muted' }, '查看各类别动态比例配额与独立队列统计'));
+  const quotaList = h('div', { class: 'cache-quota-list' });
+  quotaDetails.append(quotaList);
   const usageRow = h('div', { class: 'cache-usage-head' },
-    h('span', { class: 'muted' }, '当前缓存占用'),
+    h('span', { class: 'muted' }, '全局动态缓存占用（各类别按动态软比例共享全局空间）'),
     usageText);
+  const schedulerLine = h('p', { class: 'muted cache-scheduler-meta' });
+  const protectedLine = h('p', { class: 'muted cache-scheduler-meta' });
+  const modelLine = h('p', { class: 'muted cache-scheduler-meta' });
+  const ugiWarn = h('p', { class: 'error', hidden: true });
+  const reclaimNote = h('p', { class: 'muted' });
   const status = h('p', { role: 'status', class: 'muted' });
   const form = h('form', { class: 'form' },
-    h('div', { class: 'cache-usage-box' }, usageRow, meter, legendGrid),
-    h('label', {}, '缓存大小上限（MB，默认 128，0 为关闭）', maxMb),
+    h('div', { class: 'cache-usage-box' },
+      usageRow, meter, legendGrid, quotaDetails, schedulerLine, protectedLine, modelLine, reclaimNote, ugiWarn),
+    h('label', {}, '全局缓存空间上限（MB，默认 768，0 为关闭图片缓存）', maxMb),
     status,
-    h('div', { class: 'row' }, save, clearBtn));
+    h('div', { class: 'row' }, save, clearUgiBtn, clearBtn));
 
   let inputDirty = false;
   maxMb.addEventListener('input', () => { inputDirty = true; });
@@ -232,6 +249,15 @@ function cacheSettingsPanel() {
     const imgBytes = Number(data?.imageBytes) || 0;
     const covBytes = Number(data?.coverBytes) || 0;
     const pathBytes = Number(data?.pathBytes) || 0;
+    const ugiBytes = Number(data?.ugiBytes) || 0;
+    const visBytes = Number(data?.visualEmbeddingBytes ?? data?.visualCacheBytes) || 0;
+    const visCount = Number(data?.visualEmbeddingCount) || 0;
+    const searchBytes = (Number(data?.searchCacheBytes) || 0) + (Number(data?.recSnapshotBytes) || 0);
+    const reclaimBytes = Number(data?.reclaimableBytes) || 0;
+    const protBytes = Number(data?.protectedBytes) || 0;
+    const pinBytes = Number(data?.pinnedBytes) || 0;
+    const resvBytes = Number(data?.reservedBytes) || 0;
+    const modelBytes = Number(data?.modelWeightsBytes) || 0;
     const total = Number(data?.maxBytes) || 0;
     const freeBytes = Math.max(0, total > 0 ? (Number(data?.freeBytes) ?? (total - used)) : 0);
     const mb = Number(data?.maxMb);
@@ -253,6 +279,9 @@ function cacheSettingsPanel() {
     setSeg(segImage, imgBytes);
     setSeg(segCover, covBytes);
     setSeg(segPath, pathBytes);
+    setSeg(segUgi, ugiBytes);
+    setSeg(segVisual, visBytes);
+    setSeg(segSearch, searchBytes);
 
     const fmtDetail = (bytes, extra = '') => {
       const pct = total > 0 ? ` (${((bytes / total) * 100).toFixed(1)}%)` : '';
@@ -261,10 +290,55 @@ function cacheSettingsPanel() {
     const folders = Number(data?.folders) || 0;
     const covers = Number(data?.covers) || 0;
     const paths = Number(data?.paths) || 0;
-    legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders}` : '');
-    legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers}` : '');
-    legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths}` : '');
+    const ugiTotal = (Number(data?.ugiProtectedWorks) || 0) + (Number(data?.ugiTemporaryWorks) || 0);
+    legImage.val.textContent = fmtDetail(imgBytes, folders ? ` · ${folders} 项` : '');
+    legCover.val.textContent = fmtDetail(covBytes, covers ? ` · ${covers} 项` : '');
+    legPath.val.textContent = fmtDetail(pathBytes, paths ? ` · ${paths} 项` : '');
+    legUgi.val.textContent = fmtDetail(ugiBytes, ` · ${ugiTotal} 项`);
+    legVisual.val.textContent = fmtDetail(visBytes, visCount ? ` · ${visCount} 项` : '');
+    legSearch.val.textContent = fmtDetail(searchBytes);
     legFree.val.textContent = fmtDetail(freeBytes);
+
+    const sched = data?.scheduler || {};
+    const stateLabels = {
+      normal: '正常（水位 85% / 95%）',
+      above_high: '高水位整理中（≥95%）',
+      protected_over_cap: '受保护数据超出上限',
+      disabled: '图片缓存已关闭（0 MB）',
+    };
+    schedulerLine.textContent = `动态调度状态：${stateLabels[sched.state] || '正常'} · 试用队列 ${sched.probationCount ?? 0} / 高价值队列 ${sched.protectedCount ?? 0} · 累计淘汰 ${sched.totalEvictions ?? 0} 项`;
+    protectedLine.textContent = `受保护空间：${formatCacheBytes(protBytes)}（含活跃任务 Pin ${formatCacheBytes(pinBytes)}） · 待写入预留：${formatCacheBytes(resvBytes)}`;
+    modelLine.textContent = `模型权重独立占用：${formatCacheBytes(modelBytes)}（独立管理，不计入临时缓存上限）`;
+    reclaimNote.textContent = `当前可释放空间：${formatCacheBytes(reclaimBytes)}（清理缓存不会删除阅读历史、收藏、下载文件、个人偏好及受保护的作品关联）`;
+
+    const dotById = {
+      image: 'cache-seg-image',
+      cover: 'cache-seg-cover',
+      path: 'cache-seg-path',
+      ugi: 'cache-seg-ugi',
+      visual_embedding: 'cache-seg-visual',
+      search: 'cache-seg-search',
+    };
+    const perTypes = Array.isArray(sched.perType) ? sched.perType : [];
+    quotaList.replaceChildren(...perTypes.map((pt) => {
+      const actualPct = ((Number(pt.actualRatio) || 0) * 100).toFixed(1);
+      const targetPct = ((Number(pt.targetRatio) || 0) * 100).toFixed(0);
+      const cls = dotById[pt.id] || 'cache-seg-free';
+      return h('div', { class: 'cache-quota-row' },
+        h('div', { class: 'cache-quota-head' },
+          h('span', { class: `cache-dot ${cls}`, 'aria-hidden': 'true' }),
+          h('strong', {}, pt.label || pt.id),
+          h('span', { class: 'cache-quota-nums', 'data-no-i18n': 'true' },
+            `${formatCacheBytes(pt.bytes)} (${actualPct}% / 目标 ${targetPct}%)`)),
+        h('div', { class: 'cache-quota-sub muted', 'data-no-i18n': 'true' },
+          `对象 ${pt.count ?? 0} · 可释放 ${formatCacheBytes(pt.reclaimableBytes)} · 受保护 ${formatCacheBytes(pt.protectedBytes)} · 试用 ${pt.probationCount ?? 0} / 高价值 ${pt.protectedCount ?? 0} · 累计淘汰 ${pt.evictions ?? 0}`));
+    }));
+
+    const overCap = Boolean(data?.protectedOverGlobalCap);
+    ugiWarn.hidden = !overCap;
+    if (data?.protectedOverGlobalCap) {
+      ugiWarn.textContent = '提示：受保护数据已超过当前全局缓存上限，系统不会删除历史/收藏/下载或活跃保护数据以满足上限。';
+    }
 
     if (syncInput && Number.isFinite(mb)) {
       maxMb.value = mb;
@@ -272,6 +346,7 @@ function cacheSettingsPanel() {
     }
     save.disabled = false;
     clearBtn.disabled = false;
+    clearUgiBtn.disabled = false;
   };
 
   const refresh = async (syncInput = false) => {
@@ -285,7 +360,7 @@ function cacheSettingsPanel() {
 
   void refresh(true);
 
-  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '图片缓存'), form);
+  const panel = h('section', { class: 'panel', id: 'cacheSettings' }, h('h2', {}, '缓存管理'), form);
   const timer = setInterval(() => {
     if (!panel.isConnected) {
       clearInterval(timer);
@@ -296,7 +371,7 @@ function cacheSettingsPanel() {
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    save.disabled = clearBtn.disabled = true;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
     status.textContent = '';
     try {
       const data = await api('/admin/cache', { method: 'POST', body: { maxMb: Number(maxMb.value) }, withSite: false });
@@ -304,22 +379,37 @@ function cacheSettingsPanel() {
       status.textContent = '缓存设置已保存。';
     } catch (e) {
       status.textContent = e.message;
-      save.disabled = clearBtn.disabled = false;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
+    }
+  });
+
+  clearUgiBtn.addEventListener('click', async () => {
+    if (!await m3Confirm('仅清理 UGI 临时索引与未确认匹配，保留历史/收藏/下载及人工确认的作品身份？', { title: '清理 UGI 临时数据', confirmText: '清理' })) return;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
+    status.textContent = '';
+    try {
+      const data = await api('/admin/cache/clear-ugi', { method: 'POST', body: {}, withSite: false });
+      renderStatus(data, false);
+      status.textContent = '已清理 UGI 临时数据。';
+      toast('已清理 UGI 临时数据');
+    } catch (e) {
+      status.textContent = e.message;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
     }
   });
 
   clearBtn.addEventListener('click', async () => {
-    if (!await m3Confirm('确定清除全部本地图片缓存？', { title: '清除缓存', confirmText: '清除', danger: true })) return;
-    save.disabled = clearBtn.disabled = true;
+    if (!await m3Confirm('确定清理全部可清理缓存（图片、封面、路径、搜索会话及 UGI 临时数据）？阅读历史、收藏、下载与受保护作品身份不受影响。', { title: '清理缓存', confirmText: '清理', danger: true })) return;
+    save.disabled = clearBtn.disabled = clearUgiBtn.disabled = true;
     status.textContent = '';
     try {
       const data = await api('/admin/cache/clear', { method: 'POST', body: {}, withSite: false });
       renderStatus(data, false);
-      status.textContent = '已清除全部图片缓存。';
-      toast('已清除全部图片缓存');
+      status.textContent = '已清理全部可清理缓存。';
+      toast('已清理全部可清理缓存');
     } catch (e) {
       status.textContent = e.message;
-      save.disabled = clearBtn.disabled = false;
+      save.disabled = clearBtn.disabled = clearUgiBtn.disabled = false;
     }
   });
 
@@ -345,7 +435,7 @@ function historySettingsPanel() {
     save.disabled = false;
   }, error => { status.textContent = error.message; });
   clearSearchBtn.addEventListener('click', async () => {
-    if (!await m3Confirm('确定清除 EH/EX 与 Nhentai 的全部搜索记录？', { title: '清除搜索记录', confirmText: '清除', danger: true })) return;
+    if (!await m3Confirm('确定清除全部搜索记录？', { title: '清除搜索记录', confirmText: '清除', danger: true })) return;
     clearSearchBtn.disabled = true;
     try {
       await api('/search-history/clear', { method: 'POST', body: {}, withSite: false });
@@ -385,7 +475,7 @@ function sessionsPanel() {
     h('label', { class: 'checkbox-label' }, enabled, '限制登录会话有效期'),
     h('label', {}, '有效期（分钟）', minutes),
     h('label', {}, '重置会话时间（日，0 表示关闭保留会话）', retainedDays),
-    h('p', { class: 'muted' }, '有效会话到期后会从有效会话表移除，但仍在保留会话表中保留至重置会话时间，用户重新打开时可直接输入密码登录。'),
+    h('p', { class: 'muted' }, '过期会话会暂时保留一段时间，重新打开时输入密码即可继续登录。'),
     h('div', { class: 'row' }, save), message);
   enabled.addEventListener('change', () => { minutes.disabled = !enabled.checked; });
   api('/admin/session-timeout', { withSite: false }).then((settings) => {
@@ -474,13 +564,1073 @@ function sessionsPanel() {
   return h('section', { class: 'panel', id: 'sessionsSettings' }, h('h2', {}, '登录会话'), timeoutForm, refresh, status, body);
 }
 
-const SITE_PERMISSION_OPTIONS = [
-  ['eh', 'EH', 'E-Hentai'],
-  ['ex', 'EX', 'ExHentai'],
-  ['nh', 'NH', 'Nhentai'],
-  ['jm', 'JM', '18comic (JM)'],
-  ['ht', 'HT', 'Hitomi.la'],
-];
+function sitePermissionOptions() {
+  return window.ProviderRegistry?.permissionOptions() || [
+    ['eh', 'EH', 'E-Hentai'],
+    ['ex', 'EX', 'ExHentai'],
+  ];
+}
+
+function createPluginPanels(onPluginsChanged) {
+  let currentChannel = 'stable';
+  let busy = false;
+  let lastData = null;
+
+  const dirText = h('code', { class: 'plugin-dir-code', 'data-no-i18n': 'true' }, '...');
+  const openDirBtn = window.ipc?.postMessage
+    ? h('button', {
+      type: 'button',
+      onclick: () => window.ipc.postMessage('open-plugin-directory'),
+    }, '打开插件目录')
+    : null;
+  const rescanBtn = h('button', { type: 'button', onclick: () => void rescan() }, '扫描本地插件');
+  const installedStatus = h('p', { class: 'muted', role: 'status' });
+  const installedList = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
+
+  const channelSelect = h('select', { 'aria-label': '插件来源分支' },
+    h('option', { value: 'stable' }, '正式版 (GitHub main:/plugin)'),
+    h('option', { value: 'beta' }, 'Beta (GitHub dev-v2:/plugin)'));
+  const refreshBtn = h('button', { type: 'button', onclick: () => void load(true) }, '刷新云端列表');
+  const cloudStatus = h('p', { class: 'muted', role: 'status' });
+  const remoteWarn = h('p', { class: 'error', role: 'alert', hidden: true });
+  const cloudList = h('div', { class: 'provider-mgmt-list plugin-mgmt-list' }, loading());
+
+  const channelLabel = (ch) => ch === 'beta' ? 'Beta' : ch === 'stable' ? '正式版' : '本地';
+
+  function setBusy(flag) {
+    busy = flag;
+    channelSelect.disabled = flag;
+    refreshBtn.disabled = flag;
+    rescanBtn.disabled = flag;
+    if (openDirBtn) openDirBtn.disabled = flag;
+    installedList.querySelectorAll('button, input').forEach((el) => { el.disabled = flag; });
+    cloudList.querySelectorAll('button').forEach((el) => { el.disabled = flag; });
+  }
+
+  function renderInstalled(data) {
+    const installed = Array.isArray(data.installed) ? data.installed : [];
+    const catalogById = new Map((data.catalog || []).map((c) => [c.id, c]));
+    dirText.textContent = data.dir || '';
+
+    if (!installed.length) {
+      installedList.replaceChildren(h('p', { class: 'muted' }, '尚未安装任何本地插件，可从下方「云端插件」下载，或将插件放入目录后点击「扫描本地插件」。'));
+      return;
+    }
+
+    installedList.replaceChildren(...installed.map((item) => {
+      const remote = catalogById.get(item.id);
+      const isLoaded = Boolean(item.loaded);
+      const isEnabled = item.enabled !== false && isLoaded;
+      const hasUpdate = Boolean(remote?.updateAvailable);
+
+      const iconEl = item.icon
+        ? h('img', {
+          class: 'provider-mgmt-icon',
+          src: item.icon,
+          alt: '',
+          width: 24,
+          height: 24,
+          onerror() { this.style.display = 'none'; },
+        })
+        : null;
+
+      let badgeText = `已加载 · ${channelLabel(item.channel)}`;
+      let badgeClass = 'provider-badge is-ok';
+      if (!isLoaded) {
+        badgeText = '已安装（未加载）';
+        badgeClass = 'provider-badge is-err';
+      } else if (!isEnabled) {
+        badgeText = '已停用';
+        badgeClass = 'provider-badge is-disabled';
+      }
+
+      const updateBadge = hasUpdate
+        ? h('span', { class: 'provider-badge is-update' }, `有更新 (${item.version || '?'} → ${remote.version || '?'})`)
+        : null;
+
+      const metaParts = [
+        item.version ? `v${item.version}` : null,
+        item.size ? formatCacheBytes(item.size) : null,
+      ].filter(Boolean);
+
+      const controls = h('div', { class: 'provider-mgmt-controls' });
+      if (isLoaded) {
+        const toggle = h('input', {
+          type: 'checkbox',
+          checked: isEnabled,
+          disabled: busy,
+          'aria-label': `启用 ${item.name || item.id}`,
+        });
+        toggle.addEventListener('change', async () => {
+          toggle.disabled = true;
+          try {
+            await api(`/providers/${encodeURIComponent(item.id)}/toggle`, {
+              method: 'POST',
+              body: { enabled: toggle.checked },
+              withSite: false,
+            });
+            toast(`${item.name || item.id} 已${toggle.checked ? '启用' : '停用'}`);
+            if (onPluginsChanged) {
+              await onPluginsChanged();
+              return;
+            }
+            await load(false);
+          } catch (e) {
+            toggle.checked = !toggle.checked;
+            toast(e.message);
+          } finally {
+            toggle.disabled = false;
+          }
+        });
+        controls.append(h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用')));
+      }
+      if (hasUpdate && remote) {
+        controls.append(h('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: busy,
+          onclick: () => void installPlugin(remote),
+        }, '下载更新'));
+      }
+      controls.append(h('button', {
+        type: 'button',
+        class: 'm3-danger-btn',
+        disabled: busy,
+        onclick: () => void uninstallPlugin(item),
+      }, '卸载'));
+
+      return h('div', { class: 'provider-mgmt-row plugin-mgmt-row' },
+        h('div', { class: 'provider-mgmt-info' },
+          iconEl,
+          h('div', { class: 'provider-mgmt-text' },
+            h('div', { class: 'provider-mgmt-head' },
+              h('strong', { 'data-no-i18n': 'true' }, item.name || item.id),
+              item.shortName ? h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${item.shortName})`) : null,
+              h('span', { class: badgeClass }, badgeText),
+              updateBadge),
+            item.description ? h('p', { class: 'plugin-mgmt-desc muted' }, item.description) : null,
+            metaParts.length ? h('div', { class: 'provider-cap-pills' },
+              ...metaParts.map((t) => h('span', { class: 'provider-cap-pill', 'data-no-i18n': 'true' }, t))) : null)),
+        controls);
+    }));
+  }
+
+  function renderCloud(data) {
+    currentChannel = data.channel === 'beta' ? 'beta' : 'stable';
+    channelSelect.value = currentChannel;
+    if (data.remoteError) {
+      remoteWarn.textContent = data.remoteError;
+      remoteWarn.hidden = false;
+    } else {
+      remoteWarn.textContent = '';
+      remoteWarn.hidden = true;
+    }
+
+    const installedById = new Map((data.installed || []).map((i) => [i.id, i]));
+    const catalog = Array.isArray(data.catalog) ? data.catalog : [];
+    if (!catalog.length) {
+      cloudList.replaceChildren(h('p', { class: 'muted' }, data.remoteError ? '未能拉取云端插件列表，请检查代理或网络后重试。' : '当前频道暂无云端插件'));
+      return;
+    }
+
+    cloudList.replaceChildren(...catalog.map((item) => {
+      const local = installedById.get(item.id);
+      const isInstalled = Boolean(local || item.installed);
+      const hasUpdate = Boolean(item.updateAvailable);
+      const channelDiff = isInstalled && item.installedChannel && item.installedChannel !== currentChannel;
+      const iconSrc = local?.icon || item.remoteIcon || '';
+      const iconEl = iconSrc
+        ? h('img', {
+          class: 'provider-mgmt-icon',
+          src: iconSrc,
+          alt: '',
+          width: 24,
+          height: 24,
+          onerror() { this.style.display = 'none'; },
+        })
+        : null;
+
+      let badgeText = '未安装';
+      let badgeClass = 'provider-badge';
+      if (isInstalled) {
+        if (hasUpdate) {
+          badgeText = `有更新 (${item.installedVersion || '?'} → ${item.version || '?'})`;
+          badgeClass = 'provider-badge is-update';
+        } else {
+          badgeText = `已安装 · ${channelLabel(item.installedChannel || local?.channel)}`;
+          badgeClass = 'provider-badge is-ok';
+        }
+      }
+
+      const metaParts = [
+        item.version ? `v${item.version}` : null,
+        item.size ? formatCacheBytes(item.size) : null,
+      ].filter(Boolean);
+
+      const actionLabel = !isInstalled
+        ? '下载安装'
+        : hasUpdate
+          ? '下载更新'
+          : channelDiff
+            ? `切换至${channelLabel(currentChannel)}`
+            : '重新下载';
+      const isPrimary = !isInstalled || hasUpdate || channelDiff;
+
+      const controls = h('div', { class: 'provider-mgmt-controls' },
+        h('button', {
+          type: 'button',
+          class: isPrimary ? 'primary' : '',
+          disabled: busy,
+          onclick: () => void installPlugin(item),
+        }, actionLabel));
+
+      return h('div', { class: 'provider-mgmt-row plugin-mgmt-row' },
+        h('div', { class: 'provider-mgmt-info' },
+          iconEl,
+          h('div', { class: 'provider-mgmt-text' },
+            h('div', { class: 'provider-mgmt-head' },
+              h('strong', { 'data-no-i18n': 'true' }, item.name || item.id),
+              item.shortName ? h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${item.shortName})`) : null,
+              h('span', { class: badgeClass }, badgeText)),
+            item.description ? h('p', { class: 'plugin-mgmt-desc muted' }, item.description) : null,
+            metaParts.length ? h('div', { class: 'provider-cap-pills' },
+              ...metaParts.map((t) => h('span', { class: 'provider-cap-pill', 'data-no-i18n': 'true' }, t))) : null)),
+        controls);
+    }));
+  }
+
+  function renderAll(data) {
+    lastData = data;
+    renderInstalled(data);
+    renderCloud(data);
+  }
+
+  async function load(fetchRemote = true, channelOverride = null) {
+    setBusy(true);
+    cloudStatus.textContent = fetchRemote ? '正在获取云端插件列表…' : '';
+    try {
+      const qs = new URLSearchParams();
+      if (!fetchRemote) qs.set('fetch', '0');
+      if (channelOverride) qs.set('channel', channelOverride);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const data = await api(`/admin/plugins${suffix}`, { withSite: false });
+      renderAll(data);
+      cloudStatus.textContent = '';
+      installedStatus.textContent = '';
+    } catch (e) {
+      cloudStatus.textContent = e.message;
+      if (lastData) renderInstalled(lastData);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function installPlugin(item) {
+    setBusy(true);
+    cloudStatus.textContent = `正在从 ${channelLabel(currentChannel)} 频道下载并安装 ${item.name || item.id}…`;
+    try {
+      await api('/admin/plugins/install', {
+        method: 'POST',
+        body: { id: item.id, channel: currentChannel },
+        withSite: false,
+      });
+      toast(`${item.name || item.id} 已安装并加载`);
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      cloudStatus.textContent = '安装失败：' + e.message;
+      toast('安装失败：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function uninstallPlugin(item) {
+    if (!await m3Confirm(`确定卸载插件「${item.name || item.id}」？卸载后将移除对应站点入口，已有配置与下载文件会保留。`, {
+      title: '卸载插件',
+      confirmText: '卸载',
+      danger: true,
+    })) return;
+    setBusy(true);
+    installedStatus.textContent = `正在卸载 ${item.name || item.id}…`;
+    try {
+      await api('/admin/plugins/uninstall', {
+        method: 'POST',
+        body: { id: item.id },
+        withSite: false,
+      });
+      toast(`${item.name || item.id} 已卸载`);
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      installedStatus.textContent = '卸载失败：' + e.message;
+      toast('卸载失败：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rescan() {
+    setBusy(true);
+    installedStatus.textContent = '正在扫描本地插件目录…';
+    try {
+      const r = await api('/admin/plugins/rescan', { method: 'POST', body: {}, withSite: false });
+      const count = Array.isArray(r.loaded) ? r.loaded.length : 0;
+      toast(count ? `已新加载 ${count} 个本地插件` : '扫描完成，当前插件均已加载');
+      if (onPluginsChanged) {
+        await onPluginsChanged();
+        return;
+      }
+      await load(true);
+    } catch (e) {
+      installedStatus.textContent = e.message;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  channelSelect.addEventListener('change', async () => {
+    const next = channelSelect.value;
+    setBusy(true);
+    cloudStatus.textContent = '正在切换插件源…';
+    try {
+      await api('/admin/plugins/channel', { method: 'POST', body: { channel: next }, withSite: false });
+      currentChannel = next;
+      await load(true, next);
+    } catch (e) {
+      channelSelect.value = currentChannel;
+      cloudStatus.textContent = e.message;
+      setBusy(false);
+    }
+  });
+
+  const installedPanel = h('section', { class: 'panel', id: 'installedPluginsSettings' },
+    h('h2', {}, '已安装插件'),
+    h('p', { class: 'muted' }, '管理本地已安装的站点插件，可随时启停、更新或卸载。'),
+    h('div', { class: 'plugin-local-bar' },
+      h('div', { class: 'plugin-dir-group' },
+        h('span', { class: 'plugin-dir-label' }, '插件安装目录'),
+        dirText),
+      h('div', { class: 'plugin-local-actions' }, rescanBtn, openDirBtn)),
+    installedList,
+    installedStatus);
+
+  const cloudPanel = h('section', { class: 'panel', id: 'cloudPluginsSettings' },
+    h('h2', {}, '云端插件'),
+    h('p', { class: 'muted' }, '按需下载并安装更多站点插件。'),
+    h('div', { class: 'plugin-mgmt-toolbar' },
+      h('label', { class: 'plugin-channel-label' }, h('span', { class: 'plugin-dir-label' }, '插件源频道'), channelSelect),
+      h('div', { class: 'plugin-local-actions' }, refreshBtn)),
+    remoteWarn,
+    cloudList,
+    cloudStatus);
+
+  // Load local plugins immediately, then refresh cloud catalog
+  void load(false).then(() => load(true));
+
+  return { installedPanel, cloudPanel };
+}
+
+function readDotPath(obj, path) {
+  if (!obj || !path) return undefined;
+  return String(path).split('.').reduce((acc, part) => (acc != null ? acc[part] : undefined), obj);
+}
+
+function isProviderLoggedIn(provider, settings) {
+  const cap = provider?.capabilities?.auth || {};
+  if (!cap.supported) return false;
+  const key = cap.ui?.status?.summaryKey || cap.accountGroup || provider.id;
+  if (key === 'eh') {
+    return Boolean(settings?.cookies?.ipb_member_id && settings?.cookies?.ipb_pass_hash);
+  }
+  return Boolean(settings?.[key]?.loggedIn);
+}
+
+/**
+ * Schema-driven account & site configuration dialog rendered entirely from
+ * `provider.capabilities.auth.ui` (including its declared `style` preset).
+ */
+function openProviderAccountDialog(provider, accountCtx) {
+  const m = provider?.metadata || {};
+  const auth = provider?.capabilities?.auth || {};
+  const ui = auth.ui || {
+    title: `${m.name || provider.id} 账号设置`,
+    subtitle: auth.supported ? '' : '当前站点无需账号登录。',
+    emptyNotice: auth.supported ? '' : '当前站点无需配置账号凭证。',
+    style: { layout: 'card', dialogWidth: 'sm', badgeStyle: 'tonal', showStatusCard: false },
+    actions: [],
+    loginMethods: [],
+    extraSections: [],
+  };
+  const style = ui.style || {};
+  const summaryKey = ui.status?.summaryKey || auth.accountGroup || provider.id;
+  let liveStatus = null;
+
+  const widthClass = ['sm', 'md', 'lg'].includes(style.dialogWidth) ? `auth-dialog-${style.dialogWidth}` : 'auth-dialog-md';
+  const badgeStyleClass = ['tonal', 'outlined', 'filled'].includes(style.badgeStyle) ? `auth-badge-${style.badgeStyle}` : 'auth-badge-tonal';
+  const dialogClasses = ['panel', 'm3-dialog', 'provider-auth-dialog', widthClass];
+
+  const dialog = h('dialog', {
+    class: dialogClasses.join(' '),
+    'aria-label': ui.title || `${m.name || provider.id} 账号设置`,
+  });
+
+  const close = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+    else dialog.remove();
+  };
+
+  const getSettings = () => accountCtx?.getSettings?.() || {};
+  const applySettings = (next) => {
+    if (next && accountCtx?.setSettings) accountCtx.setSettings(next);
+    renderStatusCard();
+    syncDynamicSections();
+    accountCtx?.onAccountChanged?.();
+  };
+
+  const statusCard = h('div', { class: 'auth-status-card' });
+  const actionButtons = new Map();
+
+  function renderStatusCard() {
+    const s = getSettings();
+    const loggedIn = isProviderLoggedIn(provider, s);
+    for (const [spec, btn] of actionButtons.entries()) {
+      if (spec.requireLoggedIn) btn.disabled = !loggedIn;
+    }
+    if (style.showStatusCard === false) {
+      statusCard.hidden = true;
+      return;
+    }
+    statusCard.hidden = false;
+    const rows = [];
+
+    if (summaryKey === 'eh') {
+      const cookies = s.cookies || {};
+      rows.push(h('p', {}, loggedIn
+        ? `已登录：${s.username || '(Cookie 导入)'} · member_id ${cookies.ipb_member_id}`
+        : (ui.status?.loggedOutHint || '未登录 EH 账号（未登录也可以浏览 E-Hentai 公开内容）')));
+      if (ui.status?.statusTargets?.length) {
+        rows.push(h('div', { class: 'status-row' },
+          ...ui.status.statusTargets.map((t) => statusLine(t.label, liveStatus && liveStatus[t.value]))));
+      }
+      rows.push(h('p', { class: 'muted' }, `igneous：${cookies.igneous || '无'} · ipb_pass_hash：${cookies.ipb_pass_hash || '无'}`));
+    } else {
+      const info = s[summaryKey] || {};
+      const uidVal = info.userId ?? info.uid ?? null;
+      if (!auth.supported) {
+        rows.push(h('p', {}, ui.status?.loggedOutHint || '无需登录'));
+      } else {
+        rows.push(h('p', {}, info.loggedIn
+          ? `已登录：${info.username || `${m.name || provider.id} 用户`}${uidVal ? ` · ID ${uidVal}` : ''}`
+          : (ui.status?.loggedOutHint || `未登录 ${m.name || provider.id} 账号`)));
+      }
+      if (ui.status?.statusTargets?.length) {
+        rows.push(h('div', { class: 'status-row' },
+          ...ui.status.statusTargets.map((t) => statusLine(t.label, t.value === 'self' ? liveStatus : (liveStatus && liveStatus[t.value])))));
+      }
+      if (Array.isArray(info.statusLines) && info.statusLines.length) {
+        for (const line of info.statusLines) {
+          if (line) rows.push(h('p', { class: 'muted' }, String(line)));
+        }
+      }
+      if (Array.isArray(liveStatus?.lines)) {
+        for (const line of liveStatus.lines) {
+          if (line) rows.push(h('p', { class: 'muted' }, String(line)));
+        }
+      } else if (liveStatus?.message) {
+        rows.push(h('p', { class: 'muted' }, liveStatus.message));
+      }
+    }
+    statusCard.replaceChildren(...rows);
+  }
+
+  const loginMsg = h('p', { role: 'status' });
+  const dynamicSyncers = [];
+  const syncDynamicSections = () => {
+    for (const fn of dynamicSyncers) fn();
+  };
+
+  async function runAction(spec, btn) {
+    if (spec.behavior === 'web_login') {
+      if (!desktopWebLogin) return;
+      btn.disabled = true;
+      try {
+        const saved = await api('/admin/settings', { withSite: false });
+        if (appAuthed) window.ipc.postMessage(`${spec.endpoint || 'open-web-login'}:${saved.proxy}`);
+      } catch (e) {
+        toast('无法打开 Web 登录：' + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (spec.confirmMessage) {
+      const ok = await m3Confirm(spec.confirmMessage, {
+        title: spec.confirmTitle || spec.label,
+        confirmText: spec.confirmText || '确定',
+        danger: Boolean(spec.danger),
+      });
+      if (!ok) return;
+    }
+
+    const origText = btn.textContent;
+    btn.disabled = true;
+    if (spec.busyLabel) btn.textContent = spec.busyLabel;
+    try {
+      const method = (spec.method || 'POST').toUpperCase();
+      const opts = method === 'GET' ? { withSite: false } : { method, body: {}, withSite: false };
+      const r = await api(spec.endpoint, opts);
+      if (spec.behavior === 'status') {
+        liveStatus = r;
+        renderStatusCard();
+      } else if (spec.behavior === 'refresh_ex') {
+        liveStatus = null;
+        if (r.settings) applySettings(r.settings);
+        toast(r.ex?.ok ? '已获取 ExHentai 权限 (igneous)' : 'ExHentai：' + (r.ex?.reason || '无权限'));
+      } else if (spec.behavior === 'logout') {
+        liveStatus = null;
+        loginMsg.textContent = '';
+        loginMsg.className = '';
+        if (r.settings) applySettings(r.settings);
+        toast(spec.successToast || '已退出账号');
+      } else {
+        if (r?.settings) applySettings(r.settings);
+        if (r?.message || spec.successToast) toast(r.message || spec.successToast);
+      }
+    } catch (e) {
+      toast((spec.behavior === 'status' ? '检测失败：' : '操作失败：') + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+      renderStatusCard();
+    }
+  }
+
+  function buildActionButton(spec) {
+    const cls = spec.primary ? 'primary' : spec.danger ? 'm3-danger-btn' : '';
+    const btn = h('button', {
+      type: 'button',
+      class: cls || undefined,
+      onclick: () => void runAction(spec, btn),
+    }, spec.label);
+    actionButtons.set(spec, btn);
+    return btn;
+  }
+
+  const topActions = (ui.actions || []).length
+    ? h('div', { class: 'row' }, ...(ui.actions || []).map(buildActionButton))
+    : null;
+
+  // Build login method forms
+  const methods = Array.isArray(ui.loginMethods) ? ui.loginMethods : [];
+  let loginSection = null;
+  if (methods.length) {
+    const methodForms = methods.map((lm, idx) => {
+      const inputs = new Map();
+      const fieldEls = (lm.fields || []).map((f) => {
+        const fid = `auth_${provider.id}_${lm.id}_${f.name}`;
+        const input = h('input', {
+          id: fid,
+          name: f.name,
+          type: f.inputType || 'text',
+          required: Boolean(f.required),
+          placeholder: f.placeholder || undefined,
+          autocomplete: f.autocomplete || undefined,
+          spellcheck: f.spellcheck === false ? 'false' : undefined,
+        });
+        inputs.set(f.name, input);
+        return h('label', { for: fid }, f.label, input);
+      });
+
+      const descText = (desktopWebLogin && lm.desktopDescription) ? lm.desktopDescription : lm.description;
+      const descEl = (descText || lm.helpLink)
+        ? h('p', { class: 'muted' },
+          descText || '',
+          lm.helpLink ? h('a', { href: lm.helpLink.href, target: '_blank', rel: 'noopener noreferrer' }, lm.helpLink.label) : null)
+        : null;
+
+      const submitBtn = h('button', { class: 'primary', type: 'submit' }, lm.submitLabel || '提交');
+      const form = h('form', {
+        class: 'form',
+        id: `auth-panel-${provider.id}-${lm.id}`,
+        role: style.layout === 'tabs' ? 'tabpanel' : undefined,
+        hidden: style.layout === 'tabs' && idx !== 0,
+      },
+      ...fieldEls,
+      descEl,
+      h('div', { class: 'row' }, submitBtn));
+
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        submitBtn.disabled = true;
+        loginMsg.textContent = '提交中…';
+        loginMsg.className = '';
+        const body = {};
+        for (const [name, el] of inputs.entries()) body[name] = el.value.trim();
+        try {
+          const r = await api(lm.endpoint, { method: (lm.method || 'POST').toUpperCase(), body, withSite: false });
+          for (const el of inputs.values()) {
+            if (el.type === 'password' || lm.id === 'cookies') el.value = '';
+          }
+          liveStatus = summaryKey === 'eh' ? null : { ok: true };
+          if (r.settings) applySettings(r.settings);
+          else renderStatusCard();
+          if (r.ex) {
+            loginMsg.textContent = (lm.id === 'cookies' ? 'Cookie 已保存。' : '登录成功。')
+              + (r.ex.ok ? '已获取 ExHentai 权限。' : 'ExHentai：' + (r.ex.reason || '无权限'));
+          } else {
+            loginMsg.textContent = '登录成功。';
+          }
+          toast(`${m.name || provider.id} 保存成功`);
+        } catch (e) {
+          loginMsg.textContent = '操作失败：' + e.message;
+          loginMsg.className = 'error';
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+      return { lm, form };
+    });
+
+    if (style.layout === 'tabs' && methods.length > 1) {
+      let activeIdx = 0;
+      const tabs = methods.map((lm, idx) => h('button', {
+        type: 'button',
+        role: 'tab',
+        id: `auth-tab-${provider.id}-${lm.id}`,
+        'aria-selected': String(idx === 0),
+        'aria-controls': `auth-panel-${provider.id}-${lm.id}`,
+        tabindex: idx === 0 ? 0 : -1,
+      }, lm.label));
+      const selectTab = (nextIdx) => {
+        const changed = nextIdx !== activeIdx;
+        activeIdx = nextIdx;
+        tabs.forEach((t, i) => {
+          t.setAttribute('aria-selected', String(i === nextIdx));
+          t.tabIndex = i === nextIdx ? 0 : -1;
+        });
+        methodForms.forEach(({ form }, i) => { form.hidden = i !== nextIdx; });
+        if (changed) {
+          window.fadeThroughTabPanel?.(methodForms[nextIdx].form);
+          window.animateConnectedButtonGroup?.(tabs[nextIdx].closest('.tabs'), tabs[nextIdx]);
+        }
+      };
+      tabs.forEach((t, i) => t.addEventListener('click', () => selectTab(i)));
+      const tablist = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '登录方式' }, ...tabs);
+      window.wireTablist?.(tablist, tabs, selectTab);
+      const desktopBtn = (desktopWebLogin && ui.desktopLoginAction) ? buildActionButton(ui.desktopLoginAction) : null;
+      loginSection = h('div', { class: 'tab-group login-tab-group' },
+        h('div', { class: 'tab-strip-bar login-controls' }, tablist, desktopBtn),
+        h('div', { class: 'tab-surface login-tab-surface' }, ...methodForms.map((x) => x.form), loginMsg));
+    } else {
+      loginSection = h('div', {},
+        ...methodForms.map(({ lm, form }) => h('div', {},
+          h('h3', { class: 'panel-subhead' }, lm.label),
+          form)),
+        loginMsg);
+    }
+  }
+
+  // Build extra provider-owned sections
+  const extraEls = (ui.extraSections || []).map((sec) => {
+    const fieldControllers = [];
+    const fieldNodes = [];
+
+    for (const f of sec.fields || []) {
+      const fid = `auth_extra_${provider.id}_${sec.id}_${f.name}`;
+      if (f.inputType === 'select') {
+        const sel = h('select', { id: fid, name: f.name });
+        const customInput = f.allowCustom
+          ? h('input', { id: `${fid}_custom`, placeholder: f.customPlaceholder || '', spellcheck: 'false' })
+          : null;
+        const customRow = customInput
+          ? h('div', { hidden: true }, h('label', { for: `${fid}_custom` }, f.customLabel || `自定义 ${f.label}`, customInput))
+          : null;
+
+        const syncSelect = () => {
+          const s = getSettings();
+          const curVal = String(readDotPath(s, f.valueSource) ?? '');
+          const staticOpts = (f.options || []).map((o) => ({ value: o.value, label: o.label }));
+          const dynRaw = f.optionsSource ? readDotPath(s, f.optionsSource) : null;
+          const dynOpts = Array.isArray(dynRaw)
+            ? dynRaw.map((item) => ({
+              value: item.domain ?? item.value ?? '',
+              label: item.label && item.domain ? `${item.label} · ${item.domain}` : (item.label || item.domain || item.value || ''),
+            }))
+            : [];
+          const allOpts = [...staticOpts, ...dynOpts];
+          const optionNodes = allOpts.map((o) => h('option', { value: o.value }, o.label));
+          if (f.allowCustom) optionNodes.push(h('option', { value: '__custom__' }, `${f.customLabel || '自定义'}…`));
+          sel.replaceChildren(...optionNodes);
+
+          const matched = allOpts.some((o) => o.value === curVal);
+          if (matched) {
+            sel.value = curVal;
+            if (customInput) { customInput.value = curVal; customRow.hidden = true; }
+          } else if (curVal && f.allowCustom) {
+            sel.value = '__custom__';
+            customInput.value = curVal;
+            customRow.hidden = false;
+          } else if (allOpts.length) {
+            sel.value = allOpts[0].value;
+            if (customInput) { customInput.value = ''; customRow.hidden = true; }
+          }
+        };
+        if (customInput) {
+          sel.addEventListener('change', () => {
+            const isCust = sel.value === '__custom__';
+            customRow.hidden = !isCust;
+          });
+        }
+        syncSelect();
+        dynamicSyncers.push(syncSelect);
+        fieldControllers.push({
+          name: f.name,
+          value: () => (f.allowCustom && sel.value === '__custom__' ? customInput.value.trim() : sel.value),
+        });
+        fieldNodes.push(h('label', { for: fid }, f.label, sel));
+        if (customRow) fieldNodes.push(customRow);
+      } else if (f.inputType === 'checkbox') {
+        const cb = h('input', { id: fid, type: 'checkbox' });
+        const syncCb = () => {
+          cb.checked = Boolean(readDotPath(getSettings(), f.valueSource));
+        };
+        syncCb();
+        dynamicSyncers.push(syncCb);
+        if (f.immediateSubmit) {
+          cb.addEventListener('change', async () => {
+            const nextVal = cb.checked;
+            cb.disabled = true;
+            try {
+              const r = await api(sec.endpoint, {
+                method: (sec.method || 'POST').toUpperCase(),
+                body: { [f.name]: nextVal },
+                withSite: false,
+              });
+              if (r.settings) applySettings(r.settings);
+              toast(`${f.label}：已${nextVal ? '开启' : '关闭'}`);
+            } catch (e) {
+              cb.checked = !nextVal;
+              toast('更新失败：' + e.message);
+            } finally {
+              cb.disabled = false;
+            }
+          });
+        }
+        fieldControllers.push({ name: f.name, value: () => cb.checked });
+        fieldNodes.push(h('label', { class: 'checkbox-label' }, cb, f.label));
+      } else {
+        const inp = h('input', {
+          id: fid, name: f.name, type: f.inputType || 'text',
+          placeholder: f.placeholder || undefined,
+          value: String(readDotPath(getSettings(), f.valueSource) ?? ''),
+        });
+        fieldControllers.push({ name: f.name, value: () => inp.value.trim() });
+        fieldNodes.push(h('label', { for: fid }, f.label, inp));
+      }
+    }
+
+    const saveBtn = h('button', { type: 'submit', class: 'primary' }, sec.submitLabel || '保存设置');
+    const secActions = (sec.actions || []).map(buildActionButton);
+    const secForm = h('form', { class: 'form' },
+      ...fieldNodes,
+      sec.description ? h('p', { class: 'muted' }, sec.description) : null,
+      h('div', { class: 'row' }, saveBtn, ...secActions));
+
+    secForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      saveBtn.disabled = true;
+      const body = {};
+      for (const c of fieldControllers) body[c.name] = c.value();
+      try {
+        const r = await api(sec.endpoint, { method: (sec.method || 'POST').toUpperCase(), body, withSite: false });
+        liveStatus = null;
+        if (r.settings) applySettings(r.settings);
+        else renderStatusCard();
+        toast(`${sec.title} 已保存`);
+      } catch (e) {
+        toast('保存失败：' + e.message);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    return h('div', {},
+      h('hr', { class: 'panel-divider' }),
+      h('h3', { class: 'panel-subhead' }, sec.title),
+      secForm);
+  });
+
+  const header = h('div', { class: 'auth-dialog-header' },
+    h('div', { class: 'auth-dialog-title-wrap' },
+      m.icon ? h('img', { class: 'auth-dialog-icon', src: m.favicon || m.icon, alt: '' }) : null,
+      h('div', {},
+        h('h2', {}, ui.title || `${m.name || provider.id} 账号设置`),
+        ui.subtitle ? h('p', { class: 'auth-dialog-sub' }, ui.subtitle) : null)),
+    h('button', { type: 'button', class: 'm3-text-btn auth-close-btn', 'aria-label': '关闭', onclick: close }, '✕'));
+
+  const bodyNodes = [header, statusCard, topActions];
+  if (ui.emptyNotice) {
+    bodyNodes.push(h('p', { class: `provider-badge ${badgeStyleClass}`, style: { display: 'inline-block', margin: '8px 0 4px' } }, auth.supported ? '账号认证' : '无需账号'));
+    bodyNodes.push(h('p', { class: 'muted' }, ui.emptyNotice));
+  }
+  if (loginSection) {
+    bodyNodes.push(h('hr', { class: 'panel-divider' }), loginSection);
+  }
+  bodyNodes.push(...extraEls);
+  bodyNodes.push(h('div', { class: 'm3-dialog-actions' },
+    h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '关闭')));
+
+  renderStatusCard();
+  dialog.addEventListener('cancel', (ev) => { ev.preventDefault(); close(); });
+  dialog.append(...bodyNodes.filter(Boolean));
+  document.body.append(dialog);
+  dialog.showModal();
+  return { dialog, close, refresh: () => { renderStatusCard(); syncDynamicSections(); } };
+}
+
+function providerManagementPanel(onProvidersChanged, accountCtx) {
+  const list = h('div', { class: 'provider-mgmt-list' });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const healthBtn = h('button', { type: 'button', onclick: () => void checkHealth() }, '检测连接');
+  const saveWeightsBtn = h('button', { type: 'button', class: 'primary', onclick: () => void saveWeights() }, '保存权重');
+  const healthMap = new Map();
+  const weightInputs = new Map();
+  let draggingId = null;
+
+  async function persistOrder(orderIds) {
+    try {
+      window.ProviderRegistry?.reorder?.(orderIds);
+      render();
+      onProvidersChanged?.();
+      await api('/providers/order', { method: 'POST', body: { order: orderIds }, withSite: false });
+      const data = await api('/providers?all=1', { withSite: false });
+      window.ProviderRegistry?.hydrate(data);
+      render();
+      onProvidersChanged?.();
+      toast('展示顺序已保存');
+    } catch (e) {
+      status.textContent = e.message;
+      toast('排序保存失败：' + e.message);
+      await refreshProviders();
+    }
+  }
+
+  function render() {
+    const providers = window.ProviderRegistry?.all() || [];
+    const currentSettings = accountCtx?.getSettings?.() || {};
+    weightInputs.clear();
+    list.replaceChildren(...providers.map((p) => {
+      const m = p.metadata || {};
+      const cap = p.capabilities || {};
+      const health = healthMap.get(p.id);
+      const badgeText = !p.enabled ? '已停用'
+        : health ? (health.ok ? `正常${health.latencyMs != null ? ` (${health.latencyMs}ms)` : ''}` : (health.message || '离线'))
+          : '未检测';
+      const badgeClass = !p.enabled ? 'provider-badge is-disabled'
+        : health ? (health.ok ? 'provider-badge is-ok' : 'provider-badge is-err')
+          : 'provider-badge';
+
+      const loggedIn = isProviderLoggedIn(p, currentSettings);
+      const authBadge = cap.auth?.supported
+        ? h('span', { class: `provider-badge ${loggedIn ? 'is-ok' : ''}` }, loggedIn ? '已登录' : '未登录')
+        : h('span', { class: 'provider-badge' }, '无需账号');
+
+      const toggle = h('input', {
+        type: 'checkbox',
+        checked: p.enabled !== false,
+        'aria-label': `启用 ${m.name || p.id}`,
+      });
+      toggle.addEventListener('change', async () => {
+        toggle.disabled = true;
+        try {
+          await api(`/providers/${encodeURIComponent(p.id)}/toggle`, {
+            method: 'POST',
+            body: { enabled: toggle.checked },
+            withSite: false,
+          });
+          await refreshProviders();
+          toast(`${m.name || p.id} 已${toggle.checked ? '启用' : '停用'}`);
+        } catch (e) {
+          toggle.checked = !toggle.checked;
+          toast(e.message);
+        } finally {
+          toggle.disabled = false;
+        }
+      });
+
+      const weightInput = h('input', {
+        type: 'number',
+        min: 0,
+        max: 10,
+        step: 0.1,
+        value: String(Number(p.searchWeight ?? 1.0).toFixed(1)),
+        class: 'provider-weight-input',
+        'aria-label': `${m.name || p.id} 搜索权重`,
+      });
+      weightInputs.set(p.id, weightInput);
+
+      const accountBtn = h('button', {
+        type: 'button',
+        class: 'provider-account-btn',
+        onclick: () => openProviderAccountDialog(p, {
+          ...accountCtx,
+          onAccountChanged: () => {
+            accountCtx?.onAccountChanged?.();
+            render();
+          },
+        }),
+      },
+      h('span', { class: 'm3-icon', 'aria-hidden': 'true', style: { '--icon-url': 'url(icons/badge.svg)' } }),
+      h('span', {}, '设置账号'));
+
+      const capPills = [
+        cap.search?.multiTag && '多标签',
+        cap.community?.comments && '评论',
+        cap.reader?.chapters && '多章节',
+        cap.network?.supportsNodes && '分流节点',
+        cap.favorites?.localOnly ? '本地收藏' : cap.favorites?.cloudSync ? '云端收藏' : null,
+      ].filter(Boolean);
+
+      const dragHandle = h('span', {
+        class: 'provider-drag-handle',
+        title: '拖动调整顺序',
+        'aria-label': '拖动调整顺序',
+      }, '⋮⋮');
+
+      const row = h('div', {
+        class: 'provider-mgmt-row',
+        draggable: 'true',
+        'data-provider-id': p.id,
+      },
+      h('div', { class: 'provider-mgmt-info' },
+        dragHandle,
+        m.icon ? h('img', { class: 'provider-mgmt-icon', src: m.favicon || m.icon, alt: '', width: 22, height: 22 }) : null,
+        h('div', { class: 'provider-mgmt-text' },
+          h('div', { class: 'provider-mgmt-head' },
+            h('strong', { 'data-no-i18n': 'true' }, m.name || p.id),
+            h('span', { class: 'muted', 'data-no-i18n': 'true' }, `(${m.shortName || p.id})`),
+            h('span', { class: badgeClass }, badgeText),
+            authBadge),
+          h('div', { class: 'provider-cap-pills' },
+            ...capPills.map((text) => h('span', { class: 'provider-cap-pill' }, text))))),
+      h('div', { class: 'provider-mgmt-controls' },
+        accountBtn,
+        h('label', { class: 'provider-weight-label' }, h('span', {}, '搜索权重'), weightInput),
+        h('label', { class: 'checkbox-label' }, toggle, h('span', {}, '启用'))));
+
+      row.addEventListener('dragstart', (ev) => {
+        if (ev.target && ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(ev.target.tagName)) {
+          ev.preventDefault();
+          return;
+        }
+        draggingId = p.id;
+        row.classList.add('is-dragging');
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', p.id);
+      });
+      row.addEventListener('dragover', (ev) => {
+        if (!draggingId || draggingId === p.id) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = 'move';
+        row.classList.add('is-drag-over');
+      });
+      row.addEventListener('dragleave', () => {
+        row.classList.remove('is-drag-over');
+      });
+      row.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        row.classList.remove('is-drag-over');
+        const sourceId = draggingId || ev.dataTransfer.getData('text/plain');
+        if (!sourceId || sourceId === p.id) return;
+        const ids = (window.ProviderRegistry?.all() || []).map((item) => item.id);
+        const fromIdx = ids.indexOf(sourceId);
+        const toIdx = ids.indexOf(p.id);
+        if (fromIdx < 0 || toIdx < 0) return;
+        ids.splice(fromIdx, 1);
+        ids.splice(toIdx, 0, sourceId);
+        void persistOrder(ids);
+      });
+      row.addEventListener('dragend', () => {
+        draggingId = null;
+        list.querySelectorAll('.provider-mgmt-row').forEach((el) => {
+          el.classList.remove('is-dragging', 'is-drag-over');
+        });
+      });
+
+      return row;
+    }));
+  }
+
+  async function refreshProviders() {
+    try {
+      const data = await api('/providers?all=1', { withSite: false });
+      window.ProviderRegistry?.hydrate(data);
+      render();
+      onProvidersChanged?.();
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  }
+
+  async function checkHealth() {
+    healthBtn.disabled = true;
+    status.textContent = '正在检测各站点连接…';
+    try {
+      const data = await api('/providers/health', { withSite: false });
+      healthMap.clear();
+      for (const item of data.providers || []) healthMap.set(item.providerId, item);
+      render();
+      status.textContent = '站点连接检测完成';
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      healthBtn.disabled = false;
+    }
+  }
+
+  async function saveWeights() {
+    saveWeightsBtn.disabled = true;
+    const weights = {};
+    for (const [id, input] of weightInputs.entries()) {
+      const v = Number(input.value);
+      if (!Number.isFinite(v) || v < 0 || v > 10) {
+        status.textContent = '搜索权重需在 0.0 至 10.0 之间';
+        saveWeightsBtn.disabled = false;
+        return;
+      }
+      weights[id] = v;
+    }
+    try {
+      await api('/providers/weights', { method: 'POST', body: { weights }, withSite: false });
+      await refreshProviders();
+      status.textContent = '搜索权重已保存';
+      toast('搜索权重已保存');
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      saveWeightsBtn.disabled = false;
+    }
+  }
+
+  render();
+  void refreshProviders();
+  return h('section', { class: 'panel', id: 'providersSettings' },
+    h('h2', {}, '来源站点管理'),
+    h('p', { class: 'muted' }, '管理各站点的开关、连接状态和账号配置，拖拽可调整顺序。'),
+    list,
+    status,
+    h('div', { class: 'row' }, saveWeightsBtn, healthBtn));
+}
 
 function userManagementPanel() {
   const list = h('ul', { class: 'history-list user-list', 'aria-label': '普通用户' });
@@ -488,14 +1638,15 @@ function userManagementPanel() {
   const add = h('button', { class: 'primary', type: 'button', onclick: () => showEditor() }, '添加账号');
 
   function buildSiteCheckboxes(initialSites) {
+    const options = sitePermissionOptions();
     const selected = new Set(Array.isArray(initialSites) && initialSites.length
       ? initialSites
-      : SITE_PERMISSION_OPTIONS.map(([id]) => id));
+      : options.map(([id]) => id));
     const boxes = [];
     const group = h('fieldset', { class: 'user-sites-fieldset' },
       h('legend', {}, '可见分组'),
       h('div', { class: 'user-sites-grid' },
-        ...SITE_PERMISSION_OPTIONS.map(([id, shortLabel, fullName]) => {
+        ...options.map(([id, shortLabel, fullName]) => {
           const input = h('input', { type: 'checkbox', value: id, checked: selected.has(id) });
           boxes.push(input);
           return h('label', { class: 'checkbox-label user-site-option' },
@@ -508,17 +1659,45 @@ function userManagementPanel() {
     };
   }
 
+  function buildFeaturePermissions(initialLib = true, initialProfile = true) {
+    const libBox = h('input', { type: 'checkbox', checked: initialLib !== false });
+    const profBox = h('input', { type: 'checkbox', checked: initialProfile !== false });
+    const group = h('fieldset', { class: 'user-sites-fieldset' },
+      h('legend', {}, '2.0 功能权限'),
+      h('div', { class: 'user-sites-grid' },
+        h('label', { class: 'checkbox-label user-site-option' },
+          libBox,
+          h('span', {}, '动态资料库（统一发现、跨站搜索与词库）')),
+        h('label', { class: 'checkbox-label user-site-option' },
+          profBox,
+          h('span', {}, '独立用户画像（创建并学习个人偏好画像）'))));
+    return {
+      element: group,
+      values: () => ({
+        dynamicLibrary: libBox.checked,
+        dynamicProfile: profBox.checked,
+      }),
+    };
+  }
+
   async function load() {
     try {
       const users = await api('/admin/users', { withSite: false });
+      const options = sitePermissionOptions();
       list.replaceChildren(...users.map(user => {
         const sites = Array.isArray(user.sites) && user.sites.length
           ? user.sites
-          : SITE_PERMISSION_OPTIONS.map(([id]) => id);
+          : options.map(([id]) => id);
         const badges = h('div', { class: 'user-site-badges', 'aria-label': '可见分组' },
-          ...SITE_PERMISSION_OPTIONS
+          ...options
             .filter(([id]) => sites.includes(id))
-            .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)));
+            .map(([, shortLabel]) => h('span', { class: 'user-site-badge', 'data-no-i18n': 'true' }, shortLabel)),
+          user.dynamicLibrary !== false
+            ? h('span', { class: 'user-site-badge' }, '动态资料库')
+            : null,
+          user.dynamicProfile !== false
+            ? h('span', { class: 'user-site-badge' }, '独立画像')
+            : null);
         return h('li', { class: 'history-item' },
           h('div', { class: 'user-meta' },
             h('strong', { class: 'user-remark', 'data-no-i18n': 'true' }, user.remark),
@@ -536,8 +1715,43 @@ function userManagementPanel() {
     }
   }
 
+  function openUserDialog(title, fields, onSubmit, onOpen) {
+    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
+    const error = h('p', { class: 'error', role: 'alert' });
+    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
+    const close = () => {
+      if (!dialog.open) return;
+      dialog.close();
+      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
+      else dialog.remove();
+    };
+    const form = h('form', { class: 'form' },
+      h('h2', {}, title),
+      ...fields,
+      error,
+      h('div', { class: 'm3-dialog-actions' },
+        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const message = await onSubmit(error);
+        if (message === false) return;
+        close();
+        if (message) toast(message);
+        await load();
+      } catch (e) { error.textContent = e.message; }
+      finally { submit.disabled = false; }
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.showModal();
+    onOpen?.();
+  }
+
   function showRename(user) {
-    const title = '更改名称';
     const nameInput = h('input', {
       id: 'renameAccountInput',
       type: 'text',
@@ -546,85 +1760,42 @@ function userManagementPanel() {
       maxlength: 80,
       autocomplete: 'off',
     });
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    openUserDialog('更改名称', [
       h('label', { for: 'renameAccountInput' }, '用户名', nameInput),
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        await api(`/admin/users/${user.id}/rename`, {
-          method: 'POST',
-          body: { username: nameInput.value.trim() },
-          withSite: false,
-        });
-        close();
-        toast('用户名已修改');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+    ], async () => {
+      await api(`/admin/users/${user.id}/rename`, {
+        method: 'POST',
+        body: { username: nameInput.value.trim() },
+        withSite: false,
+      });
+      return '用户名已修改';
+    }, () => {
+      nameInput.focus();
+      nameInput.select();
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
-    nameInput.focus();
-    nameInput.select();
   }
 
   function showPermissions(user) {
-    const title = '权限设置';
     const sitePicker = buildSiteCheckboxes(user.sites);
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    const featurePicker = buildFeaturePermissions(user.dynamicLibrary, user.dynamicProfile);
+    openUserDialog('权限设置', [
       h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark),
       sitePicker.element,
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
+      featurePicker.element,
+    ], async (error) => {
       const sites = sitePicker.values();
       if (!sites.length) {
         error.textContent = '请至少选择一个可见分组';
-        return;
+        return false;
       }
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        await api(`/admin/users/${user.id}/sites`, { method: 'POST', body: { sites }, withSite: false });
-        close();
-        toast('权限已更新');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+      const feat = featurePicker.values();
+      await api(`/admin/users/${user.id}/permissions`, {
+        method: 'POST',
+        body: { sites, dynamicLibrary: feat.dynamicLibrary, dynamicProfile: feat.dynamicProfile },
+        withSite: false,
+      });
+      return '权限已更新';
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
   }
 
   function showEditor(user) {
@@ -633,48 +1804,35 @@ function userManagementPanel() {
     const password = h('input', { id: 'accountPassword', type: 'password', required: true,
       minlength: 6, maxlength: 128, autocomplete: 'new-password' });
     const sitePicker = user ? null : buildSiteCheckboxes(null);
-    const submit = h('button', { class: 'primary', type: 'submit' }, '保存');
-    const error = h('p', { class: 'error', role: 'alert' });
-    const dialog = h('dialog', { class: 'panel m3-dialog user-editor', 'aria-label': title });
-    const close = () => {
-      if (!dialog.open) return;
-      dialog.close();
-      if (window.AppMotion?.full()) setTimeout(() => dialog.remove(), 260);
-      else dialog.remove();
-    };
-    const form = h('form', { class: 'form' },
-      h('h2', {}, title),
+    const featurePicker = user ? null : buildFeaturePermissions(true, true);
+    openUserDialog(title, [
       user ? h('p', { class: 'm3-dialog-body', 'data-no-i18n': 'true' }, user.remark) : h('label', { for: 'accountRemark' }, '用户名', remark),
       h('label', { for: 'accountPassword' }, user ? '新密码' : '密码', password),
       sitePicker?.element,
-      error,
-      h('div', { class: 'm3-dialog-actions' },
-        h('button', { type: 'button', class: 'm3-text-btn', onclick: close }, '取消'), submit));
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
+      featurePicker?.element,
+    ], async (error) => {
       const sites = sitePicker ? sitePicker.values() : null;
       if (sites && !sites.length) {
         error.textContent = '请至少选择一个可见分组';
-        return;
+        return false;
       }
-      submit.disabled = true;
-      error.textContent = '';
-      try {
-        const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
-        const body = user ? { password: password.value } : { remark: remark.value.trim(), password: password.value, sites };
-        await api(path, { method: 'POST', body, withSite: false });
-        password.value = '';
-        close();
-        toast(user ? '密码已更改' : '账号已添加');
-        await load();
-      } catch (e) { error.textContent = e.message; }
-      finally { submit.disabled = false; }
+      const path = user ? `/admin/users/${user.id}/password` : '/admin/users';
+      const feat = featurePicker ? featurePicker.values() : null;
+      const body = user
+        ? { password: password.value }
+        : {
+          remark: remark.value.trim(),
+          password: password.value,
+          sites,
+          dynamicLibrary: feat?.dynamicLibrary !== false,
+          dynamicProfile: feat?.dynamicProfile !== false,
+        };
+      await api(path, { method: 'POST', body, withSite: false });
+      password.value = '';
+      return user ? '密码已更改' : '账号已添加';
+    }, () => {
+      (user ? password : remark).focus();
     });
-    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
-    (user ? password : remark).focus();
   }
 
   async function remove(user, account) {
@@ -894,5 +2052,19 @@ function enhanceAdminCollapsibleCards(container, opts = {}) {
 }
 
 function viewUserAccount() {
-  $main.replaceChildren(appearanceSettingsPanel(), accountPasswordPanel(false, appUsername));
+  const panels = [
+    appearanceSettingsPanel(),
+    languageSettingsPanel(),
+  ];
+  if (appPermissions?.dynamicProfile && typeof visualProfileMapPanel === 'function') {
+    panels.push(visualProfileMapPanel());
+  }
+  if (appPermissions?.dynamicProfile && typeof userProfileCalibrationPanel === 'function') {
+    panels.push(userProfileCalibrationPanel());
+  }
+  if (appPermissions?.dynamicProfile && typeof personalPreferencesPanel === 'function') {
+    panels.push(personalPreferencesPanel());
+  }
+  panels.push(accountPasswordPanel(false, appUsername));
+  $main.replaceChildren(...panels);
 }

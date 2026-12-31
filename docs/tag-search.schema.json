@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndyZhang32767/eh-web/blob/dev-v2/docs/tag-search.schema.json",
+  "title": "EH Web Provider SDK TagSearchCapabilities",
+  "description": "Schema for capabilities.search.tagSearch declared by built-in providers and code plugins.",
+  "type": "object",
+  "required": ["type"],
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": ["specified", "detailed", "fuzzy"],
+      "description": "Tag search execution mode backed by UTD (Universal Tag Database)."
+    },
+    "source": {
+      "type": "string",
+      "enum": ["eh", "ex", "nh", "ht", "jm"],
+      "description": "UTD native source identifier. Required for 'specified'; base canonical source (default 'eh') for 'detailed'; omitted for 'fuzzy'."
+    },
+    "rules": {
+      "type": "array",
+      "description": "Namespace conversion rules applied to individual resolved UTD tags (used by 'detailed' mode, pre-compiled and validated at plugin load time).",
+      "items": {
+        "type": "object",
+        "required": ["namespace"],
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Source canonical UTD namespace (e.g. 'artist', 'parody', 'character', 'female', 'male', 'other', or '*' wildcard)."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Rust regex matched against '<namespace>:<tag>'. Ignored when exclude=true."
+          },
+          "replacement": {
+            "type": "string",
+            "description": "Replacement template supporting capture groups such as $1."
+          },
+          "exclude": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, tags in this namespace are explicitly omitted from the target query."
+          },
+          "language": {
+            "type": "string",
+            "enum": ["en", "zh-CN", "zh-TW", "ja"],
+            "description": "Optional UTD language name to substitute instead of the canonical English tag before applying regex."
+          },
+          "quoteSpaces": {
+            "type": "boolean",
+            "default": true,
+            "description": "Automatically quote tag values containing whitespace."
+          },
+          "escapeChars": {
+            "type": "string",
+            "description": "Characters to backslash-escape inside the converted tag value."
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Optional site-specific prefix prepended to the converted tag."
+          },
+          "suffix": {
+            "type": "string",
+            "description": "Optional site-specific suffix appended to the converted tag."
+          },
+          "exactSuffix": {
+            "type": "string",
+            "description": "Optional suffix appended when exact matching is requested (e.g. '$')."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "fallbackPolicy": {
+      "type": "string",
+      "enum": ["keep_original", "use_eh_canonical", "skip_term", "error_on_missing"],
+      "default": "keep_original",
+      "description": "Behavior when UTD has no native mapping or rule coverage for a tag."
+    },
+    "operators": {
+      "type": "object",
+      "description": "Native query operator capabilities supported by the target site.",
+      "properties": {
+        "and": { "type": "boolean", "default": true },
+        "or": { "type": "boolean", "default": false },
+        "exclude": { "type": "boolean", "default": true },
+        "exact": { "type": "boolean", "default": false },
+        "andPrefix": { "type": "string", "description": "Optional prefix prepended to AND terms (e.g. '+' for JM)." },
+        "orPrefix": { "type": "string", "description": "Optional prefix prepended to OR terms (e.g. '~' for EH)." },
+        "excludePrefix": { "type": "string", "default": "-" },
+        "maxBranches": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4 },
+        "maxTermsPerConcept": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4 }
+      },
+      "additionalProperties": false
+    },
+    "languagePreferences": {
+      "type": "object",
+      "description": "Optional per-namespace language priority list for 'fuzzy' mode (overrides defaults: female/male/other -> zh-CN; artist -> ja; character/parody -> zh-CN, zh-TW).",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": ["zh-CN", "zh-TW", "ja", "en"]
+        }
+      }
+    },
+    "concurrency": {
+      "type": "object",
+      "description": "Optional per-provider concurrent branch search scheduler overrides (enforced with >= 1000ms stagger).",
+      "properties": {
+        "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3 },
+        "minIntervalMs": { "type": "integer", "minimum": 1000, "default": 1000 },
+        "timeoutMs": { "type": "integer", "minimum": 1000, "default": 20000 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "specified" } } },
+      "then": { "required": ["source"] }
+    },
+    {
+      "if": { "properties": { "type": { "const": "detailed" } } },
+      "then": { "required": ["rules"] }
+    }
+  ],
+  "additionalProperties": false
+}

@@ -14,15 +14,17 @@ $rustHost = Invoke-Checked rustc.exe @('-vV')
 if ($rustHost -notcontains 'host: x86_64-pc-windows-msvc') {
     throw 'Packaging requires the x86_64-pc-windows-msvc Rust toolchain.'
 }
-$jmBuild = Join-Path $project 'jm\build.ps1'
-if (Test-Path -LiteralPath $jmBuild) {
-    & $jmBuild
-    if ($LASTEXITCODE -ne 0) { throw "jm/build.ps1 exited with code $LASTEXITCODE" }
-} elseif (-not (Test-Path -LiteralPath (Join-Path $project 'libs\jm\jcon.lib'))) {
-    throw 'Missing libs/jm/jcon.lib and jm/build.ps1.'
-}
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
-Invoke-Checked cargo.exe @('build', '--locked', '--release', '--target-dir', "$PSScriptRoot/target", '--manifest-path', "$PSScriptRoot/Cargo.toml")
+$prevRustFlags = $env:RUSTFLAGS
+$prevCFlags = $env:CFLAGS_x86_64_pc_windows_msvc
+$env:RUSTFLAGS = (($prevRustFlags, '-C', 'link-arg=/OPT:REF', '-C', 'link-arg=/OPT:ICF=10', '-C', 'link-arg=/DEBUG:NONE', '-C', 'link-arg=/INCREMENTAL:NO') -join ' ').Trim()
+$env:CFLAGS_x86_64_pc_windows_msvc = (($prevCFlags, '/O1', '/Os', '/Gy') -join ' ').Trim()
+try {
+    Invoke-Checked cargo.exe @('build', '--locked', '--release', '--target-dir', "$PSScriptRoot/target", '--manifest-path', "$PSScriptRoot/Cargo.toml")
+} finally {
+    $env:RUSTFLAGS = $prevRustFlags
+    $env:CFLAGS_x86_64_pc_windows_msvc = $prevCFlags
+}
 
 $destination = Join-Path $dist 'EH-Web-Windows-x64.exe'
 $staged = Join-Path $dist ".eh-web-$([guid]::NewGuid()).exe"

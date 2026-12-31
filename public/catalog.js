@@ -16,13 +16,10 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   let request;
   let requestedTerm;
   let options = [];
-  let optionEntries = [];
   let active = -1;
   let motionGen = 0;
   let isOpen = false;
   let dropdownMode = 'none';
-  let lastActiveCandidate = null;
-  let pendingDoubleSpace = null;
   let inFlightHistory = false;
   if (keyboardSearch) {
     input.setAttribute('role', 'combobox');
@@ -35,10 +32,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     list.inert = false;
     list.replaceChildren();
     options = [];
-    optionEntries = [];
     active = -1;
     dropdownMode = 'none';
-    lastActiveCandidate = null;
   }
   function close(immediate = false) {
     clearTimeout(timer);
@@ -58,10 +53,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     }
     list.inert = true;
     options = [];
-    optionEntries = [];
     active = -1;
     dropdownMode = 'none';
-    lastActiveCandidate = null;
     const animation = window.AppMotion.menu(list, false, false);
     const finish = () => {
       if (gen !== motionGen) return;
@@ -77,31 +70,15 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     option.setAttribute('aria-selected', 'true');
     input.setAttribute('aria-activedescendant', option.id);
     if (scroll) option.scrollIntoView({ block: 'nearest' });
-    if (keyboardSearch && dropdownMode === 'suggest' && optionEntries[active]) {
-      const { raw, last, operator } = query();
-      lastActiveCandidate = {
-        raw,
-        prefixBeforeTerm: raw.slice(0, -last.length),
-        operator,
-        entry: optionEntries[active],
-      };
-    } else {
-      lastActiveCandidate = null;
-    }
   }
-  const isJm = () => (extra.getSite?.() || '') === 'jm';
   function query() {
     const raw = input.value;
     const last = mode === 'search' ? lastSearchTerm(raw) : raw;
-    const operator = mode === 'search'
-      ? (isJm() ? last.match(/^[+-]?/)[0] : last.match(/^[~-]?(?:weak:)?/)[0])
-      : '';
+    const operator = mode === 'search' ? last.match(/^[~-]?(?:weak:)?/)[0] : '';
     return { raw, last, operator, term: last.slice(operator.length).trim() };
   }
   function formatEntryQuery(entry) {
-    if (!isJm()) return entry.query;
-    const label = String(entry.translation || '').trim().replaceAll('"', '');
-    return /\s/.test(label) ? `"${label}"` : label;
+    return entry.query;
   }
   function replacement(entry) {
     if (!keyboardSearch) return entry.key;
@@ -115,8 +92,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     input.value = next;
     input.focus();
     input.setSelectionRange(next.length, next.length);
-    pendingDoubleSpace = null;
-    lastActiveCandidate = null;
     close();
     onSelect?.(operator, { ...entry, completedQuery: queryPart });
     return true;
@@ -126,16 +101,16 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     if (pasted) return h('span', { class: 'history-text' }, pasted.length + '个粘贴链接');
     const labelMap = new Map((labels || []).map((item) => [item.term, item]));
     const container = h('div', { class: 'suggestion-history-terms' });
-    const tokens = String(rawQuery || '').match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-    for (const tok of tokens) {
-      const info = labelMap.get(tok);
-      if (info?.label) {
-        const cond = info.kind ? ` jm-cond-${info.kind}` : '';
-        container.append(h('span', { class: `history-tag-chip${cond}`, title: tok }, info.label));
-      } else {
-        container.append(h('span', { class: 'history-text' }, tok));
-      }
+    let end = 0;
+    for (const match of rawQuery.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
+      const info = labelMap.get(match[0]);
+      if (!info?.label) continue;
+      if (end < match.index) container.append(h('span', { class: 'history-text' }, rawQuery.slice(end, match.index)));
+      container.append(h('span', { class: 'history-tag-chip', title: match[0] }, info.label));
+      end = match.index + match[0].length;
+      if (/\s/.test(rawQuery.charAt(end))) end++;
     }
+    if (end < rawQuery.length) container.append(h('span', { class: 'history-text' }, rawQuery.slice(end)));
     return container;
   }
   function showHistory(force = false) {
@@ -147,26 +122,22 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
     inFlightHistory = true;
     const controller = new AbortController();
     request = controller;
-    const site = extra.getSite?.() || 'eh';
-    const siteLabel = site === 'jm' ? '18comic' : site === 'nh' ? 'Nhentai' : site === 'ht' ? 'Hitomi.la' : 'EH / EX';
     void (async () => {
       try {
         if (extra.beforeHistoryFetch) await extra.beforeHistoryFetch();
         if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
-        const entries = await api('/search-history', { signal: controller.signal });
+        const entries = await api('/search-history', { signal: controller.signal, withSite: false });
         if (controller.signal.aborted || !input.isConnected || document.activeElement !== input || !extra.isEmpty?.()) return;
         const opening = !isOpen || list.hidden;
         ++motionGen;
         isOpen = true;
         dropdownMode = 'history';
-        lastActiveCandidate = null;
-        optionEntries = [];
         active = -1;
         list.inert = false;
         if (!Array.isArray(entries) || !entries.length) {
           options = [];
           list.replaceChildren(
-            h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+            h('li', { class: 'suggestions-head', role: 'presentation' }, '最近搜索'),
             h('li', { class: 'suggestions-empty', role: 'presentation' }, '暂无搜索记录'),
           );
           list.hidden = false;
@@ -204,7 +175,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
               ev.stopPropagation();
               removeBtn.disabled = true;
               try {
-                await api('/search-history/remove', { method: 'POST', body: { query: entry.query } });
+                await api('/search-history/remove', { method: 'POST', body: { query: entry.query }, withSite: false });
                 if (document.activeElement === input && extra.isEmpty?.()) showHistory(true);
               } catch {
                 removeBtn.disabled = false;
@@ -215,7 +186,7 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
           rows.push(h('li', { class: 'suggestion-history-row', role: 'presentation' }, mainBtn, removeBtn));
         }
         list.replaceChildren(
-          h('li', { class: 'suggestions-head', role: 'presentation' }, `最近搜索 · ${siteLabel}`),
+          h('li', { class: 'suggestions-head', role: 'presentation' }, '最近搜索'),
           ...rows,
         );
         list.hidden = false;
@@ -250,10 +221,8 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       try {
         const results = await api('/tags/suggest?' + new URLSearchParams({ q: term }), { withSite: false, signal: controller.signal });
         if (controller.signal.aborted || query().term !== term || !input.isConnected || document.activeElement !== input) return;
-        const matchedEntries = [];
         const nextOptions = results.flatMap((entry, index) => {
           if (input.maxLength >= 0 && replacement(entry).length > input.maxLength) return [];
-          matchedEntries.push(entry);
           return h('button', {
             type: 'button',
             ...(keyboardSearch ? { id: `${list.id}-${index}`, role: 'option', tabindex: '-1', 'aria-selected': 'false' } : {}),
@@ -272,7 +241,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
         isOpen = true;
         dropdownMode = 'suggest';
         options = nextOptions;
-        optionEntries = matchedEntries;
         active = -1;
         list.inert = false;
         list.replaceChildren(...options.map(option => h('li', keyboardSearch ? { role: 'presentation' } : {}, option)));
@@ -288,66 +256,14 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
       }
     }, 45);
   }
-  input.addEventListener('input', (event) => {
-    if (keyboardSearch && !event.isComposing) {
-      const val = input.value;
-      if (pendingDoubleSpace) {
-        const recent = Date.now() - pendingDoubleSpace.ts < 800;
-        const isSecondSpace = val === pendingDoubleSpace.rawWithOneSpace + ' '
-          || val === pendingDoubleSpace.rawWithOneSpace + '\u3000'
-          || (recent && val === pendingDoubleSpace.rawBefore + '. ');
-        if (isSecondSpace && input.selectionStart === val.length && input.selectionEnd === val.length) {
-          const cand = pendingDoubleSpace;
-          pendingDoubleSpace = null;
-          applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
-          return;
-        }
-        if (val !== pendingDoubleSpace.rawWithOneSpace) {
-          pendingDoubleSpace = null;
-        }
-      } else if (lastActiveCandidate && (val === lastActiveCandidate.raw + ' ' || val === lastActiveCandidate.raw + '\u3000')
-        && input.selectionStart === val.length && input.selectionEnd === val.length) {
-        pendingDoubleSpace = {
-          rawBefore: lastActiveCandidate.raw,
-          rawWithOneSpace: val,
-          prefixBeforeTerm: lastActiveCandidate.prefixBeforeTerm,
-          operator: lastActiveCandidate.operator,
-          entry: lastActiveCandidate.entry,
-          ts: Date.now(),
-        };
-      }
-    }
-    refresh(event);
-  });
+  input.addEventListener('input', refresh);
   input.addEventListener('compositionend', refresh);
   input.addEventListener('focus', refresh);
   if (keyboardSearch) input.addEventListener('click', refresh);
   input.addEventListener('keydown', (event) => {
     if (event.isComposing) return;
-    if (keyboardSearch && event.key === ' ') {
-      const atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
-      if (pendingDoubleSpace && input.value === pendingDoubleSpace.rawWithOneSpace && atEnd) {
-        event.preventDefault();
-        const cand = pendingDoubleSpace;
-        pendingDoubleSpace = null;
-        applyCandidate(cand.prefixBeforeTerm, cand.operator, cand.entry);
-        return;
-      }
-      if (!list.hidden && dropdownMode === 'suggest' && active >= 0 && optionEntries[active] && atEnd) {
-        const { raw, last, operator } = query();
-        pendingDoubleSpace = {
-          rawBefore: raw,
-          rawWithOneSpace: raw + ' ',
-          prefixBeforeTerm: raw.slice(0, -last.length),
-          operator,
-          entry: optionEntries[active],
-          ts: Date.now(),
-        };
-      }
-    }
     if (list.hidden) return;
     if (event.key === 'Escape') {
-      pendingDoubleSpace = null;
       close();
     }
     if (keyboardSearch) {
@@ -380,7 +296,6 @@ function attachTagSuggestions(input, list, mode, onSelect, extra = {}) {
   const onBlur = (event) => {
     if (input.closest('.search-tokens')?.dataset.reordering === '1') return;
     if (event.relatedTarget !== input && !list.contains(event.relatedTarget)) {
-      pendingDoubleSpace = null;
       close();
     }
   };
@@ -395,32 +310,19 @@ function bindSearchTokens(input, display, getSite) {
   let tokens = [];
   let cursorIndex = 0;
   const placeholder = input.placeholder;
-  const isJm = () => getSite?.() === 'jm';
 
-  function joinParts(parts) {
-    let out = '';
-    for (const raw of parts) {
-      if (!raw) continue;
-      if (out && !/\s$/.test(out) && !/^\s/.test(raw)) out += ' ';
-      out += raw;
-    }
-    return out;
+  // Chips carry no whitespace. Serialize each separator once, independently
+  // of the caret position, and leave the editable text untouched.
+  function serialize(parts) {
+    const isTag = (p, i) => p.label || (parts[i - 1]?.label && parts[i + 1]?.label && /^OR$/i.test(p.raw));
+    const tags = parts.filter(isTag).map(p => p.raw);
+    const text = parts.filter((p, i) => !isTag(p, i) && p.raw).map(p => p.raw).join(' ');
+    return [...tags, text.trim() ? text : ''].filter(Boolean).join(' ');
   }
-
-  const committedText = () => joinParts(tokens.map((part) => part.raw));
-  const value = () => joinParts([
-    ...tokens.slice(0, cursorIndex).map((part) => part.raw),
-    input.value,
-    ...tokens.slice(cursorIndex).map((part) => part.raw),
+  const committedText = () => serialize(tokens);
+  const value = () => serialize([
+    ...tokens.slice(0, cursorIndex), { raw: input.value }, ...tokens.slice(cursorIndex),
   ]);
-
-  function jmTokenMeta(term) {
-    const condClass = term.startsWith('+') ? 'jm-cond-and' : term.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or';
-    const stripped = term.replace(/^[+-]/, '').replaceAll('"', '').trim();
-    if (!stripped) return null;
-    const prefixOp = term.startsWith('+') ? '+' : term.startsWith('-') ? '-' : '';
-    return { label: `${prefixOp}${stripped}`, condClass };
-  }
 
   function syncInputSizing() {
     const inline = cursorIndex < tokens.length;
@@ -450,19 +352,15 @@ function bindSearchTokens(input, display, getSite) {
   }
 
   function stashInputAtCursor() {
-    const trimmed = input.value.trim();
-    if (!trimmed) {
-      input.value = '';
-      return false;
-    }
-    tokens.splice(cursorIndex, 0, { raw: `${trimmed} ` });
+    if (!input.value) return false;
+    tokens.splice(cursorIndex, 0, { raw: input.value });
     input.value = '';
     return true;
   }
 
   function absorbPlainToken(idx, caretAtEnd) {
     if (idx < 0 || idx >= tokens.length || tokens[idx].label) return false;
-    const text = tokens.splice(idx, 1)[0].raw.trim();
+    const text = tokens.splice(idx, 1)[0].raw;
     cursorIndex = idx;
     input.value = text;
     const pos = caretAtEnd ? text.length : 0;
@@ -496,7 +394,7 @@ function bindSearchTokens(input, display, getSite) {
           const targetIdx = stashed && idx >= cursorIndex ? idx + 1 : idx;
           absorbPlainToken(targetIdx, true);
         },
-      }, part.raw.trim());
+      }, part.raw);
     }
     const chip = h('span', {
       class: `search-token${part.condClass ? ` ${part.condClass}` : ''}`,
@@ -547,7 +445,7 @@ function bindSearchTokens(input, display, getSite) {
       display.replaceChildren(...nodes);
       display.classList.toggle('has-tokens', tokens.length > 0);
       input.placeholder = tokens.length ? '' : placeholder;
-      input.maxLength = Math.max(0, 500 - committedText().length);
+      input.maxLength = Math.max(0, 500 - committedText().length - (tokens.length ? 1 : 0));
       syncInputSizing();
       if (wasFocused) {
         input.focus({ preventScroll: true });
@@ -571,20 +469,18 @@ function bindSearchTokens(input, display, getSite) {
       const start = found.index;
       if (!label) continue;
       const termEnd = start + term.length;
-      const next = termEnd + (raw.slice(termEnd).match(/^\s*/)?.[0].length || 0);
       if (end < start) {
-        const plain = raw.slice(end, start).trim();
-        if (plain) additions.push({ raw: `${plain} ` });
+        const plain = raw.slice(end, start).replace(/\s$/, '');
+        if (plain) additions.push({ raw: plain });
       }
-      additions.push({ raw: raw.slice(start, next), label, condClass: condClasses?.get(term) || '' });
-      end = next;
+      additions.push({ raw: term, label, condClass: condClasses?.get(term) || '' });
+      end = termEnd + (/\s/.test(raw.charAt(termEnd)) ? 1 : 0);
     }
     if (!end) return;
     const focused = document.activeElement === input;
     const start = input.selectionStart ?? input.value.length;
     const finish = input.selectionEnd ?? input.value.length;
     if (focused && start < end) return;
-    if (!/\s$/.test(additions.at(-1).raw)) additions.at(-1).raw += ' ';
     tokens.splice(cursorIndex, 0, ...additions);
     cursorIndex += additions.length;
     input.value = input.value.slice(end);
@@ -595,25 +491,8 @@ function bindSearchTokens(input, display, getSite) {
     }
   }
 
-  function commitJm(raw = input.value) {
-    const labels = new Map();
-    const condClasses = new Map();
-    for (const found of raw.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
-      const term = found[0];
-      const meta = jmTokenMeta(term);
-      if (!meta) continue;
-      labels.set(term, meta.label);
-      condClasses.set(term, meta.condClass);
-    }
-    if (labels.size) commit(raw, labels, condClasses);
-  }
-
   async function refresh(raw = input.value) {
     cancel();
-    if (isJm()) {
-      commitJm(raw);
-      return;
-    }
     if (!raw.includes('$')) return;
     const controller = new AbortController();
     request = controller;
@@ -630,10 +509,6 @@ function bindSearchTokens(input, display, getSite) {
     if (event.isComposing) return;
     const raw = input.value;
     const complete = raw.slice(0, raw.length - lastSearchTerm(raw).length);
-    if (isJm()) {
-      if (complete.trim()) timer = setTimeout(() => commitJm(complete), 40);
-      return;
-    }
     if (complete.includes('$')) timer = setTimeout(() => refresh(complete), 90);
   });
   input.addEventListener('blur', () => {
@@ -670,7 +545,7 @@ function bindSearchTokens(input, display, getSite) {
       tokens.splice(cursorIndex - 1, 1);
       cursorIndex -= 1;
       if (cursorIndex > 0 && !tokens[cursorIndex - 1].label) {
-        const text = tokens.splice(cursorIndex - 1, 1)[0].raw.trim();
+        const text = tokens.splice(cursorIndex - 1, 1)[0].raw;
         cursorIndex -= 1;
         input.value = text + (input.value ? ` ${input.value}` : '');
         render(true, text.length);
@@ -712,17 +587,14 @@ function bindSearchTokens(input, display, getSite) {
       const raw = input.value;
       const queryPart = entry.completedQuery || entry.query;
       const term = operator + queryPart;
-      const condClass = isJm()
-        ? (operator.startsWith('+') ? 'jm-cond-and' : operator.startsWith('-') ? 'jm-cond-not' : 'jm-cond-or')
-        : '';
-      commit(raw, new Map([[term, operator + entry.translation]]), condClass ? new Map([[term, condClass]]) : null);
+      commit(raw, new Map([[term, operator + entry.translation]]), null);
     },
   };
 }
 
 function viewSearchGuide() {
   const examples = [
-    ['汉语', '输入中文标签。唯一匹配会自动转换，同名标签可从联想中选定。'],
+    ['汉语', '直接输入按原文搜索。点击联想项或按 Tab 选择标签。'],
     ['language:chinese$', '限定语言并精确匹配。末尾的 $ 表示精确标签。'],
     ['parody:"touhou project$"', '含空格的标签用半角双引号括起来。'],
     ['language:chinese$ -language:english$', '空格组合条件，减号排除标签。'],
@@ -732,56 +604,96 @@ function viewSearchGuide() {
   $main.replaceChildren(h('section', { class: 'panel feature-panel' },
     h('h1', {}, '搜索指引'), h('p', {}, '点击示例可直接搜索。中文标签可搭配命名空间，例如「语言:汉语」。'),
     h('ul', { class: 'search-examples' }, examples.map(([query, description]) => h('li', {},
-      h('a', { href: '#/list?' + new URLSearchParams({ type: 'home', search: query }) }, h('code', {}, query)),
+      h('a', { href: '#/search?' + new URLSearchParams({ q: query, run: '1' }) }, h('code', {}, query)),
       h('span', {}, description)))),
     h('a', { href: 'https://ehwiki.org/wiki/Searching', target: '_blank', rel: 'noopener noreferrer' }, 'EHWiki 完整搜索语法')));
 }
 
-function viewAbout() {
+function aboutPanel({ standalone = false } = {}) {
   const links = [
     ['EH Web 项目仓库', 'https://github.com/AndyZhang32767/eh-web'],
     ['EhViewer_CN_SXJ', 'https://github.com/xiaojieonly/Ehviewer_CN_SXJ'],
     ['EhPanda-Team', 'https://github.com/EhPanda-Team/ehpanda-tag-database'],
     ['EhTagTranslation', 'https://github.com/EhTagTranslation/Database'],
   ];
-  $main.replaceChildren(h('section', { class: 'panel feature-panel' },
-    h('h1', {}, '关于 EH Web'),
-    h('p', { class: 'muted' }, '版本 v1.5.0'),
-    h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
-    h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
-      href, target: '_blank', rel: 'noopener noreferrer',
-    }, label))))));
+  return h('section', {
+    class: standalone ? 'panel feature-panel' : 'panel',
+    id: 'aboutSettings',
+  },
+  h(standalone ? 'h1' : 'h2', {}, '关于 EH Web'),
+  h('p', { class: 'muted' }, '版本 v2.0'),
+  h('p', {}, '用于浏览 E-Hentai 和 ExHentai 的自托管网页服务，提供 Windows 桌面应用。'),
+  h('ul', {}, links.map(([label, href]) => h('li', {}, h('a', {
+    href, target: '_blank', rel: 'noopener noreferrer',
+  }, label)))));
+}
+
+function viewAbout() {
+  $main.replaceChildren(aboutPanel({ standalone: true }));
 }
 
 function dictionaryPanel(onChange) {
   const status = h('p', { class: 'muted', role: 'status' }, '正在检查词库…');
+  const metaLine = h('p', { class: 'muted', hidden: true });
   const error = h('p', { class: 'error', role: 'alert' });
   const file = h('input', { type: 'file', accept: '.json,application/json', 'aria-label': '导入词库 JSON', hidden: true });
   const sourceSelect = h('select', { id: 'tagSourceSelect', 'aria-label': '词库来源' },
-    h('option', { value: 'ehpanda' }, 'EhPanda-Team（自动匹配语言）'),
-    h('option', { value: 'ehtag' }, 'EhTagTranslation/Database'));
-  const sourceLink = h('a', { href: 'https://github.com/EhPanda-Team/ehpanda-tag-database', target: '_blank', rel: 'noopener noreferrer' }, 'EhPanda-Team 数据来源');
-  const download = h('button', { type: 'button' }, '下载／更新词库');
+    h('option', { value: 'utd' }, 'UTD 统一词库（默认 · 多语言跨站）'),
+    h('option', { value: 'ehpanda' }, 'EhPanda-Team（兼容旧版）'),
+    h('option', { value: 'ehtag' }, 'EhTagTranslation/Database（兼容旧版）'));
+  const sourceLink = h('a', { href: 'https://github.com/AndyZhang32767/utd', target: '_blank', rel: 'noopener noreferrer' }, 'UTD 词库项目');
+  const download = h('button', { type: 'button', class: 'primary' }, '下载／更新词库');
+  const checkBtn = h('button', { type: 'button' }, '检查更新');
   const upload = h('button', { type: 'button', onclick: () => file.click() }, '导入 JSON');
   const syncSourceLink = (source) => {
-    const isEhTag = source === 'ehtag';
-    sourceSelect.value = isEhTag ? 'ehtag' : 'ehpanda';
-    sourceLink.href = isEhTag
-      ? 'https://github.com/EhTagTranslation/Database'
-      : 'https://github.com/EhPanda-Team/ehpanda-tag-database';
-    sourceLink.textContent = isEhTag ? 'EhTagTranslation 数据来源' : 'EhPanda-Team 数据来源';
+    const src = source === 'ehtag' ? 'ehtag' : source === 'ehpanda' ? 'ehpanda' : 'utd';
+    sourceSelect.value = src;
+    checkBtn.hidden = src !== 'utd';
+    upload.hidden = src === 'utd';
+    if (src === 'utd') {
+      sourceLink.href = 'https://github.com/AndyZhang32767/utd';
+      sourceLink.textContent = 'UTD 词库项目';
+    } else if (src === 'ehtag') {
+      sourceLink.href = 'https://github.com/EhTagTranslation/Database';
+      sourceLink.textContent = 'EhTagTranslation 数据来源';
+    } else {
+      sourceLink.href = 'https://github.com/EhPanda-Team/ehpanda-tag-database';
+      sourceLink.textContent = 'EhPanda-Team 数据来源';
+    }
   };
-  const display = ({ count, revision, source }) => {
+  const display = (data) => {
+    const { count, revision, source, version, updatedAt, nativeTerms, sha256, fallbackCount } = data || {};
     if (source) syncSourceLink(source);
-    status.textContent = count ? `已加载 ${count.toLocaleString('zh-CN')} 个标签${revision ? ` · ${revision.slice(0, 8)}` : ''}` : '尚未加载词库，可下载或导入词库 JSON。';
+    if (source === 'utd') {
+      if (count) {
+        const verText = version ? `v${String(version).replace(/^v/i, '')}` : '';
+        const nativeText = nativeTerms ? ` · 原生映射 ${Number(nativeTerms).toLocaleString('zh-CN')}` : '';
+        status.textContent = `UTD ${verText} · 已加载 ${Number(count).toLocaleString('zh-CN')} 个概念${nativeText}`;
+        const details = [];
+        if (updatedAt) details.push(`更新时间：${new Date(updatedAt).toLocaleString()}`);
+        if (sha256) details.push(`SHA256：${String(sha256).slice(0, 12)}`);
+        metaLine.textContent = details.join(' · ');
+        metaLine.hidden = !details.length;
+      } else {
+        status.textContent = fallbackCount
+          ? `尚未下载 UTD 词库（当前回退使用旧版 ${Number(fallbackCount).toLocaleString('zh-CN')} 条标签），点击「下载／更新词库」获取最新 UTD。`
+          : '尚未下载 UTD 统一词库，点击「下载／更新词库」自动从 GitHub Releases 下载。';
+        metaLine.hidden = true;
+      }
+      return;
+    }
+    metaLine.hidden = true;
+    status.textContent = count
+      ? `已加载 ${Number(count).toLocaleString('zh-CN')} 个标签${revision ? ` · ${String(revision).slice(0, 8)}` : ''}`
+      : '尚未加载词库，可下载或导入词库 JSON。';
   };
   const update = async (request) => {
-    download.disabled = upload.disabled = sourceSelect.disabled = true;
+    download.disabled = checkBtn.disabled = upload.disabled = sourceSelect.disabled = true;
     error.textContent = '';
     status.textContent = '正在更新词库…';
     try { display(await request()); onChange(); }
     catch (e) { status.textContent = ''; error.textContent = `词库更新失败：${e.message}`; }
-    finally { download.disabled = upload.disabled = sourceSelect.disabled = false; file.value = ''; }
+    finally { download.disabled = checkBtn.disabled = upload.disabled = sourceSelect.disabled = false; file.value = ''; }
   };
   sourceSelect.addEventListener('change', () => {
     const next = sourceSelect.value;
@@ -792,6 +704,22 @@ function dictionaryPanel(onChange) {
     });
   });
   download.addEventListener('click', () => update(() => api('/tags/dictionary/update', { method: 'POST', body: {}, withSite: false })));
+  checkBtn.addEventListener('click', async () => {
+    checkBtn.disabled = true;
+    error.textContent = '';
+    try {
+      const info = await api('/tags/utd/check', { withSite: false });
+      if (info.updateAvailable) {
+        toast(`发现新版本 UTD v${info.remoteVersion}（共 ${Number(info.remoteConcepts || 0).toLocaleString('zh-CN')} 个概念）`);
+      } else {
+        toast(`当前 UTD v${info.localVersion || info.remoteVersion} 已是最新版本`);
+      }
+    } catch (e) {
+      error.textContent = `检查更新失败：${e.message}`;
+    } finally {
+      checkBtn.disabled = false;
+    }
+  });
   file.addEventListener('change', () => {
     const selected = file.files[0];
     if (!selected) return;
@@ -813,9 +741,9 @@ function dictionaryPanel(onChange) {
   };
   window.addEventListener('eh:tag-dictionary-updated', onSynced);
   api('/tags/dictionary', { withSite: false }).then(display, (e) => { status.textContent = e.message; });
-  const panel = h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '标签词库'), status, error,
+  const panel = h('section', { class: 'panel', id: 'tagDictionary' }, h('h2', {}, '标签词库'), status, metaLine, error,
     h('div', { class: 'form' }, h('label', { for: 'tagSourceSelect' }, '词库来源', sourceSelect)),
-    h('div', { class: 'row tag-actions' }, download, upload, file, sourceLink));
+    h('div', { class: 'row tag-actions' }, download, checkBtn, upload, file, sourceLink));
   return panel;
 }
 
@@ -841,11 +769,37 @@ function myTagsPanel(hasAccount) {
   let selectedSet = '';
   let requestId = 0;
   let changing = false;
-  const endpoint = () => '/tags/mine' + (selectedSet ? '?' + new URLSearchParams({ set: selectedSet }) : '');
 
-  function syncSiteMeta() {
-    const site = currentSite();
-    description.textContent = `同步到 ${site === 'ex' ? 'ExHentai' : 'E-Hentai'} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。`;
+  function resolveMyTagsSite() {
+    const cur = currentSite();
+    if (window.ProviderRegistry?.caps(cur)?.subscription?.tags) return cur;
+    for (const candidate of ['ex', 'eh']) {
+      if (allowedSites.includes(candidate) && window.ProviderRegistry?.caps(candidate)?.subscription?.tags) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  const endpoint = (targetSite) => {
+    const qs = new URLSearchParams();
+    if (targetSite) qs.set('site', targetSite);
+    if (selectedSet) qs.set('set', selectedSet);
+    const s = qs.toString();
+    return '/tags/mine' + (s ? '?' + s : '');
+  };
+
+  function syncSiteMeta(targetSite) {
+    const site = targetSite || currentSite();
+    if (!targetSite) {
+      description.textContent = '当前已启用的站点不支持站内标签管理（仅 E-Hentai / ExHentai 支持）。';
+      siteLink.hidden = true;
+      return;
+    }
+    siteLink.hidden = false;
+    const siteName = site === 'ex' ? 'ExHentai' : 'E-Hentai';
+    const note = site !== currentSite() ? `（当前浏览站点不支持站内标签管理，已自动切换为管理 ${siteName} 标签）` : '';
+    description.textContent = `同步到 ${siteName} 账号。关注的标签会影响订阅页，隐藏的标签会由站点筛除。${note}`;
     siteLink.href = `https://${site === 'ex' ? 'exhentai' : 'e-hentai'}.org/mytags`;
   }
 
@@ -856,7 +810,7 @@ function myTagsPanel(hasAccount) {
     form.hidden = false;
     outlet.replaceChildren(result.tags.length ? h('ul', { class: 'mytag-list' }, result.tags.map((tag) => h('li', {},
       h('div', { class: 'history-info' },
-        tag.query ? h('a', { href: '#/list?' + new URLSearchParams({ search: tag.query }) }, tag.translation || tag.key) : tag.key,
+        tag.query ? h('a', { href: '#/search?' + new URLSearchParams({ q: tag.query, run: '1' }) }, tag.translation || tag.key) : tag.key,
         h('span', { class: 'muted' }, `${tag.key} · ${tag.watched ? '关注' : tag.hidden ? '隐藏' : '标记'} · 权重 ${tag.weight}${/^#[a-f\d]{6}$/i.test(tag.color) ? ` · ${tag.color}` : ''}`)),
       h('button', { type: 'button', onclick: async () => {
         if (await m3Confirm(`从站点账号移除标签「${tag.translation || tag.key}」？`, { title: '移除标签', confirmText: '移除', danger: true })) void change({ action: 'remove', id: tag.id });
@@ -864,9 +818,16 @@ function myTagsPanel(hasAccount) {
   }
 
   async function load() {
-    syncSiteMeta();
+    const targetSite = resolveMyTagsSite();
+    syncSiteMeta(targetSite);
     const id = ++requestId;
     message.textContent = '';
+    if (!targetSite) {
+      chooseSet.hidden = true;
+      form.hidden = true;
+      outlet.replaceChildren(h('p', { class: 'muted' }, '启用 E-Hentai 或 ExHentai 后可在此管理站点「我的标签」。'));
+      return;
+    }
     if (hasAccount && !hasAccount()) {
       chooseSet.hidden = true;
       form.hidden = true;
@@ -876,7 +837,7 @@ function myTagsPanel(hasAccount) {
     outlet.replaceChildren(loading());
     form.hidden = true;
     try {
-      const result = await api(endpoint());
+      const result = await api(endpoint(targetSite), { withSite: false });
       if (id === requestId && version === routeVersion) render(result);
     } catch (e) {
       if (id === requestId && version === routeVersion) outlet.replaceChildren(errorBox(e, load));
@@ -885,11 +846,13 @@ function myTagsPanel(hasAccount) {
 
   async function change(body) {
     if (changing) return;
+    const targetSite = resolveMyTagsSite();
+    if (!targetSite) return;
     changing = true;
     chooseSet.disabled = submit.disabled = true;
     message.textContent = '';
     try {
-      const result = await api(endpoint(), { method: 'POST', body });
+      const result = await api(endpoint(targetSite), { method: 'POST', body, withSite: false });
       if (version !== routeVersion) return;
       if (body.action === 'add') keyInput.value = '';
       render(result);
