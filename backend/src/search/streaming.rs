@@ -1126,6 +1126,7 @@ async fn run_streaming_stage1_and_stage2(
         let Ok((p_status, confirmed_batch, possible_batch, resolved_tags, next_cur, req_count)) =
             join_res
         else {
+            session.inner.lock().unwrap().tiers.failed = true;
             continue;
         };
 
@@ -1234,7 +1235,7 @@ async fn run_streaming_stage1_and_stage2(
             {
                 continue;
             }
-            if !first_emitted && (!confirmed.is_empty() || !possible.is_empty()) {
+            if !first_emitted && can_start_screen(&session, &confirmed, &possible) {
                 let ms = t_start.elapsed().as_millis() as u64;
                 super::admission::first(ms);
                 flush_initial_results(&session, &mut confirmed, &mut possible, page_size, ms);
@@ -1258,7 +1259,13 @@ async fn run_streaming_stage1_and_stage2(
         return;
     }
 
-    if !first_emitted {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return,
+        _ = emit_highest_available_tier(&session, &app, &full_cfg, 0, t_start) => {}
+    }
+
+    if session.inner.lock().unwrap().metrics.first_screen_ms.is_none() {
         let ms = t_start.elapsed().as_millis() as u64;
         super::admission::first(ms);
         let mut empty_c = Vec::new();
@@ -1273,17 +1280,6 @@ async fn run_streaming_stage1_and_stage2(
         }
         let total_ms = t_start.elapsed().as_millis() as u64;
         st.metrics.total_latency_ms = Some(total_ms);
-        if !st.cursor.has_more() {
-            let policy = st.policy.clone();
-            let preview = st.budget;
-            if !st
-                .reserve_buffer
-                .iter()
-                .any(|candidate| preview.allows(candidate, &policy))
-            {
-                st.reserve_buffer.clear();
-            }
-        }
         let has_more = !st.reserve_buffer.is_empty() || st.cursor.has_more() || st.tiers.has_more();
         st.status = if has_more && st.reserve_buffer.len() >= st.page_size {
             "paused".into()
@@ -1300,6 +1296,68 @@ async fn run_streaming_stage1_and_stage2(
             "metrics": metrics,
         }),
     );
+}
+
+// A batch with only budget-blocked covers is not a first screen. Keep it in
+// reserve via the normal expansion path and wait for a displayable match.
+fn can_start_screen(
+    session: &LiveStreamSession,
+    confirmed: &[RankedWorkResult],
+    possible: &[RankedWorkResult],
+) -> bool {
+    let st = session.inner.lock().unwrap();
+    confirmed.iter().chain(possible).any(|w| st.budget.allows(w, &st.policy))
+}
+
+/// Run only after every provider in the wave has settled. Skip empty tiers in
+/// this response, including batches lost to deduplication or cover filtering.
+async fn emit_highest_available_tier(
+    session: &Arc<LiveStreamSession>,
+    app: &App,
+    ranking: &RankingConfig,
+    hits_before: usize,
+    start: Instant,
+) {
+    loop {
+        let (mut batch, policy, page_size, initial) = {
+            let mut st = session.inner.lock().unwrap();
+            if st.status == "cancelled" || st.cursor.has_more() {
+                return;
+            }
+            if st.reserve_buffer.iter().any(|w| st.budget.allows(w, &st.policy)) {
+                return;
+            }
+            st.reserve_buffer.clear();
+            if st.emitted_order.len() + st.possible_matches.len() > hits_before {
+                return;
+            }
+            let page_size = st.page_size;
+            let mut batch = st.tiers.take(false, false, page_size, ranking);
+            if batch.is_empty() {
+                return;
+            }
+            st.metrics.admission_tier = st.tiers.level;
+            batch.retain(|w| !st.emitted_works.contains_key(&w.cluster.work_id)
+                && !st.possible_ids.contains(&w.cluster.work_id));
+            (batch, st.policy.clone(), page_size, st.metrics.first_screen_ms.is_none())
+        };
+        super::admission::inspect(app, &mut batch, &policy).await;
+        if session.is_cancelled() {
+            return;
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let (mut confirmed, mut possible): (Vec<_>, Vec<_>) = batch.into_iter()
+            .partition(|w| w.tag_match_status == "confirmed");
+        let ms = start.elapsed().as_millis() as u64;
+        if initial && can_start_screen(session, &confirmed, &possible) {
+            super::admission::first(ms);
+            flush_initial_results(session, &mut confirmed, &mut possible, page_size, ms);
+        } else {
+            emit_expansion_batch(session, confirmed, possible, page_size, ms);
+        }
+    }
 }
 
 fn flush_initial_results(
@@ -1500,11 +1558,13 @@ pub async fn request_more_results(
         .get(user_scope, session_id)
         .ok_or_else(|| error(404, "搜索会话已过期或不存在"))?;
 
+    let hits_before;
     let (already_running, delivered_from_buffer, need_fetch, page_size, query_str, categories, sort_mode, timeout, user_id, cursors) = {
         let mut st = session.inner.lock().unwrap();
         if st.status == "cancelled" {
             return Err(error(409, "搜索会话已取消"));
         }
+        hits_before = st.emitted_order.len() + st.possible_matches.len();
         if st.status == "running" {
             (
                 true,
@@ -1631,30 +1691,7 @@ pub async fn request_more_results(
                 max_top_popular_ratio: 0.45,
                 mmr_lambda: 0.78,
             };
-            // No new upstream requests while draining a lower tier.
-            if cursors.is_empty() {
-                let works = {
-                    let mut st = sess_bg.inner.lock().unwrap();
-                    let upstream = st.cursor.has_more();
-                    let buffered = !st.reserve_buffer.is_empty();
-                    let batch = st.tiers.take(upstream, buffered, page_size);
-                    st.metrics.admission_tier = st.tiers.level;
-                    batch.into_iter().filter(|w| !st.emitted_works.contains_key(&w.cluster.work_id)
-                        && !st.possible_ids.contains(&w.cluster.work_id)).collect::<Vec<_>>()
-                };
-                let (confirmed, possible) = works.into_iter().partition(|w| w.tag_match_status == "confirmed");
-                let mut confirmed = rank_works(confirmed, now(), &ranking_cfg);
-                let mut possible = rank_works(possible, now(), &ranking_cfg);
-                let policy = &fss_cfg["admission"];
-                tokio::select! {
-                    _ = cancel_rx.changed() => return,
-                    _ = async {
-                        super::admission::inspect(&app_bg, &mut confirmed, policy).await;
-                        super::admission::inspect(&app_bg, &mut possible, policy).await;
-                    } => {}
-                }
-                emit_expansion_batch(&sess_bg, confirmed, possible, page_size, 0);
-            }
+            let t_start = Instant::now();
             let user_profile = app_bg.preferences.get_profile(&scope_owned);
             let user_signals = derive_user_signals(&app_bg, user_id.as_deref());
             let read_keys = collect_read_keys(&app_bg, user_id.as_deref());
@@ -1765,6 +1802,11 @@ pub async fn request_more_results(
                 );
             }
 
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => return,
+                _ = emit_highest_available_tier(&sess_bg, &app_bg, &ranking_cfg, hits_before, t_start) => {}
+            }
             if !*cancel_rx.borrow() {
                 let (has_more, metrics, total_confirmed, total_possible) = {
                     let mut st = sess_bg.inner.lock().unwrap();
@@ -1929,6 +1971,7 @@ mod streaming_concurrency_tests {
         id: &'static str,
         delay_ms: u64,
         galleries: Vec<GallerySummary>,
+        last_page: Option<Vec<GallerySummary>>,
     }
 
     impl Provider for DelayMockProvider {
@@ -2018,17 +2061,21 @@ mod streaming_concurrency_tests {
         fn search<'a>(
             &'a self,
             _ctx: &'a ProviderContext,
-            _query: &'a SearchQuery,
+            query: &'a SearchQuery,
         ) -> BoxFuture<'a, Result<SearchResult>> {
             let delay = self.delay_ms;
             let pid = self.id.to_owned();
-            let list = self.galleries.clone();
+            let (list, next) = match (&self.last_page, query.cursor.next.as_deref()) {
+                (Some(last), Some("last")) => (last.clone(), None),
+                (Some(_), _) => (self.galleries.clone(), Some("last".into())),
+                (None, _) => (self.galleries.clone(), None),
+            };
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 Ok(SearchResult {
                     provider_id: pid,
                     galleries: list,
-                    cursor: SearchCursor::default(),
+                    cursor: SearchCursor { next, ..Default::default() },
                     total: None,
                     notice: None,
                     extra: Default::default(),
@@ -2046,7 +2093,7 @@ mod streaming_concurrency_tests {
                 "gid": (i + 1).to_string(), "title": format!("Work {i}"),
                 "heatCount": count, "popularityPolicy": {"field":"fake","minimum":0},
             }))).collect();
-        app.providers.register(DelayMockProvider { id: "sample", delay_ms: 0, galleries });
+        app.providers.register(DelayMockProvider { id: "sample", delay_ms: 0, galleries, last_page: None });
         let query = SearchQuery::for_discovery(Default::default());
         assert_eq!(query.raw["includePopularity"], "1");
         let page = app.providers.search(&app, "sample", &query).await.unwrap();
@@ -2058,12 +2105,125 @@ mod streaming_concurrency_tests {
             crate::search::RankableWork::basic(cl, 1.)
         }).collect();
         let mut tiers = crate::search::admission::SearchTiers::default();
+        let ranking = RankingConfig::default();
         let first = tiers.collect(works, &Value::Null, false);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].cluster.work_id, "3");
-        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "2");
-        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "1");
+        assert_eq!(tiers.take(false, false, 10, &ranking)[0].cluster.work_id, "2");
+        assert_eq!(tiers.take(false, false, 10, &ranking)[0].cluster.work_id, "1");
         assert!(!tiers.has_more());
+    }
+
+    async fn wait_for_completion(session: &LiveStreamSession, after: u64) -> Vec<SearchStreamEvent> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (_, events, _, _) = session.events_after(after);
+                if events.iter().any(|e| e.event == "search_completed") {
+                    return events;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap()
+    }
+
+    fn sample_card(id: &str, title: &str, heat: u64) -> GallerySummary {
+        GallerySummary::from_legacy_value("sample", 0, json!({
+            "gid":id, "title":title, "category":"Doujinshi", "heatCount":heat, "pages":24
+        }))
+    }
+
+    #[tokio::test]
+    async fn exhausted_empty_search_skips_straight_to_third_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::tests::test_app(&dir, json!({"search":{"admission":{"color":false}}}));
+        app.providers.register(DelayMockProvider {
+            id: "sample", delay_ms: 0, last_page: None,
+            galleries: vec![sample_card("1", "Only candidate", 0)],
+        });
+        let req = serde_json::from_value::<FssSearchRequest>(json!({})).unwrap();
+        let sites = ["sample".into()];
+        let started = start_streaming_search(&app, None, &sites, req.clone()).unwrap();
+        let sess = app.stream_sessions.get("admin", started["sessionId"].as_str().unwrap()).unwrap();
+        let events = wait_for_completion(&sess, 0).await;
+        let initial = events.iter().find(|e| e.event == "initial_results").unwrap();
+        assert_eq!(initial.payload["confirmed"].as_array().unwrap().len(), 1);
+        let snap = sess.snapshot();
+        assert_eq!(snap.metrics.admission_tier, 2);
+        assert!(!snap.has_more);
+        let page = crate::search::session::run_fss_search(&app, None, &sites, req).await.unwrap();
+        assert_eq!(page.admission_tier, 2);
+        assert_eq!(page.confirmed.len(), 1);
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn blocked_covers_do_not_leave_an_empty_tier_on_either_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::tests::test_app(&dir, json!({"search":{"admission":{"color":true}}}));
+        let card = |id, title, heat, ratio| {
+            let mut g = sample_card(id, title, heat);
+            g.extra.insert("colorDetectionVersion".into(), json!(1));
+            g.extra.insert("coverColorRatio".into(), json!(ratio));
+            g
+        };
+        app.providers.register(DelayMockProvider {
+            id: "sample", delay_ms: 0, last_page: None,
+            galleries: vec![
+                card("1", "Mountains", 90, 0.0),
+                card("2", "Rivers", 50, 0.0),
+                card("3", "Orchard", 12, 0.8),
+            ],
+        });
+        let sites = ["sample".into()];
+        let req: FssSearchRequest = serde_json::from_value(json!({})).unwrap();
+        let started = start_streaming_search(&app, None, &sites, req.clone()).unwrap();
+        let sess = app.stream_sessions.get("admin", started["sessionId"].as_str().unwrap()).unwrap();
+        let events = wait_for_completion(&sess, 0).await;
+        let initial = events.iter().find(|e| e.event == "initial_results").unwrap();
+        assert_eq!(initial.payload["confirmed"].as_array().unwrap().len(), 1);
+        let snap = sess.snapshot();
+        assert_eq!(snap.metrics.admission_tier, 2);
+        assert_eq!(snap.confirmed[0].cluster.representative.gid, "3");
+        assert!(!snap.has_more);
+        let page = crate::search::session::run_fss_search(&app, None, &sites, req).await.unwrap();
+        assert_eq!(page.admission_tier, 2);
+        assert_eq!(page.confirmed.len(), 1);
+        assert_eq!(page.confirmed[0].cluster.representative.gid, "3");
+        assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn last_provider_page_releases_best_tier_then_lower_without_refetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::tests::test_app(&dir, json!({"search":{"admission":{"color":false}}}));
+        app.providers.register(DelayMockProvider {
+            id: "sample", delay_ms: 0,
+            galleries: vec![sample_card("1", "Orchard", 12)],
+            last_page: Some(vec![sample_card("2", "Mountains", 65)]),
+        });
+        let req = serde_json::from_value(json!({})).unwrap();
+        let started = start_streaming_search(&app, None, &["sample".into()], req).unwrap();
+        let sid = started["sessionId"].as_str().unwrap();
+        let sess = app.stream_sessions.get("admin", sid).unwrap();
+        wait_for_completion(&sess, 0).await;
+        let first = sess.snapshot();
+        assert!(first.confirmed.is_empty() && first.has_more);
+        assert_eq!(first.metrics.admission_tier, 0);
+        request_more_results(&app, "admin", sid).await.unwrap();
+        wait_for_completion(&sess, first.last_seq).await;
+        let second = sess.snapshot();
+        assert_eq!(second.metrics.admission_tier, 1);
+        assert_eq!(second.confirmed.len(), 1);
+        assert_eq!(second.confirmed[0].cluster.representative.gid, "2");
+        assert!(second.has_more);
+        request_more_results(&app, "admin", sid).await.unwrap();
+        wait_for_completion(&sess, second.last_seq).await;
+        let third = sess.snapshot();
+        assert_eq!(third.metrics.admission_tier, 2);
+        assert_eq!(third.confirmed.len(), 2);
+        assert_eq!(third.confirmed[1].cluster.representative.gid, "1");
+        assert_eq!(third.metrics.total_requests, second.metrics.total_requests);
+        assert!(!third.has_more);
     }
 
     #[tokio::test]
@@ -2096,6 +2256,7 @@ mod streaming_concurrency_tests {
         app.providers.register(DelayMockProvider {
             id: "eh",
             delay_ms: 20,
+            last_page: None,
             galleries: vec![
                 mk("eh", "101", "[AuthorA] Shared Book [Chinese]"),
                 mk("eh", "102", "[AuthorB] Fast Exclusive [Chinese]"),
@@ -2104,6 +2265,7 @@ mod streaming_concurrency_tests {
         app.providers.register(DelayMockProvider {
             id: "ex",
             delay_ms: 450,
+            last_page: None,
             galleries: vec![
                 mk("ex", "201", "[AuthorA] Shared Book [English]"),
                 mk("ex", "202", "[AuthorC] Slow Exclusive [Chinese]"),

@@ -825,46 +825,46 @@ pub async fn run_fss_search(
 
     let now_ms = now();
     let exact = ranking_cfg.exact_title_query;
-    let mut confirmed = tiers.collect(
+    let confirmed = tiers.collect(
         build_rankables(confirmed_clusters, &confirmed_score_map, "confirmed"), &cfg, exact,
     );
-    let mut possible = tiers.collect(
+    let possible = tiers.collect(
         build_rankables(possible_clusters, &possible_score_map, "possible"), &cfg, exact,
     );
-    let buffered = !confirmed.is_empty() || !possible.is_empty() || overflow.iter().any(|q| !q.is_empty());
-    for work in tiers.take(next_cursor.has_more(), buffered, page_size) {
-        if emitted_work_ids.contains(&work.cluster.work_id) {
-            continue;
-        }
-        if work.tag_match_status == "confirmed" {
-            confirmed.push(work);
-        } else {
-            possible.push(work);
-        }
-    }
     let mut confirmed_ranked = rank_works(confirmed, now_ms, &ranking_cfg);
     let mut possible_ranked = rank_works(possible, now_ms, &ranking_cfg);
     if !ranking_cfg.exact_title_query {
         let mut policy = fss_cfg["admission"].clone();
         policy["timeoutMs"] = serde_json::json!(req.timeout_ms.unwrap_or(15000).clamp(1500, 30000));
         let p = &policy;
-        for (queue, batch) in overflow.iter_mut().zip([&mut confirmed_ranked, &mut possible_ranked]) {
-            queue.extend(batch.drain(..));
-            let mut seen = HashSet::new();
-            queue.retain(|w| !emitted_work_ids.contains(&w.cluster.work_id) && seen.insert(w.cluster.work_id.clone()));
-            while batch.len() < page_size {
-                let n = (page_size - batch.len()).min(queue.len());
-                let mut chunk: Vec<_> = queue.drain(..n).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                super::admission::inspect(app, &mut chunk, p).await;
-                for item in chunk {
-                    if batch.len() < page_size && budget.accept(&item, p) {
-                        batch.push(item);
+        loop {
+            for (queue, batch) in overflow.iter_mut().zip([&mut confirmed_ranked, &mut possible_ranked]) {
+                queue.extend(batch.drain(..));
+                let mut seen = HashSet::new();
+                queue.retain(|w| !emitted_work_ids.contains(&w.cluster.work_id) && seen.insert(w.cluster.work_id.clone()));
+                while batch.len() < page_size {
+                    let n = (page_size - batch.len()).min(queue.len());
+                    let mut chunk: Vec<_> = queue.drain(..n).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    super::admission::inspect(app, &mut chunk, p).await;
+                    for item in chunk {
+                        if batch.len() < page_size && budget.accept(&item, p) {
+                            batch.push(item);
+                        }
                     }
                 }
             }
+            // A populated tier may still have zero hits after deduplication or cover checks.
+            let buffered = !confirmed_ranked.is_empty() || !possible_ranked.is_empty()
+                || overflow.iter().any(|q| !q.is_empty());
+            let next = tiers.take(next_cursor.has_more(), buffered, page_size, &ranking_cfg);
+            if next.is_empty() {
+                break;
+            }
+            (confirmed_ranked, possible_ranked) = next.into_iter()
+                .partition(|w| w.tag_match_status == "confirmed");
         }
     }
     confirmed_ranked.truncate(page_size);

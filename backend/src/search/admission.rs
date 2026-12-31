@@ -1,4 +1,4 @@
-use super::relevance::{RankableWork, RankedWorkResult};
+use super::relevance::{RankableWork, RankedWorkResult, RankingConfig, rank_works};
 use crate::{App, gallery_index::UgiWorkCluster, models::GallerySummary};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -89,7 +89,8 @@ fn score_with_policy(cl: &UgiWorkCluster, p: &Value, level: usize) -> Option<f64
 /// display buffer are exhausted. Missing metrics never count as numeric zero.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SearchTiers {
-    queues: [VecDeque<RankableWork>; 3],
+    queues: [Vec<RankableWork>; 3],
+    ranked: VecDeque<RankedWorkResult>,
     pub level: usize,
     pub failed: bool,
 }
@@ -119,7 +120,7 @@ impl SearchTiers {
             for mut work in waiting {
                 if let Some(score) = score_with_policy(&work.cluster, policy, level) {
                     work.raw_rating = Some(score);
-                    self.queues[level].push_back(work);
+                    self.queues[level].push(work);
                 } else {
                     rest.push(work);
                 }
@@ -130,18 +131,33 @@ impl SearchTiers {
     }
 
     pub fn has_more(&self) -> bool {
-        !self.failed && self.queues.iter().any(|q| !q.is_empty())
+        !self.failed && (!self.ranked.is_empty() || self.queues.iter().any(|q| !q.is_empty()))
     }
 
-    pub fn take(&mut self, upstream: bool, buffered: bool, limit: usize) -> Vec<RankableWork> {
+    /// Select the highest populated tier and rank its entire pool before paging.
+    /// A better match on the last provider page must not trail the first page.
+    pub fn take(
+        &mut self,
+        upstream: bool,
+        buffered: bool,
+        limit: usize,
+        cfg: &RankingConfig,
+    ) -> Vec<RankedWorkResult> {
         if upstream || buffered || !self.has_more() {
             return Vec::new();
         }
-        while self.queues[self.level].is_empty() {
-            self.level += 1;
+        if self.ranked.is_empty() {
+            let Some(level) = self.queues.iter().position(|q| !q.is_empty()) else {
+                return Vec::new();
+            };
+            self.level = level;
+            let works = std::mem::take(&mut self.queues[level]);
+            let (confirmed, possible) = works.into_iter().partition(|w| w.tag_match_status == "confirmed");
+            let now = crate::now();
+            self.ranked.extend(rank_works(confirmed, now, cfg));
+            self.ranked.extend(rank_works(possible, now, cfg));
         }
-        let queue = &mut self.queues[self.level];
-        queue.drain(..limit.min(queue.len())).collect()
+        self.ranked.drain(..limit.min(self.ranked.len())).collect()
     }
 }
 
@@ -441,6 +457,7 @@ mod tests {
             })).unwrap();
             RankableWork::basic(cl, 1.)
         }
+        let ranking = RankingConfig { sort_mode: super::super::SortMode::Quality, ..Default::default() };
         let mut tiers = SearchTiers::default();
         let cfg = Value::Null;
         let first = tiers.collect(vec![
@@ -453,7 +470,7 @@ mod tests {
         let mut cursor = crate::search::FederatedCursor::new();
         cursor.set("sample", None);
         cursor.set("eh", Some("next".into()));
-        assert!(tiers.take(cursor.has_more(), false, 10).is_empty());
+        assert!(tiers.take(cursor.has_more(), false, 10, &ranking).is_empty());
         let last = tiers.collect(vec![
             work("eh", "top", json!({"rating":4.0})),
             work("eh", "middle", json!({"rating":3.0})),
@@ -461,19 +478,27 @@ mod tests {
         ], &cfg, false);
         assert_eq!(last.len(), 1);
         cursor.set("eh", None);
-        assert!(tiers.take(cursor.has_more(), true, 10).is_empty());
+        assert!(tiers.take(cursor.has_more(), true, 10, &ranking).is_empty());
         assert_eq!(tiers.level, 0);
         let mut failed = tiers.clone();
         failed.failed = true;
-        assert!(failed.take(false, false, 10).is_empty());
-        assert_eq!(tiers.take(false, false, 1)[0].cluster.work_id, "mid");
-        assert_eq!(tiers.take(false, false, 10)[0].cluster.work_id, "middle");
+        assert!(failed.take(false, false, 10, &ranking).is_empty());
+        assert_eq!(tiers.take(false, false, 1, &ranking)[0].cluster.work_id, "mid");
+        assert_eq!(tiers.take(false, false, 10, &ranking)[0].cluster.work_id, "middle");
         assert_eq!(tiers.level, 1);
-        let low = tiers.take(false, false, 10);
+        let low = tiers.take(false, false, 10, &ranking);
         assert_eq!(tiers.level, 2);
         assert_eq!(low.len(), 2);
-        assert_eq!(low[0].cluster.work_id, "low");
-        assert_eq!(low[1].cluster.work_id, "bottom");
+        assert!(low.iter().any(|w| w.cluster.work_id == "low"));
+        assert!(low.iter().any(|w| w.cluster.work_id == "bottom"));
+        assert!(!tiers.has_more());
+
+        let mut tiers = SearchTiers::default();
+        for (id, rating) in [("early", 3.1), ("late", 3.9)] {
+            assert!(tiers.collect(vec![work("eh", id, json!({"rating":rating}))], &cfg, false).is_empty());
+        }
+        assert_eq!(tiers.take(false, false, 1, &ranking)[0].cluster.work_id, "late");
+        assert_eq!(tiers.take(false, false, 1, &ranking)[0].cluster.work_id, "early");
         assert!(!tiers.has_more());
     }
 
