@@ -286,6 +286,7 @@ pub fn optimize_query_plan(
             Vec::new()
         };
 
+        let text = crate::tags::split_search(raw_query).text;
         let mut optimized_branches: Vec<SearchBranch> = Vec::new();
         let mut seen_q = HashSet::new();
         for (idx, term) in anchor_tag.expanded_terms.iter().enumerate() {
@@ -296,7 +297,8 @@ pub fn optimize_query_plan(
             };
             let mut parts = vec![formatted_anchor];
             parts.extend(exclude_parts.iter().cloned());
-            let q = parts.join(" ");
+            let mut q = parts.join(" ");
+            crate::tags::append_text(&mut q, &text);
             if !seen_q.insert(q.clone()) {
                 continue;
             }

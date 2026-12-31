@@ -1069,6 +1069,7 @@ async fn run_recommendation_pipeline(
         weight / (1.0 + pressure)
     };
     for (tag, weight) in &mut active_tags {
+        *tag = crate::tags::explicit_tag(tag);
         *weight = recall_priority(tag, *weight);
     }
     active_tags.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1083,15 +1084,18 @@ async fn run_recommendation_pipeline(
         }
 
         // 2. High-affinity tag combinations (`tag_a tag_b`)
-        let mut combos: Vec<(&String, f64)> = dyn_profile
+        let mut combos: Vec<(String, f64)> = dyn_profile
             .tag_combo_weights
             .iter()
             .filter(|(_, w)| w.weight > 0.4)
-            .map(|(k, w)| (k, recall_priority(&k.replace('|', " "), w.weight)))
+            .map(|(k, w)| {
+                let query = k.split('|').map(crate::tags::explicit_tag).collect::<Vec<_>>().join(" ");
+                let priority = recall_priority(&query, w.weight);
+                (query, priority)
+            })
             .collect();
         combos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (pair, _) in combos.into_iter().take(2) {
-            let query_pair = pair.replace('|', " ");
+        for (query_pair, _) in combos.into_iter().take(2) {
             for pid in &enabled_providers {
                 let mut raw = HashMap::new();
                 raw.insert("search".into(), query_pair.clone());
@@ -1125,7 +1129,7 @@ async fn run_recommendation_pipeline(
         top_authors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         for (author, _) in top_authors.iter().take(2) {
             let q_author = if author.contains(':') {
-                author.clone()
+                crate::tags::explicit_tag(author)
             } else {
                 format!("artist:\"{author}\"")
             };

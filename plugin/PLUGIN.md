@@ -223,7 +223,7 @@ globalThis.plugin = {
 
 | `method` | 级别 | `params` 说明 | 返回值结构 |
 |---|---|---|---|
-| `search` | **必须** | `{ raw, ehQuery, resolvedSearch, utdSite, utdTerms }`（详见第 6.1 节） | `{ galleries: GalleryCard[], next, prev, favCats, notice? }` |
+| `search` | **必须** | `{ raw, tagTokens, textQuery, ehQuery, resolvedSearch, utdSite, utdTerms }`（详见第 6.1 节） | `{ galleries: GalleryCard[], next, prev, favCats, notice? }` |
 | `gallery` | **必须** | `{ gid, token, page }` | `{ gid, token, title, titleJpn, thumb, category, language, pages, rating, favorites, tags, thumbs, chapters?, activeChapter?, comments?, ... }` |
 | `page` | **必须** | `{ gid, token, page, query }`（多章节下载/阅读时 `token` 为 `chapterId`） | `{ src, nativeSrc?, rawUrl?, referer?, nl?, segments?, descrambleSegments?, info? }` |
 | `health` | **必须** | `{}` | `{ ok: bool, message?: string, loggedIn?: bool, ... }` |
@@ -319,13 +319,15 @@ void ehp_native_free(uint8_t* ptr, size_t len);
 主程序与插件之间的搜索解耦遵循 **“主程序统一 EH 格式 + 按插件简称查 UTD `native` 表 → 插件自行转换原生语法并并发执行”** 原则：
 
 1. **主程序侧**：
-   - 将用户输入（中文标签、缩写、引号短语、`~` / `-` / `weak:` 运算符）统一规范化为 **标准 EH 格式** `ehQuery`（例如 `female:"big breasts$" parody:"ryuuou no oshigoto!$" language:chinese$ -male:yaoi$`）。
+   - 所有插件共用同一份输入契约。`tagTokens` 仅包含显式 EH 标签（已选标签、命名空间、精确 `$` 表达式、独立 `raw.tag`）和标签间的 `OR`；只有标签参与 UTD 查询。`textQuery` 是保留空格、标点、引号和大小写的原文，词典命中不改变它的类型。`ehQuery` / `resolvedSearch` 为兼容字段，按标签在前、原文在后拼接。
    - 取当前已启用插件声明的 `metadata.shortName.toLowerCase()`（为空时回退 `id`）作为 `utdSite`，通用查询 `utd.sqlite` 的 `native` 表（`WHERE site = utdSite`），生成 `utdTerms` 数组随请求一并下发：
      ```js
      params = {
-       raw: { /* 原始查询参数：type, search, sort, next, prev, minPages, maxPages, countries/lang 等 */ },
-       ehQuery: 'female:"big breasts$" parody:"ryuuou no oshigoto!$"',
-       resolvedSearch: 'female:"big breasts$" parody:"ryuuou no oshigoto!$"', // 向后兼容别名
+       raw: { search: 'Blue   Sky parody:"ryuuou no oshigoto$"' },
+       tagTokens: ['parody:"ryuuou no oshigoto$"'],
+       textQuery: 'Blue   Sky',
+       ehQuery: 'parody:"ryuuou no oshigoto$" Blue   Sky',
+       resolvedSearch: 'parody:"ryuuou no oshigoto$" Blue   Sky', // 向后兼容别名
        utdSite: 'jm',
        utdTerms: [
          {
@@ -350,8 +352,8 @@ void ehp_native_free(uint8_t* ptr, size_t len);
      }
      ```
 2. **插件侧**：
-   - 插件收到 `{ ehQuery, utdTerms, raw }` 后，自行决定如何转换为本站原生语法：
-     - **直接使用 `utdTerms[i].targets`** 映射为目标站原生词（若 UTD 离线导致 `utdTerms` 为空，回退插件自带本地规则）。
+   - 插件按 `tagTokens` 转换标签，并将 `textQuery` 原样追加到每条查询末尾（独立标题索引可单独匹配）。空标签数组表示不查词典；不要重新分词、翻译原文或追加运算符。旧主程序缺少这些字段时才解析原始查询。
+     - **按 `utdTerms` 中的 `raw` 匹配标签（`OR` 没有对应项），使用其 `targets`** 映射为目标站原生词（若 UTD 离线导致 `utdTerms` 为空，回退插件自带本地规则）。
      - **自行处理语言标签与不支持的 EH 元数据**（例如 `nh` 转为 `language:` 或结合 `countries`；`ht` 路由至对应语言 `.nozomi`；`jm` 跳过 `language:chinese$`）。
      - **自行实现未覆盖回退策略**（例如 `jm` 对 `targets` 为空的标签取 `cn || tw` 译名，去除 emoji、标点符号与制表符后格式化为 `+<TRANSLATION>`）。
      - **自行完成多目标排列组合与并发搜索**：当 1 个概念映射多个原生词或站点原生不支持 OR 时，插件内部展开笛卡尔积分支并通过 `eh.httpBatch()` 并发请求、按 `gid` 去重轮询融合，并用自定义前缀游标（如 `jm_mb:...` / `nh_mb:...`）支持翻页。

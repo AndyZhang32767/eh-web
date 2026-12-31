@@ -65,11 +65,10 @@ fn merge_search_entries(obj: &serde_json::Map<String, Value>) -> Vec<Value> {
         std::collections::HashMap::new();
     let mut ingest = |arr: &[Value]| {
         for entry in arr {
-            let Some(raw) = entry["query"].as_str() else {
+            let Some(query) = entry["query"].as_str() else {
                 continue;
             };
-            let query = raw.trim();
-            if query.is_empty() {
+            if query.trim().is_empty() {
                 continue;
             }
             let time = entry["time"].as_u64().unwrap_or(0);
@@ -479,8 +478,8 @@ pub(super) fn search_entries(app: &App, user: Option<&str>) -> Result<Value> {
             .into_iter()
             .flatten()
             .filter_map(|entry| {
-                let query = entry["query"].as_str()?.trim().to_owned();
-                if query.is_empty() {
+                let query = entry["query"].as_str()?.to_owned();
+                if query.trim().is_empty() {
                     return None;
                 }
                 let time = entry["time"].as_u64().unwrap_or(0);
@@ -504,16 +503,16 @@ pub(super) fn search_entries(app: &App, user: Option<&str>) -> Result<Value> {
 }
 
 pub(super) fn store_search(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
-    let raw = string(&body["query"]).trim().to_owned();
+    let raw = string(&body["query"]).to_owned();
     let paste = raw.starts_with("#/paste/");
     let limit = if paste { 16384 } else { 500 };
-    if raw.is_empty() || raw.encode_utf16().count() > limit {
+    if raw.trim().is_empty() || raw.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
     }
     let resolved = if paste {
         raw
     } else {
-        tags::resolve_local(app, &raw).trim().to_owned()
+        tags::resolve_local(app, &raw)
     };
     if resolved.is_empty() || resolved.encode_utf16().count() > limit {
         return Err(error(400, "搜索关键词无效"));
@@ -531,8 +530,8 @@ pub(super) fn store_search(app: &App, user: Option<&str>, body: &Value) -> Resul
 }
 
 pub(super) fn remove_search(app: &App, user: Option<&str>, body: &Value) -> Result<Value> {
-    let query = string(&body["query"]).trim().to_owned();
-    if query.is_empty() {
+    let query = string(&body["query"]).to_owned();
+    if query.trim().is_empty() {
         return Err(error(400, "搜索关键词无效"));
     }
     update_search(app, user, |search| {

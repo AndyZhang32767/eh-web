@@ -10,7 +10,7 @@ use crate::providers::capabilities::{
 use crate::utd::{
     EvidenceKind, MatchKind, UtdResolution, UtdService, normalize_namespace, sanitize_fuzzy_term,
 };
-use crate::{Result, error, token_regex};
+use crate::{Result, error};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -107,12 +107,12 @@ pub fn effective_tag_search(
     (ts, true)
 }
 
-fn parse_query_tokens(raw_query: &str, source_site: &str) -> Vec<ParsedToken> {
+fn parse_query_tokens(tag_tokens: &[String], source_site: &str) -> Vec<ParsedToken> {
     let mut tokens: Vec<ParsedToken> = Vec::new();
     let mut next_is_or = false;
 
-    for m in token_regex().find_iter(raw_query) {
-        let raw = m.as_str();
+    for term in tag_tokens {
+        let raw = term.as_str();
         if raw.eq_ignore_ascii_case("OR") {
             if let Some(prev) = tokens.last_mut()
                 && matches!(prev.operator, QueryOperator::And)
@@ -181,74 +181,6 @@ fn parse_query_tokens(raw_query: &str, source_site: &str) -> Vec<ParsedToken> {
     }
 
     tokens
-}
-
-/// Coalesces adjacent plain AND tokens (up to 4 words) when their space-joined
-/// phrase is a recognized UTD concept/alias (e.g. `big breasts`, `one piece`),
-/// without merging tokens that have explicit namespaces, operators, or quotes.
-fn coalesce_phrase_tokens(
-    tokens: Vec<ParsedToken>,
-    utd: &UtdService,
-    source_site: &str,
-) -> Vec<ParsedToken> {
-    if tokens.len() < 2 || !utd.is_loaded() {
-        return tokens;
-    }
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let can_start = tokens[i].operator == QueryOperator::And
-            && !tokens[i].weak
-            && tokens[i].namespace.is_none()
-            && !tokens[i].raw.contains('"')
-            && !tokens[i].raw.starts_with('+')
-            && !tokens[i].raw.starts_with('-')
-            && !tokens[i].raw.starts_with('~');
-        if can_start {
-            let max_len = (tokens.len() - i).min(4);
-            let mut matched_span = None;
-            for len in (2..=max_len).rev() {
-                let slice = &tokens[i..i + len];
-                let all_plain = slice.iter().all(|t| {
-                    t.operator == QueryOperator::And
-                        && !t.weak
-                        && t.namespace.is_none()
-                        && !t.raw.contains('"')
-                        && !t.raw.starts_with('+')
-                        && !t.raw.starts_with('-')
-                        && !t.raw.starts_with('~')
-                });
-                if !all_plain {
-                    continue;
-                }
-                let phrase = slice
-                    .iter()
-                    .map(|t| t.value.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let res = utd.resolve(source_site, "eh", &phrase);
-                if !res.concepts.is_empty() {
-                    matched_span = Some((len, phrase));
-                    break;
-                }
-            }
-            if let Some((len, phrase)) = matched_span {
-                out.push(ParsedToken {
-                    raw: phrase.clone(),
-                    operator: QueryOperator::And,
-                    weak: false,
-                    namespace: None,
-                    value: phrase,
-                    exact: false,
-                });
-                i += len;
-                continue;
-            }
-        }
-        out.push(tokens[i].clone());
-        i += 1;
-    }
-    out
 }
 
 fn format_specified_target(
@@ -414,7 +346,6 @@ pub fn plan_query(
 ) -> Result<ProviderQueryPlan> {
     let (ts, legacy_compat) = effective_tag_search(provider_id, search_caps);
     let compiled_rules = ts.validate_and_compile()?;
-    let trimmed = raw_query.trim();
     let mut limitations = Vec::new();
     let mut advanced_params: HashMap<String, String> = HashMap::new();
     if legacy_compat {
@@ -424,31 +355,8 @@ pub fn plan_query(
         ));
     }
 
-    if trimmed.is_empty() {
-        return Ok(ProviderQueryPlan {
-            provider_id: provider_id.to_owned(),
-            mode: ts.search_type,
-            raw_query: String::new(),
-            resolved_tags: Vec::new(),
-            branches: vec![SearchBranch {
-                branch_id: "b0".into(),
-                native_query: String::new(),
-                cursor: SearchBranchCursor {
-                    branch_id: "b0".into(),
-                    next: None,
-                    exhausted: false,
-                },
-                matched_terms: Vec::new(),
-                evidence: Vec::new(),
-            }],
-            advanced_params,
-            limitations,
-            legacy_compat,
-        });
-    }
-
-    let raw_tokens =
-        coalesce_phrase_tokens(parse_query_tokens(trimmed, source_site), utd, source_site);
+    let parts = crate::tags::split_search(raw_query);
+    let raw_tokens = parse_query_tokens(&parts.tags, source_site);
 
     // Language Filter Mode handling:
     // - `Tag` (EH/EX): language stays inline with tags.
@@ -841,12 +749,27 @@ pub fn plan_query(
         }
     }
 
-    let branches = build_branches(&resolved_tags, &ts, &mut limitations);
+    let mut branches = build_branches(&resolved_tags, &ts, &mut limitations);
+    if branches.is_empty() && (parts.tags.is_empty() || !parts.text.is_empty()) {
+        branches.push(SearchBranch {
+            branch_id: "b0".into(),
+            native_query: String::new(),
+            cursor: SearchBranchCursor {
+                branch_id: "b0".into(),
+                ..Default::default()
+            },
+            matched_terms: Vec::new(),
+            evidence: Vec::new(),
+        });
+    }
+    for branch in &mut branches {
+        crate::tags::append_text(&mut branch.native_query, &parts.text);
+    }
 
     Ok(ProviderQueryPlan {
         provider_id: provider_id.to_owned(),
         mode: ts.search_type,
-        raw_query: trimmed.to_owned(),
+        raw_query: raw_query.to_owned(),
         resolved_tags,
         branches,
         advanced_params,

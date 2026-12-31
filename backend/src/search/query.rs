@@ -23,7 +23,7 @@ impl NormalizedQuery {
     pub fn from_search_query(source_site: impl Into<String>, q: &SearchQuery) -> Self {
         Self {
             source_site: source_site.into(),
-            raw_text: q.text.trim().to_owned(),
+            raw_text: tags::search_parts(&q.text, &q.tag).combined(),
             kind: if q.kind.is_empty() {
                 "home".into()
             } else {
@@ -47,16 +47,8 @@ impl NormalizedQuery {
     ) -> SearchQuery {
         let mut raw = HashMap::new();
         raw.insert("type".into(), self.kind.clone());
-        // When UTD is loaded, pass raw user query directly so `execute_planned_search`
-        // performs full capability-driven (`specified` / `detailed` / `fuzzy`) planning
-        // without double-translating. When UTD is offline, resolve Chinese terms via local dict.
-        let effective_query = if self.raw_text.is_empty() || app.utd.is_loaded() {
-            self.raw_text.clone()
-        } else {
-            tags::resolve(app, &self.raw_text).await.trim().to_owned()
-        };
-        if !effective_query.is_empty() {
-            raw.insert("search".into(), effective_query);
+        if !self.raw_text.trim().is_empty() {
+            raw.insert("search".into(), self.raw_text.clone());
         }
         if !self.languages.is_empty()
             && let Some(target_caps) = app.providers.capabilities(target_provider)

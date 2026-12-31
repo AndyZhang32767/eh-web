@@ -929,7 +929,7 @@ impl UtdService {
                 weak = true;
                 rest = r;
             }
-            let exact = rest.ends_with('$');
+            let exact = rest.trim_end_matches('"').ends_with('$');
             let stripped = rest.replace('"', "");
             let stripped = stripped.trim().trim_end_matches('$').trim();
             let (ns_opt, value) = match stripped.split_once(':') {
@@ -1001,10 +1001,11 @@ impl UtdService {
         Value::Array(results)
     }
 
-    /// Tokenizes a canonical EH query string and resolves each token against `native(site = target_site)`.
+    /// Resolves only explicit tags in a mixed EH query against `native(site = target_site)`.
     pub fn resolve_eh_query_for_site(&self, target_site: &str, eh_query: &str) -> Value {
         let terms: Vec<String> = crate::token_regex()
             .find_iter(eh_query)
+            .filter(|m| crate::tags::is_search_tag(m.as_str()))
             .map(|m| m.as_str().to_owned())
             .collect();
         self.resolve_eh_terms_for_site(target_site, &terms)
@@ -1393,6 +1394,29 @@ mod tests {
         .expect("seed native-only UTD");
         drop(conn);
         UtdService::open_dir(dir.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn plugin_search_keeps_dictionary_hits_as_text_until_explicitly_tagged() {
+        use crate::plugins::dynamic_provider::search_params;
+        let dir = tempfile::tempdir().unwrap();
+        drop(build_native_only_utd(dir.path()));
+        let app = crate::tests::test_app(&dir, json!({}));
+        let text = "  elf   巨乳 +Test!  ";
+        let mut raw = crate::Query::from([("search".into(), text.into())]);
+        let plain = search_params(&app, raw.clone(), "site_a").await;
+        assert_eq!(plain["tagTokens"], json!([]));
+        assert_eq!(plain["utdTerms"], json!([]));
+        assert_eq!(plain["ehQuery"], text);
+        raw.insert("tag".into(), "female:big breasts".into());
+        let mixed = search_params(&app, raw, "site_a").await;
+        assert_eq!(mixed["tagTokens"], json!([r#"female:"big breasts$""#]));
+        assert_eq!(mixed["utdTerms"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["utdTerms"][0]["targets"][0]["name"], "巨乳");
+        assert_eq!(mixed["textQuery"], text);
+        assert_eq!(mixed["raw"]["search"], text);
+        assert_eq!(mixed["ehQuery"], format!(r#"female:"big breasts$" {text}"#));
+        assert_eq!(mixed["resolvedSearch"], mixed["ehQuery"]);
     }
 
     #[test]

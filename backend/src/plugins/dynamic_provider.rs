@@ -14,6 +14,33 @@ use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
 
+pub(crate) async fn search_params(app: &App, raw: Query, utd_site_key: &str) -> Value {
+    let raw_search = raw.get("search").map(String::as_str).unwrap_or_default();
+    let raw_tag = raw.get("tag").map(String::as_str).unwrap_or_default();
+    let parts = tags::resolve_parts(app, raw_search, raw_tag).await;
+    let eh_query = parts.combined();
+    let utd_terms = if app.utd.is_loaded() && !parts.tags.is_empty() {
+        let terms = parts
+            .tags
+            .iter()
+            .filter(|t| !t.eq_ignore_ascii_case("or"))
+            .cloned()
+            .collect::<Vec<_>>();
+        app.utd.resolve_eh_terms_for_site(utd_site_key, &terms)
+    } else {
+        json!([])
+    };
+    json!({
+        "raw": raw,
+        "tagTokens": parts.tags,
+        "textQuery": parts.text,
+        "ehQuery": eh_query,
+        "resolvedSearch": eh_query,
+        "utdSite": utd_site_key,
+        "utdTerms": utd_terms,
+    })
+}
+
 pub struct DynamicPluginProvider {
     id: String,
     plugin_dir: PathBuf,
@@ -271,32 +298,7 @@ impl Provider for DynamicPluginProvider {
             }
         };
         Box::pin(async move {
-            let raw_search = raw.get("search").map(String::as_str).unwrap_or_default();
-            let raw_tag = raw.get("tag").map(String::as_str).unwrap_or_default();
-            let combined = if !raw_search.is_empty() && !raw_tag.is_empty() {
-                format!("{raw_tag} {raw_search}")
-            } else if !raw_search.is_empty() {
-                raw_search.to_owned()
-            } else {
-                raw_tag.to_owned()
-            };
-            let eh_query = if !combined.trim().is_empty() {
-                tags::resolve(&ctx.app, &combined).await.trim().to_owned()
-            } else {
-                String::new()
-            };
-            let utd_terms = if ctx.app.utd.is_loaded() && !eh_query.is_empty() {
-                ctx.app.utd.resolve_eh_query_for_site(&utd_site_key, &eh_query)
-            } else {
-                json!([])
-            };
-            let params = json!({
-                "raw": raw,
-                "ehQuery": eh_query,
-                "resolvedSearch": eh_query,
-                "utdSite": utd_site_key,
-                "utdTerms": utd_terms,
-            });
+            let params = search_params(&ctx.app, raw, &utd_site_key).await;
             let value = self.call_async(&ctx.app, "search", params).await?;
             Ok(SearchResult::from_legacy_value(&id, value))
         })

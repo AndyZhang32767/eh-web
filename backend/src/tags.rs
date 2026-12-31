@@ -600,80 +600,170 @@ pub(super) fn suggest(app: &App, s: &str) -> Value {
             .collect::<Vec<_>>()
     )
 }
-fn resolve_with_db(db: Option<&Dictionary>, s: &str) -> String {
-    token_regex()
-        .replace_all(s, |c: &regex::Captures<'_>| {
-            let term = &c[0];
-            let rest = term.trim_start_matches(['~', '-']);
-            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
-            let name = bare.replace('"', "");
-            if !chinese(&name) {
-                return term.to_owned();
-            }
-            resolve_unique(db, name.trim_end_matches('$'))
-                .map(|key| format!("{}{}", &term[..term.len() - bare.len()], exact(key)))
-                .unwrap_or_else(|| term.to_owned())
-        })
-        .into_owned()
-}
-fn resolve_with_utd(utd: &crate::utd::UtdService, db: Option<&Dictionary>, s: &str) -> String {
-    if !utd.is_loaded() {
-        return resolve_with_db(db, s);
-    }
-    token_regex()
-        .replace_all(s, |c: &regex::Captures<'_>| {
-            let term = &c[0];
-            let rest = term.trim_start_matches(['~', '-']);
-            let bare = rest.strip_prefix("weak:").unwrap_or(rest);
-            let name = bare.replace('"', "");
-            let trimmed = name.trim_end_matches('$');
-            if trimmed.eq_ignore_ascii_case("or") {
-                return term.to_owned();
-            }
-            let res = utd.resolve("auto", "eh", trimmed);
-            if res.concepts.len() == 1 {
-                let concept = &res.concepts[0];
-                return format!("{}{}", &term[..term.len() - bare.len()], exact(&concept.id));
-            }
-            if chinese(&name) {
-                resolve_unique(db, trimmed)
-                    .map(|key| format!("{}{}", &term[..term.len() - bare.len()], exact(key)))
-                    .unwrap_or_else(|| term.to_owned())
-            } else {
-                term.to_owned()
-            }
-        })
-        .into_owned()
-}
-pub(super) async fn resolve(app: &App, s: &str) -> String {
-    if s.encode_utf16().count() > 500 {
-        return s.into();
-    }
-    if app.utd.is_loaded() {
-        let db = current(app);
-        return resolve_with_utd(&app.utd, db.as_deref(), s);
-    }
-    if !chinese(s) {
-        return s.into();
-    }
-    let Some(db) = available(app).await else {
-        return s.into();
+/// Only explicit EH tag syntax participates in dictionary lookup. A word being
+/// present in the dictionary is never evidence that the user selected a tag.
+pub(crate) fn is_search_tag(term: &str) -> bool {
+    let rest = term.trim_start_matches(['~', '-', '+']);
+    let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+    let Some((ns, value)) = bare.split_once(':') else {
+        let unquoted = bare.trim_matches('"');
+        return unquoted.len() > 1 && unquoted.ends_with('$');
     };
-    resolve_with_utd(&app.utd, Some(&db), s)
+    !value.is_empty()
+        && matches!(
+            crate::utd::normalize_namespace(ns, "eh").as_str(),
+            "language"
+                | "artist"
+                | "parody"
+                | "character"
+                | "group"
+                | "cosplayer"
+                | "location"
+                | "female"
+                | "male"
+                | "mixed"
+                | "other"
+                | "reclass"
+                | "tag"
+                | "category"
+                | "type"
+        )
 }
+
+#[derive(Default)]
+pub(crate) struct SearchParts {
+    pub tags: Vec<String>,
+    pub text: String,
+}
+
+impl SearchParts {
+    pub fn combined(&self) -> String {
+        let mut query = self.tags.join(" ");
+        append_text(&mut query, &self.text);
+        query
+    }
+}
+
+pub(crate) fn append_text(query: &mut String, text: &str) {
+    if !query.is_empty() && !text.is_empty() {
+        query.push(' ');
+    }
+    query.push_str(text);
+}
+
+/// Remove each tag and one separator, copying the other slices verbatim (including
+/// quotes, punctuation, repeated spaces and even unmatched quotes).
+pub(crate) fn split_search(s: &str) -> SearchParts {
+    let mut parts = SearchParts::default();
+    let mut end = 0;
+    let mut terms = token_regex().find_iter(s).peekable();
+    while let Some(found) = terms.next() {
+        let term = found.as_str();
+        let operator = term.eq_ignore_ascii_case("OR")
+            && !parts.tags.is_empty()
+            && s[end..found.start()].trim().is_empty()
+            && terms
+                .peek()
+                .is_some_and(|next| is_search_tag(next.as_str()));
+        if !is_search_tag(term) && !operator {
+            continue;
+        }
+        parts.text.push_str(&s[end..found.start()]);
+        parts.tags.push(term.to_owned());
+        end = found.end();
+        if let Some(space) = s[end..].chars().next().filter(|c| c.is_whitespace()) {
+            end += space.len_utf8();
+        } else if parts.text.ends_with(char::is_whitespace) {
+            parts.text.pop();
+        }
+    }
+    parts.text.push_str(&s[end..]);
+    if parts.text.trim().is_empty() {
+        parts.text.clear();
+    }
+    parts
+}
+
+fn resolve_tags(
+    parts: &mut SearchParts,
+    utd: Option<&crate::utd::UtdService>,
+    db: Option<&Dictionary>,
+) {
+    for term in &mut parts.tags {
+        if term.eq_ignore_ascii_case("or") {
+            continue;
+        }
+        let rest = term.trim_start_matches(['~', '-', '+']);
+        let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+        let name = bare.replace('"', "");
+        let name = name.trim_end_matches('$');
+        let resolved = utd
+            .and_then(|utd| {
+                let res = utd.resolve("auto", "eh", name);
+                (res.concepts.len() == 1).then(|| exact(&res.concepts[0].id))
+            })
+            .or_else(|| {
+                if !chinese(name) {
+                    return None;
+                }
+                resolve_unique(db, name).map(exact)
+            });
+        if let Some(key) = resolved {
+            *term = format!("{}{key}", &term[..term.len() - bare.len()]);
+        }
+    }
+}
+
+/// The separate tag parameter denotes one tag, including when its name has spaces.
+pub(crate) fn explicit_tag(raw: &str) -> String {
+    let raw = raw.trim();
+    let (ns, value) = raw.split_once(':').unwrap_or(("tag", raw));
+    let value = value.trim_matches('"').trim_end_matches('$');
+    exact(&format!("{ns}:{value}"))
+}
+
+pub(crate) fn search_parts(search: &str, tag: &str) -> SearchParts {
+    let mut parts = split_search(if !tag.is_empty() && search == tag {
+        ""
+    } else {
+        search
+    });
+    if !tag.trim().is_empty() {
+        parts.tags.insert(0, explicit_tag(tag));
+    }
+    parts
+}
+
+pub(crate) async fn resolve_parts(app: &App, search: &str, tag: &str) -> SearchParts {
+    let mut parts = search_parts(search, tag);
+    if !parts.tags.is_empty() && search.encode_utf16().count() + tag.encode_utf16().count() <= 500 {
+        let db = if !app.utd.is_loaded() && parts.tags.iter().any(|t| chinese(t)) {
+            available(app).await
+        } else {
+            current(app)
+        };
+        resolve_tags(
+            &mut parts,
+            app.utd.is_loaded().then_some(app.utd.as_ref()),
+            db.as_deref(),
+        );
+    }
+    parts
+}
+
 pub(super) fn resolve_local(app: &App, s: &str) -> String {
-    if s.encode_utf16().count() > 500 {
-        return s.into();
+    let mut parts = split_search(s);
+    if !parts.tags.is_empty() && s.encode_utf16().count() <= 500 {
+        let db = current(app);
+        resolve_tags(
+            &mut parts,
+            app.utd.is_loaded().then_some(app.utd.as_ref()),
+            db.as_deref(),
+        );
     }
-    let db = current(app);
-    if app.utd.is_loaded() {
-        return resolve_with_utd(&app.utd, db.as_deref(), s);
-    }
-    if !chinese(s) {
-        return s.into();
-    }
-    resolve_with_db(db.as_deref(), s)
+    parts.combined()
 }
+
 fn translation<'a>(db: &'a Dictionary, ns: &str, name: &str) -> Option<&'a str> {
     let key = format!("{}:{}", namespace(ns).unwrap_or(ns), normalize(name));
     let t = db.entries[*db.index.get(&key)?].translation.as_str();
@@ -730,7 +820,7 @@ pub(super) fn search_labels(app: &App, query: &str) -> Value {
         .find_iter(query)
         .filter_map(|found| {
             let term = found.as_str();
-            let rest = term.trim_start_matches(['~', '-']);
+            let rest = term.trim_start_matches(['~', '-', '+']);
             let bare = rest.strip_prefix("weak:").unwrap_or(rest);
             let captures = exact.captures(bare)?;
             let ns = namespace(&normalize(&captures[1]))?;
@@ -754,8 +844,11 @@ fn history_labels_with_db(db: Option<&Dictionary>, query: &str) -> Value {
         .find_iter(query)
         .filter_map(|found| {
             let term = found.as_str();
-            let rest = term.trim_start_matches(['~', '-']);
+            let rest = term.trim_start_matches(['~', '-', '+']);
             let bare = rest.strip_prefix("weak:").unwrap_or(rest);
+            if !is_search_tag(term) {
+                return None;
+            }
             let prefix = &term[..term.len() - bare.len()];
             let label = match bare.split_once(':') {
                 Some((raw_ns, raw_val)) if !raw_ns.is_empty() && !raw_ns.contains('"') => {
@@ -915,8 +1008,15 @@ mod tests {
     #[test]
     fn resolve_local_and_history_labels_cover_standard_and_untyped_tags() {
         let db = sample_db();
-        assert_eq!(resolve_with_db(None, "中文 -日语"), "language:chinese$ -language:japanese$");
-        assert_eq!(resolve_with_db(Some(&db), "女学生"), "female:schoolgirl$");
+        let mut parts = split_search("中文   女学生 -语言:日语 female:女学生");
+        resolve_tags(&mut parts, None, Some(&db));
+        assert_eq!(parts.combined(), "-language:japanese$ female:schoolgirl$ 中文   女学生");
+        assert_eq!(split_search("  Blue   Sky  ").combined(), "  Blue   Sky  ");
+        assert_eq!(split_search("A  artist:Alice$ B").combined(), "artist:Alice$ A  B");
+        assert_eq!(split_search("Blue OR Sky").combined(), "Blue OR Sky");
+        assert_eq!(split_search("artist:A$ OR  Sky").text, "OR  Sky");
+        assert_eq!(split_search("artist:A$ OR artist:B$").tags, ["artist:A$", "OR", "artist:B$"]);
+        assert_eq!(split_search("title:Sky$  $ 中文").text, "title:Sky$  $ 中文");
 
         assert_eq!(
             history_labels_with_db(
@@ -927,8 +1027,7 @@ mod tests {
                 {"term":"language:chinese$","label":"中文"},
                 {"term":"-f:\"big breasts$\"","label":"-巨乳"},
                 {"term":"female:schoolgirl","label":"女学生"},
-                {"term":"~tag:schoolgirl","label":"~女学生"},
-                {"term":"中文","label":"中文"}
+                {"term":"~tag:schoolgirl","label":"~女学生"}
             ])
         );
     }
@@ -1002,8 +1101,10 @@ mod tests {
         assert_eq!(translation(&db, "parody", "icon only"), None);
         assert_eq!(translation(&db, "parody", "literal brackets"), Some("[社团](别名)"));
         assert_eq!(translation(&db, "parody", "unclosed"), Some("A![alt](unclosed"));
+        let mut parts = split_search("parody:原神");
+        resolve_tags(&mut parts, None, Some(&db));
         assert_eq!(
-            resolve_with_db(Some(&db), "原神"),
+            parts.combined(),
             r#"parody:"genshin impact$""#
         );
         assert_eq!(

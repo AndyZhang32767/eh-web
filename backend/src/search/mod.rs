@@ -127,13 +127,8 @@ pub(crate) fn sanitize_scope(scope: &str) -> String {
     }
 }
 
-/// Executes a provider search using canonical EH query format.
-///
-/// The host normalizes user input into standard EH syntax once, and dispatches that
-/// EH-format query directly to each module (for dynamic plugins, `DynamicPluginProvider`
-/// also attaches UTD `native` rows looked up by the plugin's declared `shortName`).
-/// Each module converts the EH format into its own native query syntax and executes
-/// any multi-branch concurrency internally.
+/// Dispatch the original query. Adapters resolve only explicit tags and keep
+/// native query formatting and branch execution inside the provider.
 pub async fn execute_planned_search(
     app: &App,
     provider_id: &str,
@@ -151,40 +146,7 @@ pub async fn execute_planned_search_with_deadline(
     _source_site: &str,
     _deadline: Option<Duration>,
 ) -> Result<SearchResult> {
-    let kind = query.raw.get("type").map(String::as_str).unwrap_or("");
-    let raw_search = query
-        .raw
-        .get("search")
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim();
-    let raw_tag = query
-        .raw
-        .get("tag")
-        .map(String::as_str)
-        .unwrap_or("")
-        .trim();
-
-    let effective_input = if !raw_search.is_empty() {
-        raw_search
-    } else if kind == "tag" && !raw_tag.is_empty() {
-        raw_tag
-    } else {
-        ""
-    };
-
-    if effective_input.is_empty() || matches!(kind, "popular" | "watched" | "favorites") {
-        return app.providers.search(app, provider_id, query).await;
-    }
-
-    let eh_query = crate::tags::resolve(app, effective_input)
-        .await
-        .trim()
-        .to_owned();
-    let mut adjusted = query.clone();
-    if !eh_query.is_empty() {
-        adjusted.raw.insert("search".into(), eh_query.clone());
-        adjusted.text = eh_query;
-    }
-    app.providers.search(app, provider_id, &adjusted).await
+    // Preserve the original parameters. Each provider adapter consumes the same
+    // tag/text split, without converting or duplicating the separate tag parameter.
+    app.providers.search(app, provider_id, query).await
 }

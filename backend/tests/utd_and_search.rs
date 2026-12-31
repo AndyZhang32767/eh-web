@@ -422,17 +422,28 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     nh_ts.fallback_policy = FallbackPolicy::KeepOriginal;
     nh_caps.tag_search = Some(nh_ts);
 
-    let nh_plan = plan_query(&utd, "nh", &nh_caps, "眼镜", "auto").unwrap();
+    let nh_plan = plan_query(&utd, "nh", &nh_caps, "other:眼镜", "auto").unwrap();
     assert_eq!(nh_plan.mode, TagSearchType::Specified);
     assert_eq!(nh_plan.branches.len(), 2);
     let nh_queries: Vec<&str> = nh_plan.branches.iter().map(|b| b.native_query.as_str()).collect();
     assert!(nh_queries.contains(&"tag:glasses"));
     assert!(nh_queries.contains(&"tag:megane"));
 
+    let plain = plan_query(&utd, "nh", &nh_caps, "眼镜  big breasts", "auto").unwrap();
+    assert!(plain.resolved_tags.is_empty());
+    assert_eq!(plain.branches[0].native_query, "眼镜  big breasts");
+    let mixed = plan_query(&utd, "nh", &nh_caps, "眼镜  Test other:glasses$", "auto").unwrap();
+    assert_eq!(mixed.resolved_tags.len(), 1);
+    assert_eq!(mixed.branches.len(), 2);
+    assert!(mixed.branches.iter().all(|b| b.native_query.ends_with(" 眼镜  Test")));
+    let terms = utd.resolve_eh_query_for_site("nh", "眼镜  Test other:glasses$");
+    assert_eq!(terms.as_array().unwrap().len(), 1);
+    assert_eq!(terms[0]["raw"], "other:glasses$");
+
     // Missing mapping on `nh` reports limitation & respects fallback policy (`ErrorOnMissing`)
     let mut strict_nh_caps = nh_caps.clone();
     strict_nh_caps.tag_search.as_mut().unwrap().fallback_policy = FallbackPolicy::ErrorOnMissing;
-    let missing_err = plan_query(&utd, "nh", &strict_nh_caps, "杂项", "auto");
+    let missing_err = plan_query(&utd, "nh", &strict_nh_caps, "reclass:杂项", "auto");
     assert!(missing_err.is_err());
 
     // --- Test 4: `detailed` mode regex conversion preserves AND / OR / Exclude ---
@@ -497,7 +508,7 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     let mut det_caps = SearchCapabilities::default();
     det_caps.tag_search = Some(detailed_ts);
 
-    let det_plan = plan_query(&utd, "custom", &det_caps, "海賊王 -巨乳 ~artist:朝凪", "auto").unwrap();
+    let det_plan = plan_query(&utd, "custom", &det_caps, "parody:海賊王 -female:巨乳 ~artist:朝凪", "auto").unwrap();
     assert_eq!(det_plan.mode, TagSearchType::Detailed);
     assert_eq!(det_plan.branches.len(), 1);
     let q = &det_plan.branches[0].native_query;
@@ -528,7 +539,7 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     };
     assert!(bad_detailed.validate_and_compile().is_err());
 
-    let uncovered_plan = plan_query(&utd, "custom", &det_caps, "杂项", "auto").unwrap();
+    let uncovered_plan = plan_query(&utd, "custom", &det_caps, "reclass:杂项", "auto").unwrap();
     assert!(
         uncovered_plan
             .limitations
@@ -546,7 +557,7 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     // `big breasts` prioritizes bound JM terms (`巨乳` reviewed, `大奶` translation) first,
     // deduplicates `zh-CN` (`巨乳`), and does NOT pollute Chinese JM search with English fallback
     // when bound native terms already exist.
-    let jm_single = plan_query(&utd, "jm", &jm_caps, "big breasts", "auto").unwrap();
+    let jm_single = plan_query(&utd, "jm", &jm_caps, r#"female:"big breasts$""#, "auto").unwrap();
     assert_eq!(jm_single.mode, TagSearchType::Fuzzy);
     let jm_qs: Vec<&str> = jm_single.branches.iter().map(|b| b.native_query.as_str()).collect();
     assert_eq!(jm_qs, vec!["巨乳", "大奶"]);
@@ -554,7 +565,7 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     // Artist prioritizes Japanese name (`朝凪`), parody uses Simplified + Traditional (`海贼王`, `海賊王`).
     // Combining `海贼王 artist:asanagi -眼镜` preserves AND (`+`) and Exclude (`-`) across every branch
     // while capping Cartesian combinations at `max_branches` (4).
-    let jm_and = plan_query(&utd, "jm", &jm_caps, "海贼王 artist:asanagi -眼镜", "auto").unwrap();
+    let jm_and = plan_query(&utd, "jm", &jm_caps, "parody:海贼王 artist:asanagi -other:眼镜", "auto").unwrap();
     assert!(jm_and.branches.len() >= 2 && jm_and.branches.len() <= 4);
     // Highest-priority branch uses Japanese artist name (`朝凪`) + Simplified parody (`海贼王`) + Exclude (`-眼镜`)
     assert!(jm_and.branches[0].native_query.contains("+朝凪"), "got {}", jm_and.branches[0].native_query);
@@ -575,8 +586,9 @@ fn planner_handles_specified_detailed_fuzzy_operators_and_legacy_compat() {
     legacy_caps.tag_search = None;
     let legacy_plan = plan_query(&utd, "legacy_jm", &legacy_caps, "巨乳", "auto").unwrap();
     assert!(legacy_plan.legacy_compat);
-    assert_eq!(legacy_plan.mode, TagSearchType::Fuzzy);
-    assert!(!legacy_plan.branches.is_empty());
+    assert_eq!(legacy_plan.mode, TagSearchType::Specified);
+    assert!(legacy_plan.resolved_tags.is_empty());
+    assert_eq!(legacy_plan.branches[0].native_query, "巨乳");
 }
 
 // ============================================================================
@@ -1238,10 +1250,11 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
             let mut sc = SearchCapabilities::default();
             sc.syntax_mode = "jm".into();
             sc.tag_search = Some(ts);
-            ProviderCapabilities {
-                search: sc,
-                ..Default::default()
-            }
+            let mut caps = ProviderCapabilities { search: sc, ..Default::default() };
+            caps.community.popularity = Some(serde_json::from_value(json!({
+                "field":"likes", "preview":true, "label":"Likes", "minimum":200, "relaxed":[100,0]
+            })).unwrap());
+            caps
         }
         fn health<'a>(
             &'a self,
@@ -1265,34 +1278,19 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
         }
         fn search<'a>(
             &'a self,
-            _ctx: &'a ProviderContext,
+            ctx: &'a ProviderContext,
             query: &'a SearchQuery,
         ) -> Pin<Box<dyn Future<Output = std::result::Result<SearchResult, eh_web::Error>> + Send + 'a>>
         {
-            let q = query
-                .raw
-                .get("search")
-                .cloned()
-                .unwrap_or_else(|| query.text.clone());
+            // Like a plugin, the mock receives ONE original query. It owns its
+            // native expansion and branch timeout; the host only merges cards.
+            let plan = plan_query(&ctx.app.utd, self.id(), &self.capabilities().search, &query.text, "auto");
             let rec = self.received_queries.clone();
             let slow = self.slow_branch_query.clone();
             Box::pin(async move {
-                if !q.trim().is_empty() {
-                    rec.lock().unwrap().push(q.clone());
-                }
-                let is_slow = slow.lock().unwrap().as_deref() == Some(q.as_str());
-                if is_slow {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-                // Return list-view cards WITHOUT `tags` (exactly like real 18comic EP_SEARCH!),
-                // including shared gid `90001` across all branches to verify cross-branch dedup.
-                let branch_gid = match q.as_str() {
-                    "+海贼王 +眼鏡" => "90011",
-                    "+海贼王 +眼镜" => "90012",
-                    "+海賊王 +眼鏡" => "90013",
-                    "+海賊王 +眼镜" => "90014",
-                    _ => "90099",
-                };
+                let branches = plan?.branches;
+                let slow = slow.lock().unwrap().clone();
+                let mut galleries = Vec::new();
                 let mk = |gid: &str, title: &str, rank: usize| GallerySummary {
                     provider_id: "jm".into(),
                     gid: gid.into(),
@@ -1310,14 +1308,29 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
                     native_rank: rank,
                     extra: Map::new(), // JM search cards provide neither likes nor tags.
                 };
+                for branch in branches {
+                    let q = branch.native_query;
+                    rec.lock().unwrap().push(q.clone());
+                    if slow.as_deref() == Some(&q) && tokio::time::timeout(
+                        Duration::from_millis(50), tokio::time::sleep(Duration::from_secs(10)),
+                    ).await.is_err() {
+                        continue;
+                    }
+                    let gid = match q.as_str() {
+                        "+海贼王 +眼鏡" => "90011",
+                        "+海贼王 +眼镜" => "90012",
+                        "+海賊王 +眼鏡" => "90013",
+                        "+海賊王 +眼镜" => "90014",
+                        _ => "90099",
+                    };
+                    galleries.push(mk("90001", "Shared Work Across All JM Branches", 0));
+                    galleries.push(mk(gid, &format!("Branch Work {gid}"), 1));
+                }
                 Ok(SearchResult {
                     provider_id: "jm".into(),
-                    galleries: vec![
-                        mk("90001", "Shared Work Across All JM Branches", 0),
-                        mk(branch_gid, &format!("Branch Work {branch_gid}"), 1),
-                    ],
+                    total: Some(galleries.len() as u64),
+                    galleries,
                     cursor: SearchCursor::default(),
-                    total: Some(2),
                     notice: None,
                     extra: Map::new(),
                 })
@@ -1565,7 +1578,7 @@ async fn jm_fuzzy_unified_search_dispatches_cartesian_branches_dedups_enriches_a
     assert_eq!(unique_gids.len(), 5, "zero duplicate gids allowed");
 
     // 2. Soft-deadline partial fusion: 1 straggler branch sleeps 10s, 3 branches finish fast ->
-    //    `execute_planned_search_with_deadline` cancels straggler and STILL fuses the 3 succeeded branches!
+    //    The provider times out that branch and returns the other three to FSS.
     received.lock().unwrap().clear();
     *slow_q.lock().unwrap() = Some("+海賊王 +眼镜".to_owned());
     let fss: Value = client

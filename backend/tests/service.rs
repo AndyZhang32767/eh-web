@@ -263,7 +263,7 @@ async fn existing_data_auth_and_admin_routes() {
         .unwrap();
     assert_eq!(hist_settings["searchLimit"], 10);
     assert!(
-        post("/api/search-history?site=eh", json!({"query":"中文"}))
+        post("/api/search-history?site=eh", json!({"query":"  中文   Blue Sky  "}))
             .send()
             .await
             .unwrap()
@@ -288,16 +288,16 @@ async fn existing_data_auth_and_admin_routes() {
     assert_eq!(ex_search.as_array().unwrap().len(), 2);
     assert_eq!(ex_search[0]["query"], "language:japanese$");
     assert_eq!(ex_search[0]["labels"], json!([{"term":"language:japanese$","label":"日语"}]));
-    assert_eq!(ex_search[1]["query"], "language:chinese$");
-    assert_eq!(ex_search[1]["labels"], json!([{"term":"language:chinese$","label":"中文"}]));
-    let nh_empty: Value = get("/api/search-history?site=nh")
+    assert_eq!(ex_search[1]["query"], "  中文   Blue Sky  ");
+    assert_eq!(ex_search[1]["labels"], json!([]));
+    let shared_history: Value = get("/api/search-history?site=nh")
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(nh_empty, json!([]));
+    assert_eq!(shared_history, ex_search);
     assert!(
         post("/api/search-history?site=nh", json!({"query":"tag:chinese"}))
             .send()
@@ -313,7 +313,7 @@ async fn existing_data_auth_and_admin_routes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(nh_search.as_array().unwrap().len(), 1);
+    assert_eq!(nh_search.as_array().unwrap().len(), 3);
     assert_eq!(nh_search[0]["query"], "tag:chinese");
     assert_eq!(
         post("/api/admin/history-settings", json!({"searchLimit":0}))
@@ -347,7 +347,7 @@ async fn existing_data_auth_and_admin_routes() {
         .await
         .unwrap();
     assert_eq!(ex_trimmed.as_array().unwrap().len(), 1);
-    assert_eq!(ex_trimmed[0]["query"], "language:japanese$");
+    assert_eq!(ex_trimmed[0]["query"], "tag:chinese");
     assert!(
         post("/api/search-history/clear", json!({}))
             .send()
