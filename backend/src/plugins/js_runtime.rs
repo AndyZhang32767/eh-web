@@ -16,7 +16,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const JS_WORKER_POOL_SIZE: usize = 6;
@@ -217,18 +217,8 @@ fn install_host_api(
     _plugin_dir: PathBuf,
     native_libs: Arc<NativeLibraryMap>,
 ) {
-    let app_http = app.clone();
-    let rt_http = rt.clone();
-    let fn_http = unsafe {
-        NativeFunction::from_closure(move |_this, args, ctx| {
-            let req_str = arg_str(args, 0, ctx)?;
-            let req_val: Value = serde_json::from_str(&req_str)
-                .map_err(|e| JsError::from_opaque(JsValue::from(JsString::from(e.to_string()))))?;
-            let resp = rt_http.block_on(exec_http(&app_http, &req_val));
-            let out = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-            Ok(JsValue::from(JsString::from(out)))
-        })
-    };
+    let fn_http = http_function(app.clone(), rt.clone(), false);
+    let fn_http_local = http_function(app.clone(), rt.clone(), true);
 
     let app_batch = app.clone();
     let rt_batch = rt.clone();
@@ -446,6 +436,7 @@ fn install_host_api(
 
     let eh_obj = ObjectInitializer::new(ctx)
         .function(fn_http, js_string!("http"), 1)
+        .function(fn_http_local, js_string!("httpLocal"), 1)
         .function(fn_http_batch, js_string!("httpBatch"), 2)
         .function(fn_tcping, js_string!("tcping"), 3)
         .function(fn_tcping_batch, js_string!("tcpingBatch"), 1)
@@ -483,7 +474,48 @@ fn safe_data_path(dir: &Path, filename: &str) -> Option<PathBuf> {
     Some(dir.join(filename))
 }
 
-async fn exec_http(app: &App, req: &Value) -> Value {
+fn http_function(app: App, rt: tokio::runtime::Handle, local: bool) -> NativeFunction {
+    unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let raw = arg_str(args, 0, ctx)?;
+            let req: Value = serde_json::from_str(&raw)
+                .map_err(|e| JsError::from_opaque(JsValue::from(JsString::from(e.to_string()))))?;
+            let response = rt.block_on(exec_http(&app, &req, local));
+            Ok(JsValue::from(JsString::from(response.to_string())))
+        })
+    }
+}
+
+fn loopback_http_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+#[test]
+fn local_http_bridge_requires_literal_loopback_without_credentials() {
+    assert!(loopback_http_url("http://127.0.0.1:3107/api/users/profile"));
+    assert!(loopback_http_url("http://[::1]/"));
+    for url in [
+        "http://localhost:3107",
+        "http://127.0.0.1.example.org/",
+        "http://127.0.0.1@example.org/",
+        "http://user:password@127.0.0.1/",
+        "http://192.168.1.1/",
+        "ftp://127.0.0.1/",
+    ] {
+        assert!(!loopback_http_url(url));
+    }
+}
+
+async fn exec_http(app: &App, req: &Value, local: bool) -> Value {
     let url = req["url"].as_str().unwrap_or("");
     let method_str = req["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
     let timeout_ms = req["timeoutMs"].as_u64().unwrap_or(20_000).clamp(500, 60_000);
@@ -494,7 +526,20 @@ async fn exec_http(app: &App, req: &Value) -> Value {
     let binary = req["binary"].as_bool().unwrap_or(false);
     let follow_redirects = req["followRedirects"].as_bool().unwrap_or(false);
 
-    let client = if follow_redirects {
+    let client = if local {
+        if !loopback_http_url(url) || follow_redirects {
+            return json!({ "ok": false, "status": 400, "error": "本机桥接仅允许直接访问回环地址" });
+        }
+        static CLIENT: LazyLock<Result<reqwest::Client>> = LazyLock::new(|| {
+            Ok(crate::http_client_builder("")?
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?)
+        });
+        match &*CLIENT {
+            Ok(client) => client.clone(),
+            Err(e) => return json!({ "ok": false, "status": 0, "error": e.1 }),
+        }
+    } else if follow_redirects {
         match app.redirect_client() {
             Ok(c) => c,
             Err(e) => return json!({ "ok": false, "status": 0, "error": e.1 }),
@@ -603,7 +648,7 @@ async fn exec_http_batch(app: &App, reqs: &[Value], opts: &Value) -> Vec<Value> 
     let abort_on_403 = opts["abortOn403"].as_bool().unwrap_or(false);
 
     if min_interval_ms == 0 && !abort_on_403 && reqs.len() <= max_conc {
-        let futs = reqs.iter().map(|r| exec_http(app, r));
+        let futs = reqs.iter().map(|r| exec_http(app, r, false));
         return join_all(futs).await;
     }
 
@@ -632,7 +677,7 @@ async fn exec_http_batch(app: &App, reqs: &[Value], opts: &Value) -> Vec<Value> 
             let Ok(_permit) = sem.acquire_owned().await else {
                 return json!({ "ok": false, "status": 500, "error": "semaphore closed" });
             };
-            let resp = exec_http(&app, &req).await;
+            let resp = exec_http(&app, &req, false).await;
             if abort_on_403 && resp["status"].as_u64() == Some(403) {
                 let _ = abort_tx.send(true);
             }

@@ -269,6 +269,7 @@ function httpError(status, message) {
 | 接口 | 说明 |
 |---|---|
 | `eh.http(reqJson)` | 经宿主代理配置发出单次 HTTP 请求（复用全局 keep-alive 连接池）。入参 `{ url, method?, headers?, body?, form?, json?, binary?, followRedirects?, timeoutMs?, maxBytes? }`（`timeoutMs` 范围 `500..60000`，`maxBytes` 默认 12 MB、上限 32 MB）；返回 `{ ok, status, finalUrl, headers, setCookies, text, error? }`（`binary: true` 时返回 `base64` 与 `byteLength`）。 |
+| `eh.httpLocal(reqJson)` | 用同样的请求和响应格式直连本机服务。仅接受字面 IPv4/IPv6 回环地址的 HTTP(S) URL，拒绝 URL 凭据和重定向。插件可用 `typeof eh.httpLocal` 检测宿主是否支持。 |
 | `eh.httpBatch(reqsJson, optsJson?)` | 在 Rust Tokio 运行时上异步并发执行一组 HTTP 请求。`opts` 支持 `{ concurrency, maxConcurrency, minIntervalMs, abortOn403 }`，返回与输入等长的响应数组（推荐用于插件内部多分支并发搜索）。 |
 | `eh.tcping(host, port, timeoutMs)` | 单次 TCP 建连测速，返回延迟毫秒数（失败返回 `-1`）。 |
 | `eh.tcpingBatch(targetsJson)` | 并发 TCP 测速，入参 `[{ host, port, timeoutMs }]`，返回延迟数组。 |

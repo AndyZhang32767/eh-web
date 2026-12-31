@@ -1,11 +1,14 @@
 'use strict';
 
 const api = 'http://127.0.0.1:3107/api';
+const version = '2.0.0pre3';
 const utdSource = 'jm';
 const hosts = ['s3.picacomic.com', 'storage1.picacomic.com', 'storage-b.picacomic.com', 'img.picacomic.com'];
 const icon = 'api/plugins/pica/assets/icon.svg';
 const bookPattern = /^[0-9a-f]{24}$/;
 const chapterPattern = /^([0-9a-f]{24})c([1-9][0-9]{0,6})$/;
+const requestedPageSize = 30;
+const chapterPageSizes = new Map();
 
 function manifest() {
   const auth = {
@@ -13,13 +16,14 @@ function manifest() {
     supportsWebLogin: false, supportsCookieImport: false, supportsRefresh: false,
     ui: {
       title: '哔咔漫画', subtitle: '通过本机 Pica Comic Now 登录',
-      status: { summaryKey: 'pica', statusEndpoint: '/admin/pica/status', loggedOutHint: '请先启动本机服务并登录' },
+      status: { summaryKey: 'pica', statusEndpoint: '/providers/pica/admin/status', loggedOutHint: '请启动本机 Pica Comic Now 后登录',
+        statusTargets: [{ value: 'self', label: '本机 Pica Comic Now' }] },
       actions: [
-        { id: 'check', label: '检查登录', method: 'GET', endpoint: '/admin/pica/status', behavior: 'status' },
-        { id: 'logout', label: '清除登录', method: 'POST', endpoint: '/admin/pica/logout', behavior: 'logout' }
+        { id: 'check', label: '检查登录', method: 'GET', endpoint: '/providers/pica/admin/status', behavior: 'status' },
+        { id: 'logout', label: '清除登录', method: 'POST', endpoint: '/providers/pica/admin/logout', behavior: 'logout' }
       ],
       loginMethods: [{
-        id: 'password', label: '账号登录', method: 'POST', endpoint: '/admin/pica/login', submitLabel: '登录',
+        id: 'password', label: '账号登录', method: 'POST', endpoint: '/providers/pica/admin/login', submitLabel: '登录',
         fields: [
           { name: 'username', label: '哔咔账号', inputType: 'text', required: true, autocomplete: 'username' },
           { name: 'password', label: '密码', inputType: 'password', required: true, autocomplete: 'current-password' }
@@ -30,7 +34,7 @@ function manifest() {
   return {
     id: 'pica', tagTranslationMode: 'none', tokenBoundToGid: true,
     metadata: {
-      id: 'pica', name: '哔咔漫画', shortName: 'PICA', version: '2.0.0pre1', icon, favicon: icon,
+      id: 'pica', name: '哔咔漫画', shortName: 'PICA', version, icon, favicon: icon,
       homepage: 'http://127.0.0.1:3107', searchBucket: 'pica', searchPlaceholder: '输入漫画关键词',
       theme: { defaultTheme: 'modern-dark', accentColor: '#aa365b', surfaceTint: null, classicTheme: null },
       nav: { home: '最新', popular: '热门', watched: '订阅', favorites: '收藏', watchedHref: '#/list?type=watched' }
@@ -67,13 +71,16 @@ function fail(status, message) {
 }
 
 function request(path, token, json) {
-  // dev-v2 applies its global proxy even to loopback addresses.
-  if (String(JSON.parse(eh.configGet()).proxy || '').trim())
-    fail(400, '本机哔咔接口需要 EH Web 使用直连模式');
+  // Older hosts apply their global proxy even to loopback addresses.
+  const local = typeof eh.httpLocal === 'function';
+  if (!local && String(JSON.parse(eh.configGet()).proxy || '').trim()) {
+    fail(400, '请更新 EH Web 以直连本机哔咔服务，或在旧版宿主中清空全局代理');
+  }
   const headers = { Accept: 'application/json' };
   if (token) headers.Authorization = token;
   else if (path !== '/auth/sign-in') fail(401, '请先登录哔咔');
-  const reply = JSON.parse(eh.http(JSON.stringify({
+  const send = local ? eh.httpLocal : eh.http;
+  const reply = JSON.parse(send(JSON.stringify({
     url: api + path, method: json ? 'POST' : 'GET', headers, json,
     followRedirects: false, timeoutMs: 25000
   })));
@@ -81,7 +88,7 @@ function request(path, token, json) {
     const status = reply.status;
     if (status === 429) fail(429, 'HTTP 429 Retry-After: ' + (reply.headers?.['retry-after'] || '5'));
     if (status === 401) fail(401, '请重新登录哔咔');
-    if (!status) fail(502, '无法连接本机 Pica Comic Now 服务');
+    if (!status) fail(502, '无法连接 Pica Comic Now，请确认服务已在 127.0.0.1:3107 启动');
     fail(status >= 400 && status <= 599 ? status : 502, '哔咔 HTTP ' + status);
   }
   let data;
@@ -124,17 +131,20 @@ function admin(params, config) {
   return { ok: true, loggedIn: true, username };
 }
 
-function imageUrl(file) {
+function imageUrl(file, required = true) {
   const url = file?.fileUrl || '';
   const match = /^https:\/\/([a-z0-9.-]+)\/static\/[^\s\\]+$/.exec(url);
-  if (!match || !hosts.includes(match[1])) fail(502, '图片地址不在哔咔 CDN 白名单内');
+  if (!match || !hosts.includes(match[1])) {
+    if (!required) return null;
+    fail(502, '图片地址无效或不在哔咔 CDN 白名单内');
+  }
   return url;
 }
 
 function card(book) {
   const gid = book?._id || book?.id;
   if (!bookPattern.test(gid)) fail(502, '作品 ID 格式错误');
-  return { gid, token: gid, title: book.title || '', titleJpn: '', thumb: imageUrl(book.thumb),
+  return { gid, token: gid, title: book.title || '', titleJpn: '', thumb: imageUrl(book.thumb, false),
     pages: book.pagesCount ?? null, likes: book.likesCount ?? book.totalLikes ?? null,
     uploader: book.author || '', category: book.categories?.[0] || null, language: null, rating: null };
 }
@@ -228,11 +238,31 @@ function chapters(gid, token) {
 function pictures(key, page, token) {
   const match = chapterPattern.exec(key);
   if (!match) fail(400, '无效章节');
-  const path = '/comics/' + match[1] + '/order/' + match[2] + '/pages?page=' + page + '&limit=30';
+  const path = '/comics/' + match[1] + '/order/' + match[2] + '/pages?page=' + page + '&limit=' + requestedPageSize;
   const data = batch(request(path, token).pages, page);
-  if (Number(data.limit) !== 30 || !Number.isSafeInteger(Number(data.total)) || Number(data.total) < 0)
-    fail(502, '图片分页参数与预期不符');
-  return data;
+  const limit = Number(data.limit);
+  const total = Number(data.total);
+  if (!Number.isSafeInteger(limit) || limit < 1 || data.docs.length > limit
+      || !Number.isSafeInteger(total) || total < 0) fail(502, '无效的图片分页数据');
+  if (chapterPageSizes.size >= 128) chapterPageSizes.clear();
+  chapterPageSizes.set(key, limit);
+  return { ...data, limit, total };
+}
+
+function picture(key, number, token) {
+  const first = chapterPageSizes.has(key) ? null : pictures(key, 1, token);
+  let batchNumber = Math.ceil(number / (first?.limit ?? chapterPageSizes.get(key)));
+  let data = batchNumber === 1 && first ? first : pictures(key, batchNumber, token);
+  const actualBatch = Math.ceil(number / data.limit);
+  if (actualBatch !== batchNumber) {
+    batchNumber = actualBatch;
+    data = pictures(key, batchNumber, token);
+    if (Math.ceil(number / data.limit) !== batchNumber) fail(502, '哔咔图片分页大小发生变化');
+  }
+  if (number > data.total) fail(404, '页面不存在');
+  const doc = data.docs[number - (batchNumber - 1) * data.limit - 1];
+  if (!doc) fail(404, '页面不存在');
+  return imageUrl(doc.media);
 }
 
 function gallery(params, token) {
@@ -247,9 +277,9 @@ function gallery(params, token) {
   if (!list.some(ch => ch.id === key)) fail(404, '章节不存在');
   const data = pictures(key, index + 1, token);
   const thumbs = data.docs.map((doc, i) => {
-    const page = index * 30 + i + 1;
+    const page = index * data.limit + i + 1;
     return { page, ptoken: key, title: '第 ' + page + ' 页',
-      sprite: { url: imageUrl(doc.media), x: 0, y: 0, w: 100, h: 142 } };
+      sprite: { url: imageUrl(doc.media, false), fit: true } };
   });
   const tags = (book.tags || []).map(name => ({ name, translation: name, ns: 'tag' }));
   return { ...item, token: params.token, site: 'pica', cover: item.thumb, pages: Number(data.total),
@@ -285,10 +315,7 @@ function invoke(req) {
       const n = Number(p.page);
       if (!Number.isSafeInteger(n) || n < 1) fail(400, '无效页码');
       const key = p.token === p.gid ? chapters(p.gid, token)[0].id : p.token;
-      const data = pictures(key, Math.ceil(n / 30), token);
-      const doc = data.docs[(n - 1) % 30];
-      if (!doc) fail(404, '页面不存在');
-      const src = imageUrl(doc.media);
+      const src = picture(key, n, token);
       return { src, url: src, original: src, nl: null, referer: null };
     }
     default: fail(400, '不支持该方法');
