@@ -124,7 +124,7 @@ test('Pica resolves namespace tags through the shared dictionary and retains tit
   invoke('search', { raw: { search: '作品名' }, ehQuery: 'artist:translated$' });
   invoke('search', { raw: { search: '"A: Title"' } });
   assert.deepEqual(calls, [['jm', [expression]]]);
-  assert.deepEqual(searches, ['作品名 全彩', '作品名', 'A: Title']);
+  assert.deepEqual(searches, ['全彩 作品名', '作品名', '"A: Title"']);
 });
 
 test('Pica fills missing mappings and handles an unavailable dictionary locally', () => {
@@ -158,4 +158,18 @@ test('Pica preview supplies missing quality data through the declared interface'
   assert.deepEqual(Array.from(preview.tags), ['样例']);
   assert.equal(requests.length, 2);
   assert.deepEqual(searches, ['sample']);
+});
+
+test('Pica honors explicit host parts and never translates title words', () => {
+  const calls = [];
+  const { invoke, searches } = fixture({ resolve(site, terms) {
+    calls.push(terms);
+    return terms.map(raw => ({raw, targets:[{name:'译名'}]}));
+  }});
+  const textQuery = '  作品名   +ABC -def OR "Title"  ';
+  const raw = {search:'artist:ignore$'};
+  invoke('search', {raw, tagTokens:[], textQuery});
+  invoke('search', {raw, tagTokens:['artist:a$'], textQuery});
+  assert.deepEqual(calls,[['artist:a$']]);
+  assert.deepEqual(searches,[textQuery, '译名 '+textQuery]);
 });

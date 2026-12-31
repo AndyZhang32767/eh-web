@@ -7,7 +7,7 @@
  * Connects to nhentai.net via the official API v2 (https://nhentai.net/api/v2/docs).
  */
 
-const VERSION = '2.0.0pre5';
+const VERSION = '2.0.0pre6';
 const API_BASE = 'https://nhentai.net/api/v2';
 const USER_AGENT = `EH-Web/${VERSION} (https://github.com/AndyZhang32767/eh-web)`;
 const REFERER = 'https://nhentai.net/';
@@ -206,9 +206,31 @@ function convertTerm(term) {
   return quoteTerm(negate, namespace, value);
 }
 
-function convertQuery(s) {
-  const tokens = String(s || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
-  return tokens.map(convertTerm).filter(Boolean).join(' ');
+// tagTokens/textQuery are authoritative, including an empty tag list. Older
+// hosts send a single query; only explicit EH syntax opts into tag lookup.
+function searchParts(params) {
+  if (Array.isArray(params.tagTokens)) return { tokens: params.tagTokens, text: params.textQuery || '' };
+  const raw = params.raw || {};
+  const tag = String(raw.tag || '').trim();
+  const tokens = tag ? [tag] : [];
+  const query = String(raw.search || (tag ? '' : params.ehQuery || params.resolvedSearch || ''));
+  if (tag && query === tag) return { tokens, text: '' };
+  let text = '', end = 0;
+  const matches = Array.from(query.matchAll(/(?:[^\s"]+|"[^"]*")+/g));
+  const isTag = term => /^[~+\-]*(?:weak:)?(?:language|lang|artist|author|parody|series|works|character|char|actors|group|circle|cosplayer|cos|location|loc|female|male|mixed|other|misc|others|reclass|tags?|type|category|[lapcgfmxor]|语言|語言|作者|原作|角色|社团|社團|地点|地點|女性|男性|标签|標籤):\S|^[^:]+\$"?$/i.test(term);
+  for (const [i, match] of matches.entries()) {
+    const term = match[0];
+    const isOr = /^OR$/i.test(term) && i > 0 && isTag(matches[i - 1][0])
+      && (i + 1 === matches.length || isTag(matches[i + 1][0]));
+    if (!isTag(term) && !isOr) continue;
+    text += query.slice(end, match.index);
+    tokens.push(term);
+    end = match.index + term.length;
+    if (/\s/.test(query.charAt(end))) end++;
+    else text = text.replace(/\s$/, '');
+  }
+  text += query.slice(end);
+  return { tokens, text: text.trim() ? text : '' };
 }
 
 function formatNhNativeTarget(negate, ns, name) {
@@ -221,13 +243,13 @@ function formatNhNativeTarget(negate, ns, name) {
   return quoteTerm(negate, 'tag', clean);
 }
 
-function planNhBranches(ehQuery, hostUtdTerms) {
-  const tokens = String(ehQuery || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
-  if (!tokens.length) return [''];
+function planNhBranches({ tokens, text }, hostUtdTerms, filters = '') {
+  text = [filters, text].filter(Boolean).join(' ');
+  if (!tokens.length) return [text];
   let utdTerms = Array.isArray(hostUtdTerms) && hostUtdTerms.length ? hostUtdTerms : null;
   if (!utdTerms && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
     try {
-      utdTerms = JSON.parse(eh.utdResolve('nh', JSON.stringify(tokens)) || '[]');
+      utdTerms = JSON.parse(eh.utdResolve('nh', JSON.stringify(tokens.filter(t => !/^OR$/i.test(t)))) || '[]');
     } catch { utdTerms = null; }
   }
   const utdByRaw = new Map();
@@ -277,7 +299,7 @@ function planNhBranches(ehQuery, hostUtdTerms) {
   const branches = [];
   const seen = new Set();
   const push = (parts) => {
-    const q = [...parts, ...excludes].filter(Boolean).join(' ').trim();
+    const q = [...parts, ...excludes, text].filter(Boolean).join(' ');
     if (!q || seen.has(q) || branches.length >= MAX_BRANCHES) return;
     seen.add(q);
     branches.push(q);
@@ -311,7 +333,7 @@ function planNhBranches(ehQuery, hostUtdTerms) {
   } else if (excludes.length) {
     push([]);
   }
-  return branches.length ? branches : [''];
+  return branches.length ? branches : [text];
 }
 
 function decodeNhCursor(raw) {
@@ -400,7 +422,7 @@ function parsePageNum(raw, key) {
 
 function handleSearch(params) {
   const raw = params?.raw || {};
-  const resolvedSearch = params?.resolvedSearch || '';
+  const parts = searchParts(params);
   const kind = String(raw.type || '');
   if (kind === 'watched') {
     throw httpError(400, 'Nhentai 不支持订阅，请使用随机或切换到 EH/EX');
@@ -417,11 +439,8 @@ function handleSearch(params) {
   if (kind === 'favorites') {
     if (!getApiKey()) throw httpError(401, '请先在管理页登录 Nhentai 账号以查看收藏');
     const qPairs = [['page', String(page)]];
-    const searchInput = resolvedSearch || String(raw.search || '');
-    if (searchInput.trim()) {
-      const converted = convertQuery(searchInput);
-      if (converted.trim()) qPairs.push(['q', converted]);
-    }
+    const converted = [...parts.tokens.map(convertTerm), parts.text].filter(Boolean).join(' ');
+    if (converted) qPairs.push(['q', converted]);
     const data = getJson('/favorites', qPairs);
     const items = Array.isArray(data?.result) ? data.result : [];
     const totalPages = Number(data?.num_pages) || 1;
@@ -446,9 +465,6 @@ function handleSearch(params) {
     const data = getJson('/galleries/popular');
     items = Array.isArray(data) ? data : [];
   } else {
-    const searchVal = String(params?.ehQuery || resolvedSearch || raw.search || '').trim();
-    const tagVal = String(raw.tag || '').trim();
-    const effectiveInput = searchVal || (kind === 'tag' ? tagVal : '');
     const suffixTerms = [...countryTerms(raw.countries || '')];
     const minP = parsePageNum(raw, 'minPages');
     const maxP = parsePageNum(raw, 'maxPages');
@@ -459,9 +475,7 @@ function handleSearch(params) {
     if (maxP !== null) suffixTerms.push(`pages:<=${maxP}`);
     const suffix = suffixTerms.join(' ').trim();
 
-    const branches = effectiveInput
-      ? planNhBranches(effectiveInput, params?.utdTerms).map((b) => [b, suffix].filter(Boolean).join(' ').trim())
-      : [suffix];
+    const branches = planNhBranches(parts, params?.utdTerms, suffix);
 
     if (branches.length > 1) {
       const incoming = decodeNhCursor(raw.next);
@@ -469,7 +483,7 @@ function handleSearch(params) {
       const exhausted = branches.map((_, i) => Boolean(incoming?.exhausted?.[i]));
       const activeIdx = [];
       const reqs = [];
-      const headers = { Accept: 'application/json', 'User-Agent': UA };
+      const headers = { Accept: 'application/json', 'User-Agent': USER_AGENT };
       const apiKey = getApiKey();
       if (apiKey) headers.Authorization = `Key ${apiKey}`;
       for (let i = 0; i < branches.length; i++) {

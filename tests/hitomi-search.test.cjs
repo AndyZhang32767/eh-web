@@ -13,7 +13,7 @@ function fixture(indexes, options = {}) {
     if (path.startsWith('/galleries/')) {
       const id = Number(path.split('/')[2].split('.')[0]);
       const files = Array(options.pages?.(id) ?? 1).fill({});
-      return {ok:true, text: JSON.stringify({id, files})};
+      return {ok:true, text: JSON.stringify({id, files, ...options.titles?.(id)})};
     }
     const name = decodeURIComponent(path.slice(3));
     requests.push([name, headers.Range]);
@@ -38,8 +38,8 @@ function fixture(indexes, options = {}) {
     },
   }};
   vm.runInNewContext(source,ctx);
-  return {requests, search: raw => {
-    const result = ctx.plugin.invoke({method:'search', params:{raw}});
+  return {requests, search: (raw, parts = {}) => {
+    const result = ctx.plugin.invoke({method:'search', params:{raw, ...parts}});
     return {...result, ids:Array.from(result.galleries, g => Number(g.gid))};
   }};
 }
@@ -125,4 +125,19 @@ test('unavailable indexes do not invent zeroes', () => {
     const {search} = fixture({'index-all.nozomi':[1],...extra});
     assert.equal(search({includePopularity:'1'}).galleries[0].estimatedLikes,undefined);
   }
+});
+
+test('literal titles use paged metadata, not tag indexes, and retain repeated spaces', () => {
+  const many = Array.from({length: 104}, (_, i) => i + 1);
+  const {search, requests} = fixture({'index-all.nozomi':many,'artist/a-all.nozomi':[1,103]}, {
+    titles: id => ({ title:'Blue Sky', japanese_title:id===103 ? 'BLUE   SKY' : '' }),
+  });
+  const plain = {tagTokens:[], textQuery:'Blue   Sky', utdTerms:[{raw:'Blue',targets:[{name:'wrong'}]}]};
+  const first = search({},plain);
+  assert.deepEqual(first.ids,[]);
+  assert.equal(first.next,'offset:100');
+  assert.deepEqual(search({next:first.next},plain).ids,[103]);
+  assert.ok(requests.every(([path,range]) => path==='index-all.nozomi' && range));
+  assert.deepEqual(search({}, {...plain,tagTokens:['artist:a$']}).ids,[103]);
+  assert.equal(requests.at(-1)[0],'artist/a-all.nozomi');
 });

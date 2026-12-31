@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre6';
+const VERSION = '2.0.0pre7';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';
@@ -173,9 +173,9 @@ function areaNozomiPath(sortMode, area, tag, lang) {
   return `${area}/${enc}-${lang}.nozomi`;
 }
 
-function fetchNozomiRange(relPath, page) {
-  const start = Math.max(0, page - 1) * PAGE_SIZE * 4;
-  const end = start + PAGE_SIZE * 4 - 1;
+function fetchNozomiRange(relPath, offset, count = PAGE_SIZE) {
+  const start = offset * 4;
+  const end = start + count * 4 - 1;
   const resp = JSON.parse(eh.http(JSON.stringify({
     method: 'GET',
     url: `${LTN_BASE}/n/${relPath}`,
@@ -192,11 +192,10 @@ function fetchNozomiRange(relPath, page) {
   if (!resp.ok) throw httpError(resp.status || 502, `Hitomi 索引请求失败：HTTP ${resp.status}`);
   const ids = JSON.parse(eh.base64ToU32BE(resp.base64 || '') || '[]');
   // Some mirrors ignore Range and return the entire index.
-  const offset = start / 4;
   if (resp.status === 200) {
-    return { ids: ids.slice(offset, offset + PAGE_SIZE), total: ids.length };
+    return { ids: ids.slice(offset, offset + count), total: ids.length };
   }
-  let total = offset + ids.length + (ids.length === PAGE_SIZE ? 1 : 0);
+  let total = offset + ids.length + (ids.length === count ? 1 : 0);
   const cr = resp.headers?.['content-range'];
   if (cr && cr.includes('/')) {
     const actual = /^bytes (\d+)-/i.exec(cr);
@@ -547,6 +546,33 @@ function handleSearch(params) {
   return result;
 }
 
+// tagTokens/textQuery are authoritative, including an empty tag list. Older
+// hosts send a single query; only explicit EH syntax opts into tag lookup.
+function searchParts(params) {
+  if (Array.isArray(params.tagTokens)) return { tokens: params.tagTokens, text: params.textQuery || '' };
+  const raw = params.raw || {};
+  const tag = String(raw.tag || '').trim();
+  const tokens = tag ? [tag] : [];
+  const query = String(raw.search || (tag ? '' : params.ehQuery || params.resolvedSearch || ''));
+  if (tag && query === tag) return { tokens, text: '' };
+  let text = '', end = 0;
+  const matches = Array.from(query.matchAll(/(?:[^\s"]+|"[^"]*")+/g));
+  const isTag = term => /^[~+\-]*(?:weak:)?(?:language|lang|artist|author|parody|series|works|character|char|actors|group|circle|cosplayer|cos|location|loc|female|male|mixed|other|misc|others|reclass|tags?|type|category|[lapcgfmxor]|语言|語言|作者|原作|角色|社团|社團|地点|地點|女性|男性|标签|標籤):\S|^[^:]+\$"?$/i.test(term);
+  for (const [i, match] of matches.entries()) {
+    const term = match[0];
+    const isOr = /^OR$/i.test(term) && i > 0 && isTag(matches[i - 1][0])
+      && (i + 1 === matches.length || isTag(matches[i + 1][0]));
+    if (!isTag(term) && !isOr) continue;
+    text += query.slice(end, match.index);
+    tokens.push(term);
+    end = match.index + term.length;
+    if (/\s/.test(query.charAt(end))) end++;
+    else text = text.replace(/\s$/, '');
+  }
+  text += query.slice(end);
+  return { tokens, text: text.trim() ? text : '' };
+}
+
 function searchCatalog(params) {
   const raw = params?.raw || {};
   const kind = String(raw.type || '');
@@ -587,14 +613,12 @@ function searchCatalog(params) {
     throw httpError(400, '请输入有效的页数范围');
   }
 
-  const combinedText = String(params?.ehQuery || params?.resolvedSearch || raw.search || raw.tag || '').trim();
-  const tokens = combinedText
-    ? (combinedText.match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [])
-    : [];
+  const { tokens, text } = searchParts(params);
+  const title = text.toLowerCase();
   let utdTerms = Array.isArray(params?.utdTerms) && params.utdTerms.length ? params.utdTerms : null;
   if (!utdTerms && tokens.length && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
     try {
-      utdTerms = JSON.parse(eh.utdResolve('ht', JSON.stringify(tokens)) || '[]');
+      utdTerms = JSON.parse(eh.utdResolve('ht', JSON.stringify(tokens.filter(t => !/^OR$/i.test(t)))) || '[]');
     } catch { utdTerms = null; }
   }
   const utdByRaw = new Map();
@@ -651,8 +675,9 @@ function searchCatalog(params) {
   const seed = sortMode === 'date' ? filters.findIndex(g => g.length === 1) : -1;
   const basePath = seed < 0 ? allNozomiPath(sortMode, effectiveLang) : filters.splice(seed, 1)[0][0];
   const router = getGg(false);
-  if (!filters.length && !excluded.length && minPages === null && maxPages === null) {
-    const rangeRes = fetchNozomiRange(basePath, page);
+  const singleIndex = !filters.length && !excluded.length;
+  if (singleIndex && !title && minPages === null && maxPages === null) {
+    const rangeRes = fetchNozomiRange(basePath, (page - 1) * PAGE_SIZE);
     if (!rangeRes || !rangeRes.ids.length) {
       return { galleries: [], next: null, prev: page > 1 ? String(page - 1) : null, favCats: [], notice: '没有找到匹配的画廊' };
     }
@@ -668,7 +693,10 @@ function searchCatalog(params) {
     };
   }
 
-  const indexes = fetchNozomiBatch([basePath, ...filters.flat(), ...excluded]);
+  // Title searches use the existing gallery metadata, never the tag index for text.
+  // Read only the requested range when no intersection is needed.
+  const ranged = singleIndex && !!title;
+  const indexes = ranged ? new Map() : fetchNozomiBatch([basePath, ...filters.flat(), ...excluded]);
   let matched = indexes.get(basePath) || [];
   // Only the seed determines ordering, including popular and published-date sorts.
   const members = group => {
@@ -688,21 +716,33 @@ function searchCatalog(params) {
 
   // Track the consumed source position, not the number of accepted cards.
   // Reverse scans use an exclusive upper bound and restore display order.
-  const filtered = minPages !== null || maxPages !== null;
+  const filtered = !!title || minPages !== null || maxPages !== null;
   const cursor = /^offset:(\d+)$/.exec(String(raw.next || raw.prev || ''));
   const reverse = !!(filtered && cursor && !raw.next && raw.prev);
-  let pos = filtered && cursor ? Math.min(Number(cursor[1]), matched.length) : (page - 1) * PAGE_SIZE;
+  let total = ranged ? Infinity : matched.length;
+  let pos = filtered && cursor ? Math.min(Number(cursor[1]), total) : (page - 1) * PAGE_SIZE;
   const origin = pos;
   const galleries = [];
   for (let batch = 0; batch < (filtered ? 4 : 1) && galleries.length < PAGE_SIZE; batch++) {
-    const ids = reverse ? matched.slice(Math.max(0, pos - PAGE_SIZE), pos).reverse()
-      : matched.slice(pos, pos + PAGE_SIZE);
+    let ids;
+    if (ranged) {
+      if (reverse ? pos <= 0 : pos >= total) break;
+      const offset = reverse ? Math.max(0, pos - PAGE_SIZE) : pos;
+      const range = fetchNozomiRange(basePath, offset, reverse ? pos - offset : PAGE_SIZE);
+      total = range?.total || 0;
+      ids = range?.ids || [];
+      if (reverse) ids.reverse();
+    } else {
+      ids = reverse ? matched.slice(Math.max(0, pos - PAGE_SIZE), pos).reverse()
+        : matched.slice(pos, pos + PAGE_SIZE);
+    }
     if (!ids.length) break;
     const gmap = fetchGalleriesBatch(ids);
     for (const id of ids) {
       pos += reverse ? -1 : 1;
       const gallery = gmap.get(String(id));
       const card = gallery && buildCard(gallery, router);
+      if (title && ![card?.title, card?.titleJpn].some(t => t && t.toLowerCase().includes(title))) continue;
       if (!card || (minPages !== null && card.pages < minPages)
           || (maxPages !== null && card.pages > maxPages)) continue;
       galleries.push(card);
@@ -714,7 +754,7 @@ function searchCatalog(params) {
   const end = reverse ? origin : pos;
   return {
     galleries,
-    next: end < matched.length ? (filtered ? 'offset:' + end : String(page + 1)) : null,
+    next: end < total ? (filtered ? 'offset:' + end : String(page + 1)) : null,
     prev: start > 0 ? (filtered ? 'offset:' + start : String(page - 1)) : null,
     favCats: [],
     notice: galleries.length ? null : '没有找到匹配的画廊',
@@ -996,7 +1036,7 @@ globalThis.plugin = {
       case 'health': {
         try {
           const router = getGg(false);
-          const rangeRes = fetchNozomiRange('index-all.nozomi', 1);
+          const rangeRes = fetchNozomiRange('index-all.nozomi', 0);
           if (!rangeRes || !rangeRes.ids.length) return { ok: false, message: 'Hitomi.la 索引返回为空' };
           return { ok: true, message: `CDN 正常（共 ${rangeRes.total} 部，路由 ${router.b.replace(/\/$/, '')}）` };
         } catch (e) {

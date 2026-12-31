@@ -1,7 +1,7 @@
 'use strict';
 
 const api = 'http://127.0.0.1:3107/api';
-const version = '2.0.0pre4';
+const version = '2.0.0pre5';
 const utdSource = 'jm';
 const hosts = ['s3.picacomic.com', 'storage1.picacomic.com', 'storage-b.picacomic.com', 'img.picacomic.com'];
 const icon = 'api/plugins/pica/assets/icon.svg';
@@ -207,23 +207,41 @@ function resolveTagTerms(params, tokens) {
   return mappings;
 }
 
-function searchKeyword(params, raw) {
-  const typed = String(raw.search || '').trim();
+// tagTokens/textQuery are authoritative, including an empty tag list. Older
+// hosts send a single query; only explicit EH syntax opts into tag lookup.
+function searchParts(params) {
+  if (Array.isArray(params.tagTokens)) return { tokens: params.tagTokens, text: params.textQuery || '' };
+  const raw = params.raw || {};
   const tag = String(raw.tag || '').trim();
-  const input = typed === tag ? typed : [tag, typed].filter(Boolean).join(' ');
-  const query = input || String(params.ehQuery || params.resolvedSearch || '').trim();
-  if (!query) return '';
+  const tokens = tag ? [tag] : [];
+  const query = String(raw.search || (tag ? '' : params.ehQuery || params.resolvedSearch || ''));
+  if (tag && query === tag) return { tokens, text: '' };
+  let text = '', end = 0;
+  const matches = Array.from(query.matchAll(/(?:[^\s"]+|"[^"]*")+/g));
+  const isTag = term => /^[~+\-]*(?:weak:)?(?:language|lang|artist|author|parody|series|works|character|char|actors|group|circle|cosplayer|cos|location|loc|female|male|mixed|other|misc|others|reclass|tags?|type|category|[lapcgfmxor]|语言|語言|作者|原作|角色|社团|社團|地点|地點|女性|男性|标签|標籤):\S|^[^:]+\$"?$/i.test(term);
+  for (const [i, match] of matches.entries()) {
+    const term = match[0];
+    const isOr = /^OR$/i.test(term) && i > 0 && isTag(matches[i - 1][0])
+      && (i + 1 === matches.length || isTag(matches[i + 1][0]));
+    if (!isTag(term) && !isOr) continue;
+    text += query.slice(end, match.index);
+    tokens.push(term);
+    end = match.index + term.length;
+    if (/\s/.test(query.charAt(end))) end++;
+    else text = text.replace(/\s$/, '');
+  }
+  text += query.slice(end);
+  return { tokens, text: text.trim() ? text : '' };
+}
 
-  // A quoted title can contain colons, spaces and punctuation.
-  const tokens = query.match(/(?:[^\s"]+|"[^"]*")+/gu) || [];
-  const isTag = token => (tokens.length === 1 && Boolean(tag)) || /^(?:\+)?(?:weak:)?[\w.-]+:(?=\S)|\$"?$/u.test(token);
-  const expressions = tokens.filter(isTag);
-  const mappings = resolveTagTerms(params, expressions);
+function searchKeyword(params, raw) {
+  const { tokens, text } = searchParts({ ...params, raw });
+  if (!tokens.length) return text;
+  const mappings = resolveTagTerms(params, tokens.filter(t => !/^OR$/i.test(t)));
   const words = tokens.map(token => {
     if (/^[~-]/u.test(token) || /^OR$/i.test(token)) {
       fail(400, '哔咔只支持关键词搜索，请移除排除或 OR 条件');
     }
-    if (!isTag(token)) return token.replace(/^\+/, '').replace(/^"(.*)"$/u, '$1');
     const word = token.replace(/^\+?(?:weak:)?(?:[\w.-]+:)?/u, '')
       .replace(/"/g, '').replace(/\$/u, '').trim();
     if (!word) fail(400, '请输入有效关键词');
@@ -237,7 +255,7 @@ function searchKeyword(params, raw) {
     return match?.cn || match?.tw || word;
   }).filter(Boolean);
   if (!words.length) fail(400, '请输入有效关键词');
-  return words.join(' ');
+  return [...words, text].filter(Boolean).join(' ');
 }
 
 function search(params, token) {

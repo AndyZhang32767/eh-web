@@ -2,15 +2,15 @@
     "id":  "jm",
     "shortName":  "JM",
     "name":  "18comic (JM)",
-    "version":  "2.0.0pre8",
+    "version":  "2.0.0pre9",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "支持浏览和搜索 18comic (禁漫天堂)，提供线路测速、多章节阅读下载与账号收藏同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
-    "sha256":  "dfa669dfba5d8e01396b2ad3c3f362154291944cf260b9ea6bab7d22847f00fe",
-    "size":  219667,
+    "sha256":  "c1be98d90a81410f560fae342dda8ae30fdbfe99a26d13b81e69c88a4107dfa4",
+    "size":  221039,
     "assets":  [
                    "assets/jm-icon.jpg"
                ],

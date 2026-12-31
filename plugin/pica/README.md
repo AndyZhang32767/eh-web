@@ -53,7 +53,7 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3107/ | Select-Object Status
 | --- | --- |
 | `admin_action` | `login` 以 POST 请求 `/auth/sign-in`，将 username 映射为 email，读取 body.token，再用 GET `/users/profile` 核对。另有 status 和 logout。 |
 | `settings_summary`、`auth_status`、`health` | 摘要只含 loggedIn 和 username。实时检查请求用户资料。 |
-| `search` | 无关键词时 GET `/comics?page=N&s=dd`，有关键词时 POST `/comics/advanced-search?page=N`，正文含 keyword 与 sort。优先使用 raw.search 和 raw.tag，缺少原始输入时读取 ehQuery 或 resolvedSearch。UTD 标签来源使用 JM。优先以唯一的 JM 原生名称作为关键词，缺少唯一映射时使用中文译名或原词。将 body.comics.docs 转成 galleries，返回字符串 next、prev 和空 favCats。 |
+| `search` | 无关键词时 GET `/comics?page=N&s=dd`，有关键词时 POST `/comics/advanced-search?page=N`，正文含 keyword 与 sort。优先使用 tagTokens 和 textQuery，只转换显式标签，原文保留空格并附在标签后。旧主程序缺少这些字段时才解析原始查询。UTD 标签来源使用 JM。优先以唯一的 JM 原生名称作为关键词，缺少唯一映射时使用中文译名或原词。将 body.comics.docs 转成 galleries，返回字符串 next、prev 和空 favCats。 |
 | `preview`、`gallery` | GET `/comics/{gid}` 获取 body.comic。详情另取 `/comics/{gid}/eps?page=N&limit=100`，按 order 升序排列，返回 cover、thumbs、chapters、activeChapter、detailPage 和 detailPageCount。 |
 | `page`、`chapter_page_count` | GET `/comics/{gid}/order/{order}/pages?page=N&limit=30`。读 body.pages.docs 中的 media.fileUrl 和 body.pages.total。页面同时返回 src 和 url，适配实际读取 src 的宿主。 |
 | `valid_gallery` | 校验作品与章节的归属，返回 valid。 |

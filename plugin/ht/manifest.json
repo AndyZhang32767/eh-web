@@ -2,15 +2,15 @@
     "id":  "ht",
     "shortName":  "HT",
     "name":  "Hitomi.la",
-    "version":  "2.0.0pre6",
+    "version":  "2.0.0pre7",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "支持浏览和搜索 Hitomi.la 作品，提供多标签组合筛选、语言筛选与本地收藏。",
     "icon":  "assets/hitomi-icon.png",
     "entry":  "plugin.js",
-    "sha256":  "aaa90ffd405a356c95ebc3e2ce09323d5cf6b853b69e32986f6b593ed75e24b6",
-    "size":  39055,
+    "sha256":  "ee7efe842b99013dc49f4bc83f453c3bffbca23c07ccadda73369c9cc233a966",
+    "size":  41211,
     "assets":  [
                    "assets/hitomi-icon.png"
                ],

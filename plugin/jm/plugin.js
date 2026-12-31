@@ -9,7 +9,7 @@
  * via the host's standard `eh.nativeInvoke('jcon', op, args)` native library bridge.
  */
 
-const VERSION = '2.0.0pre8';
+const VERSION = '2.0.0pre9';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 
@@ -382,8 +382,31 @@ function sanitizeJmTerm(raw) {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function tokenizeEhQuery(q) {
-  return String(q || '').match(/(?:[~+-]?(?:[\w.-]+:)?"[^"]*"\$?)|(?:[^\s]+)/g) || [];
+// tagTokens/textQuery are authoritative, including an empty tag list. Older
+// hosts send a single query; only explicit EH syntax opts into tag lookup.
+function searchParts(params) {
+  if (Array.isArray(params.tagTokens)) return { tokens: params.tagTokens, text: params.textQuery || '' };
+  const raw = params.raw || {};
+  const tag = String(raw.tag || '').trim();
+  const tokens = tag ? [tag] : [];
+  const query = String(raw.search || (tag ? '' : params.ehQuery || params.resolvedSearch || ''));
+  if (tag && query === tag) return { tokens, text: '' };
+  let text = '', end = 0;
+  const matches = Array.from(query.matchAll(/(?:[^\s"]+|"[^"]*")+/g));
+  const isTag = term => /^[~+\-]*(?:weak:)?(?:language|lang|artist|author|parody|series|works|character|char|actors|group|circle|cosplayer|cos|location|loc|female|male|mixed|other|misc|others|reclass|tags?|type|category|[lapcgfmxor]|语言|語言|作者|原作|角色|社团|社團|地点|地點|女性|男性|标签|標籤):\S|^[^:]+\$"?$/i.test(term);
+  for (const [i, match] of matches.entries()) {
+    const term = match[0];
+    const isOr = /^OR$/i.test(term) && i > 0 && isTag(matches[i - 1][0])
+      && (i + 1 === matches.length || isTag(matches[i + 1][0]));
+    if (!isTag(term) && !isOr) continue;
+    text += query.slice(end, match.index);
+    tokens.push(term);
+    end = match.index + term.length;
+    if (/\s/.test(query.charAt(end))) end++;
+    else text = text.replace(/\s$/, '');
+  }
+  text += query.slice(end);
+  return { tokens, text: text.trim() ? text : '' };
 }
 
 function parseEhToken(rawTok) {
@@ -409,13 +432,12 @@ function parseEhToken(rawTok) {
   return { raw: rawTok.trim(), operator, ns, name };
 }
 
-function planJmBranches(ehQuery, hostUtdTerms) {
-  const tokens = tokenizeEhQuery(ehQuery);
-  if (!tokens.length) return [];
+function planJmBranches({ tokens, text }, hostUtdTerms) {
+  if (!tokens.length) return text ? [text] : [];
   let utdTerms = Array.isArray(hostUtdTerms) && hostUtdTerms.length ? hostUtdTerms : null;
   if (!utdTerms && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
     try {
-      utdTerms = JSON.parse(eh.utdResolve('jm', JSON.stringify(tokens)) || '[]');
+      utdTerms = JSON.parse(eh.utdResolve('jm', JSON.stringify(tokens.filter(t => !/^OR$/i.test(t)))) || '[]');
     } catch { utdTerms = null; }
   }
   const utdByRaw = new Map();
@@ -489,8 +511,7 @@ function planJmBranches(ehQuery, hostUtdTerms) {
   const branches = [];
   const seenQ = new Set();
   const pushBranch = (parts) => {
-    const all = [...parts, ...excludeTerms].filter(Boolean);
-    const q = all.join(' ').trim();
+    const q = [...parts, ...excludeTerms, text].filter(Boolean).join(' ');
     if (!q || seenQ.has(q) || branches.length >= MAX_BRANCHES) return;
     seenQ.add(q);
     branches.push(q);
@@ -528,7 +549,7 @@ function planJmBranches(ehQuery, hostUtdTerms) {
     pushBranch([]);
   }
 
-  return branches;
+  return branches.length || !text ? branches : [text];
 }
 
 function decodeJmCursor(raw) {
@@ -981,13 +1002,9 @@ function handleSearch(params) {
     mp: 'mp', tf: 'tf',
   };
   const sort = sortMap[String(raw.sort || '')] || 'mr';
-  let search = String(params?.ehQuery || raw.search || '').trim();
-  if (!search && kind === 'tag') {
-    search = String(raw.tag || '').trim();
-  }
-
-  if (search) {
-    const jmNum = search.match(/^jm([1-9]\d{0,9})$/i);
+  const parts = searchParts(params);
+  if (parts.tokens.length || parts.text) {
+    const jmNum = !parts.tokens.length && parts.text.trim().match(/^jm([1-9]\d{0,9})$/i);
     if (jmNum) {
       const album = rawAlbum(jmNum[1]);
       const c = buildCard(album, imgHost);
@@ -1000,10 +1017,9 @@ function handleSearch(params) {
       };
     }
 
-    const branches = planJmBranches(search, params?.utdTerms);
+    const branches = planJmBranches(parts, params?.utdTerms);
     if (!branches.length) {
       // Query consisted solely of stripped tokens (e.g. `language:chinese$`) -> fall through to category browse
-      search = '';
     } else if (branches.length === 1) {
       const data = getApi(EP_SEARCH, [['search_query', branches[0]], ['page', String(page)], ['o', sort], ['main_tag', '0']], false);
       const redir = idStr(data?.redirect_aid);
