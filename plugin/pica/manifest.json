@@ -2,15 +2,15 @@
   "id": "pica",
   "shortName": "PICA",
   "name": "哔咔漫画",
-  "version": "2.0.0pre3",
+  "version": "2.0.0pre4",
   "runtime": "js",
   "abiVersion": 2,
   "minAppVersion": "2.0.0-pre1",
   "description": "本机 Pica Comic Now 适配器，支持账号登录、搜索和分章阅读。",
   "icon": "assets/icon.svg",
   "entry": "plugin.js",
-  "sha256": "b7d9c971f0ad04adbf75f80d99bcb1e37ff144b5d7e8ee6d61e495646267de30",
-  "size": 15620,
+  "sha256": "f4fcac9850781bbca90e9f5794fe5be91b379004a2fe78bbe6d18fcfdf9b7977",
+  "size": 16883,
   "assets": [
     "assets/icon.svg"
   ],

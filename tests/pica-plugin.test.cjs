@@ -9,12 +9,17 @@ const source = fs.readFileSync(require.resolve('../plugin/pica/plugin.js'), 'utf
 const gid = 'a'.repeat(24);
 const url = page => `https://s3.picacomic.com/static/${page}.jpg`;
 
-function fixture({ local = true, proxy = 'http://127.0.0.1:10808' } = {}) {
+function fixture({ resolve, results = [], local = true, proxy = 'http://127.0.0.1:10808' } = {}) {
   const requests = [];
   const eh = {
     configGet: () => JSON.stringify({ proxy }),
     http: () => assert.fail('Pica credentials must stay on the local bridge'),
   };
+  const searches = [];
+  if (resolve) {
+    eh.utdLoaded = () => true;
+    eh.utdResolve = (site, terms) => JSON.stringify(resolve(site, JSON.parse(terms)));
+  }
   if (local) eh.httpLocal = raw => {
     const request = JSON.parse(raw);
     const path = new URL(request.url);
@@ -25,10 +30,15 @@ function fixture({ local = true, proxy = 'http://127.0.0.1:10808' } = {}) {
     const page = Number(path.searchParams.get('page'));
     const list = (docs, pages = 1) => ({ page, docs, pages });
     let body;
-    if (path.pathname === '/api/comics') {
+    if (path.pathname === '/api/comics/advanced-search') {
+      assert.equal(request.method, 'POST');
+      assert.equal(request.json.sort, 'dd');
+      searches.push(request.json.keyword);
+      body = { comics: list(results, 3) };
+    } else if (path.pathname === '/api/comics') {
       body = { comics: list([{ _id: gid, title: 'Book without cover' }]) };
     } else if (path.pathname === '/api/comics/' + gid) {
-      body = { comic: { _id: gid, title: 'Book', thumb: { fileUrl: url('cover') } } };
+      body = { comic: { _id: gid, title: 'Book', totalLikes: '235', tags: ['样例'], thumb: { fileUrl: url('cover') } } };
     } else if (path.pathname.endsWith('/eps')) {
       body = { eps: list([{ order: 1 }]) };
     } else {
@@ -47,7 +57,7 @@ function fixture({ local = true, proxy = 'http://127.0.0.1:10808' } = {}) {
   const ctx = vm.createContext({ eh });
   vm.runInContext(source, ctx);
   return {
-    requests,
+    requests, searches, manifest: ctx.plugin.manifest(),
     invoke: (method, params) => ctx.plugin.invoke({
       method, params, ctx: { config: { pica: { token: 'fixture-token' } } },
     }),
@@ -77,4 +87,75 @@ test('Pica numbers thumbnails and resolves reader pages using the upstream limit
   assert.equal(detail.thumbs[0].sprite.url, url(21));
   assert.equal(invoke('page', { gid, token, page: 20 }).src, url(20));
   assert.throws(() => invoke('page', { gid, token, page: 34 }), error => error.status === 404);
+});
+
+test('Pica declares the search metric and carries native tags and counts into FSS', () => {
+  const { invoke, manifest, searches, requests } = fixture({ results: [
+    { _id: gid, title: 'Title', tags: ['全彩', {name:'全彩'}, ' 漫画 ', null], likesCount: '201' },
+    { _id: 'b'.repeat(24), totalLikes: 0 },
+    { _id: 'c'.repeat(24), likesCount: null },
+  ] });
+  const caps = manifest.capabilities;
+  assert.equal(caps.search.tagSearch.source, 'jm');
+  assert.equal(caps.search.tags, true);
+  assert.equal(caps.search.tagMapping, true);
+  const policy = caps.community.popularity;
+  assert.equal(policy.minimum, 200);
+  assert.deepEqual(Array.from(policy.relaxed), [100, 0]);
+  assert.equal(policy.preview, true);
+  const result = invoke('search', { raw: { search: 'Title', next: '2', includePopularity: '1' } });
+  assert.equal(requests[0].searchParams.get('page'), '2');
+  assert.deepEqual(searches, ['Title']);
+  assert.equal(result.next, '3');
+  assert.equal(result.prev, '1');
+  assert.deepEqual(Array.from(result.galleries, g => g[policy.field]), [201, 0, null]);
+  assert.deepEqual(Array.from(result.galleries[0].tags), ['全彩', '漫画']);
+});
+
+test('Pica resolves namespace tags through the shared dictionary and retains title fragments', () => {
+  const expression = 'other:"full color$"';
+  const calls = [];
+  const { invoke, searches } = fixture({ resolve(site, terms) {
+    calls.push([site, terms]);
+    return [{ raw: expression, targets: [{ name: '全彩' }, { name: '全彩' }] }];
+  } });
+  invoke('search', { raw: { search: '作品名 ' + expression }, utdSite: 'pica',
+    utdTerms: [{ raw: expression, targets: [{name:'unrelated'}] }] });
+  invoke('search', { raw: { search: '作品名' }, ehQuery: 'artist:translated$' });
+  invoke('search', { raw: { search: '"A: Title"' } });
+  assert.deepEqual(calls, [['jm', [expression]]]);
+  assert.deepEqual(searches, ['作品名 全彩', '作品名', 'A: Title']);
+});
+
+test('Pica fills missing mappings and handles an unavailable dictionary locally', () => {
+  const lookups = [];
+  const { invoke, searches } = fixture({ resolve(site, terms) {
+    lookups.push([site, terms]);
+    throw Error('offline');
+  } });
+  const term = { raw: 'tag:one$', targets: [{name:'一'}, {name:'壹'}], cn:'一' };
+  invoke('search', { raw: { tag: term.raw, search: 'tag:missing$' }, utdSite:'jm', utdTerms:[term] });
+  invoke('search', { raw: {}, resolvedSearch:'tag:one$', utdSite:'jm', utdTerms:[term] });
+  assert.deepEqual(lookups, [['jm', ['tag:missing$']]]);
+  assert.deepEqual(searches, ['一 missing', '一']);
+  assert.throws(() => invoke('search', { raw:{ search:'-tag:test$' } }), e => e.status === 400);
+  assert.equal(searches.length, 2);
+});
+
+test('Pica keeps a translated fallback when the shared lookup returns no target', () => {
+  const { invoke, searches } = fixture({ resolve: (_, keys) => keys.map(raw => ({ raw, targets: [] })) });
+  const raw = 'tag:sample$';
+  invoke('search', { raw: { search: raw }, utdSite: 'pica', utdTerms: [{ raw, cn: '样例' }] });
+  assert.deepEqual(searches, ['样例']);
+});
+
+test('Pica preview supplies missing quality data through the declared interface', () => {
+  const { invoke, searches, requests } = fixture({ results: [{_id:gid, title:'sample'}] });
+  const page = invoke('search', { raw:{ search:'sample' } });
+  assert.equal(page.galleries[0].likes, null);
+  const preview = invoke('preview', { gid });
+  assert.equal(preview.likes, 235);
+  assert.deepEqual(Array.from(preview.tags), ['样例']);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(searches, ['sample']);
 });

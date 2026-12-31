@@ -1,7 +1,7 @@
 'use strict';
 
 const api = 'http://127.0.0.1:3107/api';
-const version = '2.0.0pre3';
+const version = '2.0.0pre4';
 const utdSource = 'jm';
 const hosts = ['s3.picacomic.com', 'storage1.picacomic.com', 'storage-b.picacomic.com', 'img.picacomic.com'];
 const icon = 'api/plugins/pica/assets/icon.svg';
@@ -42,8 +42,8 @@ function manifest() {
     capabilities: {
       catalog: { home: true, popular: false, watched: false, random: false, related: false,
         categoryStandard: 'norm', categories: [], singleCategory: false, subToolbars: false },
-      search: { keyword: true, tags: false, multiTag: false, excludeTags: false, orTags: false,
-        tagSuggest: false, tagMapping: false, syntaxMode: 'eh', languageFilterMode: 'unsupported',
+      search: { keyword: true, tags: true, multiTag: false, excludeTags: false, orTags: false,
+        tagSuggest: false, tagMapping: true, syntaxMode: 'eh', languageFilterMode: 'unsupported',
         minRating: false, pageRange: false, totalCount: false, nativeRanking: true, cursorPagination: true,
         tagSearch: {
           type: 'specified', source: utdSource, fallbackPolicy: 'use_sanitized_translation',
@@ -55,7 +55,13 @@ function manifest() {
       reader: { chapters: true, resolutions: false, reloadToken: false, descrambledImages: false },
       favorites: { supported: false, cloudSync: false, categories: false, localOnly: false },
       subscription: { supported: false, authors: false, tags: false, adminOnly: false },
-      community: { comments: false, commentsEndpoint: false, rating: false, likes: false },
+      community: {
+        comments: false, commentsEndpoint: false, rating: false, likes: true,
+        popularity: {
+          field: 'likes', label: 'Likes', labels: { 'zh-CN': '点赞数', 'zh-TW': '按讚數' },
+          minimum: 200, relaxed: [100, 0], preview: true
+        }
+      },
       download: { supported: false, multiChapter: false, tokenIsChapterOrGid: true },
       linkParser: { supported: false, hosts: [] }
     },
@@ -141,11 +147,27 @@ function imageUrl(file, required = true) {
   return url;
 }
 
+function bookTags(book) {
+  if (!Array.isArray(book.tags)) return [];
+  const names = book.tags.map(tag => typeof tag === 'string' ? tag : tag?.name);
+  const cleaned = names.filter(name => typeof name === 'string' && name.trim());
+  return [...new Set(cleaned.map(name => name.trim()))];
+}
+
+function likeCount(book) {
+  for (const value of [book.likesCount, book.totalLikes]) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) continue;
+    const count = Number(value);
+    if (Number.isSafeInteger(count) && count >= 0) return count;
+  }
+  return null;
+}
+
 function card(book) {
   const gid = book?._id || book?.id;
   if (!bookPattern.test(gid)) fail(502, '作品 ID 格式错误');
   return { gid, token: gid, title: book.title || '', titleJpn: '', thumb: imageUrl(book.thumb, false),
-    pages: book.pagesCount ?? null, likes: book.likesCount ?? book.totalLikes ?? null,
+    pages: book.pagesCount ?? null, likes: likeCount(book), tags: bookTags(book),
     uploader: book.author || '', category: book.categories?.[0] || null, language: null, rating: null };
 }
 
@@ -156,54 +178,71 @@ function batch(data, number) {
 }
 
 function resolveTagTerms(params, tokens) {
-  if (params.utdSite === utdSource && Array.isArray(params.utdTerms) && params.utdTerms.length) {
-    return params.utdTerms;
+  const mappings = new Map();
+  if (!tokens.length) return mappings;
+  function add(terms) {
+    if (!Array.isArray(terms)) return;
+    for (const term of terms) {
+      if (typeof term?.raw !== 'string') continue;
+      const previous = mappings.get(term.raw);
+      mappings.set(term.raw, {
+        targets: term.targets,
+        cn: term.cn || previous?.cn,
+        tw: term.tw || previous?.tw,
+      });
+    }
   }
-  // The default host lookup uses the display short name. Request JM explicitly.
-  if (typeof eh.utdResolve === 'function' && typeof eh.utdLoaded === 'function' && eh.utdLoaded()) {
+  const supplied = Array.isArray(params.utdTerms) ? params.utdTerms : [];
+  // Only translations are portable across dictionaries.
+  if (params.utdSite === utdSource) add(supplied);
+  else add(supplied.map(term => ({ raw: term?.raw, cn: term?.cn, tw: term?.tw })));
+  const missing = tokens.filter(key => params.utdSite !== utdSource || !mappings.has(key));
+  if (missing.length && typeof eh.utdResolve === 'function') {
     try {
-      const terms = JSON.parse(eh.utdResolve(utdSource, JSON.stringify(tokens)));
-      if (Array.isArray(terms)) return terms;
-    } catch (_) { /* Keep keyword search available without the dictionary. */ }
+      if (typeof eh.utdLoaded !== 'function' || eh.utdLoaded()) {
+        add(JSON.parse(eh.utdResolve(utdSource, JSON.stringify(missing))));
+      }
+    } catch (_) { /* Use the supplied translation or the original term. */ }
   }
-  if (!Array.isArray(params.utdTerms)) return [];
-  return params.utdSite === utdSource ? params.utdTerms
-    : params.utdTerms.map(term => ({ raw: term?.raw, cn: term?.cn, tw: term?.tw }));
+  return mappings;
 }
 
 function searchKeyword(params, raw) {
   const typed = String(raw.search || '').trim();
-  const fallback = [raw.tag, typed].filter(Boolean).join(' ');
-  const query = String(params.ehQuery || params.resolvedSearch || fallback).trim();
-  const hasEhSyntax = /(?:^|\s)(?:[~+-](?=\S)|[\w.-]+:)|\$(?=\s|$)/u;
-  // Preserve plain user-entered titles even if the host translated them as tags.
-  if (typed && !raw.tag && !hasEhSyntax.test(typed)) return typed;
-  if (!hasEhSyntax.test(query)) return query;
+  const tag = String(raw.tag || '').trim();
+  const input = typed === tag ? typed : [tag, typed].filter(Boolean).join(' ');
+  const query = input || String(params.ehQuery || params.resolvedSearch || '').trim();
+  if (!query) return '';
 
+  // A quoted title can contain colons, spaces and punctuation.
   const tokens = query.match(/(?:[^\s"]+|"[^"]*")+/gu) || [];
-  const mappings = new Map();
-  for (const term of resolveTagTerms(params, tokens)) {
-    if (typeof term?.raw === 'string') mappings.set(term.raw, term);
-  }
+  const isTag = token => (tokens.length === 1 && Boolean(tag)) || /^(?:\+)?(?:weak:)?[\w.-]+:(?=\S)|\$"?$/u.test(token);
+  const expressions = tokens.filter(isTag);
+  const mappings = resolveTagTerms(params, expressions);
   const words = tokens.map(token => {
     if (/^[~-]/u.test(token) || /^OR$/i.test(token)) {
       fail(400, '哔咔只支持关键词搜索，请移除排除或 OR 条件');
     }
-    const word = token.replace(/^\+?(?:weak:)?(?:[\w.-]+:)?/u, '').replace(/\$$/u, '').replace(/"/g, '').trim();
+    if (!isTag(token)) return token.replace(/^\+/, '').replace(/^"(.*)"$/u, '$1');
+    const word = token.replace(/^\+?(?:weak:)?(?:[\w.-]+:)?/u, '')
+      .replace(/"/g, '').replace(/\$/u, '').trim();
+    if (!word) fail(400, '请输入有效关键词');
     const match = mappings.get(token);
-    // A bare keyword can be a title fragment. Only translate EH tag expressions.
-    if (!/^(?:\+)?[\w.-]+:|\$$/u.test(token)) return word;
-    const names = new Set((match?.targets || []).map(target => target?.name).filter(Boolean));
-    const nativeName = names.size === 1 ? names.values().next().value : '';
-    return nativeName || match?.cn || match?.tw || word;
+    const targets = Array.isArray(match?.targets) ? match.targets : [];
+    const nativeNames = new Set();
+    for (const target of targets) {
+      if (typeof target?.name === 'string' && target.name.trim()) nativeNames.add(target.name.trim());
+    }
+    if (nativeNames.size === 1) return nativeNames.values().next().value;
+    return match?.cn || match?.tw || word;
   }).filter(Boolean);
-  if (query && !words.length) fail(400, '请输入有效关键词');
+  if (!words.length) fail(400, '请输入有效关键词');
   return words.join(' ');
 }
 
 function search(params, token) {
   const raw = params.raw || {};
-  const number = Number(raw.next || raw.prev || 1);
+  const number = Number(raw.next || raw.prev || raw.page || 1);
   if (!Number.isSafeInteger(number) || number < 1) fail(400, '无效页码');
   const keyword = searchKeyword(params, raw);
   const data = keyword
@@ -281,7 +320,7 @@ function gallery(params, token) {
     return { page, ptoken: key, title: '第 ' + page + ' 页',
       sprite: { url: imageUrl(doc.media, false), fit: true } };
   });
-  const tags = (book.tags || []).map(name => ({ name, translation: name, ns: 'tag' }));
+  const tags = item.tags.map(name => ({ name, translation: name, ns: 'tag' }));
   return { ...item, token: params.token, site: 'pica', cover: item.thumb, pages: Number(data.total),
     info: { '作者': book.author || '', '简介': book.description || '' }, thumbs, comments: [],
     tags: tags.length ? [{ namespace: 'tag', translation: '标签', tags }] : [],

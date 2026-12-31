@@ -1,6 +1,6 @@
 # 哔咔漫画插件 · EH Web dev-v2
 
-本说明配套 `pica` 2.0.0pre3，按 EH Web 的 JavaScript 插件 ABI 2 编写。适合在运行 EH Web 的电脑上，通过浏览器搜索哔咔漫画、选择章节和阅读。需要哔咔账号和本机 Pica Comic Now 服务。
+本说明配套 `pica` 2.0.0pre4，按 EH Web 的 JavaScript 插件 ABI 2 编写。适合在运行 EH Web 的电脑上，通过浏览器搜索哔咔漫画、选择章节和阅读。需要哔咔账号和本机 Pica Comic Now 服务。
 
 | 核对对象 | 版本与依据 |
 | --- | --- |
@@ -53,7 +53,7 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3107/ | Select-Object Status
 | --- | --- |
 | `admin_action` | `login` 以 POST 请求 `/auth/sign-in`，将 username 映射为 email，读取 body.token，再用 GET `/users/profile` 核对。另有 status 和 logout。 |
 | `settings_summary`、`auth_status`、`health` | 摘要只含 loggedIn 和 username。实时检查请求用户资料。 |
-| `search` | 无关键词时 GET `/comics?page=N&s=dd`，有关键词时 POST `/comics/advanced-search?page=N`，正文含 keyword 与 sort。新版优先读取 ehQuery，兼容旧版 resolvedSearch，保留普通标题输入。UTD 标签来源使用 JM。优先以唯一的 JM 原生名称作为关键词，缺少唯一映射时使用中文译名或原词。将 body.comics.docs 转成 galleries，返回字符串 next、prev 和空 favCats。 |
+| `search` | 无关键词时 GET `/comics?page=N&s=dd`，有关键词时 POST `/comics/advanced-search?page=N`，正文含 keyword 与 sort。优先使用 raw.search 和 raw.tag，缺少原始输入时读取 ehQuery 或 resolvedSearch。UTD 标签来源使用 JM。优先以唯一的 JM 原生名称作为关键词，缺少唯一映射时使用中文译名或原词。将 body.comics.docs 转成 galleries，返回字符串 next、prev 和空 favCats。 |
 | `preview`、`gallery` | GET `/comics/{gid}` 获取 body.comic。详情另取 `/comics/{gid}/eps?page=N&limit=100`，按 order 升序排列，返回 cover、thumbs、chapters、activeChapter、detailPage 和 detailPageCount。 |
 | `page`、`chapter_page_count` | GET `/comics/{gid}/order/{order}/pages?page=N&limit=30`。读 body.pages.docs 中的 media.fileUrl 和 body.pages.total。页面同时返回 src 和 url，适配实际读取 src 的宿主。 |
 | `valid_gallery` | 校验作品与章节的归属，返回 valid。 |
@@ -62,6 +62,8 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3107/ | Select-Object Status
 ### 搜索、标识和分页
 
 - 哔咔只接收普通关键词。带命名空间或精确标记的 EH 标签按普通关键词匹配，排除和 OR 条件会返回错误。UTD 查询使用 `jm`，插件、配置和历史仍使用 `pica`。JM 词条作为哔咔关键词搜索，匹配结果以哔咔返回为准。
+- FSS 通过通用的 `community.popularity` 读取点赞数。默认首档 200 赞，搜索后续放宽至 100 和 0 赞，可在搜索设置中调整首档。列表缺少点赞数时由宿主按预算调用 `preview` 补查。缺失值保留为空，实际零赞可进入第三档。
+- 单站搜索有结果而 FSS 显示为空时，可检查搜索设置中的缺失质量数据和未知封面统计。默认开启彩色封面检查时，宿主会过滤无法读取封面的作品。
 
 - `gid` 保留 24 位小写十六进制作品 ID 字符串，避免转换为数字时丢失精度。列表 token 等于 gid，首次打开取 order 最小的章节。
 - 章节 ID 和缩略图 ptoken 均为 `gid + "c" + order`。例如第 7 话追加 `c7`。章节页数接口只收到 chapterId，仍可还原作品和章节。此处 token 与账号会话令牌用途不同。
