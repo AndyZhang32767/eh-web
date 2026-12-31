@@ -1,12 +1,12 @@
 {
     "schemaVersion":  2,
-    "updatedAt":  "2026-12-31T16:53:24Z",
+    "updatedAt":  "2026-12-31T17:23:09Z",
     "plugins":  [
                     {
                         "id":  "nh",
                         "shortName":  "NH",
                         "name":  "Nhentai",
-                        "version":  "2.0.0pre6",
+                        "version":  "2.0.0",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -14,8 +14,8 @@
                         "icon":  "nh/assets/nh.svg",
                         "manifest":  "nh/manifest.json",
                         "entry":  "nh/plugin.js",
-                        "sha256":  "5849590c377cff3080c906bef92d3cb5dc0fbe91b130a4bcbe874c7d4c8b6756",
-                        "size":  36835,
+                        "sha256":  "4b7ec62d8fab8673895d44f199ee4e09b049fbad79dbca0d47a8d443bbf06538",
+                        "size":  36831,
                         "assets":  [
                                        "nh/assets/nh.svg",
                                        "nh/assets/nh-favicon.png"
@@ -28,7 +28,7 @@
                         "id":  "jm",
                         "shortName":  "JM",
                         "name":  "18comic (JM)",
-                        "version":  "2.0.0pre9",
+                        "version":  "2.0.0",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -36,8 +36,8 @@
                         "icon":  "jm/assets/jm-icon.jpg",
                         "manifest":  "jm/manifest.json",
                         "entry":  "jm/plugin.js",
-                        "sha256":  "c1be98d90a81410f560fae342dda8ae30fdbfe99a26d13b81e69c88a4107dfa4",
-                        "size":  221039,
+                        "sha256":  "886ea180b762c712779362c4bc9cd25418d7f178ad08468d4fa99c53263614d8",
+                        "size":  221035,
                         "assets":  [
                                        "jm/assets/jm-icon.jpg"
                                    ],
@@ -46,7 +46,7 @@
                                                "name":  "jcon",
                                                "path":  "bin/windows-x64/jcon.dll",
                                                "abiVersion":  2,
-                                               "sha256":  "ff897c01e4b92bc033e13c956c0cb867d4f865e9ac63d77910fe00d9b169ecf8",
+                                               "sha256":  "c015c4e50f8392fd40234bbd5182acd75e2b4e8b625a59d10c44628145f95cd8",
                                                "size":  152576
                                            }
                                        ]
@@ -55,7 +55,7 @@
                         "id":  "ht",
                         "shortName":  "HT",
                         "name":  "Hitomi.la",
-                        "version":  "2.0.0pre7",
+                        "version":  "2.0.0",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
@@ -63,8 +63,8 @@
                         "icon":  "ht/assets/hitomi-icon.png",
                         "manifest":  "ht/manifest.json",
                         "entry":  "ht/plugin.js",
-                        "sha256":  "ee7efe842b99013dc49f4bc83f453c3bffbca23c07ccadda73369c9cc233a966",
-                        "size":  41211,
+                        "sha256":  "72532bfa2724d546af0c39d9592a69d2637ad39c735f2ffd49e2a2e20ca110a6",
+                        "size":  41207,
                         "assets":  [
                                        "ht/assets/hitomi-icon.png"
                                    ],
@@ -76,20 +76,22 @@
                         "id":  "pica",
                         "shortName":  "PICA",
                         "name":  "哔咔漫画",
-                        "version":  "2.0.0pre5",
+                        "version":  "2.0.0",
                         "runtime":  "js",
                         "abiVersion":  2,
                         "minAppVersion":  "2.0.0-pre1",
                         "description":  "本机 Pica Comic Now 适配器，支持账号登录、搜索和分章阅读。",
                         "icon":  "pica/assets/icon.svg",
+                        "manifest":  "pica/manifest.json",
                         "entry":  "pica/plugin.js",
-                        "sha256":  "2a32a828ad3fedd8808cd71cb0ef93990db55d47d4dcec2fa90382cb1d1b2777",
-                        "size":  17907,
+                        "sha256":  "f8cfadee5125b8d29a19b3662bd4df7d883e512e0cfb927fb322cb535d85589c",
+                        "size":  17903,
                         "assets":  [
-                            "pica/assets/icon.svg"
-                        ],
-                        "nativeLibs":  [],
-                        "manifest":  "pica/manifest.json"
+                                       "pica/assets/icon.svg"
+                                   ],
+                        "nativeLibs":  [
+
+                                       ]
                     }
                 ]
 }

@@ -9,7 +9,7 @@
  * via the host's standard `eh.nativeInvoke('jcon', op, args)` native library bridge.
  */
 
-const VERSION = '2.0.0pre9';
+const VERSION = '2.0.0';
 const CACHE_TTL_MS = 600_000;
 const CACHE_SIZE = 64;
 

@@ -2,15 +2,15 @@
     "id":  "jm",
     "shortName":  "JM",
     "name":  "18comic (JM)",
-    "version":  "2.0.0pre9",
+    "version":  "2.0.0",
     "runtime":  "js",
     "abiVersion":  2,
     "minAppVersion":  "2.0.0-pre1",
     "description":  "支持浏览和搜索 18comic (禁漫天堂)，提供线路测速、多章节阅读下载与账号收藏同步。",
     "icon":  "assets/jm-icon.jpg",
     "entry":  "plugin.js",
-    "sha256":  "c1be98d90a81410f560fae342dda8ae30fdbfe99a26d13b81e69c88a4107dfa4",
-    "size":  221039,
+    "sha256":  "886ea180b762c712779362c4bc9cd25418d7f178ad08468d4fa99c53263614d8",
+    "size":  221035,
     "assets":  [
                    "assets/jm-icon.jpg"
                ],
@@ -19,7 +19,7 @@
                            "name":  "jcon",
                            "path":  "bin/windows-x64/jcon.dll",
                            "abiVersion":  2,
-                           "sha256":  "ff897c01e4b92bc033e13c956c0cb867d4f865e9ac63d77910fe00d9b169ecf8",
+                           "sha256":  "c015c4e50f8392fd40234bbd5182acd75e2b4e8b625a59d10c44628145f95cd8",
                            "size":  152576
                        }
                    ]

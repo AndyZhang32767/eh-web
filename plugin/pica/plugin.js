@@ -1,7 +1,7 @@
 'use strict';
 
 const api = 'http://127.0.0.1:3107/api';
-const version = '2.0.0pre5';
+const version = '2.0.0';
 const utdSource = 'jm';
 const hosts = ['s3.picacomic.com', 'storage1.picacomic.com', 'storage-b.picacomic.com', 'img.picacomic.com'];
 const icon = 'api/plugins/pica/assets/icon.svg';

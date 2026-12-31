@@ -9,7 +9,7 @@
  * and local `hitomi_favorites.json` favorites storage.
  */
 
-const VERSION = '2.0.0pre7';
+const VERSION = '2.0.0';
 const LTN_BASE = 'https://ltn.gold-usergeneratedcontent.net';
 const CDN_DOMAIN = 'gold-usergeneratedcontent.net';
 const REFERER = 'https://hitomi.la/';

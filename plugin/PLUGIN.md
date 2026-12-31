@@ -58,7 +58,7 @@ EH Web 采用 **纯净主程序 + 按需云端拉取的可读代码插件** 架�
   "id": "nh",
   "shortName": "NH",
   "name": "Nhentai",
-  "version": "2.0.0pre4",
+  "version": "2.0.0",
   "runtime": "js",
   "abiVersion": 2,
   "minAppVersion": "2.0.0-pre1",
@@ -122,7 +122,7 @@ globalThis.plugin = {
     name: 'My Site',            // 完整显示名称
     icon: 'api/plugins/my-site/assets/icon.png',
     favicon: 'api/plugins/my-site/assets/icon.png',
-    version: '2.0.0pre1',
+    version: '2.0.0',
     homepage: 'https://example.com',
     // 接口保留字段：主程序已移除全局源站主题切换（外观仅保留跟随系统/现代浅色/现代深色/纯黑），
     // 插件仍可保留 theme 字段用于元数据兼容及弹窗强调色参考。
@@ -451,9 +451,10 @@ void ehp_native_free(uint8_t* ptr, size_t len);
 
 | 插件 ID | 简称（UTD `site`） | 名称 | 当前版本 | 构成 | `categoryStandard` / `languageFilterMode` | `auth.ui.style` | 特色能力 |
 |---|---|---|---|---|---|---|---|
-| `nh` | `NH` (`nh`) | Nhentai | `2.0.0pre5` | 纯 JS + SVG/PNG 图标 | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、EH→NH 原生转换与 OR/多目标并发搜索、按语言筛选、随机本子、API Key 云端收藏 |
-| `ht` | `HT` (`ht`) | Hitomi.la | `2.0.0pre6` | 纯 JS + PNG 图标 | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | EH→HT UTD 原生路径映射、`.nozomi` 交集/OR/排除与语言筛选、按页数续页、`gg.js` 路由、本地收藏 |
-| `jm` | `JM` (`jm`) | 18comic (JM) | `2.0.0pre8` | 可读 JS + `jcon.dll`（`ehp_native` ABI v1）+ JPG 图标 | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | EH→JM 1→多排列组合并发搜索、未覆盖标签清洗后 `+<TRANSLATION>` 回退、多章节直达阅读与下载、线路 TCPing 优选、自动保活 |
+| `nh` | `NH` (`nh`) | Nhentai | `2.0.0` | 纯 JS + SVG/PNG 图标 | `norm` / `advanced` | `stacked` / `md` / `#ed2553` | 官方 API v2、EH→NH 原生转换与 OR/多目标并发搜索、按语言筛选、随机本子、API Key 云端收藏 |
+| `ht` | `HT` (`ht`) | Hitomi.la | `2.0.0` | 纯 JS + PNG 图标 | `eh` / `advanced` | `card` / `sm` / `#3b82f6` | EH→HT UTD 原生路径映射、`.nozomi` 交集/OR/排除与语言筛选、按页数续页、`gg.js` 路由、本地收藏 |
+| `jm` | `JM` (`jm`) | 18comic (JM) | `2.0.0` | 可读 JS + `jcon.dll`（`ehp_native` ABI v1）+ JPG 图标 | `norm` / `unsupported` | `stacked` / `lg` / `#f59e0b` | EH→JM 1→多排列组合并发搜索、未覆盖标签清洗后 `+<TRANSLATION>` 回退、多章节直达阅读与下载、线路 TCPing 优选、自动保活 |
+| `pica` | `PICA` (`pica`) | 哔咔漫画 | `2.0.0` | 纯 JS + SVG 图标 | `norm` / `unsupported` | 默认 | 通过本机 Pica Comic Now 登录、搜索和分章阅读 |
 
 ---
 

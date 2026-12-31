@@ -1,6 +1,6 @@
 # 哔咔漫画插件 · EH Web dev-v2
 
-本说明配套 `pica` 2.0.0pre4，按 EH Web 的 JavaScript 插件 ABI 2 编写。适合在运行 EH Web 的电脑上，通过浏览器搜索哔咔漫画、选择章节和阅读。需要哔咔账号和本机 Pica Comic Now 服务。
+本说明配套 `pica` 2.0.0，按 EH Web 的 JavaScript 插件 ABI 2 编写。适合在运行 EH Web 的电脑上，通过浏览器搜索哔咔漫画、选择章节和阅读。需要哔咔账号和本机 Pica Comic Now 服务。
 
 | 核对对象 | 版本与依据 |
 | --- | --- |
